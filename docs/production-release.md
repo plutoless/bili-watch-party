@@ -2,9 +2,11 @@
 
 PR 合入 `main` 后，Actions 测试并构建确切的合并 SHA。生产作业先生成暂未绑定域名的 Vercel 候选网页，并检查首页、房间与邀请深链接。随后通过 SSH 在 Vultr 构建和启动该 SHA 的后台，依次检查 Compose 健康状态、后台的 HTTPS SHA 和正式网页 Origin 的跨源访问。检查通过后才切换 Vercel 正式域名，并检查正式 HTTPS 页面与候选产物一致。
 
-普通 PR 检查无生产凭据。直接推送、未合并关闭及合入其他分支均不会触发生产发布。生产作业串行执行，排队期间若 `main` 已前移，旧运行会跳过发布。修复配置后可从 Actions 的 **Release production → Run workflow** 选择当前 `main` 显式重试。
+普通 PR 检查无生产凭据。直接推送、未合并关闭及合入其他分支均不会触发生产发布。生产作业串行执行。修复配置后可从 Actions 的 **Release production → Run workflow** 选择当前 `main` 显式重试。
 
-**合并即发布。后台重启会中断正在播放的同步，清空内存中的共享播放状态，房主需要重新登录。** 原有房间、影片和 Caddy 证书沿用服务器卷。
+Production is skipped when a two-parent PR merge on `main` changes only regular Markdown files in the release allowlist (`AGENTS.md`, `README.md`, `docs/production-release.md`, and `docs/r2-media.md`). Use **Create a merge commit** for this path. Squash and rebase merges, uncertain comparisons, and manual runs use the normal release path. If `main` advances while a release is queued, the run may still publish its verified SHA when each intervening first-parent change is docs-only. Otherwise the older run skips deployment.
+
+**生产发布会重启后台。后台重启会中断正在播放的同步，清空内存中的共享播放状态，房主需要重新登录。** 原有房间、影片和 Caddy 证书沿用服务器卷。
 
 ## 首次设置
 

@@ -6,6 +6,74 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+test('release comparison trusts the landed merge and rejects uncertain or non-docs changes', t => {
+  const repo = mkdtempSync(join(tmpdir(), 'watch-release-comparison-'));
+  t.after(() => rmSync(repo, { recursive: true, force: true }));
+  const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
+  const classifier = fileURLToPath(new URL('../scripts/release-change.js', import.meta.url));
+  function classify(landed, prHead, pattern, status = 1, event = 'pull_request_target') {
+    const result = spawnSync(process.execPath, [classifier, 'merged-pr', event, landed, prHead], {
+      cwd: repo, encoding: 'utf8',
+    });
+    assert.equal(result.status, status, result.stdout + result.stderr);
+    assert.match(result.stdout, pattern);
+  }
+  const write = (path, content = 'changed\n') => writeFileSync(join(repo, path), content);
+  const head = () => git('rev-parse', 'HEAD');
+  const trackMain = () => git('update-ref', 'refs/remotes/origin/main', head());
+  const commit = message => {
+    git('add', '.');
+    git('commit', '--allow-empty', '-qm', message);
+    return head();
+  };
+
+  git('init', '-q', '-b', 'main');
+  git('config', 'user.name', 'Fixture');
+  git('config', 'user.email', 'fixture@example.org');
+  const base = commit('Base');
+  git('checkout', '-qb', 'docs');
+  mkdirSync(join(repo, 'docs'));
+  for (const path of ['AGENTS.md', 'README.md', 'docs/production-release.md', 'docs/r2-media.md']) write(path);
+  const prHead = commit('Docs');
+  git('checkout', '-q', 'main');
+  git('merge', '-q', '--no-ff', '-m', 'Land docs', prHead);
+  const docsMerge = head();
+  trackMain();
+  classify(docsMerge, prHead, /verified docs-only/, 0);
+  classify(docsMerge, prHead, /manual release/, 1, 'workflow_dispatch');
+  classify(docsMerge, base, /unproven merge boundary/);
+  classify(docsMerge, '', /missing or invalid/);
+  classify(prHead, prHead, /off main/);
+
+  git('checkout', '-qb', 'other-main', base);
+  git('merge', '-q', '--squash', prHead);
+  const squash = commit('Squash or rebase tip');
+  trackMain();
+  classify(squash, prHead, /unproven merge boundary/);
+
+  git('checkout', '-qb', 'mixed-main', base);
+  git('merge', '-q', '--no-ff', '--no-commit', prHead);
+  write('package.json', '{}\n');
+  const mixed = commit('Land docs plus runtime dependency change');
+  trackMain();
+  classify(mixed, prHead, /outside the regular Markdown allowlist/);
+  git('rm', '-q', 'package.json');
+  write('README.md\nunlisted');
+  git('add', '.');
+  git('commit', '--amend', '-q', '--no-edit');
+  trackMain();
+  classify(head(), prHead, /outside the regular Markdown allowlist/);
+  git('update-ref', '-d', 'refs/remotes/origin/main');
+  classify(mixed, prHead, /Git evidence unavailable/, 2);
+
+  git('checkout', '-qb', 'empty-main', base);
+  const emptyHead = commit('Empty PR');
+  git('checkout', '-q', '--detach', base);
+  git('merge', '-q', '--no-ff', '-m', 'Land empty PR', emptyHead);
+  trackMain();
+  classify(head(), emptyHead, /empty change/);
+});
+
 test('production release on isolated Git, SSH, Compose and Vercel command boundaries', t => {
   const dir = mkdtempSync(join(tmpdir(), 'watch-release-test-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -197,4 +265,33 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   assert.equal(state.liveId, 'dpl_' + fourth);
   assert.equal(state.backend, fourth);
   assert.deepEqual(state.stages, []);
+
+  git('checkout', '-q', 'main');
+  writeFileSync(join(repo, 'public/style.css'), '/* Next runtime release */\n', { flag: 'a' });
+  git('add', 'public/style.css');
+  git('commit', '-qm', 'Queue runtime release');
+  const queued = git('rev-parse', 'HEAD');
+  git('push', '-q', 'origin', 'main');
+  git('checkout', '-qb', 'docs-after-runtime');
+  writeFileSync(join(repo, 'README.md'), '# Updated operator instructions\n');
+  git('add', 'README.md');
+  git('commit', '-qm', 'Docs only');
+  git('checkout', '-q', 'main');
+  git('merge', '-q', '--no-ff', '-m', 'Land docs only', 'docs-after-runtime');
+  git('push', '-q', 'origin', 'main');
+  git('checkout', '-q', '--detach', queued);
+  state = release(queued);
+  assert.equal(state.liveId, 'dpl_' + queued);
+  assert.equal(state.backend, queued);
+  assert.ok(state.stages.indexOf('backend-https') < state.stages.indexOf('promote'));
+
+  git('checkout', '-q', 'main');
+  writeFileSync(join(repo, 'renamed.js'), '// Temporary runtime change\n');
+  git('add', 'renamed.js');
+  git('commit', '-qm', 'Runtime change');
+  git('rm', '-q', 'renamed.js');
+  git('commit', '-qm', 'Revert runtime change');
+  git('push', '-q', 'origin', 'main');
+  git('checkout', '-q', '--detach', queued);
+  assert.deepEqual(release(queued).stages, [], 'A later runtime change still supersedes this release after its revert');
 });

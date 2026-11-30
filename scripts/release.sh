@@ -13,12 +13,19 @@ fail() { printf '%s\n' "$1" >&2; exit 1; }
 [[ ${RELEASE_SHA:-} =~ ^[0-9a-f]{40}$ && $(git rev-parse HEAD) == "$RELEASE_SHA" ]] ||
   fail '发布提交与验证的 SHA 不一致。'
 current_main() {
-  local head
+  local head result=0
   head=$(git ls-remote --exit-code origin refs/heads/main 2>/dev/null) || fail '无法核对远端 main。'
-  if [[ ${head%%$'\t'*} != "$RELEASE_SHA" ]]; then
+  if [[ ${head%%$'\t'*} == "$RELEASE_SHA" ]]; then return; fi
+  # Fetch without moving HEAD. Keep releasing the exact SHA already verified.
+  git fetch --quiet --no-tags origin refs/heads/main 2>/dev/null || fail '无法获取远端 main 以核对变更。'
+  head=$(git rev-parse --verify FETCH_HEAD) || fail '无法核对已获取的 main。'
+  node scripts/release-change.js intervening "$RELEASE_SHA" "$head" || result=$?
+  if [[ $result == 1 ]]; then
     printf '跳过 %s，main 已变化。\n' "$RELEASE_SHA"
     exit 0
   fi
+  [[ $result == 0 ]] || fail '无法核对 main 的变更。'
+  printf 'main 只新增已核验的文档变更，继续发布 %s。\n' "$RELEASE_SHA"
 }
 current_main
 printf '生产发布目标 %s\n' "$RELEASE_SHA"
