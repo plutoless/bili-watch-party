@@ -76,6 +76,7 @@ function roomFixture({ publicMedia = false, automatic = false, blocked = [], dur
     let mediaAssociated = false;
     let audioContext;
     const seeks = [];
+    let holdNativeSeeks = false;
     Object.assign(video, {
       duration, HAVE_METADATA: 1, HAVE_CURRENT_DATA: 2, HAVE_FUTURE_DATA: 3,
       readyState: 4, seeking: false, paused: true, src: '',
@@ -98,8 +99,15 @@ function roomFixture({ publicMedia = false, automatic = false, blocked = [], dur
     });
     Object.defineProperties(video, {
       currentTime: {
-        get: () => Math.min(duration, position + (video.paused || video.stuck ? 0 : (now - updatedAt) * rate / 1000)),
-        set: seconds => { if (!video.stuck) { seeks.push(seconds); position = seconds; updatedAt = now; } },
+        get: () => Math.min(duration, position + (video.paused || video.stuck ||
+          (holdNativeSeeks && video.seeking) ? 0 : (now - updatedAt) * rate / 1000)),
+        set: seconds => {
+          if (video.stuck) return;
+          seeks.push(seconds);
+          position = seconds;
+          updatedAt = now;
+          if (holdNativeSeeks) video.seeking = true;
+        },
       },
       ended: { get: () => video.currentTime >= duration },
       playbackRate: {
@@ -247,6 +255,16 @@ function roomFixture({ publicMedia = false, automatic = false, blocked = [], dur
     player.load(publicMedia ? 'https://media.fixture.test/synthetic.mp4' : '/media/synthetic.mp4', { publicMedia });
     if (automatic) player.admit();
     return { player, video, element, seeks, gain, gainWrites, audibleStarts, get reloads() { return reloads; },
+      holdSeekAt(seconds) {
+        holdNativeSeeks = video.seeking = true;
+        position = seconds;
+        updatedAt = now;
+        video.dispatchEvent(new Event('seeking'));
+      },
+      finishSeek() {
+        video.seeking = false;
+        video.dispatchEvent(new Event('seeked'));
+      },
       leavePage() {
         context.document.hidden = true;
         context.document.dispatchEvent(new Event('visibilitychange'));
@@ -2343,6 +2361,91 @@ for (const heldReady of [false, true]) {
     assert.ok(app.host.video.paused && app.visitor.video.paused);
   });
 }
+
+test('a pause received during an older native seek stays visibly pending until local alignment', async () => {
+  const app = roomFixture({ publicMedia: true, automatic: true });
+  await app.start();
+  const target = 1.5752245399612272;
+  const oldPosition = 1.9277245399612273;
+  const previous = app.snapshot();
+  await app.advance(previous.startsAt + target * 1000 - app.now());
+  app.host.element('play').dispatchEvent(new Event('click'));
+  assert.equal(app.host.video.paused, true);
+
+  const visitor = app.visitor;
+  const status = () => visitor.element('playback-status').textContent;
+  const alignedText = '已暂停，等待房主播放。';
+  const aligningText = '已暂停，正在对齐本机进度…';
+  const priorSeeks = visitor.seeks.length;
+  let playCalls = 0;
+  const play = visitor.video.play;
+  visitor.video.play = function () {
+    playCalls++;
+    return play.call(this);
+  };
+  app.setDelay(80, 0);
+  visitor.video.dispatchEvent(new Event('canplay'));
+  await app.advance(26);
+  visitor.holdSeekAt(oldPosition);
+  await app.advance(54);
+
+  const pause = app.pauses.at(-1);
+  assert.equal(pause.result, 'applied');
+  assert.equal(pause.state.version, previous.version + 1);
+  assert.equal(pause.state.wantsPlay, false);
+  assert.ok(Math.abs(pause.state.position - target) < 1e-12);
+  assert.equal(visitor.video.paused, true, 'Pause must apply on the first current response');
+  assert.equal(visitor.video.seeking, true);
+  assert.equal(visitor.seeks.length, priorSeeks, 'Do not overwrite a native seek in flight');
+  await app.advance(17);
+  const firstGap = Math.abs(app.host.video.currentTime - visitor.video.currentTime);
+  assert.ok(Math.abs(firstGap - 0.3525) < 1e-12);
+  assert.equal(firstGap < 0.12, false);
+  const firstStatus = status();
+
+  await app.advance(21);
+  app.setDelay(80, 8);
+  visitor.finishSeek();
+  await app.advance(87);
+  assert.equal(visitor.video.seeking, false);
+  assert.equal(visitor.video.currentTime, oldPosition);
+  assert.equal(visitor.seeks.length, priorSeeks);
+  const betweenSeeksStatus = status();
+
+  await app.advance(1);
+  assert.deepEqual(visitor.seeks.slice(priorSeeks), [pause.state.position]);
+  assert.equal(visitor.video.seeking, true);
+  assert.equal(visitor.video.currentTime, pause.state.position);
+  const correctiveSeekStatus = status();
+
+  await app.advance(12);
+  visitor.finishSeek();
+  assert.equal(visitor.video.paused, true);
+  assert.equal(playCalls, 0);
+  assert.equal(status(), alignedText);
+  assert.deepEqual([firstStatus, betweenSeeksStatus, correctiveSeekStatus],
+    [aligningText, aligningText, aligningText]);
+});
+
+test('an already-aligned pause is settled immediately without a native seek', async () => {
+  const app = roomFixture({ publicMedia: true, automatic: true });
+  await app.start();
+  const playing = app.snapshot();
+  const position = (app.now() - playing.startsAt) / 1000;
+  const sides = [app.host, app.visitor];
+  for (const side of sides) side.video.currentTime = position;
+  const seekCounts = sides.map(side => side.seeks.length);
+
+  app.host.element('play').dispatchEvent(new Event('click'));
+  app.visitor.video.dispatchEvent(new Event('canplay'));
+  await app.advance(0);
+  for (const side of sides) {
+    assert.equal(side.video.paused, true);
+    assert.equal(side.video.seeking, false);
+    assert.equal(side.element('playback-status').textContent, '已暂停，等待房主播放。');
+  }
+  assert.deepEqual(sides.map(side => side.seeks.length), seekCounts);
+});
 
 test('a definitive stale pause conflict clears the old document without interrupting the replacement host', async t => {
   const app = roomFixture();

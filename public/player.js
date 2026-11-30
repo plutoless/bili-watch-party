@@ -235,8 +235,15 @@ export function createPlayer({ apiOrigin, roomPath, role, cancelFirstStart }) {
     const stopped = seats.filter(seat => !state?.advancing?.[seat]);
     if (firstStartCancellation) status = '正在取消开播…';
     else if (networkError) status = '连接中断，等待播放状态。';
-    else if (admitted && state?.wantsPlay === false && !state.ended) status = '已暂停，等待房主播放。';
-    else if (blocked.length) status = '等待' + describeSeats(blocked) + '允许播放。';
+    else if (admitted && state?.wantsPlay === false && !state.ended) {
+      status = '已暂停，等待房主播放。';
+      if (video.hasAttribute('src') && !state.otherPlayer && !video.error) {
+        if (!video.paused) status = '正在暂停并对齐本机进度…';
+        else if (video.seeking || video.readyState < video.HAVE_METADATA || needsAlignment(state.position)) {
+          status = '已暂停，正在对齐本机进度…';
+        }
+      }
+    } else if (blocked.length) status = '等待' + describeSeats(blocked) + '允许播放。';
     else if (outage?.reason === 'connection' || waiting.includes('connection')) {
       status = '等待重新连接并对齐进度。';
     } else if (document.hidden || waiting.includes('background')) {
@@ -284,10 +291,13 @@ export function createPlayer({ apiOrigin, roomPath, role, cancelFirstStart }) {
     setRate(1);
   }
 
+  function needsAlignment(target) {
+    return (video.ended && target < video.duration) || Math.abs(video.currentTime - target) > alignmentTolerance;
+  }
+
   function pauseAndAlign(target) {
     pauseVideo();
-    if (video.readyState >= video.HAVE_METADATA && !video.seeking &&
-        ((video.ended && target < video.duration) || Math.abs(video.currentTime - target) > alignmentTolerance)) {
+    if (video.readyState >= video.HAVE_METADATA && !video.seeking && needsAlignment(target)) {
       if (target === 0 && canRetryInitialRewind()) initialRewindRetry = 'rewinding';
       video.currentTime = target;
     }
