@@ -6,7 +6,7 @@ PR 合入 `main` 后，Actions 测试并构建确切的合并 SHA。生产作业
 
 **合并即发布。后台重启会中断正在播放的同步，清空内存中的共享播放状态，房主需要重新登录。** 原有房间、影片和 Caddy 证书沿用服务器卷。
 
-The current workflow triggers a production release on any PR merge into `main`, including docs-only merges. A successful CI release covers the build, deployment, and live HTTP checks. Record a successful HTTPS `GET /api/release` with `200` and the expected SHA as backend health. Record the first real R2 upload and public `Range` read separately, using the [R2 acceptance steps](r2-media.md#验收).
+For releases that reach production, a successful CI run covers the build, deployment, and live HTTP checks. Record a successful HTTPS `GET /api/release` with `200` and the expected SHA as backend health. Record the first real R2 upload and public `Range` read separately, using the [R2 acceptance steps](r2-media.md#验收).
 
 ## 首次设置
 
