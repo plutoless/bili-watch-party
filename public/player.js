@@ -89,7 +89,6 @@ export function createPlayer({ apiOrigin, roomPath, role, cancelFirstStart }) {
   // Leave room for both peers' media error and uncertainty within the 0.5 s budget.
   const driftBudgetSeconds = host ? 0.10 : 0.385;
   const endpoint = apiOrigin + roomPath + '/playback';
-  if (apiOrigin) video.crossOrigin = 'use-credentials';
   const playerId = crypto.randomUUID();
   const storageKey = 'watch-party-player:' + endpoint + ':' + role;
   let recoveryId = playerId;
@@ -140,7 +139,7 @@ export function createPlayer({ apiOrigin, roomPath, role, cancelFirstStart }) {
   let offset = 0;
   let clockRtt = 0;
   let hardDriftSamples = 0;
-  let rateDriftSamples = 0;
+  let sustainedDriftSamples = 0;
   let nextHardSeek = 0;
   let driftSeekStarted;
   let driftSeekLeadMs = initialDriftSeekLeadMs;
@@ -156,6 +155,7 @@ export function createPlayer({ apiOrigin, roomPath, role, cancelFirstStart }) {
   let authorizationRetryAt = 0;
   let firstStartCancellation;
   let seekPreview = false;
+  let useRateCorrection = true;
 
   function setText(id, message) {
     const element = byId(id);
@@ -563,7 +563,10 @@ export function createPlayer({ apiOrigin, roomPath, role, cancelFirstStart }) {
     if (pendingStart && !completeScheduledStart(pendingStart)) return;
     if (state?.startsAt == null || !state.ownsSeat || !primed || priming ||
         networkError || outage || reportBlocked || unavailableReport || document.hidden ||
-        video.paused || video.seeking || video.readyState < video.HAVE_FUTURE_DATA) return;
+        video.paused || video.seeking || video.readyState < video.HAVE_FUTURE_DATA) {
+      if (!useRateCorrection) sustainedDriftSamples = 0;
+      return;
+    }
     const now = performance.now() + offset;
     const target = positionAt(now);
     if (now < state.startsAt || !Number.isFinite(target) || target >= video.duration) return;
@@ -578,11 +581,13 @@ export function createPlayer({ apiOrigin, roomPath, role, cancelFirstStart }) {
     const correctionStart = Math.max(0.04, Math.min(rateDriftLimit, driftBudgetSeconds - clockRtt / 2000));
     const correctionStop = Math.min(rateDriftSettled, correctionStart * 0.6);
     const direction = Math.sign(drift);
-    rateDriftSamples = distance <= correctionStart ? 0
-      : (Math.sign(rateDriftSamples) === direction ? rateDriftSamples : 0) + direction;
-    // Avoid retiming the host for small clock errors while its peer is advancing in step.
+    // Two public players each need room within the shared 0.5 s alignment budget.
+    const threshold = useRateCorrection ? correctionStart : 0.24;
+    sustainedDriftSamples = distance <= threshold ? 0
+      : (Math.sign(sustainedDriftSamples) === direction ? sustainedDriftSamples : 0) + direction;
+    const sustainedPublicDrift = !useRateCorrection && Math.abs(sustainedDriftSamples) >= 4;
     const needsRateCorrection = !(audio && host && state.playbackGap !== null && state.playbackGap < 0.3);
-    if ((distance > 1.25 || hardDriftSamples >= 2) && now >= nextHardSeek) {
+    if ((distance > 1.25 || hardDriftSamples >= 2 || sustainedPublicDrift) && now >= nextHardSeek) {
       // Allow for the time spent decoding the destination while the room keeps playing.
       const catchUp = positionAt(now + driftSeekLeadMs);
       // Let native playback reach the last frame instead of seeking to the duration.
@@ -592,11 +597,11 @@ export function createPlayer({ apiOrigin, roomPath, role, cancelFirstStart }) {
       setRate(1);
       nextHardSeek = now + 1500;
       hardDriftSamples = 0;
-      rateDriftSamples = 0;
-    } else if (video.playbackRate === 1 && Math.abs(rateDriftSamples) >= 4 && needsRateCorrection) {
+      sustainedDriftSamples = 0;
+    } else if (useRateCorrection && video.playbackRate === 1 && Math.abs(sustainedDriftSamples) >= 4 && needsRateCorrection) {
       setRate(1 + direction * 0.10);
     } else if (video.playbackRate !== 1 && (distance <= correctionStop || drift * (video.playbackRate - 1) < 0)) {
-      rateDriftSamples = 0;
+      sustainedDriftSamples = 0;
       setRate(1);
     }
   }
@@ -828,7 +833,7 @@ export function createPlayer({ apiOrigin, roomPath, role, cancelFirstStart }) {
           ? timeline : undefined;
         clearPendingStart();
         hardDriftSamples = 0;
-        rateDriftSamples = 0;
+        sustainedDriftSamples = 0;
         nextHardSeek = 0;
         driftSeekStarted = undefined;
       }
@@ -1055,6 +1060,43 @@ export function createPlayer({ apiOrigin, roomPath, role, cancelFirstStart }) {
   });
   for (const event of ['progress', 'durationchange', 'emptied']) video.addEventListener(event, renderBuffer);
 
+  function stop() {
+    loadGeneration++;
+    mediaRecoveryRetry = visitorBufferingTimeline = initialRewindRetry = startedPlan = undefined;
+    initialReloadClosed = false;
+    clearTimeout(poll);
+    clearTimeout(startTimer);
+    clearInterval(driftTimer);
+    clearTimeout(stallTimer);
+    clearTimeout(approvalAudioRetry);
+    approvalAudioRetry = undefined;
+    state = undefined;
+    queuedCommand = unacknowledgedSeekId = undefined;
+    reportBlocked = unavailableReport = outage = undefined;
+    clearPendingStart();
+    reloadAfterReconnect = false;
+    mediaReloaded = false;
+    inFlight?.controller.abort();
+    inFlight = pendingClaimId = undefined;
+    priming = undefined;
+    clearAudioLoss();
+    primed = claim = gestureFailed = networkError = audioFailed = audioRetryRequired = false;
+    admitted = false;
+    firstStartCancellation = undefined;
+    seekPreview = false;
+    commandMessage = '';
+    driftSeekStarted = undefined;
+    driftSeekLeadMs = initialDriftSeekLeadMs;
+    clockSamples = [];
+    if (video.hasAttribute('src')) {
+      pauseVideo();
+      video.removeAttribute('src');
+      video.load();
+    }
+    byId('player').hidden = true;
+    if (host) byId('end-room').hidden = false;
+  }
+
   return {
     admit() {
       admitted = true;
@@ -1063,8 +1105,9 @@ export function createPlayer({ apiOrigin, roomPath, role, cancelFirstStart }) {
       if (audio?.connected) authorize(true);
     },
     cancelPendingStart,
-    load(url, { prepareApproval = false } = {}) {
-      url = apiOrigin + url;
+    load(url, { publicMedia = false, prepareApproval = false } = {}) {
+      if (!publicMedia) url = apiOrigin + url;
+      if (video.hasAttribute('src') && video.getAttribute('src') !== url && (publicMedia || !useRateCorrection)) stop();
       if (prepareApproval && !audio?.connected) {
         // Connect the silent graph when applying the room snapshot, before the approval gesture.
         prepareAudioGraph();
@@ -1094,45 +1137,17 @@ export function createPlayer({ apiOrigin, roomPath, role, cancelFirstStart }) {
       clearAudioLoss();
       mediaRecoveryRetry = visitorBufferingTimeline = initialRewindRetry = startedPlan = undefined;
       initialReloadClosed = false;
+      if (publicMedia) video.crossOrigin = 'anonymous';
+      else if (apiOrigin) video.crossOrigin = 'use-credentials';
+      else video.removeAttribute('crossorigin');
+      // Direct public streams stay at normal speed and retain hard-seek correction.
+      useRateCorrection = !publicMedia;
       video.src = url;
       clearInterval(driftTimer);
       driftTimer = setInterval(correctDrift, driftCheckMs);
       byId('player').hidden = false;
       wake();
     },
-    stop() {
-      loadGeneration++;
-      mediaRecoveryRetry = visitorBufferingTimeline = initialRewindRetry = startedPlan = undefined;
-      initialReloadClosed = false;
-      clearTimeout(poll);
-      clearTimeout(startTimer);
-      clearInterval(driftTimer);
-      clearTimeout(stallTimer);
-      clearTimeout(approvalAudioRetry);
-      approvalAudioRetry = undefined;
-      state = undefined;
-      queuedCommand = unacknowledgedSeekId = undefined;
-      reportBlocked = unavailableReport = outage = undefined;
-      clearPendingStart();
-      reloadAfterReconnect = false;
-      mediaReloaded = false;
-      inFlight = pendingClaimId = undefined;
-      priming = undefined;
-      clearAudioLoss();
-      primed = claim = gestureFailed = networkError = audioFailed = audioRetryRequired = false;
-      admitted = false;
-      firstStartCancellation = undefined;
-      seekPreview = false;
-      commandMessage = '';
-      driftSeekStarted = undefined;
-      driftSeekLeadMs = initialDriftSeekLeadMs;
-      clockSamples = [];
-      if (video.hasAttribute('src')) {
-        pauseVideo();
-        video.removeAttribute('src');
-        video.load();
-      }
-      byId('player').hidden = true;
-    },
+    stop,
   };
 }
