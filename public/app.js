@@ -18,9 +18,11 @@ const player = createPlayer({
 let fullscreen;
 const recentRoomKey = 'watch-party-recent-room';
 const recentRoomPath = /^\/rooms\/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const visitorPollMs = 1500;
 const canShare = typeof navigator.share === 'function';
-let invitationToken = visitor ? location.hash.slice(1) : '';
 let pollVersion = 0;
+let visitorJoin;
+let visitorPost;
 let actionPending = false;
 let displayedRequests = '';
 let pollTimer;
@@ -55,24 +57,31 @@ function show(section) {
   }
 }
 
-async function request(path, body) {
-  let response;
+async function requestHeaders(path, body, cancellation) {
   try {
-    response = await fetch(apiOrigin + path, {
+    const deadline = AbortSignal.timeout(12_000);
+    return await fetch(apiOrigin + path, {
       credentials: 'include',
       ...(body !== undefined && {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
       }),
-      signal: AbortSignal.timeout(12_000),
+      signal: cancellation ? AbortSignal.any([cancellation, deadline]) : deadline,
     });
   } catch {
     throw new Error('暂时无法连接服务，请检查网络后重试。');
   }
+}
+
+async function readResponse(response) {
   if (response.ok) return response.status === 204 ? null : response.json();
   const message = (await response.json().catch(() => null))?.error?.message;
   const error = new Error(message || '请求失败，请稍后重试。');
   error.status = response.status;
   throw error;
+}
+
+async function request(path, body) {
+  return readResponse(await requestHeaders(path, body));
 }
 
 function setText(element, text) {
@@ -235,28 +244,73 @@ function schedulePoll(delay) {
   pollTimer = setTimeout(refreshRoom, delay);
 }
 
+function retireStaleVisitorJoin(join) {
+  // The fragment can change before its hashchange event is dispatched.
+  if (visitorJoin === join && location.hash === join.hash && !join.controller.signal.aborted) return false;
+  join.controller.abort();
+  return true;
+}
+
+function startVisitorJoin() {
+  if (visitorJoin?.hash === location.hash && !visitorJoin.controller.signal.aborted) return;
+  const previous = visitorJoin;
+  const join = visitorJoin = { hash: location.hash, controller: new AbortController() };
+  clearTimeout(previous?.timer);
+  if (visitorPost?.join !== previous) previous?.controller.abort();
+  refreshVisitor(join);
+}
+
+function visitorResponse(join, path, token) {
+  const headers = requestHeaders(path, token ? { token } : undefined, join.controller.signal);
+  if (!token) return headers;
+  const post = { join };
+  post.headers = headers.finally(() => {
+    if (visitorPost === post) visitorPost = undefined;
+    // Fetch processes the admission cookie at headers. Only the current join needs the body.
+    retireStaleVisitorJoin(join);
+  });
+  visitorPost = post;
+  return post.headers;
+}
+
+async function refreshVisitor(join) {
+  // A superseded POST can already have created this visitor's identity on the server.
+  // Let its cookie headers settle within the existing request deadline before sending the next join.
+  if (visitorPost) await visitorPost.headers.catch(() => {});
+  if (retireStaleVisitorJoin(join)) return;
+  const token = join.hash.slice(1);
+  try {
+    const response = await visitorResponse(join, roomPath + '/join', token);
+    if (retireStaleVisitorJoin(join)) return;
+    const result = await readResponse(response);
+    if (retireStaleVisitorJoin(join)) return;
+    if (token) {
+      history.replaceState(null, '', location.pathname);
+      join.hash = location.hash;
+    }
+    if (renderVisitor(result)) join.timer = setTimeout(() => refreshVisitor(join), visitorPollMs);
+  } catch (error) {
+    if (retireStaleVisitorJoin(join)) return;
+    if (error.status === 404) showTerminal('expired');
+    else {
+      roomError.textContent = error.message;
+      join.timer = setTimeout(() => refreshVisitor(join), 2000);
+    }
+  }
+}
+
 async function refreshRoom() {
   clearTimeout(pollTimer);
   const version = ++pollVersion;
   try {
-    const result = visitor
-      ? await request(roomPath + '/join', invitationToken ? { token: invitationToken } : undefined)
-      : await request(roomPath);
+    const room = await request(roomPath);
     if (version !== pollVersion) return;
-    if (invitationToken) {
-      invitationToken = '';
-      history.replaceState(null, '', location.pathname);
-    }
-    if (visitor) {
-      if (renderVisitor(result)) schedulePoll(1500);
-    } else {
-      render(result);
-      if (result.status !== 'ended') schedulePoll(1000);
-    }
+    render(room);
+    if (room.status !== 'ended') schedulePoll(1000);
   } catch (error) {
     if (version !== pollVersion) return;
-    if (error.status === 401 && !visitor) return show('signin');
-    if (error.status === 404) showTerminal(visitor ? 'expired' : 'missing');
+    if (error.status === 401) return show('signin');
+    if (error.status === 404) showTerminal('missing');
     else {
       roomError.textContent = error.message;
       schedulePoll(2000);
@@ -388,11 +442,8 @@ async function connect() {
 if (visitor) {
   byId('back').hidden = true;
   show('room');
-  window.addEventListener('hashchange', () => {
-    invitationToken = location.hash.slice(1);
-    if (invitationToken) refreshRoom();
-  });
-  refreshRoom();
+  window.addEventListener('hashchange', startVisitorJoin);
+  startVisitorJoin();
 } else {
   window.addEventListener('pageshow', event => {
     if (!event.persisted) return;
