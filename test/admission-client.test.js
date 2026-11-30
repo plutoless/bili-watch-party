@@ -196,6 +196,67 @@ test('a changed fragment protects history even before hashchange is delivered', 
   assert.deepEqual(page.delays, [1500]);
 });
 
+for (const method of ['POST', 'GET']) {
+  for (const stage of ['headers', 'body']) {
+    test(`returning to the same hash replaces a retired join after ${method} ${stage}`, async () => {
+      const page = visitorPage();
+      if (method === 'GET') {
+        await page.reply(0, pending('first-request'));
+        await page.tick();
+      }
+      const old = page.requests.at(-1);
+      const count = page.requests.length;
+      const hash = page.location.hash;
+      const historyWrites = page.historyWrites;
+      const body = Promise.withResolvers();
+      if (stage === 'body') {
+        const reading = Promise.withResolvers();
+        old.reply.resolve({ ok: true, status: 200, json() {
+          reading.resolve();
+          return body.promise;
+        } });
+        await reading.promise;
+      }
+
+      // Settle the old request while B is visible, then return before either hashchange dispatches.
+      page.location.hash = '#other';
+      if (stage === 'headers') old.reply.resolve(new Response(JSON.stringify(ready)));
+      else body.resolve(ready);
+      await turn();
+      assert.equal(page.historyWrites, historyWrites);
+      assert.deepEqual(page.loads, []);
+      assert.deepEqual(page.delays, []);
+      page.location.hash = hash;
+      await page.replace();
+      await page.replace();
+
+      assert.equal(page.requests.length, count + 1, 'the retired owner cannot swallow the returning hash');
+      assert.equal(old.options.signal.aborted, true);
+      const successor = page.requests.at(-1);
+      assert.equal(successor.options.method ?? 'GET', method);
+      assert.equal(successor.options.signal.aborted, false);
+      await page.reply(count, pending('fresh-request'));
+      assert.equal(page.element('status').dataset.status, 'pending');
+      assert.match(page.element('request-code').textContent, /fresh-re/);
+      assert.equal(page.historyWrites, historyWrites + (method === 'POST' ? 1 : 0));
+      assert.deepEqual(page.delays, [1500]);
+    });
+  }
+}
+
+test('a terminal join keeps its result across duplicate hashchange events', async () => {
+  const page = visitorPage();
+  page.requests[0].reply.resolve(new Response(null, { status: 404 }));
+  await turn();
+  assert.equal(page.element('status').dataset.status, 'expired');
+  await page.replace();
+  assert.equal(page.requests.length, 1);
+  assert.deepEqual(page.delays, []);
+  await page.replace('replacement');
+  assert.equal(page.requests.length, 2);
+  assert.equal(JSON.parse(page.requests[1].options.body).token, 'replacement');
+});
+
 async function visitorGateway(t, beforeHeaders) {
   const dataDir = await mkdtemp(join(tmpdir(), 'admission-client-test-'));
   const password = 'synthetic-test-password';

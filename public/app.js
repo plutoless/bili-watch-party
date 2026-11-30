@@ -233,13 +233,15 @@ function schedulePoll(delay) {
   pollTimer = setTimeout(refreshRoom, delay);
 }
 
-function currentVisitorJoin(join) {
+function retireStaleVisitorJoin(join) {
   // The fragment can change before its hashchange event is dispatched.
-  return visitorJoin === join && location.hash === join.hash;
+  if (visitorJoin === join && location.hash === join.hash && !join.controller.signal.aborted) return false;
+  join.controller.abort();
+  return true;
 }
 
 function startVisitorJoin() {
-  if (visitorJoin?.hash === location.hash) return;
+  if (visitorJoin?.hash === location.hash && !visitorJoin.controller.signal.aborted) return;
   const previous = visitorJoin;
   const join = visitorJoin = { hash: location.hash, controller: new AbortController() };
   clearTimeout(previous?.timer);
@@ -254,7 +256,7 @@ function visitorResponse(join, path, token) {
   post.headers = headers.finally(() => {
     if (visitorPost === post) visitorPost = undefined;
     // Fetch processes the admission cookie at headers. Only the current join needs the body.
-    if (!currentVisitorJoin(join)) join.controller.abort();
+    retireStaleVisitorJoin(join);
   });
   visitorPost = post;
   return post.headers;
@@ -264,20 +266,20 @@ async function refreshVisitor(join) {
   // A superseded POST can already have created this visitor's identity on the server.
   // Let its cookie headers settle within the existing request deadline before sending the next join.
   if (visitorPost) await visitorPost.headers.catch(() => {});
-  if (!currentVisitorJoin(join)) return;
+  if (retireStaleVisitorJoin(join)) return;
   const token = join.hash.slice(1);
   try {
     const response = await visitorResponse(join, roomPath + '/join', token);
-    if (!currentVisitorJoin(join)) return;
+    if (retireStaleVisitorJoin(join)) return;
     const result = await readResponse(response);
-    if (!currentVisitorJoin(join)) return;
+    if (retireStaleVisitorJoin(join)) return;
     if (token) {
       history.replaceState(null, '', location.pathname);
       join.hash = location.hash;
     }
     if (renderVisitor(result)) join.timer = setTimeout(() => refreshVisitor(join), visitorPollMs);
   } catch (error) {
-    if (!currentVisitorJoin(join)) return;
+    if (retireStaleVisitorJoin(join)) return;
     if (error.status === 404) showTerminal('expired');
     else {
       roomError.textContent = error.message;
