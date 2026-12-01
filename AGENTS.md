@@ -29,17 +29,18 @@ through the usual issue and validation process.
    and the decision the evidence will inform.
 3. Have the prototype report a pass or fail with measurements against the
    criteria, or identify a concrete blocker. Record the result in the validation
-   issue. Preserve prior acceptance evidence and the original PR's claim during
+   issue. Preserve prior acceptance evidence and any existing issue claim during
    evaluation. Reuse evidence where the tested behavior and relevant dependencies
    still match.
 4. If the evidence rules out the proposal, record why and retain the current
    direction. If the result is inconclusive, record the missing evidence and
    either define the smallest follow-up check that could resolve the decision
    or defer the proposal.
-5. When the evidence supports the agreed direction and delivery spans multiple
-   sessions, use `/to-prd` to capture the decision and acceptance criteria, then
-   `/to-issues` to create independently verifiable work with explicit
-   dependencies. Implement and review against the agreed spec.
+5. When the evidence supports the agreed direction, proceed with `/implement`.
+   If delivery spans multiple sessions, first use `/to-prd` to capture the
+   decision and acceptance criteria, then `/to-issues` to create independently
+   verifiable work with explicit dependencies. Use `/tdd` for behavior changes
+   and `/code-review` to check the agreed spec and project standards.
 
 Keep temporary references out of tracked docs.
 
