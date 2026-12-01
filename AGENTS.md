@@ -49,6 +49,15 @@ Keep temporary references out of tracked docs.
 - Use the smallest reliable local check for the changed behavior. Prefer unit or
   focused integration checks when sufficient. Limit local browser coverage to
   important user journeys.
+- Use desktop browsers by default for general browser acceptance, including
+  first playback, reconnect, and sync. Use independent browser sessions when
+  validating multiple participants. Use desktop Chromium and WebKit when
+  mixed-engine coverage is relevant.
+- Use a matching real mobile device only when an acceptance check depends on
+  mobile browser behavior that requires the device. Name that behavior in the
+  acceptance record. Desktop emulation can cover mobile viewport or orientation
+  when it exercises the intended behavior. Record the browser, OS, and emulation
+  used as relevant to the check.
 - Reuse valid evidence while the tested behavior and its relevant dependencies
   are unchanged.
 - Run remote end-to-end checks only for an explicit acceptance requirement that
