@@ -84,9 +84,9 @@ npm run test:browser
 SIMULATE_FIRST_FAILURE=1 npm run test:browser
 ```
 
-HTTP 测试用合成样本覆盖导入和重试、邀请轮换和过期、并发审批、媒体权限、播放命令版本与就绪门控，以及结束房间后的清理。浏览器测试使用 Chromium 的 Pixel 7 和 WebKit 的 iPhone 13 模拟环境，覆盖同类和混合配对。每次都用独立的房主、访客和第三方会话验证邀请与准入、首页回房、共享播放、就绪与手势反馈、暂停、跳转、纠偏和房间结束。
+HTTP 测试用合成样本覆盖导入和重试、邀请轮换和过期、并发审批、媒体权限、播放命令版本与就绪门控，以及结束房间后的清理。现有 `npm run test:browser` 夹具在桌面以 Chromium 模拟 Pixel 7、以 WebKit 模拟 iPhone 13，覆盖同引擎和混合引擎配对。每次都用独立的房主、访客和第三方会话验证邀请与准入、首页回房、共享播放、就绪与手势反馈、暂停、跳转、纠偏和房间结束。验收环境按 [项目验收规则](AGENTS.md#validation) 选择。
 
-拆分夹具在不同的回环 HTTPS 源分别运行网页和 API。浏览器验收覆盖两种视口方向、全屏进出、单次点按唤出控制栏、访客手势与快捷键、显式重播以及结束后的媒体拒绝。`BROWSER_FIRST_START_ONLY=1` 只运行首播与稳定采样，跳过后续播放回归。`BROWSER_PAIR=android`、`iphone` 或 `mixed` 可只运行指定配对。
+拆分夹具在不同的回环 HTTPS 源分别运行网页和 API。浏览器夹具覆盖两种视口方向、全屏进出、单次点按唤出控制栏、访客手势与快捷键、显式重播以及结束后的媒体拒绝。`BROWSER_FIRST_START_ONLY=1` 只运行首播与稳定采样，跳过后续播放回归。`BROWSER_PAIR=android`、`iphone` 或 `mixed` 可只运行指定配对。
 
 默认浏览器测试从网页提交公开投稿 `BV1TDyazeEuY`。用 `SIMULATE_FIRST_FAILURE=1` 注入首次导入断线，再从原房间重试。本地也可以用 `SYNTHETIC_VIDEO=1` 生成临时 H.264/AAC 视频并控制导入时机和邀请过期，两项开关可以同时使用。两种模式都通过服务端提供的视频，在浏览器里读取真实播放器位置。自管测试服务时还用 FFprobe 检查轨道并用 FFmpeg 完整解码一份成品。
 
