@@ -12,6 +12,38 @@
 
 采用单一领域结构，术语表位于根目录的 `GLOSSARY.md`，架构决策位于 `docs/adr/`。参见 [domain docs](docs/agents/domain.md)。
 
+## Evaluating a new capability or implementation direction
+
+Use this workflow for meaningful new capabilities or changes in implementation
+direction when feasibility or product scope is unsettled. Handle routine fixes
+through the usual issue and validation process.
+
+1. Start with `/ask-matt` to choose the workflow. Use `/grill-with-docs` to
+   separate product behavior and acceptance criteria from implementation choices
+   and resolve the first decision needed to proceed, such as whether the new
+   approach replaces the current implementation or ships as a separate mode.
+2. Use `/research` to answer factual questions. If the decision still requires
+   a hands-on check, open or reuse one scoped validation issue linked to the
+   existing work. Hand off an isolated `/prototype` with the hypothesis,
+   inherited acceptance criteria, smallest reliable check, evidence to collect,
+   and the decision the evidence will inform.
+3. Have the prototype report a pass or fail with measurements against the
+   criteria, or identify a concrete blocker. Record the result in the validation
+   issue. Preserve prior acceptance evidence and any existing issue claim during
+   evaluation. Reuse evidence where the tested behavior and relevant dependencies
+   still match.
+4. If the evidence rules out the proposal, record why and retain the current
+   direction. If the result is inconclusive, record the missing evidence and
+   either define the smallest follow-up check that could resolve the decision
+   or defer the proposal.
+5. When the evidence supports the agreed direction, proceed with `/implement`.
+   If delivery spans multiple sessions, first use `/to-prd` to capture the
+   decision and acceptance criteria, then `/to-issues` to create independently
+   verifiable work with explicit dependencies. Use `/tdd` for behavior changes
+   and `/code-review` to check the agreed spec and project standards.
+
+Keep temporary references out of tracked docs.
+
 ## Validation
 
 - Use the smallest reliable local check for the changed behavior. Prefer unit or
