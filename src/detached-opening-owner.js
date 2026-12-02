@@ -349,9 +349,12 @@ export function createDetachedOpeningOwner({ sample, spawnChild, sourceGuard, co
           refuseBeforeTransfer(request, 'Invalid native startup profile');
         }
         const expiryNs = String(cutoff);
-        const id = createHash('sha256').update(JSON.stringify([roomId, attempt, epoch, version,
-          generation, domain, expiryNs, ...(profileId === undefined ? [] : [profileId])])).digest('hex');
-        const profile = profileId === undefined ? undefined : Object.freeze({ id: profileId, startupId: id, generation });
+        const binding = Object.freeze([roomId, attempt, epoch, version, generation, domain, expiryNs,
+          ...(profileId === undefined ? [] : [profileId])]);
+        const digest = createHash('sha256').update(JSON.stringify(binding)).digest('hex');
+        const id = profileId === undefined ? digest : 'profile:' + digest;
+        const profile = profileId === undefined ? undefined
+          : Object.freeze({ id: profileId, startupId: id, generation, binding });
         startup = Object.freeze({ id, generation, domain, expiryNs, ...(profile && { profile }) });
       }
       let removeSourceWatch;
