@@ -47,12 +47,15 @@ function rtcOpening({ room, epoch, version, host, visitor = null, adapter, clock
   let sourceEntered = false;
 
   const matches = value => value && Object.keys(scope).every(key => value[key] === scope[key]);
-  function isCurrent() {
-    if (stop.signal.aborted || clock() >= cutoff) return false;
+  function retainsAuthority() {
     const current = currentRoom();
     return current?.attempt === scope.attempt &&
       (current.status !== 'ready' ? !current.mediaPublic && !preparedSource : sourceStillMatches()) &&
       roles.every(role => !seats[role] || seats[role].isAdmitted());
+  }
+
+  function isCurrent() {
+    return !stop.signal.aborted && clock() < cutoff && retainsAuthority();
   }
 
   function retire(reason) {
@@ -61,7 +64,8 @@ function rtcOpening({ room, epoch, version, host, visitor = null, adapter, clock
     clearTimeout(timer);
     const uncertain = phase === 'releasing';
     const neverReleased = phase === 'waiting';
-    const retry = reason === 'readiness-expired' && neverReleased && !target && sourceStillMatches();
+    const retry = reason === 'readiness-expired' && !sourceEntered && !target &&
+      Boolean(preparedSource) && retainsAuthority();
     phase = publisher ? 'unconfirmed' : 'stopped';
     onRetire?.(opening, retry);
     if (!publisher) {
@@ -75,7 +79,7 @@ function rtcOpening({ room, epoch, version, host, visitor = null, adapter, clock
       const receipt = publisher.snapshot?.();
       exactClose = confirmed === true && ['exact-retire', 'no-publisher'].includes(receipt?.cleanup);
       const exactSpent = receipt?.cleanup === 'exact-retire' && receipt.spent === true;
-      const exactUnusedSuccessor = (retired || retry) && neverReleased && receipt?.spent === false &&
+      const exactUnusedSuccessor = (retry || retired && neverReleased) && receipt?.spent === false &&
         ['exact-retire', 'no-publisher'].includes(receipt.cleanup);
       if (confirmed === true && (exactSpent || exactUnusedSuccessor)) {
         retiredOpenings.set(opening, { scope, source, identity: preparedSource, retry });
@@ -126,13 +130,17 @@ function rtcOpening({ room, epoch, version, host, visitor = null, adapter, clock
     if (!roles.every(role => seats[role]?.readyAt != null)) return;
     phase = 'releasing';
     const expiresAt = Math.min(cutoff, ...roles.map(role => seats[role].readyAt + readyLeaseMs));
-    const isAdmittedToSend = () => phase === 'releasing' && isCurrent() && clock() < expiresAt;
+    const canReleaseAt = now => phase === 'releasing' && !stop.signal.aborted && now < expiresAt && retainsAuthority();
+    const isAdmittedToSend = () => canReleaseAt(clock());
     const origin = target ?? Object.freeze({ frame: 0, sample: 0 });
     Promise.resolve().then(() => {
-      if (isAdmittedToSend()) {
-        sourceEntered = true;
-        return publisher.release({ source, scope, origin, expiresAt, isCurrent: isAdmittedToSend, signal: stop.signal });
+      const now = clock();
+      if (!canReleaseAt(now)) {
+        if (now >= expiresAt) retire('readiness-expired');
+        return;
       }
+      sourceEntered = true;
+      return publisher.release({ source, scope, origin, expiresAt, isCurrent: isAdmittedToSend, signal: stop.signal });
     }).then(receipt => {
       if (!isAdmittedToSend() || !matches(receipt?.scope) ||
           receipt.sample !== origin.sample || (target ? receipt.pts !== target.pts : receipt.frame !== 0)) {
@@ -230,7 +238,7 @@ function rtcOpening({ room, epoch, version, host, visitor = null, adapter, clock
         return response(true);
       }
       const now = clock();
-      if (roles.some(role => seats[role]?.readyAt != null && !readyIsFresh(role, now))) {
+      if (now >= cutoff || roles.some(role => seats[role]?.readyAt != null && !readyIsFresh(role, now))) {
         retire('readiness-expired');
         return response(true);
       }
