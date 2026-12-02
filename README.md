@@ -76,6 +76,15 @@ HTTPS 模式下房主和访客 Cookie 都带 `Secure`、`HttpOnly` 和 `SameSite
 ```sh
 npm run check
 npm test
+```
+
+需要浏览器验证时按 [项目验收规则](AGENTS.md#validation) 使用桌面 WebKit。使用 Playwright 时可用 `npx playwright install webkit` 安装所需浏览器。多人流程使用独立会话。
+
+### 明确要求 Chromium 或混合引擎时
+
+现有 `npm run test:browser` 会启动 Chromium 和 WebKit。仅在项目负责人明确要求本轮使用 Chromium 时，才运行下列命令。
+
+```sh
 npx playwright install chromium webkit
 SYNTHETIC_VIDEO=1 npm run test:browser
 BROWSER_SYNTHETIC_SPLIT=1 SYNTHETIC_VIDEO=1 npm run test:browser
@@ -99,4 +108,4 @@ To reuse an approved test address, first [verify the live web and API revisions]
 
 Sign in to the app as host to create or manage the test room, using the existing browser session if it is still valid. Guests use the invite and host approval. The public web page, release marker, and public R2 reads can be checked without signing in. A provider dashboard sign-in is needed only for authorized dashboard work when an existing session or another authorized interface is unavailable. Importing a supported public Bilibili submission requires no Bilibili login.
 
-仅在能确保脚本固定片源创建新房间的环境中运行部署浏览器命令。把 `BROWSER_ORIGIN` 设为部署后的 HTTPS 源地址，并向测试进程提供该环境的 `HOST_PASSWORD`，运行 `npm run test:browser`。测试会提交真实导入并结束相应房间。拆分部署时设置 `BROWSER_API_ORIGIN` 指向后台。测试按房间返回的媒体来源断言访问方式。受保护模式验证已批准的会话从后台取得 `Range/206`，其他会话被拒绝。R2 模式可设置 `BROWSER_MEDIA_ORIGIN` 明确要求指定的 HTTPS 媒体域，验证播放器直接使用公开地址、匿名片段返回 `206`，房间与播放控制仍需后台授权。生产生命周期、受控删除和重导入另行验收。独立的 Compose 回环实例可设置 `WATCH_BIND_IP=127.0.0.1`、`WATCH_HTTPS_PORT=8443` 和 `PUBLIC_ORIGIN=https://localhost:8443`。如果该实例使用本地 CA，可为测试进程设 `BROWSER_LOCAL_TLS=1`，并用该 CA 单独校验 TLS。受保护模式可设置 `BROWSER_DATA_DIR` 指向部署的本地运行数据目录，供 FFprobe 和 FFmpeg 检查成品。请在仓库之外保存临时运行数据和任何测试日志。
+负责人明确要求本轮使用 Chromium，且能确保脚本固定片源创建新房间时，可以运行部署浏览器命令。把 `BROWSER_ORIGIN` 设为部署后的 HTTPS 源地址，并向测试进程提供该环境的 `HOST_PASSWORD`，运行 `npm run test:browser`。测试会提交真实导入并结束相应房间。拆分部署时设置 `BROWSER_API_ORIGIN` 指向后台。测试按房间返回的媒体来源断言访问方式。受保护模式验证已批准的会话从后台取得 `Range/206`，其他会话被拒绝。R2 模式可设置 `BROWSER_MEDIA_ORIGIN` 明确要求指定的 HTTPS 媒体域，验证播放器直接使用公开地址、匿名片段返回 `206`，房间与播放控制仍需后台授权。生产生命周期、受控删除和重导入另行验收。独立的 Compose 回环实例可设置 `WATCH_BIND_IP=127.0.0.1`、`WATCH_HTTPS_PORT=8443` 和 `PUBLIC_ORIGIN=https://localhost:8443`。如果该实例使用本地 CA，可为测试进程设 `BROWSER_LOCAL_TLS=1`，并用该 CA 单独校验 TLS。受保护模式可设置 `BROWSER_DATA_DIR` 指向部署的本地运行数据目录，供 FFprobe 和 FFmpeg 检查成品。请在仓库之外保存临时运行数据和任何测试日志。
