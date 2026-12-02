@@ -1,4 +1,32 @@
-import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { constants } from 'node:fs';
+import { copyFile, mkdir, open, readFile, rm, writeFile } from 'node:fs/promises';
+
+const rtcSdkSize = 1_632_509;
+
+async function readRtcSdk(path) {
+  const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK).catch(() => {
+    throw new Error('无法读取 RTC_WEB_SDK_FILE 指定的本地 SDK。');
+  });
+  try {
+    const info = await file.stat();
+    if (!info.isFile() || info.size !== rtcSdkSize) {
+      throw new Error('RTC_WEB_SDK_FILE 必须是大小与固定版本一致的普通文件。');
+    }
+    // Read at most one extra byte to verify EOF on the same descriptor.
+    const bytes = Buffer.alloc(rtcSdkSize + 1);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, offset);
+      if (bytesRead === 0) break;
+      offset += bytesRead;
+    }
+    if (offset !== rtcSdkSize) throw new Error('RTC_WEB_SDK_FILE 的文件大小在读取时发生变化。');
+    return bytes.subarray(0, rtcSdkSize);
+  } finally {
+    await file.close();
+  }
+}
 
 const origin = URL.parse(process.env.API_ORIGIN ?? '');
 if (origin?.protocol !== 'https:' || origin.origin !== process.env.API_ORIGIN ||
@@ -21,13 +49,27 @@ const source = new URL('../public/', import.meta.url);
 const html = await readFile(new URL('index.html', source), 'utf8');
 const policy = "default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; " +
   'connect-src ' + origin.origin + '; media-src ' + origin.origin + (mediaOrigin ? ' ' + mediaOrigin : '');
-const page = html.replace('<meta charset="utf-8">', `<meta charset="utf-8">
+let page = html.replace('<meta charset="utf-8">', `<meta charset="utf-8">
   <meta http-equiv="Content-Security-Policy" content="${policy}">
   <meta name="watch-api-origin" content="${origin.origin}">` +
   (releaseSha ? `\n  <meta name="watch-release" content="${releaseSha}">` : ''));
 
+const rtcSdkAsset = 'AgoraRTC_N-production.js';
+let rtcSdk;
+if (process.env.RTC_WEB_SDK_FILE !== undefined) {
+  rtcSdk = await readRtcSdk(process.env.RTC_WEB_SDK_FILE);
+  if (createHash('sha256').update(rtcSdk).digest('hex') !==
+      '31eef1a11301aea58e4df3e584ff16b285f3dc2585c21fca75b75d6583ca0f0b') {
+    throw new Error('Agora Web SDK 4.24.10 的 SHA-256 校验失败。');
+  }
+  const appScript = '  <script type="module" src="/app.js"></script>';
+  if (!page.includes(appScript)) throw new Error('找不到 RTC SDK 所需的应用脚本入口。');
+  page = page.replace(appScript, `  <script src="/${rtcSdkAsset}"></script>\n${appScript}`);
+}
+
 await rm(output, { recursive: true, force: true });
 await mkdir(output);
+if (rtcSdk) await writeFile(new URL(rtcSdkAsset, output), rtcSdk);
 await writeFile(new URL('index.html', output), page);
 for (const file of ['app.js', 'player.js', 'rtc-receiver.js', 'style.css']) {
   await copyFile(new URL(file, source), new URL(file, output));

@@ -172,10 +172,10 @@ export async function startServer({
   r2Media,
   rtc,
 } = {}) {
-  if (rtc && (webOrigin || publicOrigin || typeof rtc.acquirePublisher !== 'function' ||
+  if (rtc && ((publicOrigin && !webOrigin) || typeof rtc.acquirePublisher !== 'function' ||
       typeof rtc.clockNow !== 'function' || (r2Media && (typeof r2Media.materializeOpeningSource !== 'function' ||
         typeof r2Media.inspectOpeningSource !== 'function')))) {
-    throw new Error('The protected-local RTC entry requires loopback and an owned publisher factory');
+    throw new Error('The protected RTC entry requires an owned publisher factory and local or split-origin configuration');
   }
   if (typeof password !== 'string' || password.length < 16) {
     throw new Error('设置至少 16 字符的 HOST_PASSWORD。');
