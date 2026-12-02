@@ -5,7 +5,7 @@ import { writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { createDetachedOpeningOwner } from './detached-opening-owner.js';
-import { openingTarget, readOpeningRecord, readTargetOpening } from './opening-reader-frame.js';
+import { openingTarget, readOpeningRecord, readTargetOpening, requireOpeningReaderEnd } from './opening-reader-frame.js';
 
 const nativeDirectory = '/usr/local/lib/bili-opening';
 const require = createRequire(import.meta.url);
@@ -91,6 +91,68 @@ export function launchOpeningReader({ mediaPath, ownCursor, signal, sourceIdenti
   }
 }
 
+// Reader exit and its final stdout frame can be observed in either order.
+function ownReaderStream(reader, lifetime) {
+  let exited = false;
+  let cleanClose;
+  let pulling = false;
+  let ended = false;
+  let failed = false;
+  let stopOnLoss;
+  function lose() {
+    if (failed) return;
+    failed = true;
+    stopOnLoss?.();
+  }
+  function finished(code, signal) {
+    exited = true;
+    if (code !== 0 || signal !== null || (!pulling && !ended)) lose();
+  }
+  reader.once('exit', finished);
+  reader.once('close', (code, signal) => {
+    cleanClose = code === 0 && signal === null;
+    finished(code, signal);
+  });
+  reader.once('error', lose);
+
+  const live = () => !failed && !exited && reader.exitCode == null && reader.signalCode == null;
+  live.onLoss = stop => {
+    stopOnLoss = stop;
+    if (!live()) stop();
+    return () => { stopOnLoss = undefined; };
+  };
+  return {
+    live,
+    async pull(transportSignal) {
+      const signal = AbortSignal.any([lifetime, transportSignal]);
+      signal.throwIfAborted();
+      if (pulling || !live()) throw new Error('Opening reader unavailable for credit');
+      pulling = true;
+      try {
+        await new Promise((resolve, reject) => {
+          reader.stdin.write('N', error => error ? reject(error) : resolve());
+        });
+        const record = await readOpeningRecord(reader.stdout, signal);
+        if (record) {
+          if (!live()) throw new Error('Opening reader closed without framed EOF');
+          return record;
+        }
+        await requireOpeningReaderEnd(reader.stdout, signal);
+        if (cleanClose === undefined) await once(reader, 'close', { signal });
+        signal.throwIfAborted();
+        if (failed || !cleanClose) throw new Error('Opening reader EOF without clean close');
+        ended = true;
+        return null;
+      } catch (error) {
+        lose();
+        throw error;
+      } finally {
+        pulling = false;
+      }
+    },
+  };
+}
+
 // Explicit startServer opt-in. The trusted publisher must enforce the existing
 // Release protocol before emitting any of the prepared records.
 export function createNativeOpening({ spawnPublisher, sample, controlReplyFd, launchReader = launchOpeningReader,
@@ -102,30 +164,13 @@ export function createNativeOpening({ spawnPublisher, sample, controlReplyFd, la
     if (input && !input.claimed && input.roomId === scope.roomId &&
         input.attempt === scope.attempt && input.mediaPath === scope.mediaPath) return input;
   };
-  const sourceGuard = scope => {
-    const input = findPrepared(scope);
-    if (!input) return;
-    const guard = () => input.isLive();
-    guard.onLoss = stop => {
-      const { reader } = input;
-      reader.once('exit', stop);
-      reader.once('close', stop);
-      reader.once('error', stop);
-      if (!guard()) stop();
-      return () => {
-        reader.off('exit', stop);
-        reader.off('close', stop);
-        reader.off('error', stop);
-      };
-    };
-    return guard;
-  };
+  const sourceGuard = scope => findPrepared(scope)?.readerStream.live;
   const spawnPrepared = (scope, ownSource) => {
     const input = findPrepared(scope);
     if (!input) throw new Error('No matching prepared opening reader');
     input.claimed = true;
     ownSource(input.stop);
-    return spawnPublisher(scope, { reader: input.reader, records: input.records });
+    return spawnPublisher(scope, { reader: input.reader, records: input.records, pull: input.readerStream.pull });
   };
   const openingOwner = sample
     ? createDetachedOpeningOwner({ sample, spawnChild: spawnPrepared, sourceGuard, controlReplyFd, nativeStartup, preReadyNeutral })
@@ -151,11 +196,7 @@ export function createNativeOpening({ spawnPublisher, sample, controlReplyFd, la
           },
         });
         if (!stop) throw new Error('Opening reader did not register its reaper');
-        let exited = false;
-        const markExited = () => { exited = true; };
-        reader.once('exit', markExited);
-        reader.once('close', markExited);
-        const isLive = () => !exited && reader.exitCode == null && reader.signalCode == null;
+        const readerStream = ownReaderStream(reader, signal);
         let records = [], origin;
         if (input.target) ({ records, origin } = await readTargetOpening(reader, signal, openingTarget(input.target)));
         for (let i = records.length; i < 4; i++) {
@@ -176,7 +217,7 @@ export function createNativeOpening({ spawnPublisher, sample, controlReplyFd, la
           flag: 'wx', signal,
         });
         signal.throwIfAborted();
-        staged.set(inputDir, { roomId, attempt, mediaPath, reader, records: Object.freeze(records), stop, isLive });
+        staged.set(inputDir, { roomId, attempt, mediaPath, reader, records: Object.freeze(records), stop, readerStream });
         return origin;
       },
     },

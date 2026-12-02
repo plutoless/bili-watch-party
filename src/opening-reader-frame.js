@@ -2,13 +2,14 @@ import { once } from 'node:events';
 
 const maxPayloadBytes = 128 * 1024;
 
-async function readExact(stream, size, signal) {
+async function readExact(stream, size, signal, allowEnd = false) {
   const output = Buffer.allocUnsafe(size);
   let offset = 0;
   while (offset < size) {
     signal.throwIfAborted();
     const count = Math.min(size - offset, stream.readableLength);
     if (count === 0) {
+      if (stream.readableEnded && allowEnd && offset === 0) return null;
       if (stream.readableEnded || stream.destroyed) throw new Error('Reader exited without a complete record');
       const waiting = new AbortController();
       const options = { signal: AbortSignal.any([signal, waiting.signal]) };
@@ -30,7 +31,7 @@ export async function readOpeningRecord(stream, signal) {
   const header = await readExact(stream, 24, signal);
   const kind = String.fromCharCode(header[0]);
   const size = header.readUInt32LE(4);
-  if (kind === 'E' && size === 0) return null;
+  if (kind === 'E' && header.subarray(1).every(byte => byte === 0)) return null;
   if (!['V', 'A'].includes(kind) || size === 0 || size > maxPayloadBytes) {
     throw new Error('Invalid opening reader record');
   }
@@ -38,6 +39,10 @@ export async function readOpeningRecord(stream, signal) {
   const aux = Number(header.readBigInt64LE(16));
   if (!Number.isSafeInteger(pts) || !Number.isSafeInteger(aux)) throw new Error('Invalid opening reader timestamp');
   return { kind, payload: await readExact(stream, size, signal), pts, aux, key: header[1] === 1 };
+}
+
+export async function requireOpeningReaderEnd(stream, signal) {
+  if (await readExact(stream, 1, signal, true)) throw new Error('Data after opening reader EOF');
 }
 
 // Private successor preparation. Bound the scan independently of the caller's cutoff.

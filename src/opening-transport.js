@@ -1,5 +1,3 @@
-import { readOpeningRecord } from './opening-reader-frame.js';
-
 const maxPayload = 128 * 1024;
 const write = (stream, bytes) => new Promise((resolve, reject) => {
   stream.write(bytes, error => error ? reject(error) : resolve());
@@ -55,8 +53,7 @@ export function connectOpeningMedia(child, cursor, authorized, lost) {
         }
         primed = true;
       } else {
-        await write(cursor.reader.stdin, 'N');
-        const record = await readOpeningRecord(cursor.reader.stdout, controller.signal);
+        const record = await cursor.pull(controller.signal);
         if (!await send(record) || !record) return;
       }
     }
