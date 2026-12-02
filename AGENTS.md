@@ -12,6 +12,15 @@
 
 采用单一领域结构，术语表位于根目录的 `GLOSSARY.md`，架构决策位于 `docs/adr/`。参见 [domain docs](docs/agents/domain.md)。
 
+## Synchronized playback delivery
+
+RTC is the sole delivery for synchronized playback in issue #23, including
+first playback and recovery. This supersedes earlier MP4/Range delivery
+assumptions for that issue. Any further delivery change, including
+reintroducing MP4/Range as an option, requires an explicit product decision.
+Source and import file formats and rollout are separate from this delivery
+decision.
+
 ## Evaluating a new capability or implementation direction
 
 Use this workflow for meaningful new capabilities or changes in implementation
