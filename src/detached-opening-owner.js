@@ -338,16 +338,21 @@ export function createDetachedOpeningOwner({ sample, spawnChild, sourceGuard, co
       }
       let startup;
       if (nativeStartup) {
-        const { epoch, version, expiresAt } = request.startup ?? {};
+        const { epoch, version, expiresAt, profileId } = request.startup ?? {};
         if (!roomId || !Number.isSafeInteger(attempt) || attempt < 1 || typeof epoch !== 'string' ||
             !Number.isSafeInteger(version) || version < 0 || !Number.isSafeInteger(expiresAt) ||
             expiresAt <= 0) refuseBeforeTransfer(request, 'No exact native startup grant');
         const cutoff = BigInt(expiresAt) * 1_000_000n;
         if (verifiedSample().ns >= cutoff) refuseBeforeTransfer(request, 'Native startup grant expired');
+        if (profileId !== undefined && (!preReadyNeutral ||
+            typeof profileId !== 'string' || !/^[a-f0-9]{64}$/.test(profileId))) {
+          refuseBeforeTransfer(request, 'Invalid native startup profile');
+        }
         const expiryNs = String(cutoff);
         const id = createHash('sha256').update(JSON.stringify([roomId, attempt, epoch, version,
-          generation, domain, expiryNs])).digest('hex');
-        startup = Object.freeze({ id, generation, domain, expiryNs });
+          generation, domain, expiryNs, ...(profileId === undefined ? [] : [profileId])])).digest('hex');
+        const profile = profileId === undefined ? undefined : Object.freeze({ id: profileId, startupId: id, generation });
+        startup = Object.freeze({ id, generation, domain, expiryNs, ...(profile && { profile }) });
       }
       let removeSourceWatch;
       function stopStartup(child) {

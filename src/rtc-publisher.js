@@ -16,6 +16,7 @@ export function createRtcPublisher({ root, acquire }) {
         const seats = new Map();
         let inputDir, native, audience, readerStop, owner, permit, preparedOrigin;
         let accepted = false;
+        let profileId;
         let mayOwnChild = false;
         let cleanup;
         let retirement, reconciling, descriptorClose;
@@ -26,8 +27,14 @@ export function createRtcPublisher({ root, acquire }) {
           native = createNativeOpening({
             sample: transport.sample, launchReader: transport.launchReader, controlReplyFd: 6,
             nativeStartup: true, preReadyNeutral: true,
+            inspectPrepared: transport.prepareProfile && ((input, records) => {
+              profileId = transport.prepareProfile(input, records);
+              if (typeof profileId !== 'string' || !/^[a-f0-9]{64}$/.test(profileId)) {
+                throw new Error('Expected an exact prepared native profile identity');
+              }
+            }),
             spawnPublisher(request, cursor) {
-              const child = transport.launchPublisher(request);
+              const child = transport.launchPublisher(request, cursor);
               connectOpeningMedia(child, cursor, request.authorized, onLoss);
               return child;
             },
@@ -42,7 +49,9 @@ export function createRtcPublisher({ root, acquire }) {
           if (!isCurrent()) throw new Error('Retired RTC preparation');
           const request = {
             roomId: scope.roomId, attempt: scope.attempt, mediaPath: source, inputDir,
-            generation: nativeGeneration, startup: { epoch: scope.epoch, version: scope.version, expiresAt },
+            generation: nativeGeneration, startup: {
+              epoch: scope.epoch, version: scope.version, expiresAt, ...(profileId && { profileId }),
+            },
             sourceAuthorized: () => !signal.aborted && isCurrent() && owner?.transportLive() === true &&
               (accepted || permit?.isCurrent() === true),
           };
