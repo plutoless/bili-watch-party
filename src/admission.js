@@ -22,7 +22,7 @@ export function openAdmission(db, now) {
     CREATE UNIQUE INDEX IF NOT EXISTS visitor_seat ON visitors(roomId) WHERE approved = 1;
   `);
   const invitation = db.prepare('SELECT token, expiresAt FROM invitations WHERE roomId = ? AND expiresAt > ?');
-  const seat = db.prepare('SELECT 1 FROM visitors WHERE roomId = ? AND approved = 1');
+  const seat = db.prepare('SELECT id FROM visitors WHERE roomId = ? AND approved = 1');
   const pending = db.prepare('SELECT id FROM visitors WHERE roomId = ? AND approved = 0 ORDER BY rowid');
   const removePending = db.prepare('DELETE FROM visitors WHERE roomId = ? AND approved = 0');
   const removeInvitation = db.prepare('DELETE FROM invitations WHERE roomId = ?');
@@ -92,6 +92,9 @@ export function openAdmission(db, now) {
     approve(roomId, requestId) {
       if (seat.get(roomId) || !invitation.get(roomId, now())) return false;
       return approve.run(roomId, requestId).changes === 1;
+    },
+    isApprovedRequest(roomId, requestId) {
+      return seat.get(roomId)?.id === requestId;
     },
     isApproved(roomId, token) {
       return member(roomId, token)?.approved === 1;

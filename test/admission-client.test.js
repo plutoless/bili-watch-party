@@ -9,7 +9,7 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { startServer } from '../src/server.js';
 
-const source = (await readFile(new URL('../public/app.js', import.meta.url), 'utf8')).replace(/^import .*\n/, '');
+const source = (await readFile(new URL('../public/app.js', import.meta.url), 'utf8')).replace(/^import .*\n/gm, '');
 const pending = requestId => ({ state: 'pending', requestId });
 const importing = { state: 'approved', room: { status: 'preparing', attempt: 1, mediaUrl: null } };
 const ready = { state: 'approved', room: { status: 'ready', mediaUrl: '/media/synthetic.mp4' } };

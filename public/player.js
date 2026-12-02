@@ -799,3 +799,310 @@ export function createPlayer({ apiOrigin, roomPath, role }) {
     stop,
   };
 }
+
+export function createRtcOpeningPlayer({ apiOrigin, roomPath, role, receiver }) {
+  const byId = id => document.getElementById(id);
+  const prepare = byId('prepare');
+  const play = byId('play');
+  const seek = byId('seek');
+  let duration;
+  const playerId = crypto.randomUUID();
+  const host = role === 'host';
+  const lineageKey = 'watch-party-rtc-page:' + roomPath + ':' + role;
+  const scopeFields = ['roomId', 'attempt', 'epoch', 'version', 'generation'];
+  const sameScope = (a, b) => a && b && scopeFields.every(key => a[key] === b[key]);
+  let session;
+  let transfer;
+  let suspended = false;
+  let state;
+  let connection;
+  let attachment;
+  let blocked = false;
+  let busy = false;
+  let stopping = false;
+  let pendingPause;
+  let pendingLoss;
+
+  function readLineage() {
+    try {
+      const lineage = JSON.parse(sessionStorage.getItem(lineageKey));
+      if (typeof lineage?.playerId === 'string' && lineage.scope &&
+          scopeFields.every(key => lineage.scope[key] !== undefined)) return lineage;
+    } catch { /* An unavailable tab store cannot authorize a reload. */ }
+  }
+
+  function remember(scope) {
+    try {
+      sessionStorage.setItem(lineageKey, JSON.stringify({
+        playerId, scope: Object.fromEntries(scopeFields.map(key => [key, scope[key]])),
+      }));
+    } catch { /* The owned page can still play. */ }
+  }
+
+  function canStop() {
+    return host && state?.canStop === true && state.scope &&
+      (state.recovery || ['waiting', 'releasing', 'released'].includes(state.phase));
+  }
+
+  function render() {
+    const waiting = state?.phase === 'waiting';
+    prepare.hidden = !waiting || !blocked || Boolean(pendingPause);
+    prepare.disabled = busy;
+    prepare.textContent = '允许播放';
+    play.hidden = !canStop() && !state?.canPlay;
+    play.disabled = stopping || Boolean(pendingPause) || (!canStop() && busy);
+    play.textContent = !canStop() ? '播放' : state.phase === 'released' ? '暂停' : '取消开始';
+    byId('seek-controls').hidden = !state?.canSeek || !(duration > 1);
+    seek.disabled = busy || Boolean(pendingPause) || byId('seek-controls').hidden;
+    if (!byId('seek-controls').hidden) {
+      seek.min = '0';
+      seek.step = '1';
+      seek.max = String(Math.ceil(duration) - 1);
+      seek.value = String((state.target?.pts ?? 0) / 1_000_000);
+    }
+    byId('playback-time').textContent = '播放位置尚未确认';
+    byId('host-ready').textContent = state?.ready?.host ? '房主已就绪' : '等待房主准备';
+    byId('visitor-ready').textContent = state?.ready?.visitor ? '访客已就绪' : '等待访客准备';
+    byId('playback-status').textContent = pendingPause ? '暂停尚未确认。' : ({
+      waiting: state?.scope ? '等待双方准备播放。' : '等待房主批准。',
+      releasing: '正在发送片头。',
+      released: '已发送片头，等待双方播放进度。',
+      stopped: !state?.wantsPlay ? '播放已停止。' : state.target
+        ? '等待恢复播放。' : '等待恢复播放位置。',
+      unconfirmed: '暂无法确认播放已经停止。',
+    })[state?.phase ?? 'waiting'];
+  }
+
+  function detach() {
+    const previous = connection;
+    attachment = connection = undefined;
+    blocked = false;
+    previous?.detach();
+  }
+
+  function applyState(updated) {
+    state = updated;
+    if (['stopped', 'unconfirmed'].includes(state.phase) ||
+        attachment && !sameScope(attachment.scope, state.scope)) detach();
+  }
+
+  function reportLoss(from, selected) {
+    if (from !== session || attachment !== selected) return;
+    pendingLoss = selected.scope;
+    from.abort();
+    const current = session = new AbortController();
+    busy = false;
+    detach();
+    update('unavailable', () => sendLoss(current));
+  }
+
+  async function sendLoss(current) {
+    const updated = await request('unavailable', { scope: pendingLoss, reason: 'connection' }, current);
+    if (current === session) {
+      applyState(updated);
+      pendingLoss = undefined;
+    }
+  }
+
+  async function request(action, details, current, requireSuccess = false) {
+    const response = await fetch(apiOrigin + roomPath + '/playback', {
+      method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action, role, playerId, ...details }),
+      signal: AbortSignal.any([current.signal, AbortSignal.timeout(2_000)]),
+    });
+    if (!response.ok && (requireSuccess || response.status !== 409 || action === 'recover')) {
+      throw new Error('播放请求失败。');
+    }
+    const updated = await response.json();
+    if (!response.ok) delete updated.binding;
+    return updated;
+  }
+
+  async function authorize(gesture, current) {
+    const selected = attachment;
+    const { scope } = selected;
+    const currentAttachment = () => current === session && selected === attachment && !pendingPause;
+    let proof;
+    try {
+      proof = await connection.authorize({ gesture });
+    } catch (error) {
+      if (!currentAttachment()) return;
+      if (error.name !== 'NotAllowedError') {
+        reportLoss(current, selected);
+        return;
+      }
+      blocked = true;
+      const updated = await request('blocked', { scope }, current);
+      if (currentAttachment()) applyState(updated);
+      return;
+    }
+    if (!currentAttachment()) return;
+    blocked = false;
+    const updated = await request('ready', { scope, proof, position: 0 }, current);
+    if (currentAttachment()) applyState(updated);
+  }
+
+  async function update(action, operation) {
+    if (!session || busy) return;
+    const current = session;
+    busy = true;
+    render();
+    try {
+      if (operation) await operation(current);
+      else {
+        const updated = await request(action, { scope: state?.scope }, current);
+        if (current !== session) return;
+        applyState(updated);
+        if (state.recovery && state.binding && sameScope(state.binding.scope, state.scope)) remember(state.scope);
+        if (state.binding && !connection && state.phase === 'waiting') {
+          const selected = attachment = { scope: state.scope };
+          const bound = receiver.attach({
+            binding: state.binding, scope: selected.scope, video: byId('video'),
+            onLoss: () => reportLoss(current, selected),
+          });
+          if (current !== session || attachment !== selected) bound.detach();
+          else {
+            connection = bound;
+            await authorize(false, current);
+          }
+        }
+      }
+    } catch {
+      if (current === session) byId('playback-message').textContent = '暂时无法确认播放状态。';
+    } finally {
+      if (current === session) {
+        busy = stopping = false;
+        render();
+      }
+    }
+  }
+
+  function confirmPause(updated, pause) {
+    const receipt = updated.hostControl?.pause;
+    if (updated.wantsPlay !== false || receipt?.version !== pause.version || !sameScope(receipt.scope, pause.scope)) return false;
+    pendingPause = undefined;
+    byId('playback-message').textContent = '';
+    return true;
+  }
+
+  async function sendPause(current) {
+    const pause = pendingPause;
+    pause.attempts++;
+    const updated = await request('pause', { scope: pause.scope, version: pause.version }, current, true);
+    if (current !== session) return;
+    applyState(updated);
+    if (!confirmPause(updated, pause)) throw new Error('暂停尚未确认。');
+  }
+
+  async function reconcilePause(current) {
+    const pause = pendingPause;
+    const updated = await request('observe', {}, current, true);
+    if (current !== session) return;
+    applyState(updated);
+    if (confirmPause(updated, pause)) return;
+    const authority = updated.hostControl;
+    const eligible = sameScope(pause.scope, updated.scope) || sameScope(pause.scope, authority?.previousScope);
+    if (pause.attempts < 2 && updated.canStop && authority?.version === pause.intent && eligible) {
+      await sendPause(current);
+    }
+  }
+
+  async function recover(current) {
+    const claim = transfer;
+    const updated = await request('recover', { previousPlayerId: claim.playerId, scope: claim.scope }, current);
+    if (current !== session) return;
+    if (updated.recovered !== true) throw new Error('播放恢复尚未确认。');
+    applyState(updated);
+    remember(claim.scope);
+    transfer = undefined;
+    byId('playback-message').textContent = '';
+  }
+
+  function reset() {
+    session?.abort();
+    session = state = pendingLoss = pendingPause = undefined;
+    busy = stopping = false;
+    detach();
+  }
+
+  window.addEventListener('pagehide', () => {
+    if (state?.recovery || transfer) {
+      suspended = true;
+      reset();
+      render();
+    }
+  });
+
+  prepare.addEventListener('click', () => {
+    if (!pendingPause && blocked && connection && state?.phase === 'waiting') {
+      update('ready', current => authorize(true, current));
+    }
+  });
+  function hostCommand(action, details) {
+    const { scope, version } = state;
+    update(action, async current => {
+      const updated = await request(action, { scope, version, ...details }, current, true);
+      if (current === session) {
+        applyState(updated);
+        byId('playback-message').textContent = '';
+      }
+    });
+  }
+
+  seek.addEventListener('change', () => {
+    const position = Number(seek.value);
+    if (!seek.disabled && state?.canSeek && Number.isSafeInteger(position) && position > 0) {
+      hostCommand('seek', { position });
+    } else render();
+  });
+
+  play.addEventListener('click', () => {
+    if (state?.canPlay && !busy && !pendingPause) {
+      hostCommand('play');
+      return;
+    }
+    if (!canStop() || stopping || pendingPause) return;
+    if (state.recovery && state.hostControl) {
+      pendingPause = { scope: state.scope, version: state.version, intent: state.hostControl.version, attempts: 0 };
+    }
+    stopping = true;
+    session.abort();
+    session = new AbortController();
+    busy = false;
+    detach();
+    update('pause', pendingPause ? sendPause : undefined);
+  });
+  return {
+    beginApproval() {
+      // Invoke the optional priming hook inside the actual approval gesture.
+      try {
+        Promise.resolve(receiver.prime()).catch(() => {});
+      } catch {
+        // The later current-track authorization decides Ready.
+      }
+      return { startPlayback: true, playerId };
+    },
+    load(sourceDuration) {
+      if (suspended) return;
+      duration = sourceDuration;
+      if (!session) {
+        session = new AbortController();
+        const lineage = readLineage();
+        transfer = lineage?.playerId !== playerId ? lineage : undefined;
+      }
+      byId('player').hidden = false;
+      if (pendingPause) update('observe', reconcilePause);
+      else if (pendingLoss) update('unavailable', sendLoss);
+      else if (transfer) update('recover', recover);
+      else update('observe');
+    },
+    stop() {
+      reset();
+      transfer = undefined;
+      try {
+        if (readLineage()?.playerId === playerId) sessionStorage.removeItem(lineageKey);
+      } catch { /* The page still stops locally. */ }
+      byId('player').hidden = true;
+    },
+  };
+}

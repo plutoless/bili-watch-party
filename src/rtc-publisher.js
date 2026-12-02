@@ -1,0 +1,108 @@
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { openingAcceptedPair, openingRefusedBeforeTransfer } from './detached-opening-owner.js';
+import { createNativeOpening, openOpeningSource } from './opening-native.js';
+import { connectOpeningMedia } from './opening-transport.js';
+
+export function createRtcPublisher({ root, acquire }) {
+  let generation = 0;
+  function next() {
+    const nativeGeneration = ++generation;
+    return {
+      prepare(scope, signal, authority) {
+        const { source, identity, expiresAt, isCurrent, onLoss, target } = authority;
+        const descriptor = openOpeningSource(source, identity);
+        const seats = new Map();
+        let inputDir, native, audience, readerStop, owner, permit, preparedOrigin;
+        let accepted = false;
+        let mayOwnChild = false;
+        let cleanup;
+        const prepared = (async () => {
+          const transport = acquire({ scope, target, generation: nativeGeneration });
+          audience = transport.audience;
+          native = createNativeOpening({
+            sample: transport.sample, launchReader: transport.launchReader, controlReplyFd: 6,
+            nativeStartup: true, preReadyNeutral: true,
+            spawnPublisher(request, cursor) {
+              const child = transport.launchPublisher(request);
+              connectOpeningMedia(child, cursor, request.authorized, onLoss);
+              return child;
+            },
+          });
+          inputDir = await mkdtemp(join(root, 'rtc-opening-'));
+          signal.throwIfAborted();
+          preparedOrigin = await native.openingPreparation.prepare({
+            roomId: scope.roomId, attempt: scope.attempt, mediaPath: source,
+            sourceIdentity: identity, sourceFd: descriptor.fd, inputDir, signal, target,
+            ownCursor(stop) { readerStop = stop; },
+          });
+          if (!isCurrent()) throw new Error('Retired RTC preparation');
+          const request = {
+            roomId: scope.roomId, attempt: scope.attempt, mediaPath: source, inputDir,
+            generation: nativeGeneration, startup: { epoch: scope.epoch, version: scope.version, expiresAt },
+            sourceAuthorized: () => !signal.aborted && isCurrent() && owner?.transportLive() === true &&
+              (accepted || permit?.isCurrent() === true),
+          };
+          mayOwnChild = true;
+          try {
+            owner = native.openingOwner.openGeneration(request);
+          } catch (error) {
+            mayOwnChild = !openingRefusedBeforeTransfer(error, request);
+            throw error;
+          }
+          owner.onLoss(onLoss);
+        })();
+        void prepared.catch(() => { if (!signal.aborted) onLoss(); });
+
+        async function retire() {
+          await prepared.catch(() => {});
+          let result;
+          try {
+            result = await owner?.request({ op: 'retire', generation: nativeGeneration });
+          } catch { /* Still verify process and reader close. */ }
+          const [publisherClosed, readerClosed] = await Promise.allSettled([
+            Promise.resolve().then(() => native?.openingOwner.close()),
+            Promise.resolve().then(() => readerStop?.() ?? true),
+          ]);
+          if (publisherClosed.status !== 'fulfilled' || readerClosed.status !== 'fulfilled' || readerClosed.value !== true) {
+            cleanup = 'unconfirmed';
+            return false;
+          }
+          descriptor.close();
+          if (inputDir) await rm(inputDir, { recursive: true, force: true });
+          cleanup = !mayOwnChild ? 'no-publisher'
+            : result?.event === 'retired' && result.nativeCleanup !== 'unconfirmed' ? 'exact-retire' : 'process-close-only';
+          return cleanup === 'exact-retire' || cleanup === 'no-publisher';
+        }
+
+        return {
+          prepared,
+          bind(role) {
+            if (seats.has(role)) throw new Error('RTC seat already bound');
+            const proof = randomUUID();
+            seats.set(role, proof);
+            return { proof, rtc: audience(role), scope, receiverId: randomUUID() };
+          },
+          verify(role, _binding, proof) { return seats.get(role) === proof; },
+          async release(grant) {
+            if (grant.scope !== scope || grant.source !== source) throw new Error('Foreign RTC grant');
+            await prepared;
+            if (target && (grant.origin !== target || preparedOrigin?.pts !== target.pts ||
+                preparedOrigin.sample !== target.sample)) throw new Error('Prepared reader missed the exact RTC target');
+            if (!grant.isCurrent() || !owner.transportLive()) return;
+            permit = grant;
+            const result = await owner.request({
+              op: 'release', generation: nativeGeneration, expiresAt: grant.expiresAt, canRelease: grant.isCurrent,
+            });
+            accepted = grant.isCurrent() && openingAcceptedPair(owner, result);
+            if (accepted) return { scope, ...(target ? preparedOrigin : grant.origin) };
+          },
+          retire: exact => exact === scope ? retire() : false,
+          snapshot: () => ({ spent: owner?.spent() ?? false, cleanup }),
+        };
+      },
+    };
+  }
+  return { ...next(), successor: next };
+}

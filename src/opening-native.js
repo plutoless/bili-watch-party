@@ -1,0 +1,184 @@
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { closeSync, constants, fstatSync, lstatSync, openSync } from 'node:fs';
+import { writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { join } from 'node:path';
+import { createDetachedOpeningOwner } from './detached-opening-owner.js';
+import { openingTarget, readOpeningRecord, readTargetOpening } from './opening-reader-frame.js';
+
+const nativeDirectory = '/usr/local/lib/bili-opening';
+const require = createRequire(import.meta.url);
+const identityFields = ['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs'];
+
+export function createPackagedOpeningOwner({ spawnPublisher, sourceGuard, controlReplyFd, nativeStartup, preReadyNeutral } = {}) {
+  if (typeof spawnPublisher !== 'function') throw new TypeError('An opening publisher launcher is required');
+  if (process.platform !== 'linux') throw new Error('Packaged opening requires a Linux shared clock');
+  const { sample } = require(nativeDirectory + '/clock-binding.node');
+  return createDetachedOpeningOwner({ sample, spawnChild: spawnPublisher, sourceGuard, controlReplyFd, nativeStartup, preReadyNeutral });
+}
+
+function regularFileIdentity(stat) {
+  return stat.isFile() ? identityFields.map(key => stat[key]).join(':') : undefined;
+}
+
+export function openingSourceIdentity(path) {
+  try { return regularFileIdentity(lstatSync(path, { bigint: true })); }
+  catch { return undefined; }
+}
+
+export function openOpeningSource(path, expected) {
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const identity = regularFileIdentity(fstatSync(fd, { bigint: true }));
+    if (!identity || identity !== expected || openingSourceIdentity(path) !== expected) {
+      throw new Error('The admitted opening source has changed');
+    }
+    return { fd, close: () => closeSync(fd) };
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
+}
+
+export function launchOpeningReader({ mediaPath, ownCursor, signal, sourceIdentity, sourceFd }, binary = nativeDirectory + '/reader') {
+  let child;
+  let closed = false;
+  let stopping;
+  async function waitForClose(ms) {
+    if (closed) return true;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), ms).unref();
+    try {
+      await once(child, 'close', { signal: controller.signal });
+      return true;
+    } catch {
+      return closed;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  async function stopChild() {
+    if (!child || closed) return true;
+    try { child.stdin.end(); } catch { /* EOF is best effort. */ }
+    if (await waitForClose(250)) return true;
+    try { child.kill('SIGKILL'); } catch { /* Exact close is the confirmation. */ }
+    return waitForClose(750);
+  }
+
+  signal.throwIfAborted();
+  const expected = sourceIdentity ?? openingSourceIdentity(mediaPath);
+  const source = sourceFd === undefined ? openOpeningSource(mediaPath, expected) : null;
+  try {
+    const fd = source?.fd ?? sourceFd;
+    if (regularFileIdentity(fstatSync(fd, { bigint: true })) !== expected || openingSourceIdentity(mediaPath) !== expected) {
+      throw new Error('Opening source changed before the reader opened it');
+    }
+    ownCursor(() => stopping ??= stopChild().then(exited => {
+      if (!exited) stopping = undefined;
+      return exited;
+    }));
+    signal.throwIfAborted();
+    // Registration can call the reaper synchronously, before a child exists.
+    if (stopping) throw new DOMException('Opening reader stopped before launch', 'AbortError');
+    child = spawn(binary, [], { stdio: ['pipe', 'pipe', 'inherit', fd] });
+    child.once('close', () => { closed = true; });
+    child.on('error', () => {});
+    child.stdin.on('error', () => {});
+    return child;
+  } finally {
+    source?.close();
+  }
+}
+
+// Explicit startServer opt-in. The trusted publisher must enforce the existing
+// Release protocol before emitting any of the prepared records.
+export function createNativeOpening({ spawnPublisher, sample, controlReplyFd, launchReader = launchOpeningReader,
+  publishOpening = grant => grant.dispatchOwner(), inspectPrepared, nativeStartup, preReadyNeutral } = {}) {
+  if (typeof spawnPublisher !== 'function') throw new TypeError('An opening publisher launcher is required');
+  const staged = new Map();
+  const findPrepared = scope => {
+    const input = staged.get(scope.inputDir);
+    if (input && !input.claimed && input.roomId === scope.roomId &&
+        input.attempt === scope.attempt && input.mediaPath === scope.mediaPath) return input;
+  };
+  const sourceGuard = scope => {
+    const input = findPrepared(scope);
+    if (!input) return;
+    const guard = () => input.isLive();
+    guard.onLoss = stop => {
+      const { reader } = input;
+      reader.once('exit', stop);
+      reader.once('close', stop);
+      reader.once('error', stop);
+      if (!guard()) stop();
+      return () => {
+        reader.off('exit', stop);
+        reader.off('close', stop);
+        reader.off('error', stop);
+      };
+    };
+    return guard;
+  };
+  const spawnPrepared = (scope, ownSource) => {
+    const input = findPrepared(scope);
+    if (!input) throw new Error('No matching prepared opening reader');
+    input.claimed = true;
+    ownSource(input.stop);
+    return spawnPublisher(scope, { reader: input.reader, records: input.records });
+  };
+  const openingOwner = sample
+    ? createDetachedOpeningOwner({ sample, spawnChild: spawnPrepared, sourceGuard, controlReplyFd, nativeStartup, preReadyNeutral })
+    : createPackagedOpeningOwner({ spawnPublisher: spawnPrepared, sourceGuard, controlReplyFd, nativeStartup, preReadyNeutral });
+  return {
+    openingOwner,
+    publishOpening,
+    openingPreparation: {
+      async prepare(input) {
+        const { inputDir, mediaPath, roomId, attempt, signal } = input;
+        let stop;
+        const reader = launchReader({
+          ...input,
+          ownCursor(reap) {
+            let stopping;
+            stop = () => stopping ??= Promise.resolve().then(reap).then(closed => closed === true, () => false)
+              .then(closed => {
+                if (closed) staged.delete(inputDir);
+                else stopping = undefined;
+                return closed;
+              });
+            input.ownCursor(stop);
+          },
+        });
+        if (!stop) throw new Error('Opening reader did not register its reaper');
+        let exited = false;
+        const markExited = () => { exited = true; };
+        reader.once('exit', markExited);
+        reader.once('close', markExited);
+        const isLive = () => !exited && reader.exitCode == null && reader.signalCode == null;
+        let records = [], origin;
+        if (input.target) ({ records, origin } = await readTargetOpening(reader, signal, openingTarget(input.target)));
+        for (let i = records.length; i < 4; i++) {
+          signal.throwIfAborted();
+          reader.stdin.write('N');
+          const record = await readOpeningRecord(reader.stdout, signal);
+          if (!record) throw new Error('Opening reader ended during priming');
+          records.push(record);
+        }
+        if (!records.find(record => record.kind === 'V')?.key || !records.some(record => record.kind === 'A')) {
+          throw new Error('Opening reader needs a key frame and audio before handoff');
+        }
+        if (inspectPrepared) {
+          await inspectPrepared(input, records);
+          signal.throwIfAborted();
+        }
+        await writeFile(join(inputDir, 'opening.json'), JSON.stringify({ roomId, attempt, pid: reader.pid }), {
+          flag: 'wx', signal,
+        });
+        signal.throwIfAborted();
+        staged.set(inputDir, { roomId, attempt, mediaPath, reader, records: Object.freeze(records), stop, isLive });
+        return origin;
+      },
+    },
+  };
+}

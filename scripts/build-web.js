@@ -29,7 +29,7 @@ const page = html.replace('<meta charset="utf-8">', `<meta charset="utf-8">
 await rm(output, { recursive: true, force: true });
 await mkdir(output);
 await writeFile(new URL('index.html', output), page);
-for (const file of ['app.js', 'player.js', 'style.css']) {
+for (const file of ['app.js', 'player.js', 'rtc-receiver.js', 'style.css']) {
   await copyFile(new URL(file, source), new URL(file, output));
 }
 await copyFile(new URL(import.meta.resolve('xgplayer')), new URL('xgplayer.js', output));

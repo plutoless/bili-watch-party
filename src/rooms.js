@@ -6,13 +6,14 @@ import { DatabaseSync } from 'node:sqlite';
 import { openAdmission } from './admission.js';
 import { ImportError } from './importer.js';
 
-export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media }) {
+export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media, identifyLocalSource }) {
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   const lock = new DatabaseSync(join(dataDir, 'worker.sqlite'));
   let db;
   let admission;
   const workRoot = join(dataDir, 'work');
   const mediaRoot = join(dataDir, 'media');
+  const localSources = identifyLocalSource && new Map();
   const mediaPath = id => join(mediaRoot, id + '.mp4');
   try {
     // A second server must not recover or process the same local queue.
@@ -161,6 +162,11 @@ export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media }) {
         await r2Media.publish(staged.objectKey, mediaPath(id), signal);
         signal.throwIfAborted();
       }
+      if (localSources) {
+        const identity = identifyLocalSource(mediaPath(id));
+        if (!identity) throw new Error('Cannot identify the completed local import');
+        localSources.set(id, { attempt: room.attempt, identity });
+      }
       setStatus.run('ready', null, duration, id);
       if (staged) await rm(mediaPath(id), { force: true }).catch(() =>
         console.error('无法清理已发布视频的临时文件。请检查数据目录。'));
@@ -223,11 +229,16 @@ export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media }) {
       }
       if (job?.id === id) job.controller.abort();
       mediaChecks.delete(id);
+      localSources?.delete(id);
       return true;
     },
     get,
     refreshMedia,
     mediaPath,
+    localSource(id, attempt) {
+      const source = localSources?.get(id);
+      return source?.attempt === attempt ? source.identity : undefined;
+    },
     submit({ bvid, part }) {
       const existing = findSource.get(bvid, part);
       if (existing) return { created: false, room: get(existing.id) };

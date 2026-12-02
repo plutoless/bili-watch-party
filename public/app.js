@@ -1,4 +1,5 @@
-import { createPageFullscreen, createPlayer } from './player.js';
+import { createPageFullscreen, createPlayer, createRtcOpeningPlayer } from './player.js';
+import { createRtcReceiver } from './rtc-receiver.js';
 
 const byId = id => document.getElementById(id);
 const loginForm = byId('login-form');
@@ -10,7 +11,9 @@ const apiOrigin = document.querySelector('meta[name="watch-api-origin"]')?.conte
 const visitor = location.pathname.startsWith('/invite/');
 const path = visitor ? location.pathname.replace('/invite/', '/rooms/') : location.pathname;
 const roomPath = path.startsWith('/rooms/') ? '/api' + path : null;
-const player = createPlayer({ apiOrigin, roomPath, role: visitor ? 'visitor' : 'host' });
+const playerOptions = { apiOrigin, roomPath, role: visitor ? 'visitor' : 'host' };
+let player;
+let delivery;
 let fullscreen;
 const recentRoomKey = 'watch-party-recent-room';
 const recentRoomPath = /^\/rooms\/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -130,7 +133,7 @@ async function validateRecentRoom() {
 
 function stopPlayer() {
   fullscreen?.exit();
-  player.stop();
+  player?.stop();
 }
 
 function showTerminal(state) {
@@ -159,8 +162,16 @@ function render(room) {
   retry.hidden = visitor || !room.error?.retryable;
   setText(retry, room.status === 'media-expired' ? '重新导入' : '重试导入');
   publicMedia = room.mediaPublic;
-  if (room.mediaUrl) {
+  delivery ??= room.delivery === 'rtc' ? 'rtc' : 'file';
+  if (delivery === 'rtc' && room.delivery === 'rtc') {
+    player ??= createRtcOpeningPlayer({ ...playerOptions, receiver: createRtcReceiver() });
+    if (['ready', 'queued', 'downloading', 'preparing'].includes(room.status)) {
+      fullscreen ??= createPageFullscreen();
+      player.load(room.duration);
+    } else stopPlayer();
+  } else if (delivery === 'file' && room.delivery !== 'rtc' && room.mediaUrl) {
     fullscreen ??= createPageFullscreen();
+    player ??= createPlayer(playerOptions);
     player.load(room.mediaUrl, publicMedia);
   } else stopPlayer();
   if (!visitor) {
@@ -205,8 +216,12 @@ function renderHostTools({ invitation, occupied, requests, id }) {
     const item = document.createElement('li');
     const button = document.createElement('button');
     button.type = 'button';
-    button.textContent = '批准访客' + (requests.length > 1 ? ' ' + id.slice(0, 8) : '');
-    button.addEventListener('click', () => hostAction('approve', { requestId: id }, button));
+    button.textContent = (delivery === 'rtc' ? '批准并一起看' : '批准访客') + (requests.length > 1 ? ' ' + id.slice(0, 8) : '');
+    button.addEventListener('click', () => {
+      if (actionPending) return;
+      const intent = delivery === 'rtc' ? player.beginApproval() : undefined;
+      hostAction('approve', { requestId: id, ...intent }, button);
+    });
     item.append(button);
     return item;
   }));

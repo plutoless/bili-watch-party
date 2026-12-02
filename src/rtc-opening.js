@@ -1,0 +1,219 @@
+import { randomUUID } from 'node:crypto';
+import { openingSourceIdentity } from './opening-native.js';
+import { openingTarget } from './opening-reader-frame.js';
+
+const roles = ['host', 'visitor'];
+const openingWindowMs = 5_000;
+const readyLeaseMs = 4_000;
+const retiredOpenings = new WeakMap();
+
+export function createRtcSuccessor(previous, scope, target, options) {
+  const retired = retiredOpenings.get(previous);
+  if (!retired || retired.scope !== scope) throw new Error('Exact predecessor retirement required');
+  const successor = rtcOpening(options, { retired, target: openingTarget(target) });
+  retiredOpenings.delete(previous);
+  return successor;
+}
+
+export function createRtcOpening(options) {
+  return rtcOpening(options);
+}
+
+function rtcOpening({ room, epoch, version, host, visitor = null, adapter, clock, currentRoom, source, currentSource, onRetire }, successor) {
+  const retired = successor?.retired;
+  const admittedSource = () => currentSource ? currentSource() : openingSourceIdentity(source);
+  if (retired && (room.id !== retired.scope.roomId || room.attempt !== retired.scope.attempt ||
+      epoch !== retired.scope.epoch || !Number.isSafeInteger(version) || version <= retired.scope.version ||
+      source !== retired.source || openingSourceIdentity(source) !== retired.identity)) {
+    throw new Error('Successor does not match the retired room timeline');
+  }
+  const target = successor?.target;
+  const scope = Object.freeze({ roomId: room.id, attempt: room.attempt, epoch, version, generation: randomUUID() });
+  const stop = new AbortController();
+  // The room owns page identities. Bindings and Ready belong only to this generation.
+  const seats = { host: { ...host }, visitor: visitor && { ...visitor } };
+  let readyToBind = false;
+  let phase = 'waiting';
+  let publisher;
+  let preparedSource;
+  let cutoff = Infinity;
+  let timer;
+  let cleanup;
+  let sourceEntered = false;
+
+  const matches = value => value && Object.keys(scope).every(key => value[key] === scope[key]);
+  function isCurrent() {
+    if (stop.signal.aborted || clock() >= cutoff) return false;
+    const current = currentRoom();
+    return current?.attempt === scope.attempt && !current.mediaPublic &&
+      (current.status !== 'ready' ? !preparedSource : sourceStillMatches()) &&
+      roles.every(role => !seats[role] || seats[role].isAdmitted());
+  }
+
+  function retire() {
+    if (stop.signal.aborted) return cleanup;
+    stop.abort();
+    clearTimeout(timer);
+    const uncertain = phase === 'releasing';
+    const neverReleased = phase === 'waiting';
+    phase = publisher ? 'unconfirmed' : 'stopped';
+    onRetire?.(opening);
+    if (!publisher) {
+      if (retired) retiredOpenings.set(opening, { scope, source, identity: retired.identity });
+      return;
+    }
+    // An entered release without a receipt stays unconfirmed after local cleanup.
+    cleanup = Promise.resolve().then(() => publisher.retire(scope)).then(confirmed => {
+      if (confirmed === true || !uncertain && confirmed !== false) phase = 'stopped';
+      const receipt = publisher.snapshot?.();
+      const exactSpent = receipt?.cleanup === 'exact-retire' && receipt.spent === true;
+      const exactUnusedSuccessor = retired && neverReleased && receipt?.spent === false &&
+        ['exact-retire', 'no-publisher'].includes(receipt.cleanup);
+      if (confirmed === true && (exactSpent || exactUnusedSuccessor)) {
+        retiredOpenings.set(opening, { scope, source, identity: preparedSource });
+      }
+    }, () => {});
+    return cleanup;
+  }
+
+  function readyIsFresh(role, now) {
+    const readyAt = seats[role]?.readyAt;
+    return readyAt != null && now - readyAt < readyLeaseMs;
+  }
+
+  function sourceStillMatches() {
+    const current = currentRoom();
+    if (current?.attempt !== scope.attempt || current.mediaPublic) return false;
+    const expected = preparedSource ?? retired?.identity ?? admittedSource();
+    return current.status !== 'ready' ? !expected : Boolean(expected && admittedSource() === expected &&
+      openingSourceIdentity(source) === expected);
+  }
+
+  function startPublisher() {
+    preparedSource = admittedSource();
+    if (!preparedSource || !sourceStillMatches()) throw new Error('The admitted RTC source is unavailable');
+    cutoff = clock() + openingWindowMs;
+    timer = setTimeout(retire, openingWindowMs);
+    timer.unref();
+    // A native adapter can privately prime the reader before Ready. Its writer
+    // receives only a predicate that cannot authorize source until Release.
+    let lost = false;
+    const onLoss = () => {
+      lost = true;
+      if (publisher) retire();
+    };
+    publisher = adapter.prepare(scope, stop.signal, {
+      source, identity: preparedSource, expiresAt: cutoff, isCurrent, onLoss, ...(target && { target }),
+    });
+    if (lost) {
+      retire();
+      return;
+    }
+    if (!publisher.prepared?.then) throw new Error('RTC preparation must be observable');
+    void publisher.prepared.then(() => { if (isCurrent()) readyToBind = true; }, retire);
+  }
+
+  function attemptRelease() {
+    if (!roles.every(role => seats[role]?.readyAt != null)) return;
+    const now = clock();
+    if (roles.some(role => !readyIsFresh(role, now))) {
+      retire();
+      return;
+    }
+    phase = 'releasing';
+    const expiresAt = Math.min(cutoff, ...roles.map(role => seats[role].readyAt + readyLeaseMs));
+    const isAdmittedToSend = () => phase === 'releasing' && isCurrent() && clock() < expiresAt;
+    const origin = target ?? Object.freeze({ frame: 0, sample: 0 });
+    Promise.resolve().then(() => {
+      if (isAdmittedToSend()) {
+        sourceEntered = true;
+        return publisher.release({ source, scope, origin, expiresAt, isCurrent: isAdmittedToSend, signal: stop.signal });
+      }
+    }).then(receipt => {
+      if (!isAdmittedToSend() || !matches(receipt?.scope) ||
+          receipt.sample !== origin.sample || (target ? receipt.pts !== target.pts : receipt.frame !== 0)) {
+        retire();
+        return;
+      }
+      clearTimeout(timer);
+      cutoff = Infinity;
+      phase = 'released';
+    }).catch(retire);
+  }
+
+  function snapshot(role, ownsSeat, binding) {
+    const now = clock();
+    const active = !stop.signal.aborted && now < cutoff;
+    return {
+      scope, phase, ...(target && { target }),
+      ...(publisher?.snapshot?.() ?? {}),
+      canStop: active && role === 'host' && ownsSeat,
+      ready: Object.fromEntries(roles.map(role => [role, active &&
+        (phase === 'released' ? seats[role]?.readyAt != null : readyIsFresh(role, now))])),
+      ...(binding && { binding }),
+    };
+  }
+
+  const opening = {
+    scope,
+    retire,
+    resourcesClosed: () => phase === 'stopped' || publisher?.snapshot?.().cleanup === 'process-close-only',
+    snapshot,
+    canSucceed: () => retiredOpenings.has(opening),
+    sourceEntered: () => sourceEntered,
+    sourceStillMatches,
+    update(command, identity, isAdmitted) {
+      const { role, action, playerId } = command;
+      const seat = seats[role];
+      const ownsSeat = !seat || (seat.identity === identity && seat.playerId === playerId);
+      const response = (conflict = false, binding) => ({
+        conflict, state: snapshot(role, ownsSeat, binding),
+      });
+
+      if (!ownsSeat) return response(true);
+      if (!isCurrent()) {
+        retire();
+        return response(action !== 'observe');
+      }
+      if (role === 'host' && action === 'pause' && matches(command.scope)) {
+        retire();
+        return response();
+      }
+      if (action === 'unavailable' && command.reason === 'connection' && seat?.binding && matches(command.scope)) {
+        retire();
+        // Revocation is synchronous. The checkpoint runs before the queued owner teardown.
+        try { adapter.receiverLoss?.(role, scope); } catch { /* Receipt storage cannot prevent cleanup. */ }
+        return response();
+      }
+      if (action === 'observe') {
+        if (!publisher && currentRoom()?.status !== 'ready') return response();
+        try {
+          if (!publisher) startPublisher();
+          if (!isCurrent() || !readyToBind) return response();
+          const current = seats[role] ??= { identity, playerId, isAdmitted };
+          current.binding ??= publisher.bind(role);
+          return response(false, current.binding);
+        } catch {
+          retire();
+          return response(true);
+        }
+      }
+      if (phase !== 'waiting' || !matches(command.scope) || !seat?.binding || seat.readyAt != null) {
+        return response(true);
+      }
+      if (action === 'blocked') return response();
+      if (action !== 'ready' || command.position !== 0 || publisher.verify(role, seat.binding, command.proof) !== true) {
+        return response(true);
+      }
+      if (!isCurrent()) {
+        retire();
+        return response(true);
+      }
+      seat.readyAt = clock();
+      publisher.ready?.(role, roles.some(other => seats[other]?.readyAt == null));
+      attemptRelease();
+      return response();
+    },
+  };
+  return opening;
+}

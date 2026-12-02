@@ -1,0 +1,440 @@
+import { createInterface } from 'node:readline';
+import { createHash } from 'node:crypto';
+
+const preTransferRefusals = new WeakMap();
+const failedAcquisitions = new WeakMap();
+const acceptedOpeningPairs = new WeakMap();
+
+export function openingAcceptedPair(owner, result) {
+  const pair = acceptedOpeningPairs.get(result);
+  return pair?.owner === owner && pair?.isCurrent() === true;
+}
+
+export function openingRefusedBeforeTransfer(error, request) {
+  return Boolean(request) && preTransferRefusals.get(error) === request;
+}
+
+export function openingAcquisitionClose(error, request, supervisor) {
+  const acquisition = failedAcquisitions.get(error);
+  if (acquisition && acquisition.request === request && acquisition.supervisor === supervisor) {
+    return acquisition.confirmed;
+  }
+}
+
+function refuseBeforeTransfer(request, reason) {
+  const refusal = new Error(reason);
+  preTransferRefusals.set(refusal, request);
+  throw refusal;
+}
+
+// The adapter supervises one opening generation on a caller-owned child. It never restarts it.
+function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive, controlReplyFd, waitMs = 1_000, startup, startupReady, preReadyNeutral }) {
+  const replies = controlReplyFd === 6 ? child.stdio?.[6] : child.stdout;
+  if (!replies) throw new Error('Opening publisher reply stream unavailable');
+  let incarnation;
+  let startupCleanup;
+  let nextId = 1;
+  let exited = false;
+  let revoked = false;
+  let issueWriteAttempted = false;
+  let permitRequest;
+  let permit;
+  let releaseId;
+  let releaseFencedBeforeWrite = false;
+  let releaseResult;
+  let released;
+  let cleanup;
+  let spent = false;
+  const pending = new Map();
+  const lossListeners = new Set();
+  const transportLive = () => !exited && child.exitCode == null && child.signalCode == null &&
+    !child.stdin.destroyed && !replies.readableEnded && !replies.destroyed;
+  const unknown = reason => ({ event: 'unknown', sent: 'unknown', generation, reason });
+  const accepted = reply => ['sent', 'partial'].includes(reply.event) &&
+    reply.outcome === reply.event && reply.sent === true && reply.spent === true;
+  const unknownDelivery = reply => reply.event === 'unknown' && reply.sent === 'unknown';
+
+  function connectionLost() {
+    if (exited) return;
+    exited = true;
+    for (const request of pending.values()) request.finish(unknown('process-loss'));
+    for (const listener of lossListeners) listener();
+    lossListeners.clear();
+  }
+
+  child.once('exit', connectionLost);
+  child.once('close', connectionLost);
+  child.once('error', connectionLost);
+  child.stdin.on('error', connectionLost);
+  const lines = createInterface({ input: replies });
+  if (controlReplyFd === 6) {
+    lines.once('close', connectionLost);
+    lines.once('error', connectionLost);
+    replies.once('close', connectionLost);
+  }
+  lines.on('line', line => {
+    let reply;
+    try {
+      reply = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (startup && reply?.event === 'startup-close' && reply.startupId === startup.id &&
+        reply.generation === generation && reply.domain === domain &&
+        ['confirmed', 'not-acquired', 'unconfirmed'].includes(reply.nativeCleanup)) {
+      if (startupCleanup !== undefined) startupCleanup = 'unconfirmed';
+      else startupCleanup = reply.nativeCleanup;
+      return;
+    }
+    if (!reply || !Number.isSafeInteger(reply.id)) return;
+    // A spent permit vetoes silence even if delivery remains unknown and the wait has expired.
+    if (reply.id === releaseId && reply.generation === generation && reply.incarnation === incarnation &&
+        reply.domain === domain && reply.permitId === permit?.permitId &&
+        (accepted(reply) || (unknownDelivery(reply) && reply.spent === true))) spent = true;
+    const waiter = pending.get(reply.id);
+    if (!waiter?.written || reply.generation !== waiter.item.generation) return;
+    if (incarnation && (reply.incarnation !== incarnation || reply.domain !== domain)) return;
+    if (!waiter.accepts(reply)) return;
+    waiter.finish(reply);
+  });
+
+  function exchange(item, accepts, beforeWrite = () => true, timeout = waitMs) {
+    item = { id: nextId++, incarnation, domain, ...item };
+    return new Promise(resolve => {
+      const request = { item, accepts, written: false, finish };
+      const timer = setTimeout(() => finish(unknown('reply-timeout')), timeout);
+      function finish(result) {
+        if (!pending.delete(item.id)) return;
+        clearTimeout(timer);
+        child.stdin.removeListener('drain', write);
+        resolve(result);
+      }
+      function write() {
+        if (!pending.has(item.id)) return;
+        if (exited || child.stdin.destroyed) return finish(unknown('process-loss'));
+        if (child.stdin.writableNeedDrain) {
+          child.stdin.once('drain', write);
+          return;
+        }
+        try {
+          if (beforeWrite() !== true) {
+            if (item.op === 'release' && !request.written) releaseFencedBeforeWrite = true;
+            return finish({ event: 'stale', sent: false, generation });
+          }
+          const bytes = JSON.stringify(item) + '\n';
+          request.written = true;
+          if (item.op === 'issue') issueWriteAttempted = true;
+          if (item.op === 'release') releaseId = item.id;
+          // A buffered write and its callback only establish local transport progress.
+          child.stdin.write(bytes, error => {
+            if (error) finish(unknown('write-error'));
+          });
+        } catch {
+          finish(unknown('write-error'));
+        }
+      }
+      pending.set(item.id, request);
+      write();
+    });
+  }
+
+  const handshake = exchange({ op: 'hello', generation: 0 }, reply =>
+    reply.event === 'hello' && typeof reply.incarnation === 'string' && reply.incarnation.length > 0 &&
+    reply.permitId === '', undefined, 5_000).then(reply => {
+    if (reply.event === 'hello' && reply.domain !== domain) return unknown('clock-domain');
+    if (reply.event === 'hello') {
+      incarnation = reply.incarnation;
+      startupReady?.();
+    }
+    return reply;
+  });
+
+  async function issue(canRelease, expiryNs) {
+    const hello = await handshake;
+    if (exited) return unknown('process-loss');
+    if (hello.event !== 'hello') return hello;
+    return exchange({ op: 'issue', generation, expiryNs }, response =>
+      response.event === 'permit' && typeof response.permitId === 'string' && response.permitId.length > 0 &&
+      response.expiryNs === expiryNs, canRelease);
+  }
+
+  async function release({ expiresAt, canRelease }) {
+    if (!Number.isSafeInteger(expiresAt) || expiresAt <= 0) return unknown('invalid-cutoff');
+    const cutoff = BigInt(expiresAt) * 1_000_000n;
+    if (startup && !preReadyNeutral && String(cutoff) !== startup.expiryNs) return unknown('startup-cutoff-mismatch');
+    const authorized = () => !revoked && sample().ns < cutoff && canRelease?.() === true &&
+      (!sourceIsLive || sourceIsLive() === true);
+    permitRequest = issue(authorized, String(cutoff));
+    const issued = await permitRequest;
+    if (revoked && !issueWriteAttempted) return { event: 'stale', sent: false, generation };
+    if (issued.event !== 'permit') return issued;
+    permit = issued;
+
+    releaseResult = await exchange({ op: 'release', generation, permitId: permit.permitId }, response =>
+      response.permitId === permit.permitId && (
+        accepted(response) ||
+        (['expired', 'revoked'].includes(response.event) && response.outcome === response.event &&
+          response.sent === false && response.spent === false) ||
+        unknownDelivery(response)
+      ), authorized);
+    return accepted(releaseResult) ? { ...releaseResult, event: 'result' } : releaseResult;
+  }
+
+  async function retire() {
+    // Revocation is already set. Without an attempted issue there can be no
+    // release. The supervisor still has to confirm the exact child exit.
+    if (!issueWriteAttempted) return { event: 'retired', sent: false, generation };
+    const permit = await permitRequest;
+    if (permit?.event !== 'permit') return unknown('permit-unresolved');
+    const reply = await exchange({ op: 'retire', generation, permitId: permit.permitId }, response =>
+      response.permitId === permit.permitId && response.event === 'retired' && (
+        (['sent', 'partial'].includes(response.outcome) && response.spent === true && response.teardowns === 1) ||
+        (!spent && ['expired', 'revoked'].includes(response.outcome) && response.spent === false &&
+          (response.teardowns === 0 || response.teardowns === 1))
+      ), undefined, preReadyNeutral ? 6_000 : waitMs);
+    if (reply.event !== 'retired') return reply;
+    return { ...reply, sent: ['sent', 'partial'].includes(reply.outcome) };
+  }
+
+  return {
+    transportLive,
+    spent: () => spent,
+    onLoss(listener) {
+      if (!transportLive()) listener();
+      else lossListeners.add(listener);
+      return () => lossListeners.delete(listener);
+    },
+    startupCleanup() {
+      return startup && !issueWriteAttempted ? startupCleanup ?? 'unconfirmed' : undefined;
+    },
+    canRecoverTimedOutRelease(expiresAt) {
+      if (!permit || revoked || exited || child.stdin.destroyed || spent ||
+          !Number.isSafeInteger(expiresAt)) return false;
+      const localTimeout = releaseResult?.id === undefined && releaseResult?.reason === 'reply-timeout';
+      if (releaseResult && !releaseFencedBeforeWrite && !localTimeout && releaseResult.event !== 'expired') return false;
+      const cutoff = BigInt(expiresAt) * 1_000_000n;
+      return permit.expiryNs === String(cutoff) && sample().ns >= cutoff;
+    },
+    confirmsRetirement(reply) { return reply.sent || !spent; },
+    request(item) {
+      if (item.generation !== generation) return Promise.resolve(unknown('wrong-generation'));
+      if (item.op === 'release') return released ??= release(item);
+      if (item.op === 'retire' || item.op === 'cancel') {
+        revoked = true;
+        // Retry an unacknowledged retirement with the original permit. A valid
+        // retirement is kept in its native shape for separate cancel/retire callers.
+        cleanup ??= retire().then(reply => {
+          if (reply.event !== 'retired') cleanup = undefined;
+          return reply;
+        });
+        return cleanup.then(reply => item.op === 'cancel' && reply.event === 'retired'
+          ? { ...reply, event: 'canceled', outcome: reply.sent ? reply.outcome : 'canceled-silent', teardown: 'requested' }
+          : reply);
+      }
+      return Promise.resolve(unknown('unsupported-operation'));
+    },
+  };
+}
+
+// Own one detached generation at a time. A closed child without a matching
+// retirement cannot free the slot for another opening.
+export function createDetachedOpeningOwner({ sample, spawnChild, sourceGuard, controlReplyFd = 1, waitMs,
+  nativeStartup = false, preReadyNeutral = false }) {
+  if (preReadyNeutral && !nativeStartup) throw new TypeError('Neutral preparation requires native startup ownership');
+  if (nativeStartup && controlReplyFd !== 6) throw new TypeError('Native startup requires FD 6');
+  if (controlReplyFd !== 1 && controlReplyFd !== 6) throw new TypeError('Invalid opening publisher reply descriptor');
+  const domain = sample().domain;
+  const verifiedSample = () => {
+    const current = sample();
+    if (!/^linux-boottime:[a-f0-9-]+:time:\[\d+\]$/.test(domain) ||
+        current.domain !== domain || typeof current.ns !== 'bigint' || current.ns < 0n) {
+      throw new Error('No verified Linux opening clock domain');
+    }
+    return current;
+  };
+  const clockNow = () => {
+    const ms = Number(verifiedSample().ns / 1_000_000n);
+    if (!Number.isSafeInteger(ms)) throw new Error('Invalid opening clock');
+    return ms;
+  };
+  clockNow();
+
+  async function waitForClose(closed, ms) {
+    let timer;
+    try {
+      return await Promise.race([closed, new Promise(resolve => {
+        timer = setTimeout(() => resolve(false), ms);
+      })]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  let active;
+  let closing = false;
+  async function reap(scope, confirms = () => true) {
+    if (!await scope.stop() || !confirms()) return false;
+    if (scope.reapSource && (!await scope.reapSource() || !confirms())) return false;
+    if (active === scope) active = undefined;
+    return true;
+  }
+
+  const supervisor = {
+    clockNow, nativeStartup,
+    openGeneration(request) {
+      const { generation, mediaPath, inputDir, roomId, attempt } = request;
+      if (closing || active) {
+        refuseBeforeTransfer(request, 'Detached opening slot unavailable');
+      }
+      // Capture the exact cursor's guard before taking ownership. The same
+      // guard is checked by the writer after any wait for drain.
+      const sourceIsLive = sourceGuard?.(request);
+      if (sourceGuard && sourceIsLive?.() !== true) {
+        refuseBeforeTransfer(request, 'No live prepared opening reader');
+      }
+      let startup;
+      if (nativeStartup) {
+        const { epoch, version, expiresAt } = request.startup ?? {};
+        if (!roomId || !Number.isSafeInteger(attempt) || attempt < 1 || typeof epoch !== 'string' ||
+            !Number.isSafeInteger(version) || version < 0 || !Number.isSafeInteger(expiresAt) ||
+            expiresAt <= 0) refuseBeforeTransfer(request, 'No exact native startup grant');
+        const cutoff = BigInt(expiresAt) * 1_000_000n;
+        if (verifiedSample().ns >= cutoff) refuseBeforeTransfer(request, 'Native startup grant expired');
+        const expiryNs = String(cutoff);
+        const id = createHash('sha256').update(JSON.stringify([roomId, attempt, epoch, version,
+          generation, domain, expiryNs])).digest('hex');
+        startup = Object.freeze({ id, generation, domain, expiryNs });
+      }
+      let removeSourceWatch;
+      function stopStartup(child) {
+        if (!startup) return;
+        try {
+          const stop = child.stdio?.[8];
+          if (stop && !stop.writableEnded) stop.end();
+        } catch {
+          // The exact close and independent child reaping remain required.
+        }
+      }
+      const acquired = Promise.withResolvers();
+      let reaped = false;
+      let stopping;
+      const scope = {
+        stop() {
+          if (reaped) return Promise.resolve(true);
+          return stopping ??= acquired.promise.then(async owned => {
+            if (!owned || reaped) return true;
+            const { child, closed } = owned;
+            stopStartup(child);
+            try {
+              child.stdin?.on('error', () => {});
+              child.stdin?.end();
+            } catch {
+              // EOF is best effort. A broken pipe cannot skip termination.
+            }
+            if (await waitForClose(closed, preReadyNeutral ? 5_400 : 50)) return true;
+            try { child.kill('SIGKILL'); } catch {
+              // Only the exact child's close confirms reaping.
+            }
+            return waitForClose(closed, 500);
+          });
+        },
+      };
+      active = scope;
+      let child;
+      try {
+        child = spawnChild({ generation, mediaPath, ...(inputDir && { inputDir, roomId, attempt }),
+          ...(startup && { startup }), ...(preReadyNeutral && { authorized: request.sourceAuthorized }) }, reapSource => {
+          if (scope.reapSource || typeof reapSource !== 'function') {
+            throw new TypeError('Expected one source reaper for the detached generation');
+          }
+          scope.reapSource = () => Promise.resolve().then(reapSource).then(closed => closed === true, () => false);
+        });
+        if (!child) throw new Error('Detached opening child unavailable');
+      } catch (error) {
+        acquired.resolve(null);
+        active = undefined;
+        throw error;
+      }
+      const closed = new Promise(resolve => child.once('close', () => {
+        reaped = true;
+        removeSourceWatch?.();
+        resolve(true);
+      }));
+      child.once('error', () => {}); // Also covers errors before adapter pipe setup.
+      acquired.resolve({ child, closed });
+      let owner;
+      try {
+        if (closing) throw new Error('Detached opening slot unavailable');
+        if (startup) {
+          const stop = child.stdio?.[8];
+          if (!stop?.writable) throw new Error('Native startup stop descriptor unavailable');
+          stop.on('error', () => {});
+          removeSourceWatch = sourceIsLive?.onLoss?.(() => stopStartup(child));
+        }
+        owner = createOpeningAdapter(child, { generation, sample: verifiedSample, domain, sourceIsLive,
+          controlReplyFd, waitMs, startup, preReadyNeutral,
+          startupReady: () => { if (!preReadyNeutral) removeSourceWatch?.(); } });
+      } catch (error) {
+        // Terminate once under the existing bounds. Exact close can arrive
+        // later, even though no generation handle was safe to return.
+        const confirmation = Promise.withResolvers();
+        let finishing;
+        scope.finishFailedAcquisition = () => finishing ??= reap(scope).then(closed => {
+          if (closed) confirmation.resolve(true);
+          else finishing = undefined;
+          return closed;
+        });
+        void closed.then(scope.finishFailedAcquisition);
+        void scope.stop();
+        const failure = new Error(error instanceof Error ? error.message : 'Detached opening setup failed',
+          { cause: error });
+        failedAcquisitions.set(failure, { request, supervisor, confirmed: confirmation.promise });
+        throw failure;
+      }
+      const generationOwner = {
+        transportLive: owner.transportLive,
+        spent: owner.spent,
+        onLoss: owner.onLoss,
+        canRecoverTimedOutRelease(expiresAt) {
+          return active === scope && !closing && !reaped && owner.canRecoverTimedOutRelease(expiresAt);
+        },
+        async request(item) {
+          if (startup && item.generation === generation && (item.op === 'cancel' || item.op === 'retire')) {
+            stopStartup(child);
+          }
+          const result = await owner.request(item);
+          // The adapter has already matched the written Release and its
+          // permit. Only a complete native pair can settle a late app view.
+          if (startup && item.op === 'release' && result.event === 'result' && result.outcome === 'sent' &&
+              result.reason === 'pair-accepted' && result.sent === true && result.spent === true &&
+              result.videoAccepted === true && result.audioAccepted === true) {
+            acceptedOpeningPairs.set(result, {
+              owner: generationOwner,
+              isCurrent: () => active === scope && !closing && !reaped && owner.transportLive() &&
+                (!sourceIsLive || sourceIsLive() === true),
+            });
+          }
+          if (result.event === 'retired' || result.event === 'canceled') {
+            if (!await reap(scope, () => owner.confirmsRetirement(result))) {
+              return { event: 'unknown', sent: 'unknown', generation, ...(startup && { nativeCleanup: 'unconfirmed' }) };
+            }
+            const nativeCleanup = owner.startupCleanup();
+            if (nativeCleanup) return { ...result, nativeCleanup };
+          }
+          return result;
+        },
+      };
+      return generationOwner;
+    },
+    async close() {
+      closing = true;
+      const scope = active;
+      if (scope && (!await scope.stop() ||
+          (scope.finishFailedAcquisition ? !await scope.finishFailedAcquisition()
+            : scope.reapSource && !await scope.reapSource()))) {
+        throw new Error('Detached opening child exit unconfirmed');
+      }
+    },
+  };
+  return supervisor;
+}
