@@ -19,12 +19,13 @@ export function createRtcOpening(options) {
   return rtcOpening(options);
 }
 
-function rtcOpening({ room, epoch, version, host, visitor = null, adapter, clock, currentRoom, source, currentSource, onRetire }, successor) {
+function rtcOpening({ room, epoch, version, host, visitor = null, adapter, clock, currentRoom, source, currentSource, published = false, onRetire }, successor) {
   const retired = successor?.retired;
   const admittedSource = () => currentSource ? currentSource() : openingSourceIdentity(source);
+  const exactSource = identity => published ? admittedSource() === identity : openingSourceIdentity(source) === identity;
   if (retired && (room.id !== retired.scope.roomId || room.attempt !== retired.scope.attempt ||
       epoch !== retired.scope.epoch || !Number.isSafeInteger(version) || version <= retired.scope.version ||
-      source !== retired.source || openingSourceIdentity(source) !== retired.identity)) {
+      source !== retired.source || !exactSource(retired.identity))) {
     throw new Error('Successor does not match the retired room timeline');
   }
   const target = successor?.target;
@@ -46,8 +47,8 @@ function rtcOpening({ room, epoch, version, host, visitor = null, adapter, clock
   function isCurrent() {
     if (stop.signal.aborted || clock() >= cutoff) return false;
     const current = currentRoom();
-    return current?.attempt === scope.attempt && !current.mediaPublic &&
-      (current.status !== 'ready' ? !preparedSource : sourceStillMatches()) &&
+    return current?.attempt === scope.attempt &&
+      (current.status !== 'ready' ? !current.mediaPublic && !preparedSource : sourceStillMatches()) &&
       roles.every(role => !seats[role] || seats[role].isAdmitted());
   }
 
@@ -84,10 +85,11 @@ function rtcOpening({ room, epoch, version, host, visitor = null, adapter, clock
 
   function sourceStillMatches() {
     const current = currentRoom();
-    if (current?.attempt !== scope.attempt || current.mediaPublic) return false;
+    if (current?.attempt !== scope.attempt) return false;
     const expected = preparedSource ?? retired?.identity ?? admittedSource();
-    return current.status !== 'ready' ? !expected : Boolean(expected && admittedSource() === expected &&
-      openingSourceIdentity(source) === expected);
+    if (current.status !== 'ready') return !current.mediaPublic && !expected;
+    return Boolean(Boolean(current.mediaPublic) === published && expected && admittedSource() === expected &&
+      (published ? publisher?.ownedSnapshotMatches() !== false : exactSource(expected)));
   }
 
   function startPublisher() {

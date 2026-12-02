@@ -172,7 +172,7 @@ export async function startServer({
   r2Media,
   rtc,
 } = {}) {
-  if (rtc && (r2Media || webOrigin || publicOrigin || typeof rtc.acquirePublisher !== 'function' ||
+  if (rtc && ((r2Media && typeof r2Media.materializeOpeningSource !== 'function') || webOrigin || publicOrigin || typeof rtc.acquirePublisher !== 'function' ||
       typeof rtc.clockNow !== 'function')) {
     throw new Error('The protected-local RTC entry requires loopback and an owned publisher factory');
   }
@@ -198,7 +198,11 @@ export async function startServer({
   const mediaResponses = new Map();
   const playback = new Map();
   const rtcRooms = rtc && new Map();
-  const roomView = room => rtc ? { ...room, delivery: 'rtc', mediaUrl: null } : room;
+  const roomView = room => {
+    if (!rtc) return room;
+    const { mediaPublic: _published, ...view } = room;
+    return { ...view, delivery: 'rtc', mediaUrl: null };
+  };
   let closing = false;
   let listenerClose, shutdown;
   const playbackNow = now === Date.now ? () => performance.now() : now;
@@ -318,9 +322,12 @@ export async function startServer({
             throw new HttpError(409, '当前房间已处理此播放批准。');
           }
           const opening = createRtcRoomOpening({
-            room, clock: rtc.clockNow, adapter: createRtcPublisher({ root: dataDir, acquire: rtc.acquirePublisher }),
+            room, clock: rtc.clockNow,
+            adapter: createRtcPublisher({ root: dataDir, acquire: rtc.acquirePublisher,
+              materializeSource: r2Media && rooms.materializePublishedSource }),
             currentRoom: () => rooms.get(id), source: rooms.mediaPath(id),
-            currentSource: () => rooms.localSource(id, room.attempt),
+            published: Boolean(r2Media),
+            currentSource: r2Media ? () => rooms.publishedSource(id, room.attempt) : () => rooms.localSource(id, room.attempt),
             host: { identity, playerId: body.playerId, isAdmitted: () => sessions.verify(req) },
           });
           if (!admission.approve(id, body.requestId)) throw new HttpError(409, '申请已失效，或唯一访客席位已被占用。');

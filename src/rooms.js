@@ -13,7 +13,9 @@ export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media, ide
   let admission;
   const workRoot = join(dataDir, 'work');
   const mediaRoot = join(dataDir, 'media');
-  const localSources = identifyLocalSource && new Map();
+  const publishedRtc = Boolean(identifyLocalSource && r2Media);
+  const localSources = identifyLocalSource && !r2Media ? new Map() : undefined;
+  const receiptIdentity = ({ key, etag, size, sha256 }) => JSON.stringify([key, etag, size, sha256]);
   const mediaPath = id => join(mediaRoot, id + '.mp4');
   try {
     // A second server must not recover or process the same local queue.
@@ -44,6 +46,15 @@ export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media, ide
         duration REAL NOT NULL
       );
     `);
+    if (publishedRtc) db.exec(`
+      CREATE TABLE IF NOT EXISTS room_publication_receipts (
+        roomId TEXT PRIMARY KEY REFERENCES room_publications(roomId) ON DELETE CASCADE,
+        attempt INTEGER NOT NULL,
+        etag TEXT NOT NULL,
+        size INTEGER NOT NULL,
+        sha256 TEXT NOT NULL
+      );
+    `);
     admission = openAdmission(db, now);
     db.prepare(`
       UPDATE rooms SET status = 'failed', error = 'interrupted'
@@ -66,6 +77,15 @@ export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media, ide
   const next = db.prepare("SELECT * FROM rooms WHERE status = 'queued' ORDER BY rowid LIMIT 1");
   const publication = db.prepare('SELECT objectKey, duration FROM room_publications WHERE roomId = ?');
   const stage = db.prepare('INSERT INTO room_publications VALUES (?, ?, ?)');
+  const publicationReceipt = publishedRtc && db.prepare(`
+    SELECT objectKey AS key, etag, size, sha256
+    FROM room_publication_receipts JOIN room_publications USING (roomId)
+    WHERE roomId = ? AND attempt = ?
+  `);
+  const savePublicationReceipt = publishedRtc && db.prepare(`
+    INSERT OR REPLACE INTO room_publication_receipts (roomId, attempt, etag, size, sha256)
+    VALUES (?, ?, ?, ?, ?)
+  `);
   const expire = db.prepare(`
     UPDATE rooms SET status = 'media-expired', error = 'media-expired', duration = NULL
     WHERE id = ? AND status = 'ready'
@@ -88,6 +108,12 @@ export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media, ide
   let scheduled;
   let closing = false;
   const mediaChecks = new Map();
+
+  function currentPublicationReceipt(id, attempt) {
+    if (!publicationReceipt || closing) return;
+    const room = find.get(id);
+    if (room?.status === 'ready' && room.attempt === attempt) return publicationReceipt.get(id, attempt);
+  }
 
   function get(id) {
     const room = find.get(id);
@@ -159,15 +185,29 @@ export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media, ide
         publishing = true;
         setStatus.run('publishing', null, null, id);
         if (!r2Media) throw new Error('R2 配置不可用。');
-        await r2Media.publish(staged.objectKey, mediaPath(id), signal);
+        const receipt = publishedRtc
+          ? await r2Media.publish(staged.objectKey, mediaPath(id), signal, { verifyOpening: true })
+          : await r2Media.publish(staged.objectKey, mediaPath(id), signal);
         signal.throwIfAborted();
+        if (publishedRtc) {
+          if (receipt?.key !== staged.objectKey) throw new Error('Verified publication receipt missing');
+          db.exec('BEGIN');
+          try {
+            savePublicationReceipt.run(id, room.attempt, receipt.etag, receipt.size, receipt.sha256);
+            setStatus.run('ready', null, duration, id);
+            db.exec('COMMIT');
+          } catch (error) {
+            db.exec('ROLLBACK');
+            throw error;
+          }
+        }
       }
       if (localSources) {
         const identity = identifyLocalSource(mediaPath(id));
         if (!identity) throw new Error('Cannot identify the completed local import');
         localSources.set(id, { attempt: room.attempt, identity });
       }
-      setStatus.run('ready', null, duration, id);
+      if (!publishedRtc) setStatus.run('ready', null, duration, id);
       if (staged) await rm(mediaPath(id), { force: true }).catch(() =>
         console.error('无法清理已发布视频的临时文件。请检查数据目录。'));
     } catch (error) {
@@ -235,6 +275,22 @@ export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media, ide
     get,
     refreshMedia,
     mediaPath,
+    publishedSource(id, attempt) {
+      const receipt = currentPublicationReceipt(id, attempt);
+      return receipt ? receiptIdentity(receipt) : undefined;
+    },
+    async materializePublishedSource({ scope, identity, inputDir, signal }) {
+      const { roomId, attempt } = scope;
+      const receipt = currentPublicationReceipt(roomId, attempt);
+      if (!receipt || receiptIdentity(receipt) !== identity) throw new Error('No exact current publication receipt');
+      const path = await r2Media.materializeOpeningSource(receipt, inputDir, signal);
+      signal.throwIfAborted();
+      const current = currentPublicationReceipt(roomId, attempt);
+      if (!current || receiptIdentity(current) !== identity) throw new Error('The admitted publication has changed');
+      const openedIdentity = identifyLocalSource(path);
+      if (!openedIdentity) throw new Error('Cannot identify the verified RTC snapshot');
+      return { path, identity: openedIdentity };
+    },
     localSource(id, attempt) {
       const source = localSources?.get(id);
       return source?.attempt === attempt ? source.identity : undefined;

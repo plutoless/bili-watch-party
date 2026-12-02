@@ -2,17 +2,18 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { openingAcceptedPair, openingRefusedBeforeTransfer } from './detached-opening-owner.js';
-import { createNativeOpening, openOpeningSource } from './opening-native.js';
+import { createNativeOpening, openingSourceIdentity, openOpeningSource } from './opening-native.js';
 import { connectOpeningMedia } from './opening-transport.js';
 
-export function createRtcPublisher({ root, acquire }) {
+export function createRtcPublisher({ root, acquire, materializeSource }) {
   let generation = 0;
   function next() {
     const nativeGeneration = ++generation;
     return {
       prepare(scope, signal, authority) {
         const { source, identity, expiresAt, isCurrent, onLoss, target } = authority;
-        const descriptor = openOpeningSource(source, identity);
+        let descriptor = materializeSource ? undefined : openOpeningSource(source, identity);
+        let snapshot;
         const seats = new Map();
         let inputDir, native, audience, readerStop, owner, permit, preparedOrigin;
         let accepted = false;
@@ -22,6 +23,15 @@ export function createRtcPublisher({ root, acquire }) {
         let retirement, reconciling, descriptorClose;
         let closed = false;
         const prepared = (async () => {
+          if (materializeSource) {
+            inputDir = await mkdtemp(join(root, 'rtc-opening-'));
+            signal.throwIfAborted();
+            snapshot = await materializeSource({ scope, identity, inputDir, signal });
+            signal.throwIfAborted();
+            if (!isCurrent()) throw new Error('Retired RTC publication');
+            descriptor = openOpeningSource(snapshot.path, snapshot.identity);
+          }
+          const mediaPath = snapshot?.path ?? source;
           const transport = acquire({ scope, target, generation: nativeGeneration });
           audience = transport.audience;
           native = createNativeOpening({
@@ -39,16 +49,16 @@ export function createRtcPublisher({ root, acquire }) {
               return child;
             },
           });
-          inputDir = await mkdtemp(join(root, 'rtc-opening-'));
+          inputDir ??= await mkdtemp(join(root, 'rtc-opening-'));
           signal.throwIfAborted();
           preparedOrigin = await native.openingPreparation.prepare({
-            roomId: scope.roomId, attempt: scope.attempt, mediaPath: source,
-            sourceIdentity: identity, sourceFd: descriptor.fd, inputDir, signal, target,
+            roomId: scope.roomId, attempt: scope.attempt, mediaPath,
+            sourceIdentity: snapshot?.identity ?? identity, sourceFd: descriptor.fd, inputDir, signal, target,
             ownCursor(stop) { readerStop = stop; },
           });
           if (!isCurrent()) throw new Error('Retired RTC preparation');
           const request = {
-            roomId: scope.roomId, attempt: scope.attempt, mediaPath: source, inputDir,
+            roomId: scope.roomId, attempt: scope.attempt, mediaPath, inputDir,
             generation: nativeGeneration, startup: {
               epoch: scope.epoch, version: scope.version, expiresAt, ...(profileId && { profileId }),
             },
@@ -75,7 +85,7 @@ export function createRtcPublisher({ root, acquire }) {
             ]);
             if (publisherClosed.status !== 'fulfilled' || readerClosed.status !== 'fulfilled' ||
                 readerClosed.value !== true) return false;
-            descriptorClose ??= Promise.resolve().then(() => descriptor.close());
+            descriptorClose ??= Promise.resolve().then(() => descriptor?.close());
             await descriptorClose;
             if (inputDir) await rm(inputDir, { recursive: true, force: true });
             closed = true;
@@ -102,6 +112,9 @@ export function createRtcPublisher({ root, acquire }) {
 
         return {
           prepared,
+          // A retired generation no longer owns the snapshot. A successor must
+          // acquire the same current publication independently.
+          ownedSnapshotMatches: () => closed || !snapshot || openingSourceIdentity(snapshot.path) === snapshot.identity,
           bind(role) {
             if (seats.has(role)) throw new Error('RTC seat already bound');
             const proof = randomUUID();

@@ -1,8 +1,22 @@
+import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { stat } from 'node:fs/promises';
-import { HeadObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { open, rm, stat } from 'node:fs/promises';
+import { join } from 'node:path';
+import { addAbortSignal } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { GetObjectCommand, HeadObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 
 const cacheControl = 'public, no-store';
+const uploadTimeoutMs = 15 * 60_000;
+
+function checkOpeningReceipt({ key, etag, size, sha256 }) {
+  if (typeof key !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(key) ||
+      typeof etag !== 'string' || !/^"[!#-~]+"$/.test(etag) ||
+      !Number.isSafeInteger(size) || size < 1 ||
+      typeof sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(sha256)) {
+    throw new TypeError('Invalid opening object receipt');
+  }
+}
 
 export function configuredR2Media(env, webOrigin) {
   const {
@@ -44,22 +58,75 @@ export function createR2Media({ endpoint, bucket, credentials, publicOrigin, web
     }
   }
 
+  async function* verifiedOpeningBytes({ key, etag, size, sha256 }, signal) {
+    const result = await client.send(new GetObjectCommand({ ...object(key), IfMatch: etag }), {
+      abortSignal: signal,
+    });
+    const body = result.Body;
+    try {
+      if (!body || result.$metadata.httpStatusCode !== 200 || result.ETag !== etag ||
+          result.ContentLength !== size || result.ContentType !== 'video/mp4' ||
+          result.ContentRange || (result.ContentEncoding && result.ContentEncoding !== 'identity')) {
+        throw new Error('Opening object metadata did not match its receipt');
+      }
+      const digest = createHash('sha256');
+      let received = 0;
+      for await (const chunk of addAbortSignal(signal, body)) {
+        received += chunk.length;
+        if (received > size) throw new Error('Opening object exceeded its byte count');
+        digest.update(chunk);
+        yield chunk;
+      }
+      signal.throwIfAborted();
+      if (received !== size || digest.digest('hex') !== sha256) {
+        throw new Error('Opening object byte count or digest did not match its receipt');
+      }
+    } finally {
+      body?.destroy();
+    }
+  }
+
   return {
     origin: publicOrigin,
     url,
     async exists(key) {
       return (await head(key)) !== null;
     },
-    async publish(key, path, signal) {
+    // The trusted receipt describes the completed import before its local copy
+    // was removed. A remote HEAD cannot supply the expected content identity.
+    async materializeOpeningSource(receipt, inputDir, signal) {
+      checkOpeningReceipt(receipt);
+      signal.throwIfAborted();
+      const path = join(inputDir, 'source.mp4');
+      let file;
+      try {
+        file = await open(path, 'wx', 0o600);
+        await pipeline(verifiedOpeningBytes(receipt, signal), file.createWriteStream(), { signal });
+        signal.throwIfAborted();
+        return path;
+      } catch (error) {
+        if (file) {
+          try {
+            await file.close();
+            await rm(path, { force: true });
+          } catch (cleanup) {
+            throw new AggregateError([error, cleanup], 'Unable to remove the incomplete opening object');
+          }
+        }
+        throw error;
+      }
+    },
+    async publish(key, path, signal, { verifyOpening = false } = {}) {
       const { size } = await stat(path);
       let existing = await head(key, signal);
+      let uploaded;
       if (!existing) {
         const body = createReadStream(path);
         try {
-          await client.send(new PutObjectCommand({
+          uploaded = await client.send(new PutObjectCommand({
             ...object(key), Body: body, ContentLength: size, ContentType: 'video/mp4',
             CacheControl: cacheControl, IfNoneMatch: '*',
-          }), { abortSignal: AbortSignal.any([signal, AbortSignal.timeout(15 * 60_000)]) });
+          }), { abortSignal: AbortSignal.any([signal, AbortSignal.timeout(uploadTimeoutMs)]) });
         } catch (error) {
           if (error.$metadata?.httpStatusCode !== 412) throw error;
           // A previous upload can commit after this attempt's HEAD.
@@ -89,6 +156,19 @@ export function createR2Media({ endpoint, bucket, credentials, publicOrigin, web
         if ((await response.arrayBuffer()).byteLength !== 1) throw new Error('成品读取不完整。');
       } finally {
         if (!response.bodyUsed) await response.body?.cancel();
+      }
+      if (verifyOpening) {
+        const verifying = AbortSignal.any([signal, AbortSignal.timeout(uploadTimeoutMs)]);
+        const digest = createHash('sha256');
+        for await (const chunk of createReadStream(path, { signal: verifying })) digest.update(chunk);
+        const receipt = { key, size, etag: (existing ?? uploaded).ETag, sha256: digest.digest('hex') };
+        checkOpeningReceipt(receipt);
+        // An existing key may be the result of a lost PUT response. Its size
+        // and ETag select the candidate. Only matching the local digest seals it.
+        for await (const chunk of verifiedOpeningBytes(receipt, verifying)) {
+          // Verify without retaining another copy on disk.
+        }
+        return receipt;
       }
     },
   };
