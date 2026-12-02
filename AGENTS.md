@@ -49,10 +49,13 @@ Keep temporary references out of tracked docs.
 - Use the smallest reliable local check for the changed behavior. Prefer unit or
   focused integration checks when sufficient. Limit local browser coverage to
   important user journeys.
-- Use desktop browsers by default for general browser acceptance, including
+- Use desktop WebKit by default for browser tests and acceptance, including
   first playback, reconnect, and sync. Use independent browser sessions when
-  validating multiple participants. Use desktop Chromium and WebKit when
-  mixed-engine coverage is relevant.
+  validating multiple participants.
+- Run Chromium tests only when the project owner explicitly requests Chromium
+  for the current work. This includes mixed-engine checks and any script that
+  launches Chromium, including the existing `npm run test:browser` command.
+  Record deferred Chromium coverage when an acceptance checklist calls for it.
 - Use a matching real mobile device only when an acceptance check depends on
   mobile browser behavior that requires the device. Name that behavior in the
   acceptance record. Desktop emulation can cover mobile viewport or orientation

@@ -68,10 +68,10 @@ During the web-first release, check that the live page's `Content-Security-Polic
 
 本机隔离模式使用三个 HTTPS Origin，网页走同一套静态构建，后台使用真实导入与会话接口，媒体用回环对象存储夹具。合成模式生成独立音画轨道并经过实际 FFmpeg 轨道复制和 FFprobe 验证。
 
+常规检查使用 `npm ci` 和 `npm test`。需要浏览器时，按 [项目验收规则](../AGENTS.md#validation) 使用桌面 WebKit。以下自动化夹具会启动 Chromium 和 WebKit，仅在项目负责人明确要求本轮使用 Chromium 时运行。
+
 ```sh
-npm ci
 npx playwright install chromium webkit
-npm test
 SYNTHETIC_VIDEO=1 BROWSER_R2_FIXTURE=1 npm run test:browser
 BROWSER_R2_FIXTURE=1 npm run test:browser
 SYNTHETIC_VIDEO=1 BROWSER_SYNTHETIC_SPLIT=1 npm run test:browser
@@ -88,7 +88,7 @@ The split HTTPS and R2 fixtures cover session-protected local media, anonymous d
 原部署浏览器命令使用固定片源，只有在能保证它创建新房间时才使用，例如已有隔离的房间数据，或已为本轮保留脚本使用的片源且可排除同一分 P 的已有房间和并发提交。
 
 - **故障与重试。** 在隔离的测试中注入上传故障，包括上传可能已经写入的情况。确认失败时房间无可播放地址，原房间重试后只有一个成品可读，随后房间才显示可播放。单独记录故障与重试的结果。
-- **实际域成功路径。** 在 Vultr 用公开投稿验证下载、FFmpeg 封装、上传和成品可读后才显示可播放，确认运行环境只有 app 容器获得桶级凭据。在 Vercel 网页域确认 CSP 允许媒体域，登录及邀请深链接可用。使用桌面 Chromium 和 WebKit 的独立房主与访客会话确认房间 API 和授权仍走 Vultr、视频直读 R2 媒体域，并验证匿名 `HEAD 200`、`Range` 请求的 `206` 和 `Content-Range`、跳转、同步暂停和重连。
+- **实际域成功路径。** 在 Vultr 用公开投稿验证下载、FFmpeg 封装、上传和成品可读后才显示可播放，确认运行环境只有 app 容器获得桶级凭据。在 Vercel 网页域确认 CSP 允许媒体域，登录及邀请深链接可用。使用独立的桌面 WebKit 房主与访客会话确认房间 API 和授权仍走 Vultr、视频直读 R2 媒体域，并验证匿名 `HEAD 200`、`Range` 请求的 `206` 和 `Content-Range`、跳转、同步暂停和重连。
 - **正式配置读回。** 通过获准的只读入口核对媒体子域和 TLS、精确 CORS、绕过共享缓存的命中规则、桶内仅有成品，以及上文启用的全桶 3 天对象年龄规则。记录脱敏配置和核验结果。
 - **受控删除。** 在私有记录中将本轮新建房间与其已发布的成品关联，从该房间的授权响应取得成品地址，核对媒体域、对应桶和精确对象键。经删除授权后，仅删除确认由本轮导入生成的那个对象。归属或权限未核实时，先补齐对应证据。删除后通过绕缓存的媒体域发起全新的匿名 `HEAD` 和 `Range` 请求，验证旧地址无法播放。记录状态码、绕缓存规则命中和可用的响应缓存状态。保持房间开放，确认页面提示过期、原房间重导入后能播放新地址，旧地址仍失效。验证后结束已确认归属的本轮新建房间。清理剩余成品前逐一核对其确切对象键和归属，并只清理获准删除的本轮对象。规则读回与受控删除分别记录，后者验证过期体验。若另需观察生命周期自动执行，可用已有且归属与对象年龄可核验的到龄对象，单独记录异步删除结果。
 
