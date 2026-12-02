@@ -14,11 +14,12 @@
 
 ## Synchronized playback delivery
 
-RTC is the selected delivery for synchronized playback in issue #23 and
-supersedes earlier MP4/Range delivery assumptions for that issue. Any further
-delivery change, including reintroducing MP4/Range as an option, requires an
-explicit product decision. Source and import file formats and rollout are
-separate from this delivery decision.
+RTC is the sole delivery for synchronized playback in issue #23, including
+first playback and recovery. This supersedes earlier MP4/Range delivery
+assumptions for that issue. Any further delivery change, including
+reintroducing MP4/Range as an option, requires an explicit product decision.
+Source and import file formats and rollout are separate from this delivery
+decision.
 
 ## Evaluating a new capability or implementation direction
 
