@@ -914,7 +914,10 @@ export function createRtcOpeningPlayer({ apiOrigin, roomPath, role, receiver }) 
       throw new Error('播放请求失败。');
     }
     const updated = await response.json();
-    if (!response.ok) delete updated.binding;
+    if (!response.ok) {
+      delete updated.binding;
+      delete updated.hostControl;
+    }
     return updated;
   }
 
@@ -953,7 +956,11 @@ export function createRtcOpeningPlayer({ apiOrigin, roomPath, role, receiver }) 
         const updated = await request(action, { scope: state?.scope }, current);
         if (current !== session) return;
         applyState(updated);
-        if (state.recovery && state.binding && sameScope(state.binding.scope, state.scope)) remember(state.scope);
+        const ownsWaitingHost = host && action === 'observe' && state.phase === 'waiting' &&
+          state.canStop && state.hostControl;
+        if (state.recovery && state.scope && (ownsWaitingHost || sameScope(state.binding?.scope, state.scope))) {
+          remember(state.scope);
+        }
         if (state.binding && !connection && state.phase === 'waiting') {
           const selected = attachment = { scope: state.scope };
           const bound = receiver.attach({

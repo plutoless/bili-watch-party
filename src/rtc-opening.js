@@ -39,6 +39,7 @@ function rtcOpening({ room, epoch, version, host, visitor = null, adapter, clock
   let cutoff = Infinity;
   let timer;
   let cleanup;
+  let retirementSettled = false;
   let sourceEntered = false;
 
   const matches = value => value && Object.keys(scope).every(key => value[key] === scope[key]);
@@ -72,7 +73,7 @@ function rtcOpening({ room, epoch, version, host, visitor = null, adapter, clock
       if (confirmed === true && (exactSpent || exactUnusedSuccessor)) {
         retiredOpenings.set(opening, { scope, source, identity: preparedSource });
       }
-    }, () => {});
+    }, () => {}).finally(() => { retirementSettled = true; });
     return cleanup;
   }
 
@@ -154,10 +155,21 @@ function rtcOpening({ room, epoch, version, host, visitor = null, adapter, clock
     };
   }
 
+  const resourcesClosed = () => phase === 'stopped' || publisher?.resourcesClosed();
+
   const opening = {
     scope,
     retire,
-    resourcesClosed: () => phase === 'stopped' || publisher?.snapshot?.().cleanup === 'process-close-only',
+    resourcesClosed,
+    reconcileClose() {
+      if (!retirementSettled) return retire();
+      if (!resourcesClosed()) return publisher.reconcileClose(scope);
+    },
+    rebindUnpreparedHost(next) {
+      if (phase !== 'waiting' || preparedSource || publisher || stop.signal.aborted) return false;
+      seats.host = { ...next };
+      return true;
+    },
     snapshot,
     canSucceed: () => retiredOpenings.has(opening),
     sourceEntered: () => sourceEntered,

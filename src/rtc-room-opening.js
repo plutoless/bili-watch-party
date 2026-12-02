@@ -94,6 +94,9 @@ export function createRtcRoomOpening(options) {
 
   return {
     retire,
+    reconcileClose() {
+      return closed ? previous?.reconcileClose() : retire();
+    },
     ownsHost: (identity, playerId) => !closed && seats.host.identity === identity && seats.host.playerId === playerId,
     resourcesClosed: () => !previous || previous.resourcesClosed(),
     update(command, identity, isAdmitted) {
@@ -124,7 +127,14 @@ export function createRtcRoomOpening(options) {
         if (command.previousPlayerId !== seat.playerId || !sameScope(lineage, scope)) return reject();
         const claim = { previousPlayerId: seat.playerId, scope: lineage };
         seats[role] = { identity, playerId, isAdmitted, scope: lineage, claim };
-        if (role === 'host') lastPause = undefined;
+        if (role === 'host') {
+          lastPause = undefined;
+          // No receiver or native owner exists yet. Transfer only the host page.
+          if (sameScope(active?.scope, lineage) && active.rebindUnpreparedHost(seats.host)) {
+            version++;
+            return acknowledge();
+          }
+        }
         advance();
         return acknowledge();
       }

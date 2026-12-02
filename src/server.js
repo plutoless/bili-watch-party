@@ -200,6 +200,7 @@ export async function startServer({
   const rtcRooms = rtc && new Map();
   const roomView = room => rtc ? { ...room, delivery: 'rtc', mediaUrl: null } : room;
   let closing = false;
+  let listenerClose, shutdown;
   const playbackNow = now === Date.now ? () => performance.now() : now;
   let origin = publicOrigin;
 
@@ -461,18 +462,25 @@ export async function startServer({
   return {
     origin,
     localOrigin,
-    async close() {
+    close() {
+      if (shutdown) return shutdown;
       closing = true;
-      const rtcCleanup = Promise.all([...rtcRooms?.values() ?? []].map(({ opening }) => opening.retire()));
-      await new Promise(resolve => {
+      listenerClose ??= new Promise(resolve => {
         server.close(resolve);
         server.closeAllConnections();
       });
-      await rtcCleanup;
-      if ([...rtcRooms?.values() ?? []].some(({ opening }) => !opening.resourcesClosed())) {
-        throw new Error('RTC reader or publisher cleanup remains unconfirmed');
-      }
-      await rooms.close();
+      shutdown = (async () => {
+        const openings = [...rtcRooms?.values() ?? []].map(({ opening }) => opening);
+        await Promise.all([listenerClose, ...openings.map(opening => opening.reconcileClose())]);
+        if (openings.some(opening => !opening.resourcesClosed())) {
+          throw new Error('RTC reader or publisher cleanup remains unconfirmed');
+        }
+        await rooms.close();
+      })().catch(error => {
+        shutdown = undefined;
+        throw error;
+      });
+      return shutdown;
     },
   };
 }

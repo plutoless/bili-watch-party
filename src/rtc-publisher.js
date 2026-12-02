@@ -18,6 +18,8 @@ export function createRtcPublisher({ root, acquire }) {
         let accepted = false;
         let mayOwnChild = false;
         let cleanup;
+        let retirement, reconciling, descriptorClose;
+        let closed = false;
         const prepared = (async () => {
           const transport = acquire({ scope, target, generation: nativeGeneration });
           audience = transport.audience;
@@ -55,25 +57,38 @@ export function createRtcPublisher({ root, acquire }) {
         })();
         void prepared.catch(() => { if (!signal.aborted) onLoss(); });
 
-        async function retire() {
-          await prepared.catch(() => {});
-          let result;
-          try {
-            result = await owner?.request({ op: 'retire', generation: nativeGeneration });
-          } catch { /* Still verify process and reader close. */ }
-          const [publisherClosed, readerClosed] = await Promise.allSettled([
-            Promise.resolve().then(() => native?.openingOwner.close()),
-            Promise.resolve().then(() => readerStop?.() ?? true),
-          ]);
-          if (publisherClosed.status !== 'fulfilled' || readerClosed.status !== 'fulfilled' || readerClosed.value !== true) {
-            cleanup = 'unconfirmed';
-            return false;
-          }
-          descriptor.close();
-          if (inputDir) await rm(inputDir, { recursive: true, force: true });
-          cleanup = !mayOwnChild ? 'no-publisher'
-            : result?.event === 'retired' && result.nativeCleanup !== 'unconfirmed' ? 'exact-retire' : 'process-close-only';
-          return cleanup === 'exact-retire' || cleanup === 'no-publisher';
+        function closeOwnedResources() {
+          if (closed) return Promise.resolve(true);
+          return reconciling ??= (async () => {
+            const [publisherClosed, readerClosed] = await Promise.allSettled([
+              Promise.resolve().then(() => native?.openingOwner.close()),
+              Promise.resolve().then(() => readerStop?.() ?? true),
+            ]);
+            if (publisherClosed.status !== 'fulfilled' || readerClosed.status !== 'fulfilled' ||
+                readerClosed.value !== true) return false;
+            descriptorClose ??= Promise.resolve().then(() => descriptor.close());
+            await descriptorClose;
+            if (inputDir) await rm(inputDir, { recursive: true, force: true });
+            closed = true;
+            return true;
+          })().catch(() => false).finally(() => { reconciling = undefined; });
+        }
+
+        function retire() {
+          return retirement ??= (async () => {
+            await prepared.catch(() => {});
+            let result;
+            try {
+              result = await owner?.request({ op: 'retire', generation: nativeGeneration });
+            } catch { /* Still verify process and reader close. */ }
+            if (!await closeOwnedResources()) {
+              cleanup = 'unconfirmed';
+              return false;
+            }
+            cleanup = !mayOwnChild ? 'no-publisher'
+              : result?.event === 'retired' && result.nativeCleanup !== 'unconfirmed' ? 'exact-retire' : 'process-close-only';
+            return cleanup === 'exact-retire' || cleanup === 'no-publisher';
+          })();
         }
 
         return {
@@ -99,6 +114,8 @@ export function createRtcPublisher({ root, acquire }) {
             if (accepted) return { scope, ...(target ? preparedOrigin : grant.origin) };
           },
           retire: exact => exact === scope ? retire() : false,
+          resourcesClosed: () => closed,
+          reconcileClose: exact => exact === scope && retirement ? retirement.then(closeOwnedResources) : false,
           snapshot: () => ({ spent: owner?.spent() ?? false, cleanup }),
         };
       },
