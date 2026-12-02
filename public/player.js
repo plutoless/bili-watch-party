@@ -822,6 +822,7 @@ export function createRtcOpeningPlayer({ apiOrigin, roomPath, role, receiver }) 
   let stopping = false;
   let pendingPause;
   let pendingLoss;
+  let readySentScope;
 
   function readLineage() {
     try {
@@ -943,6 +944,7 @@ export function createRtcOpeningPlayer({ apiOrigin, roomPath, role, receiver }) 
     }
     if (!currentAttachment()) return;
     blocked = false;
+    readySentScope = scope;
     const updated = await request('ready', { scope, proof, position: 0 }, current);
     if (currentAttachment()) applyState(updated);
   }
@@ -972,7 +974,7 @@ export function createRtcOpeningPlayer({ apiOrigin, roomPath, role, receiver }) 
           if (current !== session || attachment !== selected) bound.detach();
           else {
             connection = bound;
-            await authorize(false, current);
+            if (!sameScope(readySentScope, state.scope)) await authorize(false, current);
           }
         }
       }
@@ -1011,7 +1013,7 @@ export function createRtcOpeningPlayer({ apiOrigin, roomPath, role, receiver }) 
     if (confirmPause(updated, pause)) return;
     const authority = updated.hostControl;
     const eligible = sameScope(pause.scope, updated.scope) || sameScope(pause.scope, authority?.previousScope);
-    if (pause.attempts < 2 && updated.canStop && authority?.version === pause.intent && eligible) {
+    if (!pause.observeOnly && pause.attempts < 2 && updated.canStop && authority?.version === pause.intent && eligible) {
       await sendPause(current);
     }
   }
@@ -1034,12 +1036,17 @@ export function createRtcOpeningPlayer({ apiOrigin, roomPath, role, receiver }) 
     detach();
   }
 
-  window.addEventListener('pagehide', () => {
+  window.addEventListener('pagehide', event => {
     if (state?.recovery || transfer) {
+      const pause = event.persisted && pendingPause;
       suspended = true;
       reset();
+      if (pause) pendingPause = { ...pause, observeOnly: true };
       render();
     }
+  });
+  window.addEventListener('pageshow', event => {
+    if (event.persisted) suspended = false;
   });
 
   prepare.addEventListener('click', () => {
@@ -1107,6 +1114,7 @@ export function createRtcOpeningPlayer({ apiOrigin, roomPath, role, receiver }) 
     },
     stop({ preserveLineage = false } = {}) {
       reset();
+      readySentScope = undefined;
       transfer = undefined;
       try {
         if (!preserveLineage && readLineage()?.playerId === playerId) sessionStorage.removeItem(lineageKey);
