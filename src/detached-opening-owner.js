@@ -42,6 +42,7 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
   let releaseId;
   let releaseFencedBeforeWrite = false;
   let releaseResult;
+  let acceptedRelease;
   let released;
   let cleanup;
   let spent = false;
@@ -49,6 +50,7 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
   const lossListeners = new Set();
   const transportLive = () => !exited && child.exitCode == null && child.signalCode == null &&
     !child.stdin.destroyed && !replies.readableEnded && !replies.destroyed;
+  const sourceCanSettle = sourceIsLive?.canSettle ?? sourceIsLive;
   const unknown = reason => ({ event: 'unknown', sent: 'unknown', generation, reason });
   const accepted = reply => ['sent', 'partial'].includes(reply.event) &&
     reply.outcome === reply.event && reply.sent === true && reply.spent === true;
@@ -162,8 +164,8 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
     if (!Number.isSafeInteger(expiresAt) || expiresAt <= 0) return unknown('invalid-cutoff');
     const cutoff = BigInt(expiresAt) * 1_000_000n;
     if (startup && !preReadyNeutral && String(cutoff) !== startup.expiryNs) return unknown('startup-cutoff-mismatch');
-    const authorized = () => !revoked && sample().ns < cutoff && canRelease?.() === true &&
-      (!sourceIsLive || sourceIsLive() === true);
+    const current = () => !revoked && sample().ns < cutoff && canRelease?.() === true;
+    const authorized = () => current() && (!sourceIsLive || sourceIsLive() === true);
     permitRequest = issue(authorized, String(cutoff));
     const issued = await permitRequest;
     if (revoked && !issueWriteAttempted) return { event: 'stale', sent: false, generation };
@@ -177,7 +179,13 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
           response.sent === false && response.spent === false) ||
         unknownDelivery(response)
       ), authorized);
-    return accepted(releaseResult) ? { ...releaseResult, event: 'result' } : releaseResult;
+    if (!accepted(releaseResult)) return releaseResult;
+    // exchange only accepts a response to the exact written Release.
+    // Preserve that grant rather than borrowing authority from a later request.
+    const result = { ...releaseResult, event: 'result' };
+    const canSettle = () => transportLive() && current() && (!sourceCanSettle || sourceCanSettle() === true);
+    if (canSettle()) acceptedRelease = { result, canSettle };
+    return result;
   }
 
   async function retire() {
@@ -215,6 +223,7 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
       const cutoff = BigInt(expiresAt) * 1_000_000n;
       return permit.expiryNs === String(cutoff) && sample().ns >= cutoff;
     },
+    confirmsRelease(result) { return acceptedRelease?.result === result && acceptedRelease.canSettle(); },
     confirmsRetirement(reply) { return reply.sent || !spent; },
     request(item) {
       if (item.generation !== generation) return Promise.resolve(unknown('wrong-generation'));
@@ -410,8 +419,7 @@ export function createDetachedOpeningOwner({ sample, spawnChild, sourceGuard, co
               result.videoAccepted === true && result.audioAccepted === true) {
             acceptedOpeningPairs.set(result, {
               owner: generationOwner,
-              isCurrent: () => active === scope && !closing && !reaped && owner.transportLive() &&
-                (!sourceIsLive || sourceIsLive() === true),
+              isCurrent: () => active === scope && !closing && !reaped && owner.confirmsRelease(result),
             });
           }
           if (result.event === 'retired' || result.event === 'canceled') {

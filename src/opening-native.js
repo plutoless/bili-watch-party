@@ -116,6 +116,8 @@ function ownReaderStream(reader, lifetime) {
   reader.once('error', lose);
 
   const live = () => !failed && !exited && reader.exitCode == null && reader.signalCode == null;
+  // Only an already-entered Release may settle across a clean terminal.
+  live.canSettle = () => !failed && (ended || live());
   live.onLoss = stop => {
     stopOnLoss = stop;
     if (!live()) stop();
