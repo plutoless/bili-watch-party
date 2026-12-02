@@ -920,6 +920,7 @@ export function createRtcOpeningPlayer({ apiOrigin, roomPath, role, receiver }) 
     if (!response.ok) {
       delete updated.binding;
       delete updated.hostControl;
+      delete updated.recoverableScope;
     }
     return updated;
   }
@@ -960,11 +961,14 @@ export function createRtcOpeningPlayer({ apiOrigin, roomPath, role, receiver }) 
         const updated = await request(action, { scope: state?.scope }, current);
         if (current !== session) return;
         applyState(updated);
-        // Stopped Play uses the projected scope without changing recoverable page lineage.
         const ownsWaitingHost = host && action === 'observe' && state.phase === 'waiting' &&
           state.canStop && state.hostControl;
-        if (state.recovery && state.scope && (ownsWaitingHost || sameScope(state.binding?.scope, state.scope))) {
-          remember(state.scope);
+        if (state.recovery) {
+          if (action === 'observe' && state.phase === 'stopped' && state.recoverableScope) {
+            remember(state.recoverableScope);
+          } else if (state.scope && (ownsWaitingHost || sameScope(state.binding?.scope, state.scope))) {
+            remember(state.scope);
+          }
         }
         if (state.binding && !connection && state.phase === 'waiting') {
           const selected = attachment = { scope: state.scope };

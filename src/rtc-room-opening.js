@@ -206,11 +206,13 @@ export function createRtcRoomOpening(options) {
         return project(role, true);
       }
       if (action === 'observe') {
+        if (awaitingStart && !isAdmitted()) return reject();
         if (missingVisitor) seats.visitor = { identity, playerId, isAdmitted };
         if (awaitingStart) {
-          // A stopped observation has no binding and may never reach the page.
-          // Keep its last recoverable scope until it claims or binds a new one.
-          return project(role, true);
+          // The stopped playback scope may change before the page reloads.
+          const recoverableScope = seats[role].scope ??= active.scope;
+          const result = project(role, true);
+          return { ...result, state: { ...result.state, recoverableScope } };
         }
         try { trySuccessor(); }
         catch { return reject(); }
