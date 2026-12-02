@@ -9,9 +9,13 @@ import { GetObjectCommand, HeadObjectCommand, PutObjectCommand, S3Client } from 
 const cacheControl = 'public, no-store';
 const uploadTimeoutMs = 15 * 60_000;
 
+const strongETag = value => typeof value === 'string' && /^"[!#-~]+"$/.test(value);
+const mediaType = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+\/[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+const contentCoding = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+(?:\s*,\s*[!#$%&'*+.^_`|~0-9A-Za-z-]+)*$/;
+
 function checkOpeningReceipt({ key, etag, size, sha256 }) {
   if (typeof key !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(key) ||
-      typeof etag !== 'string' || !/^"[!#-~]+"$/.test(etag) ||
+      !strongETag(etag) ||
       !Number.isSafeInteger(size) || size < 1 ||
       typeof sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(sha256)) {
     throw new TypeError('Invalid opening object receipt');
@@ -91,6 +95,21 @@ export function createR2Media({ endpoint, bucket, credentials, publicOrigin, web
     url,
     async exists(key) {
       return (await head(key)) !== null;
+    },
+    async inspectOpeningSource(receipt) {
+      checkOpeningReceipt(receipt);
+      const object = await head(receipt.key);
+      if (!object) return false;
+      // Incomplete HEAD responses cannot prove a replacement.
+      if (object.$metadata?.httpStatusCode !== 200 || object.ContentRange !== undefined || !strongETag(object.ETag) ||
+          !Number.isSafeInteger(object.ContentLength) || object.ContentLength < 0 ||
+          (typeof object.ContentType !== 'string' || !mediaType.test(object.ContentType)) ||
+          (object.ContentEncoding !== undefined &&
+            (typeof object.ContentEncoding !== 'string' || !contentCoding.test(object.ContentEncoding)))) {
+        return undefined;
+      }
+      return object.ETag === receipt.etag && object.ContentLength === receipt.size &&
+        object.ContentType === 'video/mp4' && (!object.ContentEncoding || object.ContentEncoding === 'identity');
     },
     // The trusted receipt describes the completed import before its local copy
     // was removed. A remote HEAD cannot supply the expected content identity.

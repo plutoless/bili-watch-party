@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { openAdmission } from './admission.js';
 import { ImportError } from './importer.js';
 
-export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media, identifyLocalSource }) {
+export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media, identifyLocalSource, onPublishedSourceLost }) {
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   const lock = new DatabaseSync(join(dataDir, 'worker.sqlite'));
   let db;
@@ -91,6 +91,15 @@ export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media, ide
     WHERE id = ? AND status = 'ready'
       AND id IN (SELECT roomId FROM room_publications WHERE objectKey = ?)
   `);
+  const expirePublished = publishedRtc && db.prepare(`
+    UPDATE rooms SET status = 'media-expired', error = 'media-expired', duration = NULL
+    WHERE id = ? AND attempt = ? AND status = 'ready'
+      AND EXISTS (
+        SELECT 1 FROM room_publications JOIN room_publication_receipts USING (roomId)
+        WHERE roomId = rooms.id AND room_publication_receipts.attempt = rooms.attempt
+          AND objectKey = ? AND etag = ? AND size = ? AND sha256 = ?
+      )
+  `);
   const discardPublication = db.prepare('DELETE FROM room_publications WHERE roomId = ?');
   const requeue = db.prepare(`
     UPDATE rooms SET status = 'queued', error = NULL, duration = NULL, attempt = attempt + 1
@@ -133,15 +142,31 @@ export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media, ide
 
   async function refreshMedia(id) {
     const published = r2Media && publication.get(id);
-    if (!published || find.get(id)?.status !== 'ready') return;
+    const room = published && find.get(id);
+    if (room?.status !== 'ready') return;
     const { objectKey } = published;
+    const { attempt } = room;
+    const receipt = publishedRtc && currentPublicationReceipt(id, attempt);
+    if (publishedRtc && !receipt) return;
+    const identity = receipt && receiptIdentity(receipt);
     let check = mediaChecks.get(id);
-    if (check?.objectKey !== objectKey || (check.nextAt !== undefined && check.nextAt <= now())) {
-      check = { objectKey };
+    if (check?.objectKey !== objectKey || (receipt && (check.attempt !== attempt || check.identity !== identity)) ||
+        (check.nextAt !== undefined && check.nextAt <= now())) {
+      check = { objectKey, attempt, identity };
       mediaChecks.set(id, check);
-      // A transport or permission failure does not establish deletion.
-      check.pending = r2Media.exists(objectKey).catch(() => undefined).then(exists => {
-        if (exists === false && !closing) expire.run(id, objectKey);
+      const observation = receipt ? r2Media.inspectOpeningSource(receipt) : r2Media.exists(objectKey);
+      // A transport or permission failure cannot establish deletion or replacement.
+      check.pending = observation.catch(() => undefined).then(matches => {
+        if (matches !== false || closing) return;
+        if (!receipt) {
+          expire.run(id, objectKey);
+          return;
+        }
+        if (mediaChecks.get(id) !== check) return;
+        const { key, etag, size, sha256 } = receipt;
+        if (expirePublished.run(id, attempt, key, etag, size, sha256).changes) {
+          onPublishedSourceLost?.(id, attempt);
+        }
       }).finally(() => {
         check.nextAt = now() + 5000;
         check.pending = undefined;

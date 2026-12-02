@@ -172,8 +172,9 @@ export async function startServer({
   r2Media,
   rtc,
 } = {}) {
-  if (rtc && ((r2Media && typeof r2Media.materializeOpeningSource !== 'function') || webOrigin || publicOrigin || typeof rtc.acquirePublisher !== 'function' ||
-      typeof rtc.clockNow !== 'function')) {
+  if (rtc && (webOrigin || publicOrigin || typeof rtc.acquirePublisher !== 'function' ||
+      typeof rtc.clockNow !== 'function' || (r2Media && (typeof r2Media.materializeOpeningSource !== 'function' ||
+        typeof r2Media.inspectOpeningSource !== 'function')))) {
     throw new Error('The protected-local RTC entry requires loopback and an owned publisher factory');
   }
   if (typeof password !== 'string' || password.length < 16) {
@@ -191,13 +192,18 @@ export async function startServer({
   }
   const secure = Boolean(publicOrigin);
   const sessions = hostSession(password);
+  const rtcRooms = rtc && new Map();
   const rooms = openRooms(dataDir, importVideo, {
     now, retentionMs, r2Media, identifyLocalSource: rtc && openingSourceIdentity,
+    onPublishedSourceLost(id, attempt) {
+      const current = rtcRooms?.get(id);
+      // Retire revokes admission and signals the current owner synchronously.
+      if (current?.attempt === attempt) void current.opening.retire();
+    },
   });
   const { admission } = rooms;
   const mediaResponses = new Map();
   const playback = new Map();
-  const rtcRooms = rtc && new Map();
   const roomView = room => {
     if (!rtc) return room;
     const { mediaPublic: _published, ...view } = room;
