@@ -208,7 +208,8 @@ export function createRtcRoomOpening(options) {
       if (action === 'observe') {
         if (missingVisitor) seats.visitor = { identity, playerId, isAdmitted };
         if (awaitingStart) {
-          seats[role].scope = active.scope;
+          // A stopped observation has no binding and may never reach the page.
+          // Keep its last recoverable scope until it claims or binds a new one.
           return project(role, true);
         }
         try { trySuccessor(); }
