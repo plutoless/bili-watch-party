@@ -958,9 +958,9 @@ export function createRtcOpeningPlayer({ apiOrigin, roomPath, role, receiver }) 
         const updated = await request(action, { scope: state?.scope }, current);
         if (current !== session) return;
         applyState(updated);
-        const ownsWaitingHost = host && action === 'observe' && state.phase === 'waiting' &&
-          state.canStop && state.hostControl;
-        if (state.recovery && state.scope && (ownsWaitingHost || sameScope(state.binding?.scope, state.scope))) {
+        const ownsHostControls = host && action === 'observe' && state.hostControl &&
+          (state.canPlay || state.phase === 'waiting' && state.canStop);
+        if (state.recovery && state.scope && (ownsHostControls || sameScope(state.binding?.scope, state.scope))) {
           remember(state.scope);
         }
         if (state.binding && !connection && state.phase === 'waiting') {
@@ -1105,11 +1105,11 @@ export function createRtcOpeningPlayer({ apiOrigin, roomPath, role, receiver }) 
       else if (transfer) update('recover', recover);
       else update('observe');
     },
-    stop() {
+    stop({ preserveLineage = false } = {}) {
       reset();
       transfer = undefined;
       try {
-        if (readLineage()?.playerId === playerId) sessionStorage.removeItem(lineageKey);
+        if (!preserveLineage && readLineage()?.playerId === playerId) sessionStorage.removeItem(lineageKey);
       } catch { /* The page still stops locally. */ }
       byId('player').hidden = true;
     },

@@ -196,9 +196,8 @@ export async function startServer({
   const rooms = openRooms(dataDir, importVideo, {
     now, retentionMs, r2Media, identifyLocalSource: rtc && openingSourceIdentity,
     onPublishedSourceLost(id, attempt) {
-      const current = rtcRooms?.get(id);
       // Retire revokes admission and signals the current owner synchronously.
-      if (current?.attempt === attempt) void current.opening.retire();
+      rtcRooms?.get(id)?.opening.retireAttempt(attempt);
     },
   });
   const { admission } = rooms;
@@ -307,7 +306,7 @@ export async function startServer({
         }
         const attempt = room.attempt;
         room = rooms.retry(id, body.attempt);
-        if (room.attempt !== attempt) void rtcRooms?.get(id)?.opening.retire();
+        if (room.attempt !== attempt) rtcRooms?.get(id)?.opening.retireAttempt(attempt);
         break;
       }
       case 'invitation':
@@ -333,7 +332,7 @@ export async function startServer({
               materializeSource: r2Media && rooms.materializePublishedSource }),
             currentRoom: () => rooms.get(id), source: rooms.mediaPath(id),
             published: Boolean(r2Media),
-            currentSource: r2Media ? () => rooms.publishedSource(id, room.attempt) : () => rooms.localSource(id, room.attempt),
+            currentSource: r2Media ? attempt => rooms.publishedSource(id, attempt) : attempt => rooms.localSource(id, attempt),
             host: { identity, playerId: body.playerId, isAdmitted: () => sessions.verify(req) },
           });
           if (!admission.approve(id, body.requestId)) throw new HttpError(409, '申请已失效，或唯一访客席位已被占用。');

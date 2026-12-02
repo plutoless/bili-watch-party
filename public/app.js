@@ -131,9 +131,9 @@ async function validateRecentRoom() {
   }
 }
 
-function stopPlayer() {
+function stopPlayer(options) {
   fullscreen?.exit();
-  player?.stop();
+  player?.stop(options);
 }
 
 function showTerminal(state) {
@@ -168,7 +168,7 @@ function render(room) {
     if (['ready', 'queued', 'downloading', 'preparing'].includes(room.status)) {
       fullscreen ??= createPageFullscreen();
       player.load(room.duration);
-    } else stopPlayer();
+    } else stopPlayer({ preserveLineage: true });
   } else if (delivery === 'file' && room.delivery !== 'rtc' && room.mediaUrl) {
     fullscreen ??= createPageFullscreen();
     player ??= createPlayer(playerOptions);

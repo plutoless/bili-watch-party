@@ -43,6 +43,7 @@ function rtcOpening({ room, epoch, version, host, visitor = null, adapter, clock
   let timer;
   let cleanup;
   let retirementSettled = false;
+  let exactClose = false;
   let sourceEntered = false;
 
   const matches = value => value && Object.keys(scope).every(key => value[key] === scope[key]);
@@ -64,6 +65,7 @@ function rtcOpening({ room, epoch, version, host, visitor = null, adapter, clock
     phase = publisher ? 'unconfirmed' : 'stopped';
     onRetire?.(opening, retry);
     if (!publisher) {
+      exactClose = true;
       if (retired) retiredOpenings.set(opening, { scope, source, identity: retired.identity });
       return;
     }
@@ -71,6 +73,7 @@ function rtcOpening({ room, epoch, version, host, visitor = null, adapter, clock
     cleanup = Promise.resolve().then(() => publisher.retire(scope)).then(confirmed => {
       if (confirmed === true || !uncertain && confirmed !== false) phase = 'stopped';
       const receipt = publisher.snapshot?.();
+      exactClose = confirmed === true && ['exact-retire', 'no-publisher'].includes(receipt?.cleanup);
       const exactSpent = receipt?.cleanup === 'exact-retire' && receipt.spent === true;
       const exactUnusedSuccessor = (retired || retry) && neverReleased && receipt?.spent === false &&
         ['exact-retire', 'no-publisher'].includes(receipt.cleanup);
@@ -162,13 +165,14 @@ function rtcOpening({ room, epoch, version, host, visitor = null, adapter, clock
     scope,
     retire,
     resourcesClosed,
+    canReplace: () => exactClose && resourcesClosed(),
     reconcileClose() {
       if (!retirementSettled) return retire();
       if (!resourcesClosed()) return publisher.reconcileClose(scope);
     },
-    rebindUnpreparedHost(next) {
+    rebindUnpreparedSeat(role, next) {
       if (phase !== 'waiting' || preparedSource || publisher || stop.signal.aborted) return false;
-      seats.host = { ...next };
+      seats[role] = { ...next };
       return true;
     },
     snapshot,

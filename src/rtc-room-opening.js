@@ -3,7 +3,8 @@ import { createRtcOpening, createRtcSuccessor } from './rtc-opening.js';
 import { openingTarget } from './opening-reader-frame.js';
 
 export function createRtcRoomOpening(options) {
-  const { host, room, adapter } = options;
+  const { host, adapter } = options;
+  let room = options.room;
   const epoch = randomUUID();
   const seats = { host, visitor: null };
   let version = 0;
@@ -13,12 +14,17 @@ export function createRtcRoomOpening(options) {
   let retryOpening = false;
   let wantsPlay = true;
   let closed = false;
+  let attemptRevoked = false;
+  let awaitingStart = false;
   let active;
   let previous;
 
   function openingOptions(exactAdapter) {
+    const attempt = room.attempt;
     return {
       ...options, adapter: exactAdapter, host: seats.host, visitor: seats.visitor,
+      room,
+      currentSource: options.currentSource && (() => options.currentSource(attempt)),
       epoch,
       version,
       onRetire(opening, retry) {
@@ -62,15 +68,15 @@ export function createRtcRoomOpening(options) {
   function project(role, ownsSeat, snapshot, conflict = false) {
     const opening = active ?? previous;
     const state = snapshot?.state ?? opening?.snapshot(role, ownsSeat) ?? { phase: 'waiting' };
-    const currentHost = !closed && ownsSeat && role === 'host' && opening?.sourceStillMatches();
+    const currentHost = !closed && !attemptRevoked && ownsSeat && role === 'host' && opening?.sourceStillMatches();
     return {
       conflict: conflict || snapshot?.conflict === true,
       state: {
-        ...state, recovery: true, version, target: target ?? null,
+        ...state, phase: awaitingStart ? 'stopped' : state.phase, recovery: true, version, target: target ?? null,
         position: null, wantsPlay,
         canStop: currentHost && wantsPlay,
-        canSeek: Boolean(currentHost && !wantsPlay && options.currentRoom()?.status === 'ready'),
-        canPlay: Boolean(currentHost && !wantsPlay && target && previous?.canSucceed()),
+        canSeek: Boolean(currentHost && !awaitingStart && !wantsPlay && options.currentRoom()?.status === 'ready'),
+        canPlay: Boolean(currentHost && !wantsPlay && (awaitingStart || target && previous?.canSucceed())),
         ...(currentHost && { hostControl: {
           version: hostCommandVersion, previousScope: previous?.scope, pause: lastPause,
         } }),
@@ -95,8 +101,29 @@ export function createRtcRoomOpening(options) {
     return previous?.retire();
   }
 
+  function retireAttempt(attempt) {
+    if (attempt !== room.attempt || attemptRevoked || closed) return;
+    attemptRevoked = true;
+    awaitingStart = wantsPlay = retryOpening = false;
+    target = lastPause = undefined;
+    advance();
+    hostCommandVersion = version;
+  }
+
+  function replaceAttempt(current) {
+    if (current?.status !== 'ready' || current.attempt <= room.attempt || !previous?.canReplace() ||
+        !options.currentSource?.(current.attempt)) return false;
+    const successor = adapter.successor({ roomId: room.id, attempt: current.attempt, epoch, version });
+    room = current;
+    active = createRtcOpening(openingOptions(successor));
+    attemptRevoked = false;
+    awaitingStart = true;
+    return true;
+  }
+
   return {
     retire,
+    retireAttempt,
     reconcileClose() {
       return closed ? previous?.reconcileClose() : retire();
     },
@@ -109,9 +136,15 @@ export function createRtcRoomOpening(options) {
       const missingVisitor = role === 'visitor' && !seat;
       const reject = () => project(role, ownsSeat, undefined, true);
       const currentRoom = options.currentRoom();
-      if (closed || currentRoom?.attempt !== room.attempt) return reject();
+      if (closed || !currentRoom) return reject();
+      if (currentRoom.attempt !== room.attempt) {
+        retireAttempt(room.attempt);
+        if (!['observe', 'recover'].includes(action) || !isAdmitted() ||
+            (!ownsSeat && !missingVisitor && action !== 'recover') || !replaceAttempt(currentRoom)) return reject();
+      }
+      if (attemptRevoked) return reject();
       if (currentRoom.status === 'ready' && !(active ?? previous)?.sourceStillMatches()) {
-        void retire();
+        retireAttempt(room.attempt);
         return reject();
       }
 
@@ -130,13 +163,12 @@ export function createRtcRoomOpening(options) {
         if (command.previousPlayerId !== seat.playerId || !sameScope(lineage, scope)) return reject();
         const claim = { previousPlayerId: seat.playerId, scope: lineage };
         seats[role] = { identity, playerId, isAdmitted, scope: lineage, claim };
-        if (role === 'host') {
-          lastPause = undefined;
-          // No receiver or native owner exists yet. Transfer only the host page.
-          if (sameScope(active?.scope, lineage) && active.rebindUnpreparedHost(seats.host)) {
-            version++;
-            return acknowledge();
-          }
+        if (role === 'host') lastPause = undefined;
+        // The new attempt has no receiver. Transfer just the admitted page.
+        if ((awaitingStart || role === 'host' && sameScope(active?.scope, lineage)) &&
+            active?.rebindUnpreparedSeat(role, seats[role])) {
+          version++;
+          return acknowledge();
         }
         advance();
         return acknowledge();
@@ -153,7 +185,13 @@ export function createRtcRoomOpening(options) {
           wantsPlay = false;
         } else {
           if (!matchesScope(scope) || command.version !== version) return reject();
-          if (action === 'seek') {
+          if (awaitingStart) {
+            if (action !== 'play' || !active.sourceStillMatches()) return reject();
+            awaitingStart = false;
+            wantsPlay = true;
+            hostCommandVersion = ++version;
+            return project(role, true);
+          } else if (action === 'seek') {
             if (!Number.isFinite(currentRoom.duration) || command.position >= currentRoom.duration) return reject();
             try { target = openingTarget({ pts: command.position * 1_000_000, sample: command.position * 48_000 }); }
             catch { return reject(); }
@@ -169,13 +207,19 @@ export function createRtcRoomOpening(options) {
       }
       if (action === 'observe') {
         if (missingVisitor) seats.visitor = { identity, playerId, isAdmitted };
+        if (awaitingStart) {
+          seats[role].scope = active.scope;
+          return project(role, true);
+        }
         try { trySuccessor(); }
         catch { return reject(); }
         if (!active) return project(role, true);
       }
       if (!active) return reject();
       const result = active.update(command, identity, isAdmitted);
-      if (result.state.binding) seats[role].scope = result.state.scope;
+      if (result.state.binding || role === 'host' && action === 'observe' && !result.conflict && result.state.canStop) {
+        seats[role].scope = result.state.scope;
+      }
       return project(role, true, result);
     },
   };
