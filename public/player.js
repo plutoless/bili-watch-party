@@ -960,9 +960,10 @@ export function createRtcOpeningPlayer({ apiOrigin, roomPath, role, receiver }) 
         const updated = await request(action, { scope: state?.scope }, current);
         if (current !== session) return;
         applyState(updated);
-        const ownsHostControls = host && action === 'observe' && state.hostControl &&
-          (state.canPlay || state.phase === 'waiting' && state.canStop);
-        if (state.recovery && state.scope && (ownsHostControls || sameScope(state.binding?.scope, state.scope))) {
+        // Stopped Play uses the projected scope without changing recoverable page lineage.
+        const ownsWaitingHost = host && action === 'observe' && state.phase === 'waiting' &&
+          state.canStop && state.hostControl;
+        if (state.recovery && state.scope && (ownsWaitingHost || sameScope(state.binding?.scope, state.scope))) {
           remember(state.scope);
         }
         if (state.binding && !connection && state.phase === 'waiting') {
