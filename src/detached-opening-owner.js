@@ -50,7 +50,7 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
   const lossListeners = new Set();
   const transportLive = () => !exited && child.exitCode == null && child.signalCode == null &&
     !child.stdin.destroyed && !replies.readableEnded && !replies.destroyed;
-  const sourceCanSettle = sourceIsLive?.canSettle ?? sourceIsLive;
+  const sourceSettlement = sourceIsLive?.settlement ?? sourceIsLive;
   const unknown = reason => ({ event: 'unknown', sent: 'unknown', generation, reason });
   const accepted = reply => ['sent', 'partial'].includes(reply.event) &&
     reply.outcome === reply.event && reply.sent === true && reply.spent === true;
@@ -97,14 +97,34 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
     if (!waiter?.written || reply.generation !== waiter.item.generation) return;
     if (incarnation && (reply.incarnation !== incarnation || reply.domain !== domain)) return;
     if (!waiter.accepts(reply)) return;
-    waiter.finish(reply);
+    waiter.receive(reply);
   });
 
-  function exchange(item, accepts, beforeWrite = () => true, timeout = waitMs) {
+  function exchange(item, accepts, beforeWrite = () => true, timeout = waitMs, qualifyReply) {
     item = { id: nextId++, incarnation, domain, ...item };
     return new Promise(resolve => {
-      const request = { item, accepts, written: false, finish };
-      const timer = setTimeout(() => finish(unknown('reply-timeout')), timeout);
+      const request = { item, accepts, written: false, finish, receive };
+      const deadline = performance.now() + timeout;
+      const timeoutReply = () => unknown('reply-timeout');
+      const timer = setTimeout(() => finish(timeoutReply()), timeout);
+      let replied = false;
+      function receive(reply) {
+        if (!qualifyReply) return finish(reply);
+        if (replied) return;
+        replied = true;
+        if (performance.now() >= deadline) return finish(timeoutReply());
+        const deliver = result => finish(performance.now() < deadline ? result : timeoutReply());
+        try {
+          const outcome = qualifyReply(reply);
+          if (outcome instanceof Promise) {
+            void outcome.then(deliver, () => deliver(unknown('release-settlement')));
+          } else {
+            deliver(outcome);
+          }
+        } catch {
+          deliver(unknown('release-settlement'));
+        }
+      }
       function finish(result) {
         if (!pending.delete(item.id)) return;
         clearTimeout(timer);
@@ -172,18 +192,33 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
     if (issued.event !== 'permit') return issued;
     permit = issued;
 
+    const hasAuthority = () => permit === issued && transportLive() && current();
+    const sourceStatus = () => sourceSettlement ? sourceSettlement() : true;
+    const canSettle = () => hasAuthority() && sourceStatus() === true;
+    function qualifyPair(reply) {
+      if (!startup || reply.event !== 'sent' || reply.reason !== 'pair-accepted' ||
+          reply.videoAccepted !== true || reply.audioAccepted !== true) return reply;
+      const denied = () => unknown('release-settlement');
+      if (!hasAuthority()) return denied();
+      const status = sourceStatus();
+      const settle = eligible => eligible && canSettle() ? reply : denied();
+      return status instanceof Promise ? status.then(settle) : settle(status);
+    }
+    // The same reply waiter stays pending during classification. Cap its
+    // original wait by the remaining room cutoff, without extending either.
+    const remainingMs = Number((cutoff - sample().ns + 999_999n) / 1_000_000n);
+    const releaseWait = Math.max(0, Math.min(waitMs, remainingMs));
     releaseResult = await exchange({ op: 'release', generation, permitId: permit.permitId }, response =>
       response.permitId === permit.permitId && (
         accepted(response) ||
         (['expired', 'revoked'].includes(response.event) && response.outcome === response.event &&
           response.sent === false && response.spent === false) ||
         unknownDelivery(response)
-      ), authorized);
+      ), authorized, releaseWait, qualifyPair);
     if (!accepted(releaseResult)) return releaseResult;
     // exchange only accepts a response to the exact written Release.
     // Preserve that grant rather than borrowing authority from a later request.
     const result = { ...releaseResult, event: 'result' };
-    const canSettle = () => transportLive() && current() && (!sourceCanSettle || sourceCanSettle() === true);
     if (canSettle()) acceptedRelease = { result, canSettle };
     return result;
   }

@@ -99,9 +99,11 @@ function ownReaderStream(reader, lifetime) {
   let ended = false;
   let failed = false;
   let stopOnLoss;
+  let terminal;
   function lose() {
     if (failed) return;
     failed = true;
+    terminal?.resolve(false);
     stopOnLoss?.();
   }
   function finished(code, signal) {
@@ -116,8 +118,15 @@ function ownReaderStream(reader, lifetime) {
   reader.once('error', lose);
 
   const live = () => !failed && !exited && reader.exitCode == null && reader.signalCode == null;
-  // Only an already-entered Release may settle across a clean terminal.
-  live.canSettle = () => !failed && (ended || live());
+  // Only settlement of an already-entered Release can await this pull.
+  live.settlement = () => {
+    if (failed || lifetime.aborted) return false;
+    if (ended || live()) return true;
+    if (!exited || !pulling) return false;
+    terminal ??= Promise.withResolvers();
+    return terminal.promise;
+  };
+  lifetime.addEventListener('abort', () => terminal?.resolve(false), { once: true });
   live.onLoss = stop => {
     stopOnLoss = stop;
     if (!live()) stop();
@@ -144,6 +153,7 @@ function ownReaderStream(reader, lifetime) {
         signal.throwIfAborted();
         if (failed || !cleanClose) throw new Error('Opening reader EOF without clean close');
         ended = true;
+        terminal?.resolve(true);
         return null;
       } catch (error) {
         lose();
