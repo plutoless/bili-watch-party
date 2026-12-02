@@ -10,6 +10,7 @@ export function createRtcRoomOpening(options) {
   let hostCommandVersion = version;
   let lastPause;
   let target;
+  let retryOpening = false;
   let wantsPlay = true;
   let closed = false;
   let active;
@@ -20,11 +21,12 @@ export function createRtcRoomOpening(options) {
       ...options, adapter: exactAdapter, host: seats.host, visitor: seats.visitor,
       epoch,
       version,
-      onRetire(opening) {
+      onRetire(opening, retry) {
         if (active === opening) {
           active = undefined;
           previous = opening;
           target = undefined;
+          retryOpening = retry;
           version++;
         }
       },
@@ -77,10 +79,11 @@ export function createRtcRoomOpening(options) {
   }
 
   function trySuccessor() {
-    if (active || !target || !wantsPlay || !previous?.canSucceed() || !previous.sourceStillMatches()) return;
+    if (active || (!target && !retryOpening) || !wantsPlay || !previous?.canSucceed() || !previous.sourceStillMatches()) return;
     // Factory creates an unused adapter. Only current observe may start its reader.
     const successor = adapter.successor({ roomId: room.id, attempt: room.attempt, epoch, version, target });
     active = createRtcSuccessor(previous, previous.scope, target, openingOptions(successor));
+    retryOpening = false;
   }
 
   function retire() {

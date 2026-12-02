@@ -846,6 +846,7 @@ export function createRtcOpeningPlayer({ apiOrigin, roomPath, role, receiver }) 
 
   function render() {
     const waiting = state?.phase === 'waiting';
+    const peerBlocked = state?.blocked?.includes(host ? 'visitor' : 'host');
     prepare.hidden = !waiting || !blocked || Boolean(pendingPause);
     prepare.disabled = busy;
     prepare.textContent = '允许播放';
@@ -864,7 +865,8 @@ export function createRtcOpeningPlayer({ apiOrigin, roomPath, role, receiver }) 
     byId('host-ready').textContent = state?.ready?.host ? '房主已就绪' : '等待房主准备';
     byId('visitor-ready').textContent = state?.ready?.visitor ? '访客已就绪' : '等待访客准备';
     byId('playback-status').textContent = pendingPause ? '暂停尚未确认。' : ({
-      waiting: state?.scope ? '等待双方准备播放。' : '等待房主批准。',
+      waiting: peerBlocked ? (host ? '访客需要允许播放。' : '房主需要允许播放。')
+        : blocked ? '此页面需要允许播放。' : state?.scope ? '等待双方准备播放。' : '等待房主批准。',
       releasing: '正在发送片头。',
       released: '已发送片头，等待双方播放进度。',
       stopped: !state?.wantsPlay ? '播放已停止。' : state.target

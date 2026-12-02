@@ -9,8 +9,10 @@ const retiredOpenings = new WeakMap();
 
 export function createRtcSuccessor(previous, scope, target, options) {
   const retired = retiredOpenings.get(previous);
-  if (!retired || retired.scope !== scope) throw new Error('Exact predecessor retirement required');
-  const successor = rtcOpening(options, { retired, target: openingTarget(target) });
+  if (!retired || retired.scope !== scope || target === undefined && !retired.retry) {
+    throw new Error('Exact predecessor retirement required');
+  }
+  const successor = rtcOpening(options, { retired, target: target === undefined ? undefined : openingTarget(target) });
   retiredOpenings.delete(previous);
   return successor;
 }
@@ -52,14 +54,15 @@ function rtcOpening({ room, epoch, version, host, visitor = null, adapter, clock
       roles.every(role => !seats[role] || seats[role].isAdmitted());
   }
 
-  function retire() {
+  function retire(reason) {
     if (stop.signal.aborted) return cleanup;
     stop.abort();
     clearTimeout(timer);
     const uncertain = phase === 'releasing';
     const neverReleased = phase === 'waiting';
+    const retry = reason === 'readiness-expired' && neverReleased && !target && sourceStillMatches();
     phase = publisher ? 'unconfirmed' : 'stopped';
-    onRetire?.(opening);
+    onRetire?.(opening, retry);
     if (!publisher) {
       if (retired) retiredOpenings.set(opening, { scope, source, identity: retired.identity });
       return;
@@ -69,10 +72,10 @@ function rtcOpening({ room, epoch, version, host, visitor = null, adapter, clock
       if (confirmed === true || !uncertain && confirmed !== false) phase = 'stopped';
       const receipt = publisher.snapshot?.();
       const exactSpent = receipt?.cleanup === 'exact-retire' && receipt.spent === true;
-      const exactUnusedSuccessor = retired && neverReleased && receipt?.spent === false &&
+      const exactUnusedSuccessor = (retired || retry) && neverReleased && receipt?.spent === false &&
         ['exact-retire', 'no-publisher'].includes(receipt.cleanup);
       if (confirmed === true && (exactSpent || exactUnusedSuccessor)) {
-        retiredOpenings.set(opening, { scope, source, identity: preparedSource });
+        retiredOpenings.set(opening, { scope, source, identity: preparedSource, retry });
       }
     }, () => {}).finally(() => { retirementSettled = true; });
     return cleanup;
@@ -96,7 +99,7 @@ function rtcOpening({ room, epoch, version, host, visitor = null, adapter, clock
     preparedSource = admittedSource();
     if (!preparedSource || !sourceStillMatches()) throw new Error('The admitted RTC source is unavailable');
     cutoff = clock() + openingWindowMs;
-    timer = setTimeout(retire, openingWindowMs);
+    timer = setTimeout(() => retire('readiness-expired'), openingWindowMs);
     timer.unref();
     // A native adapter can privately prime the reader before Ready. Its writer
     // receives only a predicate that cannot authorize source until Release.
@@ -118,11 +121,6 @@ function rtcOpening({ room, epoch, version, host, visitor = null, adapter, clock
 
   function attemptRelease() {
     if (!roles.every(role => seats[role]?.readyAt != null)) return;
-    const now = clock();
-    if (roles.some(role => !readyIsFresh(role, now))) {
-      retire();
-      return;
-    }
     phase = 'releasing';
     const expiresAt = Math.min(cutoff, ...roles.map(role => seats[role].readyAt + readyLeaseMs));
     const isAdmittedToSend = () => phase === 'releasing' && isCurrent() && clock() < expiresAt;
@@ -151,6 +149,7 @@ function rtcOpening({ room, epoch, version, host, visitor = null, adapter, clock
       scope, phase, ...(target && { target }),
       ...(publisher?.snapshot?.() ?? {}),
       canStop: active && role === 'host' && ownsSeat,
+      blocked: active && phase === 'waiting' ? roles.filter(role => seats[role]?.blocked) : [],
       ready: Object.fromEntries(roles.map(role => [role, active &&
         (phase === 'released' ? seats[role]?.readyAt != null : readyIsFresh(role, now))])),
       ...(binding && { binding }),
@@ -186,7 +185,7 @@ function rtcOpening({ room, epoch, version, host, visitor = null, adapter, clock
 
       if (!ownsSeat) return response(true);
       if (!isCurrent()) {
-        retire();
+        retire(clock() >= cutoff ? 'readiness-expired' : undefined);
         return response(action !== 'observe');
       }
       if (role === 'host' && action === 'pause' && matches(command.scope)) {
@@ -215,15 +214,24 @@ function rtcOpening({ room, epoch, version, host, visitor = null, adapter, clock
       if (phase !== 'waiting' || !matches(command.scope) || !seat?.binding || seat.readyAt != null) {
         return response(true);
       }
-      if (action === 'blocked') return response();
+      if (action === 'blocked') {
+        seat.blocked = true;
+        return response();
+      }
       if (action !== 'ready' || command.position !== 0 || publisher.verify(role, seat.binding, command.proof) !== true) {
         return response(true);
       }
       if (!isCurrent()) {
-        retire();
+        retire(clock() >= cutoff ? 'readiness-expired' : undefined);
         return response(true);
       }
-      seat.readyAt = clock();
+      const now = clock();
+      if (roles.some(role => seats[role]?.readyAt != null && !readyIsFresh(role, now))) {
+        retire('readiness-expired');
+        return response(true);
+      }
+      seat.readyAt = now;
+      seat.blocked = false;
       publisher.ready?.(role, roles.some(other => seats[other]?.readyAt == null));
       attemptRelease();
       return response();
