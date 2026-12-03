@@ -10,7 +10,6 @@ import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { startService } from '../src/server.js';
-import { launchOpeningReader } from '../src/opening-native.js';
 
 const { AccessToken2, ServiceRtc } = createRequire(import.meta.url)('agora-token/src/AccessToken2');
 const appId = '0'.repeat(32);
@@ -95,7 +94,7 @@ test('service config issues authenticated audience and private publisher credent
   });
   let clock = 1_000;
   const scopes = [];
-  let input, publisherClosed, readerFailure;
+  let input, publisherClosed;
   const rtcRuntime = {
     clockNow: () => clock,
     acquirePublisher({ scope, generation }) {
@@ -103,12 +102,7 @@ test('service config issues authenticated audience and private publisher credent
       return {
         sample: () => ({ domain, ns: BigInt(clock) * 1_000_000n }),
         publisherVideo: { width: 320, height: 180 },
-        launchReader(request) {
-          const child = launchOpeningReader(request, readerExecutable);
-          child.on('error', error => { readerFailure = error.code; });
-          child.on('exit', code => { if (code !== 0) readerFailure = code; });
-          return child;
-        },
+        readerExecutable,
         launchPublisher(request, _cursor, { fd, env: childEnv }) {
           const file = fstatSync(fd);
           assert(file.isFile() && file.nlink === 0 && (file.mode & 0o777) === 0o600 && file.size <= 4096);
@@ -185,7 +179,7 @@ test('service config issues authenticated audience and private publisher credent
     if (!hostView.binding) await delay(10);
   }
   assert(hostView?.binding, 'expected owned binding; phase=' + hostView?.phase +
-    ', acquired=' + scopes.length + ', fd-read=' + Boolean(input) + ', reader=' + readerFailure);
+    ', acquired=' + scopes.length + ', fd-read=' + Boolean(input));
   const guestView = await observe('visitor', visitorPage, visitor);
   assert(guestView.binding);
   noBinding(await observe('visitor', randomUUID(), visitor));

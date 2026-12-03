@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { openingAcceptedPair, openingRefusedBeforeTransfer } from './detached-opening-owner.js';
-import { createNativeOpening, openingSourceIdentity, openOpeningSource } from './opening-native.js';
+import { createNativeOpening, launchOpeningReader, openingSourceIdentity, openOpeningSource } from './opening-native.js';
 import { connectOpeningMedia } from './opening-transport.js';
 
 export function createRtcPublisher({ root, acquire, materializeSource }) {
@@ -34,8 +34,10 @@ export function createRtcPublisher({ root, acquire, materializeSource }) {
           const mediaPath = snapshot?.path ?? source;
           if (!isCurrent()) throw new Error('Retired RTC preparation');
           transport = acquire({ scope, target, generation: nativeGeneration, isCurrent });
+          const launchReader = transport.readerExecutable === undefined ? transport.launchReader :
+            input => launchOpeningReader(input, transport.readerExecutable);
           native = createNativeOpening({
-            sample: transport.sample, launchReader: transport.launchReader, controlReplyFd: 6,
+            sample: transport.sample, launchReader, controlReplyFd: 6,
             nativeStartup: true, preReadyNeutral: true,
             inspectPrepared: transport.prepareProfile && ((input, records) => {
               profileId = transport.prepareProfile(input, records);

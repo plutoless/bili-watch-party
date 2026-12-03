@@ -1,11 +1,25 @@
 import { randomBytes, randomInt } from 'node:crypto';
+import { accessSync, constants, lstatSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { withPublisherInput } from './publisher-input.js';
 
 const require = createRequire(import.meta.url);
 const credentialLifetimeMs = 15 * 60_000;
 const key = /^[a-fA-F0-9]{32}$/;
+
+function readerPath({ launchReader, readerExecutable }) {
+  if (launchReader !== undefined) throw new Error('RTC signing requires the service-controlled reader');
+  if (readerExecutable === undefined) return;
+  try {
+    if (typeof readerExecutable === 'string' && isAbsolute(readerExecutable) &&
+        lstatSync(readerExecutable).isFile()) {
+      accessSync(readerExecutable, constants.R_OK | constants.X_OK);
+      return readerExecutable;
+    }
+  } catch { /* Do not disclose the supplied path in any rejection. */ }
+  throw new Error('Invalid service-controlled reader executable');
+}
 
 export function withoutAgoraCredentials(env = process.env) {
   const { AGORA_APP_ID, AGORA_APP_CERTIFICATE, ...rest } = env;
@@ -38,6 +52,7 @@ export function configuredAgoraRtc(env, runtime, { wallNow = Date.now } = {}) {
           ![width, height].every(value => Number.isSafeInteger(value) && value > 0)) {
         throw new Error('Invalid owned RTC publisher transport');
       }
+      const readerExecutable = readerPath(transport);
       const channel = 'bwp-' + randomBytes(16).toString('hex');
       // Three nearby uint32 values on a fresh channel are distinct without retries.
       const publisher = randomInt(1, 0xfffffffe);
@@ -74,6 +89,8 @@ export function configuredAgoraRtc(env, runtime, { wallNow = Date.now } = {}) {
       }
       return {
         ...transport,
+        launchReader: undefined,
+        readerExecutable,
         credentialsCurrent: () => times() !== undefined,
         audience(role) {
           if (!Object.hasOwn(seats, role)) throw new Error('Invalid owned RTC audience role');
