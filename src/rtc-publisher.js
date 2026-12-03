@@ -14,7 +14,7 @@ export function createRtcPublisher({ root, acquire, materializeSource }) {
         const { source, identity, expiresAt, isCurrent, onLoss, target } = authority;
         let descriptor = materializeSource ? undefined : openOpeningSource(source, identity);
         let snapshot;
-        const seats = new Map();
+        const bindingRoles = new WeakMap();
         let inputDir, native, transport, readerStop, owner, permit, preparedOrigin;
         let accepted = false;
         let profileId;
@@ -119,13 +119,13 @@ export function createRtcPublisher({ root, acquire, materializeSource }) {
           ownedSnapshotMatches: () => closed || !snapshot || openingSourceIdentity(snapshot.path) === snapshot.identity,
           credentialsCurrent: () => transport?.credentialsCurrent?.() !== false,
           bind(role) {
-            if (seats.has(role)) throw new Error('RTC seat already bound');
             const proof = randomUUID();
             const rtc = transport.audience(role);
-            seats.set(role, proof);
-            return { proof, rtc, scope, receiverId: randomUUID() };
+            const binding = { proof, rtc, scope, receiverId: randomUUID() };
+            bindingRoles.set(binding, role);
+            return binding;
           },
-          verify(role, _binding, proof) { return seats.get(role) === proof; },
+          verify(role, binding, proof) { return bindingRoles.get(binding) === role && binding.proof === proof; },
           async release(grant) {
             if (grant.scope !== scope || grant.source !== source) throw new Error('Foreign RTC grant');
             await prepared;

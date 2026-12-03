@@ -154,8 +154,7 @@ function rtcOpening({ room, epoch, version, host, visitor = null, adapter, clock
     }).catch(retire);
   }
 
-  function snapshot(role, ownsSeat, binding) {
-    const now = clock();
+  function snapshot(role, ownsSeat, now = clock(), binding) {
     const active = !stop.signal.aborted && now < cutoff;
     return {
       scope, phase, ...(target && { target }),
@@ -164,7 +163,7 @@ function rtcOpening({ room, epoch, version, host, visitor = null, adapter, clock
       blocked: active && phase === 'waiting' ? roles.filter(role => seats[role]?.blocked) : [],
       ready: Object.fromEntries(roles.map(role => [role, active &&
         (phase === 'released' ? seats[role]?.readyAt != null : readyIsFresh(role, now))])),
-      ...(binding && { binding }),
+      ...(active && binding && { binding }),
     };
   }
 
@@ -192,8 +191,8 @@ function rtcOpening({ room, epoch, version, host, visitor = null, adapter, clock
       const { role, action, playerId } = command;
       const seat = seats[role];
       const ownsSeat = !seat || (seat.identity === identity && seat.playerId === playerId);
-      const response = (conflict = false, binding) => ({
-        conflict, state: snapshot(role, ownsSeat, binding),
+      const response = (conflict = false, now) => ({
+        conflict, state: snapshot(role, ownsSeat, now),
       });
 
       if (!ownsSeat) return response(true);
@@ -216,9 +215,19 @@ function rtcOpening({ room, epoch, version, host, visitor = null, adapter, clock
         try {
           if (!publisher) startPublisher();
           if (!isCurrent() || !readyToBind) return response();
-          const current = seats[role] ??= { identity, playerId, isAdmitted };
-          current.binding ??= publisher.bind(role);
-          return response(false, current.binding);
+          const current = seat ?? { identity, playerId, isAdmitted };
+          const binding = current.binding ?? publisher.bind(role);
+          const admitted = seats[role] === seat && current.isAdmitted() &&
+            publisher.credentialsCurrent?.() !== false && retainsAuthority();
+          // The final sample governs both publication and the exposed projection.
+          const now = clock();
+          if (!admitted || stop.signal.aborted || now >= cutoff) {
+            retire(now >= cutoff ? 'readiness-expired' : undefined);
+            return response(false, now);
+          }
+          seats[role] ??= current;
+          current.binding ??= binding;
+          return { conflict: false, state: snapshot(role, ownsSeat, now, binding) };
         } catch {
           retire();
           return response(true);
