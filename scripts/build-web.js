@@ -3,6 +3,9 @@ import { constants } from 'node:fs';
 import { copyFile, mkdir, open, readFile, rm, writeFile } from 'node:fs/promises';
 
 const rtcSdkSize = 1_632_509;
+const rtcSdkDigest = '31eef1a11301aea58e4df3e584ff16b285f3dc2585c21fca75b75d6583ca0f0b';
+const rtcSdkAsset = 'AgoraRTC_N-production.js';
+const signaling = ['agora.io', 'agoralab.co', 'rtnsvc.com', 'rtesvc.com', 'sd-rtn.com'];
 
 async function readRtcSdk(path) {
   const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK).catch(() => {
@@ -47,21 +50,26 @@ if (mediaOrigin) {
 const output = new URL('../dist/', import.meta.url);
 const source = new URL('../public/', import.meta.url);
 const html = await readFile(new URL('index.html', source), 'utf8');
-const policy = "default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; " +
-  'connect-src ' + origin.origin + '; media-src ' + origin.origin + (mediaOrigin ? ' ' + mediaOrigin : '');
-let page = html.replace('<meta charset="utf-8">', `<meta charset="utf-8">
-  <meta http-equiv="Content-Security-Policy" content="${policy}">
-  <meta name="watch-api-origin" content="${origin.origin}">` +
-  (releaseSha ? `\n  <meta name="watch-release" content="${releaseSha}">` : ''));
-
-const rtcSdkAsset = 'AgoraRTC_N-production.js';
 let rtcSdk;
 if (process.env.RTC_WEB_SDK_FILE !== undefined) {
   rtcSdk = await readRtcSdk(process.env.RTC_WEB_SDK_FILE);
-  if (createHash('sha256').update(rtcSdk).digest('hex') !==
-      '31eef1a11301aea58e4df3e584ff16b285f3dc2585c21fca75b75d6583ca0f0b') {
+  if (createHash('sha256').update(rtcSdk).digest('hex') !== rtcSdkDigest) {
     throw new Error('Agora Web SDK 4.24.10 的 SHA-256 校验失败。');
   }
+}
+const rtcConnect = rtcSdk ? signaling.flatMap(domain => [`https://${domain}`, `https://*.${domain}`,
+  `wss://${domain}`, `wss://*.${domain}`]).join(' ') : '';
+const policy = "default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; " +
+  'connect-src ' + origin.origin + (rtcSdk ? ' ' + rtcConnect : '') +
+  '; media-src ' + origin.origin + (mediaOrigin ? ' ' + mediaOrigin : '') +
+  (rtcSdk ? " blob:; worker-src 'self' blob:" : '');
+let page = html.replace('<meta charset="utf-8">', `<meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="${policy}">
+  <meta name="watch-api-origin" content="${origin.origin}">` +
+  (releaseSha ? `\n  <meta name="watch-release" content="${releaseSha}">` : '') +
+  (rtcSdk ? `\n  <meta name="watch-rtc-sdk" content="${rtcSdkDigest}">` : ''));
+
+if (rtcSdk) {
   const appScript = '  <script type="module" src="/app.js"></script>';
   if (!page.includes(appScript)) throw new Error('找不到 RTC SDK 所需的应用脚本入口。');
   page = page.replace(appScript, `  <script src="/${rtcSdkAsset}"></script>\n${appScript}`);

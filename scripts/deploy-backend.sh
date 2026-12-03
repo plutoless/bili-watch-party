@@ -7,6 +7,7 @@ release=$1
 export RELEASE_SHA=$2
 api_origin=$3
 web_origin=$4
+rtc_mode=${6:-incumbent}
 config="$HOME/.config/bili-watch-party"
 
 fail() { printf '%s\n' "$1"; exit 1; }
@@ -31,18 +32,35 @@ if [[ -e .ci-r2 || -n ${5:-} ]]; then
   compose+=(--env-file "$r2_file")
 fi
 compose+=(-f compose.yaml -f compose.release.yaml)
+case "$rtc_mode" in
+  incumbent) [[ ! -e .ci-rtc ]] || fail '已标记的 RTC 发布必须使用其已批准的运行时配置。' ;;
+  owned) compose+=(-f compose.rtc.yaml) ;;
+  *) fail 'RTC 发布模式无效。' ;;
+esac
 
-if ! "${compose[@]}" config --format json 2>/dev/null | jq -e \
-  --arg api "$api_origin" --arg web "$web_origin" \
-  '.services.app.environment.PUBLIC_ORIGIN == $api and
+if ! runtime_pin=$("${compose[@]}" config --format json 2>/dev/null | jq -er \
+  --arg api "$api_origin" --arg web "$web_origin" --arg rtc "$rtc_mode" \
+  'select(.services.app.environment.PUBLIC_ORIGIN == $api and
    .services.caddy.environment.PUBLIC_ORIGIN == $api and
-   .services.app.environment.WEB_ORIGIN == $web' >/dev/null 2>&1; then
+   .services.app.environment.WEB_ORIGIN == $web) |
+   if $rtc == "owned" then
+     select(.services.app.environment.BILI_RTC_RUNTIME == "owned" and
+      any(.services.app.volumes[]?; .type == "bind" and .target == "/opt/bili-rtc" and .read_only == true)
+     ) | .services.app.environment.BILI_RTC_RUNTIME_SHA256 | strings | select(test("^[0-9a-f]{64}$"))
+   else select(.services.app.environment.BILI_RTC_RUNTIME == null) | "incumbent" end' 2>/dev/null); then
   fail '后台 Compose 配置无效，或 HTTPS Origin 与 Actions 不一致。'
 fi
+if [[ $rtc_mode == owned ]]; then export BILI_RTC_RUNTIME_SHA256=$runtime_pin; fi
 printf '后台构建 %s\n' "$RELEASE_SHA"
 if ! "${compose[@]}" build app >/dev/null 2>&1 ||
    ! "${compose[@]}" pull --policy missing caddy >/dev/null 2>&1; then
   fail '后台镜像构建或拉取失败，现有容器仍在运行。'
+fi
+if [[ $rtc_mode == owned ]]; then
+  if ! "${compose[@]}" run --rm --no-deps -T app node src/server.js --check-rtc-runtime >/dev/null 2>&1; then
+    fail 'RTC 运行时预检未通过，现有容器仍在运行。'
+  fi
+  printf '%s\n' "$runtime_pin" >.ci-rtc
 fi
 printf '%s\n' '后台更新与 Compose 健康检查'
 if ! "${compose[@]}" up -d --no-build --pull never --force-recreate --wait --wait-timeout 60 >/dev/null 2>&1; then

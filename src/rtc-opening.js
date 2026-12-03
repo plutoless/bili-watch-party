@@ -3,7 +3,7 @@ import { openingSourceIdentity } from './opening-native.js';
 import { openingTarget } from './opening-reader-frame.js';
 
 const roles = ['host', 'visitor'];
-const openingWindowMs = 5_000;
+export const openingWindowMs = 5_000;
 const readyLeaseMs = 4_000;
 const retiredOpenings = new WeakMap();
 
@@ -116,7 +116,8 @@ function rtcOpening({ room, epoch, version, host, visitor = null, adapter, clock
       if (publisher) retire();
     };
     publisher = adapter.prepare(scope, stop.signal, {
-      source, identity: preparedSource, expiresAt: cutoff, isCurrent, onLoss, ...(target && { target }),
+      source, identity: preparedSource, duration: currentRoom().duration,
+      expiresAt: cutoff, isCurrent, onLoss, ...(target && { target }),
     });
     if (lost) {
       retire();

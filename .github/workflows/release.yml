@@ -85,6 +85,18 @@ jobs:
           node-version: 24
       - name: Install Vercel CLI
         run: npm install --global --no-audit --no-fund vercel@66.6.0
+      - name: Stage pinned RTC Web SDK
+        if: vars.RTC_WEB_ENABLED == '1'
+        run: |
+          set -eu
+          sdk_dir=$(mktemp -d "$RUNNER_TEMP/bili-rtc-web.XXXXXXXX")
+          npm pack agora-rtc-sdk-ng@4.24.10 --ignore-scripts --pack-destination "$sdk_dir" --json >"$sdk_dir/package.json"
+          node -e '
+            const pack = require(process.argv[1])[0];
+            if (pack.integrity !== "sha512-kZLRENYEIDcpfWhy2PdxuafPSNbx12FFZz9H43WoFakEb3iZGCzlC6vkT0wL6ueD1mu57gkt4H/ttJL/9BAGaw==") process.exit(1);
+          ' "$sdk_dir/package.json"
+          tar -xOf "$sdk_dir/agora-rtc-sdk-ng-4.24.10.tgz" package/AgoraRTC_N-production.js >"$sdk_dir/AgoraRTC_N-production.js"
+          printf 'RTC_WEB_SDK_FILE=%s\n' "$sdk_dir/AgoraRTC_N-production.js" >>"$GITHUB_ENV"
       - name: Release backend then web
         run: bash scripts/release.sh
         env:
@@ -101,6 +113,7 @@ jobs:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           WEB_ORIGIN: ${{ vars.WEB_ORIGIN }}
+          RTC_RELEASE_MODE: ${{ vars.RTC_RELEASE_MODE }}
           VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID }}
           VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID }}
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}

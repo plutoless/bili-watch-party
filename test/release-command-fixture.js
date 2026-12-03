@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
@@ -44,6 +45,8 @@ switch (command) {
     // OpenSSH does not forward the CI environment to the host.
     const remote = { ...process.env, HOME: home };
     delete remote.MEDIA_ORIGIN;
+    delete remote.RTC_WEB_SDK_FILE;
+    delete remote.RTC_RELEASE_MODE;
     const result = spawnSync('bash', ['-c', args.at(-1)], { env: remote, stdio: 'inherit' });
     process.exit(result.status ?? 1);
   }
@@ -61,18 +64,31 @@ switch (command) {
       assert.equal(envFiles[1], state.rollbackEnvFile ?? currentRelease);
     }
     assert.ok(has('compose.yaml') && has('compose.release.yaml'));
+    const rtc = has('compose.rtc.yaml');
     if (has('config')) {
       const environment = { PUBLIC_ORIGIN: process.env.API_ORIGIN, WEB_ORIGIN: process.env.WEB_ORIGIN };
-      console.log(JSON.stringify({ services: { app: { environment }, caddy: { environment } } }));
+      const app = { environment: { ...environment }, volumes: [] };
+      if (rtc) {
+        app.environment.BILI_RTC_RUNTIME = 'owned';
+        app.environment.BILI_RTC_RUNTIME_SHA256 = 'a'.repeat(64);
+        app.volumes.push({ type: 'bind', target: '/opt/bili-rtc', read_only: true });
+      }
+      console.log(JSON.stringify({ services: { app, caddy: { environment } } }));
     } else if (has('build')) {
       if (stage('backend-build')) fail();
     } else if (has('pull')) {
       if (stage('backend-pull')) fail();
+    } else if (has('run')) {
+      assert(rtc && has('--rm') && has('--no-deps') && has('--check-rtc-runtime'));
+      assert.equal(process.env.BILI_RTC_RUNTIME_SHA256, 'a'.repeat(64));
+      if (stage('rtc-runtime-check')) fail();
     } else {
       assert.ok(has('up') && has('--wait') && has('--no-build') && has('never'));
       state.backend = process.env.RELEASE_SHA;
       state.backendDir = process.cwd();
       state.r2EnvFile = envFiles[1] ?? null;
+      state.rtc = rtc;
+      state.rtcPin = rtc ? process.env.BILI_RTC_RUNTIME_SHA256 : null;
       if (stage('compose-up')) fail();
     }
     break;
@@ -86,10 +102,21 @@ switch (command) {
       const { settings } = JSON.parse(readFileSync(join(cwd, '.vercel/project.json'), 'utf8'));
       assert.match(settings.installCommand, /^npm ci --omit=dev\b/);
       symlinkSync(process.env.FIXTURE_NODE_MODULES, join(cwd, 'node_modules'));
-      const result = spawnSync(process.execPath, ['scripts/build-web.js'], { cwd, stdio: 'inherit' });
+      const buildEnv = { ...process.env };
+      delete buildEnv.RTC_WEB_SDK_FILE;
+      const result = spawnSync(process.execPath, ['scripts/build-web.js'], { cwd, env: buildEnv, stdio: 'inherit' });
       if (result.status !== 0) fail();
       mkdirSync(output, { recursive: true });
       copyFileSync(join(cwd, 'dist/index.html'), join(output, 'index.html'));
+      if (process.env.RTC_WEB_SDK_FILE) {
+        // The Vercel fixture supplies a synthetic web asset. The real build verifies the SDK separately.
+        const sdk = readFileSync(process.env.RTC_WEB_SDK_FILE, 'utf8');
+        const digest = createHash('sha256').update(sdk).digest('hex');
+        const index = join(output, 'index.html');
+        writeFileSync(index, readFileSync(index, 'utf8').replace('<meta charset="utf-8">',
+          `<meta charset="utf-8"><meta name="watch-rtc-sdk" content="${digest}">`));
+        writeFileSync(join(output, 'AgoraRTC_N-production.js'), sdk);
+      }
       if (state.failure === 'missing-media-csp') {
         const file = join(output, 'index.html');
         writeFileSync(file, readFileSync(file, 'utf8').replace(' ' + process.env.MEDIA_ORIGIN, ''));
@@ -100,6 +127,7 @@ switch (command) {
       if (stage('stage-web')) fail();
       state.candidate = readFileSync(join(output, 'index.html'), 'utf8');
       state.candidatePlayer = readFileSync(join(output, 'xgplayer.js'), 'utf8');
+      state.candidateSdk = process.env.RTC_WEB_SDK_FILE ? readFileSync(join(output, 'AgoraRTC_N-production.js'), 'utf8') : null;
       save();
       console.log('https://staged-fixture.vercel.app');
     } else {
@@ -135,6 +163,7 @@ switch (command) {
             state.liveId = target;
             state.pages[target] = state.candidate;
             state.players[target] = state.candidatePlayer;
+            (state.sdks ??= {})[target] = state.candidateSdk;
             status = 202;
           }
         } else {
@@ -152,7 +181,7 @@ switch (command) {
       if (url.pathname === '/api/session') status = 401;
       else {
         if (stage('backend-https')) status = 502;
-        body = JSON.stringify({ sha: state.backend });
+        body = JSON.stringify({ sha: state.backend, ...(state.rtc && { delivery: 'rtc' }) });
         writeFileSync(value('-D'), 'HTTP/2 200\r\nAccess-Control-Allow-Origin: ' + process.env.WEB_ORIGIN +
           '\r\nAccess-Control-Allow-Credentials: true\r\n');
       }
@@ -160,6 +189,9 @@ switch (command) {
       if (url.pathname === '/xgplayer.js') {
         if (stage('stage-player')) status = 404;
         body = state.candidatePlayer;
+      } else if (url.pathname === '/AgoraRTC_N-production.js') {
+        if (!state.candidateSdk || stage('stage-sdk')) status = 404;
+        body = state.candidateSdk ?? '';
       } else {
         if (stage('stage-https')) status = 404;
         body = state.candidate;
@@ -172,6 +204,9 @@ switch (command) {
       if (url.pathname === '/xgplayer.js') {
         if (isNew && state.failure === 'live-player') status = 404;
         body = state.players[state.liveId] ?? '';
+      } else if (url.pathname === '/AgoraRTC_N-production.js') {
+        body = state.sdks?.[state.liveId] ?? '';
+        if (!body) status = 404;
       } else {
         body = state.pages[state.liveId] ?? '';
       }

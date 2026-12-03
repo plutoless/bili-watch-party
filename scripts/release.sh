@@ -64,6 +64,16 @@ if [[ -n ${r2_values[0]}${r2_values[1]}${r2_values[2]}${r2_values[3]} ]]; then
   ci_r2=1
 fi
 web_host=${WEB_ORIGIN#https://}
+rtc_mode=${RTC_RELEASE_MODE:-incumbent}
+[[ $rtc_mode == incumbent || $rtc_mode == owned ]] || fail 'RTC 发布模式无效。'
+rtc_web=0
+if [[ ${RTC_WEB_SDK_FILE+x} ]]; then
+  [[ $RTC_WEB_SDK_FILE == /* && -f $RTC_WEB_SDK_FILE && -r $RTC_WEB_SDK_FILE ]] ||
+    fail 'RTC 网页发布需要已验证 SDK 的绝对路径。'
+  rtc_web=1
+elif [[ $rtc_mode == owned ]]; then
+  fail 'RTC 后台发布需要同时构建已验证的 RTC 网页。'
+fi
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -92,7 +102,8 @@ fi
 printf '%s\n' 'SSH 检查通过'
 
 git archive --format=tar --output="$work/backend.tar" "$RELEASE_SHA" \
-  Dockerfile .dockerignore compose.yaml compose.release.yaml Caddyfile package.json package-lock.json src public scripts/deploy-backend.sh
+  Dockerfile .dockerignore compose.yaml compose.release.yaml compose.rtc.yaml Caddyfile package.json package-lock.json \
+  src public native/opening/startup-profile.mjs scripts/deploy-backend.sh
 mkdir -p "$work/web/.vercel"
 git archive "$RELEASE_SHA" vercel.json package.json package-lock.json public scripts/build-web.js |
   tar -x -C "$work/web"
@@ -104,13 +115,29 @@ env -u VERCEL_TOKEN -u VERCEL_AUTOMATION_BYPASS_SECRET \
   "${vercel_cli[@]}" build --prod >/dev/null 2>&1 || fail 'Vercel 网页构建失败。'
 index="$work/web/.vercel/output/static/index.html"
 player_asset="$work/web/.vercel/output/static/xgplayer.js"
+rtc_asset="$work/web/.vercel/output/static/AgoraRTC_N-production.js"
 grep -Fq "name=\"watch-release\" content=\"$RELEASE_SHA\"" "$index" 2>/dev/null ||
   fail 'Vercel 产物缺少通过验证的提交标识。'
 [[ -s $player_asset ]] || fail 'Vercel 产物缺少播放器脚本。'
+rtc_page() {
+  local pin
+  pin=$(sha256sum "$rtc_asset") || return 1
+  grep -Fq "name=\"watch-rtc-sdk\" content=\"${pin%% *}\"" "$1" &&
+    grep -Fq "name=\"watch-api-origin\" content=\"$API_ORIGIN\"" "$1"
+}
+if [[ $rtc_web == 1 ]]; then
+  cmp -s "$RTC_WEB_SDK_FILE" "$rtc_asset" && rtc_page "$index" ||
+    fail 'Vercel 产物缺少已验证的 RTC SDK。'
+else
+  [[ ! -e $rtc_asset ]] && ! grep -Fq 'name="watch-rtc-sdk"' "$index" ||
+    fail '未选用 RTC SDK，网页产物却包含 RTC SDK。'
+fi
 
 media_origin_allowed() {
-  grep -F '<meta http-equiv="Content-Security-Policy" content="' "$1" |
-    grep -F "media-src $API_ORIGIN $MEDIA_ORIGIN\">" >/dev/null
+  local policy
+  policy=$(grep -F '<meta http-equiv="Content-Security-Policy" content="' "$1") || return 1
+  local prefix="media-src $API_ORIGIN $MEDIA_ORIGIN"
+  [[ $policy == *"$prefix"\"* || $policy == *"$prefix blob:;"* ]]
 }
 if [[ -n ${MEDIA_ORIGIN:-} ]]; then
   media_origin_allowed "$index" || fail 'Vercel 产物未允许配置的 R2 媒体源。'
@@ -150,7 +177,11 @@ check_web() {
       [[ $status == 200 ]] && cmp -s "$index" "$work/page" || return 1
   done
   status=$(curl_request "$@" -o "$work/page" -w '%{http_code}' "$origin/xgplayer.js?release=$RELEASE_SHA") &&
-    [[ $status == 200 ]] && cmp -s "$player_asset" "$work/page"
+    [[ $status == 200 ]] && cmp -s "$player_asset" "$work/page" || return 1
+  if [[ $rtc_web == 1 ]]; then
+    status=$(curl_request "$@" -o "$work/page" -w '%{http_code}' "$origin/AgoraRTC_N-production.js?release=$RELEASE_SHA") &&
+      [[ $status == 200 ]] && cmp -s "$rtc_asset" "$work/page" || return 1
+  fi
 }
 
 printf '%s\n' 'Vercel 正式域名配置检查与候选网页部署'
@@ -158,6 +189,13 @@ printf '%s\n' 'Vercel 正式域名配置检查与候选网页部署'
   jq -e '.verified == true and .redirect == null and .gitBranch == null' \
     "$work/vercel-response" >/dev/null 2>&1 || fail 'Vercel 正式域名未验证或未绑定到项目的生产环境。'
 prior=$(active_web) || fail '无法读取上一个正式网页部署。'
+if [[ $rtc_mode == owned ]]; then
+  [[ -n $prior && $(curl_request -H 'Cache-Control: no-cache' -o "$work/rtc-prior-page" \
+    -w '%{http_code}' "$WEB_ORIGIN/") == 200 ]] && rtc_page "$work/rtc-prior-page" &&
+    [[ $(curl_request -H 'Cache-Control: no-cache' -o "$work/rtc-prior-sdk" \
+      -w '%{http_code}' "$WEB_ORIGIN/AgoraRTC_N-production.js") == 200 ]] &&
+    cmp -s "$rtc_asset" "$work/rtc-prior-sdk" || fail '请先发布支持 RTC SDK 的网页作为回退版本。'
+fi
 if [[ $ci_r2 == 1 ]]; then
   # A failed promotion restores this page while the new backend remains active.
   [[ -n $prior && $(curl_request -H 'Cache-Control: no-cache' -o "$work/prior-page" \
@@ -182,8 +220,8 @@ staged_id=$(jq -er --arg project "$VERCEL_PROJECT_ID" \
   fail '候选网页不属于配置的项目或未就绪。'
 
 current_main
-if [[ $ci_r2 == 1 && $(active_web) != "$prior" ]]; then
-  fail '正式网页部署已变化，未启用 CI 的 R2 配置。'
+if [[ ( $ci_r2 == 1 || $rtc_mode == owned ) && $(active_web) != "$prior" ]]; then
+  fail '正式网页部署已变化，未启用新的后台配置。'
 fi
 remote_command='set +x
   set -eu
@@ -230,21 +268,23 @@ remote_command='set +x
     : >"$dir/.ci-r2"
     unset r2_media_origin r2_account r2_bucket r2_access r2_secret
   fi
-  bash "$dir/scripts/deploy-backend.sh" "$dir" "$@" "$r2_file"'
+  bash "$dir/scripts/deploy-backend.sh" "$dir" "$1" "$2" "$3" "$r2_file" "$4"'
 {
   printf '%s\n' "$ci_r2"
   if [[ $ci_r2 == 1 ]]; then
     printf '%s\n' "$MEDIA_ORIGIN" "${r2_values[@]}"
   fi
   cat "$work/backend.tar"
-} | "${ssh_command[@]}" "bash -c '$remote_command' bash $RELEASE_SHA $API_ORIGIN $WEB_ORIGIN" \
+} | "${ssh_command[@]}" "bash -c '$remote_command' bash $RELEASE_SHA $API_ORIGIN $WEB_ORIGIN $rtc_mode" \
   2>"$work/ssh-error" || fail '后台部署失败，正式网页未切换。'
 
 check_backend() {
   local status
   status=$(curl_request -H "Origin: $WEB_ORIGIN" -D "$work/headers" -o "$work/backend" \
     -w '%{http_code}' "$API_ORIGIN/api/release") && [[ $status == 200 ]] &&
-    jq -e --arg sha "$RELEASE_SHA" '.sha == $sha' "$work/backend" >/dev/null 2>&1 &&
+    jq -e --arg sha "$RELEASE_SHA" --arg rtc "$rtc_mode" \
+      '.sha == $sha and (if $rtc == "owned" then .delivery == "rtc" else .delivery == null end)' \
+      "$work/backend" >/dev/null 2>&1 &&
     tr -d '\r' <"$work/headers" | grep -Fxi "Access-Control-Allow-Origin: $WEB_ORIGIN" >/dev/null &&
     tr -d '\r' <"$work/headers" | grep -Fxi 'Access-Control-Allow-Credentials: true' >/dev/null &&
     [[ $(curl_request -H "Origin: $WEB_ORIGIN" -o /dev/null -w '%{http_code}' "$API_ORIGIN/api/session") == 401 ]]

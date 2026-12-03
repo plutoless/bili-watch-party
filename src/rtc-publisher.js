@@ -11,7 +11,7 @@ export function createRtcPublisher({ root, acquire, materializeSource }) {
     const nativeGeneration = ++generation;
     return {
       prepare(scope, signal, authority) {
-        const { source, identity, expiresAt, isCurrent, onLoss, target } = authority;
+        const { source, identity, duration, expiresAt, isCurrent, onLoss, target } = authority;
         let descriptor = materializeSource ? undefined : openOpeningSource(source, identity);
         let snapshot;
         const bindingRoles = new WeakMap();
@@ -33,14 +33,14 @@ export function createRtcPublisher({ root, acquire, materializeSource }) {
           }
           const mediaPath = snapshot?.path ?? source;
           if (!isCurrent()) throw new Error('Retired RTC preparation');
-          transport = acquire({ scope, target, generation: nativeGeneration, isCurrent });
+          transport = acquire({ scope, target, generation: nativeGeneration, duration, isCurrent });
           const launchReader = transport.readerExecutable === undefined ? transport.launchReader :
             input => launchOpeningReader(input, transport.readerExecutable);
           native = createNativeOpening({
             sample: transport.sample, launchReader, controlReplyFd: 6,
             nativeStartup: true, preReadyNeutral: true,
-            inspectPrepared: transport.prepareProfile && ((input, records) => {
-              profileId = transport.prepareProfile(input, records);
+            inspectPrepared: transport.prepareProfile && (async (input, records) => {
+              profileId = await transport.prepareProfile(input, records);
               if (typeof profileId !== 'string' || !/^[a-f0-9]{64}$/.test(profileId)) {
                 throw new Error('Expected an exact prepared native profile identity');
               }

@@ -35,9 +35,13 @@ For releases that reach production, a successful CI run covers the build, deploy
 
 CI 的 R2 后台配置由两项 R2 Variable 和两项 R2 Secret 组成。四项均留空时，后台沿用主机的 `compose.env`。填写任一项时，四项和 `MEDIA_ORIGIN` 都必填。先按 [R2 公开媒体](r2-media.md#应用配置) 发布支持媒体域的网页，再配置后台。
 
-### RTC 签发配置
+### Opt-in RTC
 
-`AGORA_APP_ID` 和 `AGORA_APP_CERTIFICATE` 仅由服务进程读取，必须成对配置。显式选择 `BILI_RTC_RUNTIME=owned` 还需要由服务入口提供经过验证的发布运行时，当前生产 CLI 不提供该运行时。服务只为当前房间和代次的已授权席位签发观众 token，发布 token 经私有 FD 7 交给发布进程。签发有效期以代次开始计，最长 15 分钟，此版本没有同代刷新。Agora 侧限制观众发流取决于项目启用 [Co-host token authentication](https://docs.agora.io/en/realtime-media/rtc/build/authenticate-users/deploy-token-server#co-host-token-authentication)。
+The normal release leaves RTC disabled. The RTC release has two stages. First set the Actions production variable `RTC_WEB_ENABLED=1` and leave `RTC_RELEASE_MODE` unset. The workflow stages the pinned Web SDK, and the web build checks its digest and adds the RTC SDK marker and signaling policy. This stage deploys an RTC-capable web page while the backend keeps its incumbent behavior. Once the packaged staging checks pass and the maintainer authorizes activation, select `RTC_RELEASE_MODE=owned` while retaining `RTC_WEB_ENABLED=1`. The release requires the already published web page to use the same pinned SDK and API origin so it remains usable if web promotion fails. It checks the packaged runtime as the app user before replacing the backend, then verifies the SHA and RTC delivery on HTTPS before promoting the new web deployment. Production release still restarts the backend.
+
+Owned Compose adds `compose.rtc.yaml`. In the backend's private `compose.env`, supply the paired `AGORA_APP_ID` and `AGORA_APP_CERTIFICATE`, `BILI_RTC_BUNDLE_HOST_DIR` as the approved absolute artifact directory, and `BILI_RTC_RUNTIME_SHA256` as the approved manifest digest. The bundle is mounted read-only at `/opt/bili-rtc`; credentials stay in the app configuration. The runtime adapter and artifacts must be prepared for the attested target ABI. See the [RTC bundle contract and isolated real-source check](rtc-runtime-deployment.md).
+
+Each successful owned runtime preflight saves its manifest digest in the private release's `.ci-rtc`. For rollback to an owned release, restore its verified compatible host and R2 configuration and select the matching read-only bundle. The rollback command uses the recorded digest and RTC Compose overlay when the release has that marker. Restore a compatible RTC-capable web deployment with it. For an incumbent rollback, the command uses the original Compose files. Keep both runtime artifacts and release records for the rollback window. Check backend and web revision and delivery again after recovery.
 
 ## 失败与恢复
 
@@ -64,8 +68,14 @@ CI 的 R2 后台配置由两项 R2 Variable 和两项 R2 Secret 组成。四项�
        -d $r2_dir && ! -L $r2_dir && -O $r2_dir && $(private_mode "$r2_dir") == 700 ]] || exit 1
     env_files+=(--env-file "$R2_ROLLBACK_CONFIG")
   fi
-  docker compose --project-name "$COMPOSE_PROJECT_NAME" "${env_files[@]}" \
-    -f compose.yaml -f compose.release.yaml \
+  compose_files=(-f compose.yaml -f compose.release.yaml)
+  if [[ -e .ci-rtc || -L .ci-rtc ]]; then
+    [[ -f .ci-rtc && ! -L .ci-rtc && -O .ci-rtc ]] || exit 1
+    export BILI_RTC_RUNTIME_SHA256=$(<.ci-rtc)
+    [[ $BILI_RTC_RUNTIME_SHA256 =~ ^[0-9a-f]{64}$ ]] || exit 1
+    compose_files+=(-f compose.rtc.yaml)
+  fi
+  docker compose --project-name "$COMPOSE_PROJECT_NAME" "${env_files[@]}" "${compose_files[@]}" \
     up -d --no-build --pull never --force-recreate --wait
   ```
 

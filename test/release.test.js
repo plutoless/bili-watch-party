@@ -87,8 +87,8 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   copyFileSync('test/release-command-fixture.js', fixture);
   chmodSync(fixture, 0o700);
   for (const command of ['ssh', 'flock', 'sleep', 'docker', 'vercel', 'curl']) symlinkSync(fixture, join(bin, command));
-  for (const file of ['compose.yaml', 'compose.release.yaml', 'Dockerfile', 'Caddyfile', '.dockerignore',
-    'package.json', 'package-lock.json', 'vercel.json', 'public', 'src', 'scripts']) {
+  for (const file of ['compose.yaml', 'compose.release.yaml', 'compose.rtc.yaml', 'Dockerfile', 'Caddyfile', '.dockerignore',
+    'package.json', 'package-lock.json', 'vercel.json', 'public', 'src', 'scripts', 'native/opening/startup-profile.mjs']) {
     cpSync(file, join(repo, file), { recursive: true });
   }
   writeFileSync(join(conf, 'compose-project'), 'existing-project\n');
@@ -140,6 +140,7 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
     return readState();
   }
   assert.deepEqual(release(first, '', /缺少生产发布配置 VERCEL_TOKEN/, { VERCEL_TOKEN: '' }).stages, []);
+  assert.deepEqual(release(first, '', /RTC 后台发布需要/, { RTC_RELEASE_MODE: 'owned' }).stages, []);
   assert.deepEqual(release(first, '', /R2.*完整/, {
     MEDIA_ORIGIN: 'https://media.fixture.test', R2_BUCKET: 'fixture-finished-media',
   }).stages, []);
@@ -294,4 +295,34 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   git('push', '-q', 'origin', 'main');
   git('checkout', '-q', '--detach', queued);
   assert.deepEqual(release(queued).stages, [], 'A later runtime change still supersedes this release after its revert');
+
+  git('checkout', '-q', 'main');
+  const sdk = join(dir, 'synthetic-rtc-sdk.js');
+  writeFileSync(sdk, '// synthetic pinned SDK asset\n');
+  const rtcWeb = { RTC_WEB_SDK_FILE: sdk };
+  const rtcOwned = { ...rtcWeb, RTC_RELEASE_MODE: 'owned' };
+  const webFirst = advance();
+  state = release(webFirst, '', /作为回退版本/, rtcOwned);
+  assert(!state.stages.includes('backend-build'));
+  state = release(webFirst, 'stage-sdk', /候选网页 HTTPS/, rtcWeb);
+  assert(!state.stages.includes('backend-build'));
+  state = release(webFirst, '', undefined, rtcWeb);
+  assert.equal(state.rtc, false);
+  assert(state.sdks[state.liveId]);
+  const activate = advance();
+  state = release(activate, 'rtc-runtime-check', /RTC 运行时预检未通过/, rtcOwned);
+  assert.equal(state.backend, webFirst);
+  assert(!state.stages.includes('compose-up'));
+  state = release(activate, 'live-https', /上一个正式网页部署已恢复/, rtcOwned);
+  assert.equal(state.backend, activate);
+  assert.equal(state.rtc, true);
+  assert.equal(state.liveId, 'dpl_' + webFirst);
+  const rtcMarker = join(state.backendDir, '.ci-rtc');
+  assert.equal(readFileSync(rtcMarker, 'utf8'), 'a'.repeat(64) + '\n');
+  assert(state.stages.indexOf('rtc-runtime-check') < state.stages.indexOf('compose-up'));
+  const rtcRestored = recover('host', state.backendDir, activate);
+  assert.equal(rtcRestored.status, 0, rtcRestored.stdout + rtcRestored.stderr);
+  assert.equal(readState().rtcPin, 'a'.repeat(64));
+  writeFileSync(rtcMarker, 'invalid\n');
+  assert.equal(recover('host', state.backendDir, activate).status, 1);
 });

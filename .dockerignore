@@ -6,3 +6,6 @@
 !src/**
 !public/
 !public/**
+!native/
+!native/opening/
+!native/opening/startup-profile.mjs

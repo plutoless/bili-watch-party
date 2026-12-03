@@ -5,7 +5,7 @@ import { isAbsolute, join } from 'node:path';
 import { withPublisherInput } from './publisher-input.js';
 
 const require = createRequire(import.meta.url);
-const credentialLifetimeMs = 15 * 60_000;
+export const credentialLifetimeMs = 15 * 60_000;
 const key = /^[a-fA-F0-9]{32}$/;
 
 function readerPath({ launchReader, readerExecutable }) {
@@ -45,8 +45,8 @@ export function configuredAgoraRtc(env, runtime, { wallNow = Date.now } = {}) {
   const clockNow = () => runtime.clockNow();
   return {
     clockNow,
-    acquirePublisher({ scope, target, generation, isCurrent }) {
-      const transport = runtime.acquirePublisher({ scope, target, generation });
+    acquirePublisher({ scope, target, generation, duration, isCurrent }) {
+      const transport = runtime.acquirePublisher({ scope, target, generation, duration, isCurrent });
       const { width, height } = transport?.publisherVideo ?? {};
       if (typeof transport?.launchPublisher !== 'function' ||
           ![width, height].every(value => Number.isSafeInteger(value) && value > 0)) {

@@ -14,6 +14,7 @@ import { openingSourceIdentity } from './opening-native.js';
 import { createRtcRoomOpening } from './rtc-room-opening.js';
 import { createRtcPublisher } from './rtc-publisher.js';
 import { configuredAgoraRtc } from './agora-rtc.js';
+import { loadPackagedRtcRuntime } from './rtc-runtime.js';
 
 const lifetime = 12 * 60 * 60;
 const cookieName = 'watch_party_host';
@@ -403,7 +404,7 @@ export async function startServer({
       throw new HttpError(403, '请从本应用网页提交。');
     }
     if (path === '/api/release' && method === 'GET' && releaseSha) {
-      return send(res, 200, { sha: releaseSha });
+      return send(res, 200, { sha: releaseSha, ...(rtc && { delivery: 'rtc' }) });
     }
     if (path === '/api/session' && method === 'POST') {
       const body = await readJson(req);
@@ -500,7 +501,7 @@ export async function startServer({
 }
 
 export async function startService({ env = process.env, rtcRuntime, importVideo } = {}) {
-  const rtc = configuredAgoraRtc(env, rtcRuntime);
+  const rtc = configuredAgoraRtc(env, rtcRuntime ?? await loadPackagedRtcRuntime(env));
   return startServer({
     dataDir: env.DATA_DIR,
     password: env.HOST_PASSWORD,
@@ -516,11 +517,16 @@ export async function startService({ env = process.env, rtcRuntime, importVideo 
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
-  const app = await startService();
-  console.log('房主入口已启动。');
-  function shutdown() {
-    app.close().catch(() => { process.exitCode = 1; });
+  if (process.argv[2] === '--check-rtc-runtime') {
+    const runtime = await loadPackagedRtcRuntime(process.env);
+    if (!runtime || !configuredAgoraRtc(process.env, runtime)) throw new Error('Owned RTC is not configured');
+  } else {
+    const app = await startService();
+    console.log('房主入口已启动。');
+    function shutdown() {
+      app.close().catch(() => { process.exitCode = 1; });
+    }
+    process.once('SIGINT', shutdown);
+    process.once('SIGTERM', shutdown);
   }
-  process.once('SIGINT', shutdown);
-  process.once('SIGTERM', shutdown);
 }
