@@ -2,7 +2,7 @@
   "name": "bili-watch-party",
   "version": "1.0.0",
   "scripts": {
-    "test": "node --test test/host.test.js test/admission-client.test.js test/player.test.js test/browser-failure.test.js test/native-range-observer.test.js test/playback-stability.test.js test/paused-status-browser.test.js test/rtc-entry.test.js test/rtc-receiver.test.js test/agora-issuer.test.js test/agora-expiry.test.js test/agora-owned-reader.test.js test/rtc-binding-cutoff.test.js",
+    "test": "node --test test/host.test.js test/admission-client.test.js test/player.test.js test/browser-failure.test.js test/native-range-observer.test.js test/playback-stability.test.js test/paused-status-browser.test.js test/rtc-entry.test.js test/rtc-receiver.test.js test/rtc-rearm.test.js test/agora-issuer.test.js test/agora-expiry.test.js test/agora-owned-reader.test.js test/rtc-binding-cutoff.test.js",
     "start": "node src/server.js",
     "build:web": "node scripts/build-web.js",
     "test:browser": "node test/live-browser.js",

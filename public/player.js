@@ -819,6 +819,7 @@ export function createRtcOpeningPlayer({ apiOrigin, roomPath, role, receiver }) 
   let attachment;
   let blocked = false;
   let busy = false;
+  let observing;
   let stopping = false;
   let pendingPause;
   let pendingLoss;
@@ -849,7 +850,7 @@ export function createRtcOpeningPlayer({ apiOrigin, roomPath, role, receiver }) 
     const waiting = state?.phase === 'waiting';
     const peerBlocked = state?.blocked?.includes(host ? 'visitor' : 'host');
     prepare.hidden = !waiting || !blocked || Boolean(pendingPause);
-    prepare.disabled = busy;
+    prepare.disabled = busy || attachment?.authorizing === true;
     prepare.textContent = '允许播放';
     play.hidden = !canStop() && !state?.canPlay;
     play.disabled = stopping || Boolean(pendingPause) || (!canStop() && busy);
@@ -896,7 +897,7 @@ export function createRtcOpeningPlayer({ apiOrigin, roomPath, role, receiver }) 
     const current = session = new AbortController();
     busy = false;
     detach();
-    update('unavailable', () => sendLoss(current));
+    update(() => sendLoss(current));
   }
 
   async function sendLoss(current) {
@@ -907,11 +908,11 @@ export function createRtcOpeningPlayer({ apiOrigin, roomPath, role, receiver }) 
     }
   }
 
-  async function request(action, details, current, requireSuccess = false) {
+  async function request(action, details, current, requireSuccess = false, observeSignal = current.signal) {
     const response = await fetch(apiOrigin + roomPath + '/playback', {
       method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ action, role, playerId, ...details }),
-      signal: AbortSignal.any([current.signal, AbortSignal.timeout(2_000)]),
+      signal: AbortSignal.any([current.signal, observeSignal, AbortSignal.timeout(2_000)]),
     });
     if (!response.ok && (requireSuccess || response.status !== 409 || action === 'recover')) {
       throw new Error('播放请求失败。');
@@ -927,62 +928,93 @@ export function createRtcOpeningPlayer({ apiOrigin, roomPath, role, receiver }) 
 
   async function authorize(gesture, current) {
     const selected = attachment;
+    if (!selected || selected.authorizing || busy) return;
     const { scope } = selected;
-    const currentAttachment = () => current === session && selected === attachment && !pendingPause;
-    let proof;
+    const currentAttachment = () => current === session && selected === attachment &&
+      !pendingPause && state?.phase === 'waiting' && sameScope(scope, state.scope);
+    selected.authorizing = true;
+    render();
     try {
-      proof = await connection.authorize({ gesture });
-    } catch (error) {
-      if (!currentAttachment()) return;
-      if (error.name !== 'NotAllowedError') {
-        reportLoss(current, selected);
+      let proof;
+      try {
+        proof = await connection.authorize({ gesture });
+      } catch (error) {
+        if (!currentAttachment()) return;
+        if (error.name !== 'NotAllowedError') {
+          reportLoss(current, selected);
+          return;
+        }
+        blocked = true;
+        await update(async () => {
+          const updated = await request('blocked', { scope }, current);
+          if (currentAttachment()) applyState(updated);
+        });
         return;
       }
-      blocked = true;
-      const updated = await request('blocked', { scope }, current);
-      if (currentAttachment()) applyState(updated);
-      return;
+      if (!currentAttachment()) return;
+      await update(async () => {
+        blocked = false;
+        readySentScope = scope;
+        const updated = await request('ready', { scope, proof, position: 0 }, current);
+        if (currentAttachment()) applyState(updated);
+      });
+    } finally {
+      selected.authorizing = false;
+      if (currentAttachment()) render();
     }
-    if (!currentAttachment()) return;
-    blocked = false;
-    readySentScope = scope;
-    const updated = await request('ready', { scope, proof, position: 0 }, current);
-    if (currentAttachment()) applyState(updated);
   }
 
-  async function update(action, operation) {
+  function cancelObserve() {
+    const previous = observing;
+    observing = undefined;
+    previous?.abort();
+  }
+
+  async function observe() {
+    if (!session || busy || observing) return;
+    const current = session;
+    const requestOwner = observing = new AbortController();
+    const ownsObserve = () => current === session && observing === requestOwner;
+    try {
+      const updated = await request('observe', { scope: state?.scope }, current, false, requestOwner.signal);
+      if (!ownsObserve()) return;
+      applyState(updated);
+      const ownsWaitingHost = host && state.phase === 'waiting' && state.canStop && state.hostControl;
+      if (state.recovery) {
+        if (state.phase === 'stopped' && state.recoverableScope) remember(state.recoverableScope);
+        else if (state.scope && (ownsWaitingHost || sameScope(state.binding?.scope, state.scope))) remember(state.scope);
+      }
+      if (state.binding && !connection && state.phase === 'waiting' && receiver.canAttach?.() !== false) {
+        const selected = attachment = { scope: state.scope, authorizing: false };
+        const bound = receiver.attach({
+          binding: state.binding, scope: selected.scope, video: byId('video'),
+          onLoss: () => reportLoss(current, selected),
+        });
+        if (current !== session || attachment !== selected) bound.detach();
+        else {
+          connection = bound;
+          if (!sameScope(readySentScope, selected.scope)) void authorize(false, current);
+        }
+      }
+    } catch {
+      if (ownsObserve()) byId('playback-message').textContent = '暂时无法确认播放状态。';
+    } finally {
+      if (ownsObserve()) {
+        observing = undefined;
+        render();
+      }
+    }
+  }
+
+  async function update(operation) {
     if (!session || busy) return;
     const current = session;
+    // A control or proof supersedes a pending Observe without waiting for its body.
+    cancelObserve();
     busy = true;
     render();
     try {
-      if (operation) await operation(current);
-      else {
-        const updated = await request(action, { scope: state?.scope }, current);
-        if (current !== session) return;
-        applyState(updated);
-        const ownsWaitingHost = host && action === 'observe' && state.phase === 'waiting' &&
-          state.canStop && state.hostControl;
-        if (state.recovery) {
-          if (action === 'observe' && state.phase === 'stopped' && state.recoverableScope) {
-            remember(state.recoverableScope);
-          } else if (state.scope && (ownsWaitingHost || sameScope(state.binding?.scope, state.scope))) {
-            remember(state.scope);
-          }
-        }
-        if (state.binding && !connection && state.phase === 'waiting') {
-          const selected = attachment = { scope: state.scope };
-          const bound = receiver.attach({
-            binding: state.binding, scope: selected.scope, video: byId('video'),
-            onLoss: () => reportLoss(current, selected),
-          });
-          if (current !== session || attachment !== selected) bound.detach();
-          else {
-            connection = bound;
-            if (!sameScope(readySentScope, state.scope)) await authorize(false, current);
-          }
-        }
-      }
+      await operation(current);
     } catch {
       if (current === session) byId('playback-message').textContent = '暂时无法确认播放状态。';
     } finally {
@@ -1035,6 +1067,7 @@ export function createRtcOpeningPlayer({ apiOrigin, roomPath, role, receiver }) 
   }
 
   function reset() {
+    cancelObserve();
     session?.abort();
     session = state = pendingLoss = pendingPause = undefined;
     busy = stopping = false;
@@ -1056,12 +1089,12 @@ export function createRtcOpeningPlayer({ apiOrigin, roomPath, role, receiver }) 
 
   prepare.addEventListener('click', () => {
     if (!pendingPause && blocked && connection && state?.phase === 'waiting') {
-      update('ready', current => authorize(true, current));
+      void authorize(true, session);
     }
   });
   function hostCommand(action, details) {
     const { scope, version } = state;
-    update(action, async current => {
+    update(async current => {
       const updated = await request(action, { scope, version, ...details }, current, true);
       if (current === session) {
         applyState(updated);
@@ -1091,7 +1124,10 @@ export function createRtcOpeningPlayer({ apiOrigin, roomPath, role, receiver }) 
     session = new AbortController();
     busy = false;
     detach();
-    update('pause', pendingPause ? sendPause : undefined);
+    update(pendingPause ? sendPause : async current => {
+      const updated = await request('pause', { scope: state?.scope }, current);
+      if (current === session) applyState(updated);
+    });
   });
   return {
     beginApproval() {
@@ -1112,10 +1148,10 @@ export function createRtcOpeningPlayer({ apiOrigin, roomPath, role, receiver }) 
         transfer = lineage?.playerId !== playerId ? lineage : undefined;
       }
       byId('player').hidden = false;
-      if (pendingPause) update('observe', reconcilePause);
-      else if (pendingLoss) update('unavailable', sendLoss);
-      else if (transfer) update('recover', recover);
-      else update('observe');
+      if (pendingPause) update(reconcilePause);
+      else if (pendingLoss) update(sendLoss);
+      else if (transfer) update(recover);
+      else observe();
     },
     stop({ preserveLineage = false } = {}) {
       reset();

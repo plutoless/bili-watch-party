@@ -1,9 +1,16 @@
 const publicationFlags = { audio: 'hasAudio', video: 'hasVideo' };
 
 // Attach only the two tracks of this room's publisher to the selected elements.
-async function joinAudience({ sdk, binding, video, audio, mediaStream, signal, lost }) {
-  sdk.disableLogUpload();
-  const client = sdk.createClient({ mode: 'live', codec: 'h264' });
+async function joinAudience({ sdk, binding, video, audio, mediaStream, signal, closed, lost }) {
+  let client;
+  try {
+    signal.throwIfAborted();
+    sdk.disableLogUpload();
+    client = sdk.createClient({ mode: 'live', codec: 'h264' });
+  } catch (error) {
+    closed();
+    throw error;
+  }
   const tracks = new Map();
   const pending = new Set();
   const earlyPublications = new Map();
@@ -58,7 +65,6 @@ async function joinAudience({ sdk, binding, video, audio, mediaStream, signal, l
     'token-privilege-will-expire': cease,
     'token-privilege-did-expire': cease,
   };
-  for (const [name, callback] of Object.entries(events)) client.on(name, callback);
   const abort = () => { void close().catch(() => {}); };
 
   function close() {
@@ -76,6 +82,7 @@ async function joinAudience({ sdk, binding, video, audio, mediaStream, signal, l
       }
       await joining?.catch(() => {});
       await client.leave();
+      closed();
     });
     return closing;
   }
@@ -102,6 +109,7 @@ async function joinAudience({ sdk, binding, video, audio, mediaStream, signal, l
   try {
     signal.throwIfAborted();
     signal.addEventListener('abort', abort, { once: true });
+    for (const [name, callback] of Object.entries(events)) client.on(name, callback);
     await client.setClientRole('audience', { level: 1 });
     signal.throwIfAborted();
     joining = Promise.resolve(client.join(binding.app, binding.channel, binding.token, binding.uid));
@@ -124,26 +132,36 @@ export function createRtcReceiver({
   audio = document.createElement('audio'),
 } = {}) {
   let owned;
+  // Reserve room for one current SDK client beside an old client awaiting Leave.
+  // Never release a slot on an unconfirmed Leave.
+  const outstanding = new Set();
+  const canAttach = () => !owned && outstanding.size < 2;
   const frameCount = video => {
     const quality = video.getVideoPlaybackQuality?.();
     return quality && quality.totalVideoFrames - quality.droppedVideoFrames;
   };
   const delay = () => new Promise(resolve => setTimeout(resolve, 20));
   return {
+    canAttach,
     prime() {
       return Promise.all([document.getElementById('video').play(), audio.play()]);
     },
     attach({ binding, scope, video, onLoss }) {
-      if (owned || !['roomId', 'attempt', 'epoch', 'version', 'generation'].every(
+      if (!canAttach() || !['roomId', 'attempt', 'epoch', 'version', 'generation'].every(
         key => scope[key] === binding.scope?.[key])) throw new Error('Invalid selected audience');
       const controller = owned = new AbortController();
+      outstanding.add(controller);
+      const closed = () => outstanding.delete(controller);
       const same = () => owned === controller && !controller.signal.aborted;
       const lost = () => { if (same()) onLoss(); };
 
       video.muted = true;
       let remote;
       const joined = Promise.resolve().then(() => loadSdk()).then(sdk =>
-        joinAudience({ sdk, binding: binding.rtc, video, audio, mediaStream, signal: controller.signal, lost }));
+        joinAudience({ sdk, binding: binding.rtc, video, audio, mediaStream, signal: controller.signal, closed, lost }), error => {
+        closed();
+        throw error;
+      });
       const tracks = joined.then(async selection => {
         const until = performance.now() + 4500;
         while (same() && !selection.live() && performance.now() < until) {
