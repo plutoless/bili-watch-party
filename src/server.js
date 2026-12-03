@@ -501,25 +501,41 @@ export async function startServer({
 }
 
 export async function startService({ env = process.env, rtcRuntime, importVideo } = {}) {
-  const rtc = configuredAgoraRtc(env, rtcRuntime ?? await loadPackagedRtcRuntime(env));
-  return startServer({
-    dataDir: env.DATA_DIR,
-    password: env.HOST_PASSWORD,
-    retentionMs: Number(env.ENDED_ROOM_RETENTION_HOURS ?? 24) * 60 * 60_000,
-    port: Number(env.PORT ?? 3000),
-    publicOrigin: env.PUBLIC_ORIGIN,
-    webOrigin: env.WEB_ORIGIN,
-    releaseSha: env.RELEASE_SHA,
-    r2Media: configuredR2Media(env, env.WEB_ORIGIN || env.PUBLIC_ORIGIN),
-    importVideo: importVideo ?? createImporter({ ffmpeg: env.FFMPEG_PATH, ffprobe: env.FFPROBE_PATH }),
-    rtc,
-  });
+  const packaged = rtcRuntime ? undefined : await loadPackagedRtcRuntime(env);
+  try {
+    const rtc = configuredAgoraRtc(env, rtcRuntime ?? packaged);
+    const app = await startServer({
+      dataDir: env.DATA_DIR,
+      password: env.HOST_PASSWORD,
+      retentionMs: Number(env.ENDED_ROOM_RETENTION_HOURS ?? 24) * 60 * 60_000,
+      port: Number(env.PORT ?? 3000),
+      publicOrigin: env.PUBLIC_ORIGIN,
+      webOrigin: env.WEB_ORIGIN,
+      releaseSha: env.RELEASE_SHA,
+      r2Media: configuredR2Media(env, env.WEB_ORIGIN || env.PUBLIC_ORIGIN),
+      importVideo: importVideo ?? createImporter({ ffmpeg: env.FFMPEG_PATH, ffprobe: env.FFPROBE_PATH }),
+      rtc,
+    });
+    if (!packaged) return app;
+    return { ...app, async close() { await app.close(); await packaged.close(); } };
+  } catch (error) {
+    await packaged?.close().catch(() => {});
+    throw error;
+  }
 }
 
 if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
   if (process.argv[2] === '--check-rtc-runtime') {
+    const expected = process.argv[3];
+    if (expected !== undefined && (!/^[a-f0-9]{40}$/.test(expected) || expected !== process.env.RELEASE_SHA)) {
+      throw new Error('Owned RTC preflight image has a different release SHA');
+    }
     const runtime = await loadPackagedRtcRuntime(process.env);
-    if (!runtime || !configuredAgoraRtc(process.env, runtime)) throw new Error('Owned RTC is not configured');
+    try {
+      if (!runtime || !configuredAgoraRtc(process.env, runtime)) throw new Error('Owned RTC is not configured');
+    } finally {
+      await runtime?.close();
+    }
   } else {
     const app = await startService();
     console.log('房主入口已启动。');

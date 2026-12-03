@@ -80,6 +80,8 @@ switch (command) {
       if (stage('backend-pull')) fail();
     } else if (has('run')) {
       assert(rtc && has('--rm') && has('--no-deps') && has('--check-rtc-runtime'));
+      assert.equal(value('--pull'), 'never');
+      assert.equal(args.at(-1), process.env.RELEASE_SHA);
       assert.equal(process.env.BILI_RTC_RUNTIME_SHA256, 'a'.repeat(64));
       if (stage('rtc-runtime-check')) fail();
     } else {
@@ -114,8 +116,11 @@ switch (command) {
         const digest = createHash('sha256').update(sdk).digest('hex');
         const index = join(output, 'index.html');
         writeFileSync(index, readFileSync(index, 'utf8').replace('<meta charset="utf-8">',
-          `<meta charset="utf-8"><meta name="watch-rtc-sdk" content="${digest}">`));
+          `<meta charset="utf-8"><meta name="watch-rtc-sdk" content="${digest}">`)
+          .replace('<script type="module" src="/app.js"></script>',
+            '<script src="/AgoraRTC_N-production.js"></script>\n<script type="module" src="/app.js"></script>'));
         writeFileSync(join(output, 'AgoraRTC_N-production.js'), sdk);
+        for (const file of ['app.js', 'player.js', 'rtc-receiver.js']) copyFileSync(join(cwd, 'dist', file), join(output, file));
       }
       if (state.failure === 'missing-media-csp') {
         const file = join(output, 'index.html');
@@ -128,6 +133,8 @@ switch (command) {
       state.candidate = readFileSync(join(output, 'index.html'), 'utf8');
       state.candidatePlayer = readFileSync(join(output, 'xgplayer.js'), 'utf8');
       state.candidateSdk = process.env.RTC_WEB_SDK_FILE ? readFileSync(join(output, 'AgoraRTC_N-production.js'), 'utf8') : null;
+      state.candidateModules = state.candidateSdk ? Object.fromEntries(['app.js', 'player.js', 'rtc-receiver.js']
+        .map(file => [file, readFileSync(join(output, file), 'utf8')])) : {};
       save();
       console.log('https://staged-fixture.vercel.app');
     } else {
@@ -154,7 +161,7 @@ switch (command) {
         assert.equal(value('--data'), '{}');
         const target = url.pathname.slice(promotePath.length);
         if (target === candidateId) {
-          if (stage('promote')) {
+          if (stage('promote') || state.failure === 'restore-app') {
             status = 403;
             body = JSON.stringify({ error: { code: 'forbidden' } });
           } else {
@@ -164,6 +171,7 @@ switch (command) {
             state.pages[target] = state.candidate;
             state.players[target] = state.candidatePlayer;
             (state.sdks ??= {})[target] = state.candidateSdk;
+            (state.modules ??= {})[target] = state.candidateModules;
             status = 202;
           }
         } else {
@@ -192,6 +200,9 @@ switch (command) {
       } else if (url.pathname === '/AgoraRTC_N-production.js') {
         if (!state.candidateSdk || stage('stage-sdk')) status = 404;
         body = state.candidateSdk ?? '';
+      } else if (Object.hasOwn(state.candidateModules ?? {}, url.pathname.slice(1))) {
+        body = state.candidateModules[url.pathname.slice(1)];
+        if (stage('stage-' + url.pathname.slice(1))) status = 404;
       } else {
         if (stage('stage-https')) status = 404;
         body = state.candidate;
@@ -207,9 +218,17 @@ switch (command) {
       } else if (url.pathname === '/AgoraRTC_N-production.js') {
         body = state.sdks?.[state.liveId] ?? '';
         if (!body) status = 404;
+      } else if (Object.hasOwn(state.modules?.[state.liveId] ?? {}, url.pathname.slice(1))) {
+        body = state.modules[state.liveId][url.pathname.slice(1)];
+        if (url.pathname === '/app.js' && (state.failure === 'prior-app' ||
+            state.failure === 'restore-app' && state.stages.includes('restore-web'))) status = 404;
       } else {
         body = state.pages[state.liveId] ?? '';
       }
+    }
+    if (has('-D') && url.origin !== process.env.API_ORIGIN) {
+      const type = url.pathname.endsWith('.js') ? 'text/javascript' : 'text/html';
+      writeFileSync(value('-D'), `HTTP/2 ${status}\r\nContent-Type: ${type}; charset=utf-8\r\n`);
     }
     writeFileSync(value('-o'), body);
     process.stdout.write(String(status));

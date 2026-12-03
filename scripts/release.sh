@@ -103,7 +103,7 @@ printf '%s\n' 'SSH 检查通过'
 
 git archive --format=tar --output="$work/backend.tar" "$RELEASE_SHA" \
   Dockerfile .dockerignore compose.yaml compose.release.yaml compose.rtc.yaml Caddyfile package.json package-lock.json \
-  src public native/opening/startup-profile.mjs scripts/deploy-backend.sh
+  src public native/opening/startup-profile.mjs scripts/deploy-backend.sh scripts/rtc-runtime-preflight.sh
 mkdir -p "$work/web/.vercel"
 git archive "$RELEASE_SHA" vercel.json package.json package-lock.json public scripts/build-web.js |
   tar -x -C "$work/web"
@@ -123,7 +123,10 @@ rtc_page() {
   local pin
   pin=$(sha256sum "$rtc_asset") || return 1
   grep -Fq "name=\"watch-rtc-sdk\" content=\"${pin%% *}\"" "$1" &&
-    grep -Fq "name=\"watch-api-origin\" content=\"$API_ORIGIN\"" "$1"
+    grep -Fq "name=\"watch-api-origin\" content=\"$API_ORIGIN\"" "$1" &&
+    awk '/<script src="\/AgoraRTC_N-production\.js"><\/script>/ { sdk = NR }
+         /<script type="module" src="\/app\.js"><\/script>/ { app = NR }
+         END { exit !(sdk && app && sdk < app) }' "$1"
 }
 if [[ $rtc_web == 1 ]]; then
   cmp -s "$RTC_WEB_SDK_FILE" "$rtc_asset" && rtc_page "$index" ||
@@ -169,19 +172,49 @@ active_web() {
   esac
 }
 
+room_routes=(/rooms/00000000-0000-4000-8000-000000000000 /invite/00000000-0000-4000-8000-000000000000)
+rtc_scripts=(app.js player.js rtc-receiver.js xgplayer.js AgoraRTC_N-production.js)
+web_get() {
+  local target=$1 output=$2 status
+  shift 2
+  status=$(curl_request "$@" -D "$work/web-headers" -o "$output" -w '%{http_code}' "$target") &&
+    [[ $status == 200 && -s $output ]]
+}
+web_script() {
+  web_get "$@" &&
+    tr -d '\r' <"$work/web-headers" |
+    grep -Eiq '^content-type:[[:space:]]*(text|application)/(java|ecma)script([[:space:]]*;|[[:space:]]*$)'
+}
 check_web() {
-  local origin=$1 status path
+  local origin=$1 path
   shift
-  for path in / /rooms/00000000-0000-4000-8000-000000000000 /invite/00000000-0000-4000-8000-000000000000; do
-    status=$(curl_request "$@" -o "$work/page" -w '%{http_code}' "$origin$path?release=$RELEASE_SHA") &&
-      [[ $status == 200 ]] && cmp -s "$index" "$work/page" || return 1
+  for path in / "${room_routes[@]}"; do
+    web_get "$origin$path?release=$RELEASE_SHA" "$work/page" "$@" &&
+      cmp -s "$index" "$work/page" || return 1
   done
-  status=$(curl_request "$@" -o "$work/page" -w '%{http_code}' "$origin/xgplayer.js?release=$RELEASE_SHA") &&
-    [[ $status == 200 ]] && cmp -s "$player_asset" "$work/page" || return 1
   if [[ $rtc_web == 1 ]]; then
-    status=$(curl_request "$@" -o "$work/page" -w '%{http_code}' "$origin/AgoraRTC_N-production.js?release=$RELEASE_SHA") &&
-      [[ $status == 200 ]] && cmp -s "$rtc_asset" "$work/page" || return 1
+    for path in "${rtc_scripts[@]}"; do
+      web_script "$origin/$path?release=$RELEASE_SHA" "$work/page" "$@" &&
+        cmp -s "${index%/*}/$path" "$work/page" || return 1
+    done
+  else
+    web_get "$origin/xgplayer.js?release=$RELEASE_SHA" "$work/page" "$@" && cmp -s "$player_asset" "$work/page"
   fi
+}
+
+capture_rtc_web() {
+  local directory=$1 path
+  mkdir -p "$directory" || return 1
+  web_get "$WEB_ORIGIN/" "$directory/index.html" -H 'Cache-Control: no-cache' &&
+    rtc_page "$directory/index.html" || return 1
+  for path in "${room_routes[@]}"; do
+    web_get "$WEB_ORIGIN$path" "$work/page" -H 'Cache-Control: no-cache' &&
+      cmp -s "$directory/index.html" "$work/page" || return 1
+  done
+  for path in "${rtc_scripts[@]}"; do
+    web_script "$WEB_ORIGIN/$path" "$directory/$path" -H 'Cache-Control: no-cache' || return 1
+  done
+  cmp -s "$rtc_asset" "$directory/AgoraRTC_N-production.js"
 }
 
 printf '%s\n' 'Vercel 正式域名配置检查与候选网页部署'
@@ -190,11 +223,7 @@ printf '%s\n' 'Vercel 正式域名配置检查与候选网页部署'
     "$work/vercel-response" >/dev/null 2>&1 || fail 'Vercel 正式域名未验证或未绑定到项目的生产环境。'
 prior=$(active_web) || fail '无法读取上一个正式网页部署。'
 if [[ $rtc_mode == owned ]]; then
-  [[ -n $prior && $(curl_request -H 'Cache-Control: no-cache' -o "$work/rtc-prior-page" \
-    -w '%{http_code}' "$WEB_ORIGIN/") == 200 ]] && rtc_page "$work/rtc-prior-page" &&
-    [[ $(curl_request -H 'Cache-Control: no-cache' -o "$work/rtc-prior-sdk" \
-      -w '%{http_code}' "$WEB_ORIGIN/AgoraRTC_N-production.js") == 200 ]] &&
-    cmp -s "$rtc_asset" "$work/rtc-prior-sdk" || fail '请先发布支持 RTC SDK 的网页作为回退版本。'
+  [[ -n $prior ]] && capture_rtc_web "$work/rtc-prior" || fail '请先发布支持 RTC SDK 的网页作为回退版本。'
 fi
 if [[ $ci_r2 == 1 ]]; then
   # A failed promotion restores this page while the new backend remains active.
@@ -321,8 +350,16 @@ check_promoted_web() {
 }
 
 check_previous_web() {
-  [[ $(active_web) == "$prior" &&
-     $(curl_request -o /dev/null -w '%{http_code}' "$WEB_ORIGIN/") == 200 ]]
+  [[ $(active_web) == "$prior" ]] || return 1
+  if [[ $rtc_mode == owned ]]; then
+    capture_rtc_web "$work/rtc-restored" || return 1
+    local path
+    for path in index.html "${rtc_scripts[@]}"; do
+      cmp -s "$work/rtc-prior/$path" "$work/rtc-restored/$path" || return 1
+    done
+  else
+    [[ $(curl_request -o /dev/null -w '%{http_code}' "$WEB_ORIGIN/") == 200 ]]
+  fi
 }
 
 printf '%s\n' '切换 Vercel 正式网页并检查 HTTPS'

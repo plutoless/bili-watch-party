@@ -1,5 +1,6 @@
 import { createInterface } from 'node:readline';
 import { createHash } from 'node:crypto';
+import { verifiedOpeningClock } from './opening-clock.js';
 
 const preTransferRefusals = new WeakMap();
 const failedAcquisitions = new WeakMap();
@@ -287,21 +288,7 @@ export function createDetachedOpeningOwner({ sample, spawnChild, sourceGuard, co
   if (preReadyNeutral && !nativeStartup) throw new TypeError('Neutral preparation requires native startup ownership');
   if (nativeStartup && controlReplyFd !== 6) throw new TypeError('Native startup requires FD 6');
   if (controlReplyFd !== 1 && controlReplyFd !== 6) throw new TypeError('Invalid opening publisher reply descriptor');
-  const domain = sample().domain;
-  const verifiedSample = () => {
-    const current = sample();
-    if (!/^linux-boottime:[a-f0-9-]+:time:\[\d+\]$/.test(domain) ||
-        current.domain !== domain || typeof current.ns !== 'bigint' || current.ns < 0n) {
-      throw new Error('No verified Linux opening clock domain');
-    }
-    return current;
-  };
-  const clockNow = () => {
-    const ms = Number(verifiedSample().ns / 1_000_000n);
-    if (!Number.isSafeInteger(ms)) throw new Error('Invalid opening clock');
-    return ms;
-  };
-  clockNow();
+  const { domain, sample: verifiedSample, clockNow } = verifiedOpeningClock(sample);
 
   async function waitForClose(closed, ms) {
     let timer;

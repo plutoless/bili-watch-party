@@ -41,7 +41,7 @@ The normal release leaves RTC disabled. The RTC release has two stages. First se
 
 Owned Compose adds `compose.rtc.yaml`. In the backend's private `compose.env`, supply the paired `AGORA_APP_ID` and `AGORA_APP_CERTIFICATE`, `BILI_RTC_BUNDLE_HOST_DIR` as the approved absolute artifact directory, and `BILI_RTC_RUNTIME_SHA256` as the approved manifest digest. The bundle is mounted read-only at `/opt/bili-rtc`; credentials stay in the app configuration. The runtime adapter and artifacts must be prepared for the attested target ABI. See the [RTC bundle contract and isolated real-source check](rtc-runtime-deployment.md).
 
-Each successful owned runtime preflight saves its manifest digest in the private release's `.ci-rtc`. For rollback to an owned release, restore its verified compatible host and R2 configuration and select the matching read-only bundle. The rollback command uses the recorded digest and RTC Compose overlay when the release has that marker. Restore a compatible RTC-capable web deployment with it. For an incumbent rollback, the command uses the original Compose files. Keep both runtime artifacts and release records for the rollback window. Check backend and web revision and delivery again after recovery.
+Each successful owned runtime preflight saves its manifest digest in the private release's `.ci-rtc`. For rollback to an owned release, restore its verified compatible host and R2 configuration and select the matching read-only bundle. The rollback command uses the recorded digest and RTC Compose overlay when the release has that marker. It preflights the locally retained release image and those mounts before replacement. The owned release also records the prior hosted RTC page and scripts for byte comparison if web promotion is rolled back. For an incumbent rollback, the command uses the original Compose files. Keep both runtime artifacts and release records for the rollback window. Check backend and web revision and delivery again after recovery.
 
 ## 失败与恢复
 
@@ -75,8 +75,12 @@ Each successful owned runtime preflight saves its manifest digest in the private
     [[ $BILI_RTC_RUNTIME_SHA256 =~ ^[0-9a-f]{64}$ ]] || exit 1
     compose_files+=(-f compose.rtc.yaml)
   fi
-  docker compose --project-name "$COMPOSE_PROJECT_NAME" "${env_files[@]}" "${compose_files[@]}" \
-    up -d --no-build --pull never --force-recreate --wait
+  compose=(docker compose --project-name "$COMPOSE_PROJECT_NAME" "${env_files[@]}" "${compose_files[@]}")
+  if [[ -f .ci-rtc ]]; then
+    source scripts/rtc-runtime-preflight.sh
+    rtc_runtime_preflight "${compose[@]}" || exit 1
+  fi
+  "${compose[@]}" up -d --no-build --pull never --force-recreate --wait
   ```
 
 - **Vercel 切换失败。** 流水线尝试将此前的网页部署重新设为生产，并核对正式域名。通过检查的新后台继续服务旧网页。若恢复未获确认，在 Vercel 查看生产域名的当前指向，将此前兼容的生产部署重新设为生产并验证 HTTPS。首次发布没有旧网页时，检查正式域名是否已切换，修复 DNS、证书或部署后重试。若人工恢复后台，确保它兼容当前正式网页。

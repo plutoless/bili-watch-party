@@ -57,7 +57,8 @@ if ! "${compose[@]}" build app >/dev/null 2>&1 ||
   fail '后台镜像构建或拉取失败，现有容器仍在运行。'
 fi
 if [[ $rtc_mode == owned ]]; then
-  if ! "${compose[@]}" run --rm --no-deps -T app node src/server.js --check-rtc-runtime >/dev/null 2>&1; then
+  source scripts/rtc-runtime-preflight.sh
+  if ! rtc_runtime_preflight "${compose[@]}" >/dev/null 2>&1; then
     fail 'RTC 运行时预检未通过，现有容器仍在运行。'
   fi
   printf '%s\n' "$runtime_pin" >.ci-rtc

@@ -42,7 +42,8 @@ export function openOpeningSource(path, expected) {
   }
 }
 
-export function launchOpeningReader({ mediaPath, ownCursor, signal, sourceIdentity, sourceFd }, binary = nativeDirectory + '/reader') {
+export function launchOpeningReader({ mediaPath, ownCursor, signal, sourceIdentity, sourceFd },
+  binary = nativeDirectory + '/reader', libraryDirectory) {
   let child;
   let closed = false;
   let stopping;
@@ -82,7 +83,9 @@ export function launchOpeningReader({ mediaPath, ownCursor, signal, sourceIdenti
     signal.throwIfAborted();
     // Registration can call the reaper synchronously, before a child exists.
     if (stopping) throw new DOMException('Opening reader stopped before launch', 'AbortError');
-    child = spawn(binary, [], { env: withoutAgoraCredentials(), stdio: ['pipe', 'pipe', 'inherit', fd] });
+    const env = libraryDirectory === undefined ? withoutAgoraCredentials() :
+      { PATH: process.env.PATH, LD_LIBRARY_PATH: libraryDirectory };
+    child = spawn(binary, [], { env, stdio: ['pipe', 'pipe', 'inherit', fd] });
     child.once('close', () => { closed = true; });
     child.on('error', () => {});
     child.stdin.on('error', () => {});

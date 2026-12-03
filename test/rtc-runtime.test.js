@@ -4,13 +4,15 @@ import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { setTimeout } from 'node:timers/promises';
 import test from 'node:test';
 import { loadPackagedRtcRuntime } from '../src/rtc-runtime.js';
+import { openingSourceIdentity } from '../src/opening-native.js';
 import { startService } from '../src/server.js';
 
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const sourceProfile = 'a'.repeat(64);
-const domain = 'linux-boottime:synthetic';
+const domain = 'linux-boottime:00000000-0000-0000-0000-000000000001:time:[1]';
 const signing = { AGORA_APP_ID: '1'.repeat(32), AGORA_APP_CERTIFICATE: '2'.repeat(32) };
 
 async function bundle(t, changes = {}) {
@@ -21,11 +23,18 @@ async function bundle(t, changes = {}) {
   });
   const assets = {
     'profile.mjs': `
+      import { readFileSync, writeFileSync } from 'node:fs';
+      import { join } from 'node:path';
       export function verifyRuntime({ artifacts, target }) {
         return artifacts.publisher.endsWith('/publisher') && target.abi === 'test-abi';
       }
       export async function prepareProfile({ records, input }) {
-        if (input.sourceIdentity !== 'owned' || !records[0]?.key) throw new Error('foreign profile');
+        if (readFileSync(input.sourceFd, 'utf8') !== 'synthetic source' || !records[0]?.key) throw new Error('foreign profile');
+        if (records[0]?.hold) {
+          writeFileSync(join(input.inputDir, 'profile.pid'), String(process.pid));
+          setInterval(() => {}, 1000);
+          await new Promise(() => {});
+        }
         return '${sourceProfile}';
       }`,
     reader: 'synthetic reader',
@@ -61,6 +70,9 @@ test('the CLI keeps the incumbent default and fails owned mode before boot witho
     assert.match(denied.stderr, /owned RTC runtime requires a pinned runtime manifest/);
     assert(!denied.stdout.includes('房主入口已启动'));
   }
+  const wrongRelease = launch('src/server.js', '--check-rtc-runtime', 'a'.repeat(40));
+  assert.equal(wrongRelease.status, 1);
+  assert.match(wrongRelease.stderr, /different release SHA/);
   const incumbent = launch('--input-type=module', '-e', `
     delete process.env.BILI_RTC_RUNTIME;
     const { startService } = await import('./src/server.js');
@@ -74,6 +86,10 @@ test('the CLI keeps the incumbent default and fails owned mode before boot witho
 });
 
 test('the pinned bundle binds one approved source profile to the exact native grant and FD 7', async t => {
+  const source = await mkdtemp(join(tmpdir(), 'bili-rtc-source-'));
+  t.after(() => rm(source, { recursive: true, force: true }));
+  const mediaPath = join(source, 'source');
+  await writeFile(mediaPath, 'synthetic source');
   const env = await bundle(t);
   let current = true;
   const launches = [];
@@ -85,6 +101,7 @@ test('the pinned bundle binds one approved source profile to the exact native gr
     },
     spawnPublisher(...args) { launches.push(args); },
   });
+  t.after(() => runtime.close());
   assert.equal(runtime.clockNow(), 10);
   const dataDir = await mkdtemp(join(tmpdir(), 'bili-rtc-owned-app-'));
   t.after(() => rm(dataDir, { recursive: true, force: true }));
@@ -100,11 +117,12 @@ test('the pinned bundle binds one approved source profile to the exact native gr
   assert.throws(() => runtime.acquirePublisher({ ...authority, duration: 15.001 }), /approved RTC duration/);
   assert.throws(() => runtime.acquirePublisher({ ...authority, target: { pts: 15_000_000 } }), /approved RTC duration/);
   const ready = () => runtime.acquirePublisher(authority);
-  const input = { ...authority.scope, sourceIdentity: 'owned', inputDir: '/private', mediaPath: '/media' };
+  const input = { ...authority.scope, sourceIdentity: openingSourceIdentity(mediaPath), inputDir: source, mediaPath,
+    signal: new AbortController().signal };
   const startup = { id: 'profile:synthetic', generation: 3, domain, profile: { id: sourceProfile, startupId: 'profile:synthetic' } };
   const request = { ...input, generation: 3, startup };
   const rejected = ready();
-  await assert.rejects(rejected.prepareProfile(input, []), /foreign profile/);
+  await assert.rejects(rejected.prepareProfile(input, []), /Unsupported or stopped/);
   assert.throws(() => rejected.launchPublisher(request, null, { fd: 51 }), /No exact prepared/);
   const foreign = ready();
   await foreign.prepareProfile(input, [{ key: true }]);
@@ -120,11 +138,67 @@ test('the pinned bundle binds one approved source profile to the exact native gr
   assert.throws(() => pending.launchPublisher(request, null, { fd: 51 }), /No exact prepared/);
   assert.equal(launches.length, 1);
   const [binary, args, options] = launches[0];
-  assert.equal(binary, join(env.BILI_RTC_BUNDLE_DIR, 'publisher'));
+  assert.notEqual(binary, join(env.BILI_RTC_BUNDLE_DIR, 'publisher'));
+  assert.equal(await readFile(binary, 'utf8'), 'synthetic publisher');
+  assert.equal(approved.readerLibraryDirectory, options.cwd);
+  assert.equal(options.env.LD_LIBRARY_PATH, options.cwd);
+  assert.equal(await readFile(approved.readerExecutable, 'utf8'), 'synthetic reader');
+  assert.equal(await readFile(join(options.cwd, 'libvendor.so'), 'utf8'), 'synthetic library');
   assert.deepEqual(args, ['3', '--linux-boottime', '--native-local', '--control-fd6']);
   assert.deepEqual(options.stdio, ['pipe', 'ignore', 'ignore', 'pipe', 'pipe', 'pipe', 'pipe', 51, 'pipe']);
   assert.deepEqual(JSON.parse(options.env.BILI_NATIVE_STARTUP), startup);
   assert.equal(options.env.AGORA_APP_CERTIFICATE, undefined);
+});
+
+test('aborting a packaged profile kills its descriptor-owning process before custody can close', async t => {
+  const env = await bundle(t);
+  const runtime = await loadPackagedRtcRuntime(env, {
+    platform: 'linux', loadClock: () => ({ sample: () => ({ domain, ns: 10_000_000n }) }),
+  });
+  t.after(() => runtime.close());
+  const source = await mkdtemp(join(tmpdir(), 'bili-rtc-held-profile-'));
+  const mediaPath = join(source, 'source');
+  const controller = new AbortController();
+  const scope = { roomId: 'room', attempt: 1 };
+  const owned = runtime.acquirePublisher({ scope, duration: 5, generation: 1, isCurrent: () => !controller.signal.aborted });
+  t.after(async () => {
+    controller.abort();
+    await owned.closeProfile();
+    await rm(source, { recursive: true, force: true });
+  });
+  await writeFile(mediaPath, 'synthetic source');
+  const qualification = owned.prepareProfile({ ...scope, inputDir: source, mediaPath,
+    sourceIdentity: openingSourceIdentity(mediaPath), signal: controller.signal }, [{ key: true, hold: true }]);
+  const observed = assert.rejects(qualification, /Unsupported or stopped/);
+  const stop = AbortSignal.timeout(2500);
+  let pid;
+  while (!pid) {
+    stop.throwIfAborted();
+    pid = await readFile(join(source, 'profile.pid'), 'utf8').catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+    if (!pid) await setTimeout(10, undefined, { signal: stop });
+  }
+  controller.abort();
+  assert.equal(await owned.closeProfile(), true);
+  await observed;
+  assert.throws(() => process.kill(Number(pid), 0), { code: 'ESRCH' });
+});
+
+test('the packaged runtime and detached owner require the same stable clock samples', async t => {
+  const env = await bundle(t);
+  const failed = /runtime is unavailable or does not match/;
+  for (const readings of [
+    [{ domain: 'linux-boottime:synthetic', ns: 0n }],
+    [{ domain, ns: -1n }],
+    [{ domain, ns: 10n ** 30n }],
+    [{ domain, ns: 0n }, { domain: domain.replace('[1]', '[2]'), ns: 1n }],
+  ]) {
+    let i = 0;
+    await assert.rejects(loadPackagedRtcRuntime(env, { platform: 'linux',
+      loadClock: () => ({ sample: () => readings[Math.min(i++, readings.length - 1)] }),
+    }), failed);
+  }
 });
 
 test('manifest, ABI, codec-profile and file verification fail without loading provider code', async t => {

@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
+import { addAbortListener } from 'node:events';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { openingAcceptedPair, openingRefusedBeforeTransfer } from './detached-opening-owner.js';
 import { createNativeOpening, launchOpeningReader, openingSourceIdentity, openOpeningSource } from './opening-native.js';
 import { connectOpeningMedia } from './opening-transport.js';
+import { openingWindowMs } from './rtc-opening.js';
 
 export function createRtcPublisher({ root, acquire, materializeSource }) {
   let generation = 0;
@@ -35,12 +37,26 @@ export function createRtcPublisher({ root, acquire, materializeSource }) {
           if (!isCurrent()) throw new Error('Retired RTC preparation');
           transport = acquire({ scope, target, generation: nativeGeneration, duration, isCurrent });
           const launchReader = transport.readerExecutable === undefined ? transport.launchReader :
-            input => launchOpeningReader(input, transport.readerExecutable);
+            input => launchOpeningReader(input, transport.readerExecutable, transport.readerLibraryDirectory);
           native = createNativeOpening({
             sample: transport.sample, launchReader, controlReplyFd: 6,
             nativeStartup: true, preReadyNeutral: true,
             inspectPrepared: transport.prepareProfile && (async (input, records) => {
-              profileId = await transport.prepareProfile(input, records);
+              const { roomId, attempt, mediaPath, sourceIdentity, inputDir, target } = input;
+              const profileSignal = AbortSignal.any([signal, AbortSignal.timeout(openingWindowMs)]);
+              const interrupted = Promise.withResolvers();
+              const listener = addAbortListener(profileSignal, () => interrupted.reject(profileSignal.reason));
+              try {
+                profileId = await Promise.race([Promise.resolve().then(() => {
+                  profileSignal.throwIfAborted();
+                  return transport.prepareProfile({
+                    roomId, attempt, mediaPath, sourceIdentity, inputDir, target, signal: profileSignal,
+                  }, records);
+                }), interrupted.promise]);
+                profileSignal.throwIfAborted();
+              } finally {
+                listener[Symbol.dispose]();
+              }
               if (typeof profileId !== 'string' || !/^[a-f0-9]{64}$/.test(profileId)) {
                 throw new Error('Expected an exact prepared native profile identity');
               }
@@ -81,12 +97,15 @@ export function createRtcPublisher({ root, acquire, materializeSource }) {
         function closeOwnedResources() {
           if (closed) return Promise.resolve(true);
           return reconciling ??= (async () => {
-            const [publisherClosed, readerClosed] = await Promise.allSettled([
+            const [publisherClosed, readerClosed, profileClosed] = await Promise.allSettled([
               Promise.resolve().then(() => native?.openingOwner.close()),
               Promise.resolve().then(() => readerStop?.() ?? true),
+              Promise.resolve().then(() => transport?.closeProfile?.() ?? true),
             ]);
             if (publisherClosed.status !== 'fulfilled' || readerClosed.status !== 'fulfilled' ||
-                readerClosed.value !== true) return false;
+                readerClosed.value !== true || profileClosed.status !== 'fulfilled' || profileClosed.value !== true) {
+              return false;
+            }
             descriptorClose ??= Promise.resolve().then(() => descriptor?.close());
             await descriptorClose;
             if (inputDir) await rm(inputDir, { recursive: true, force: true });

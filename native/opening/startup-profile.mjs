@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fstatSync } from 'node:fs';
+import { withoutAgoraCredentials } from '../../src/agora-rtc.js';
 import { openingSourceIdentity } from '../../src/opening-native.js';
 
 export const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -14,7 +15,7 @@ export function probeOpeningKey(bytes) {
   const result = spawnSync('ffprobe', ['-v', 'error', '-protocol_whitelist', 'pipe', '-f', 'h264',
     '-select_streams', 'v:0', '-show_entries', 'stream=' + codecFields.join(',') + ':frame=key_frame,pict_type',
     '-show_data_hash', 'sha256', '-show_frames', '-read_intervals', '%+#1', '-of', 'json', 'pipe:0'],
-  { input: bytes, timeout: 3_000, killSignal: 'SIGKILL', maxBuffer: 65_536 });
+  { input: bytes, env: withoutAgoraCredentials(), timeout: 3_000, killSignal: 'SIGKILL', maxBuffer: 65_536 });
   if (result.error || result.status !== 0 || result.stderr.length) throw new Error('First-key probe failed');
   const { frames, streams } = JSON.parse(result.stdout);
   const video = streams?.[0];
