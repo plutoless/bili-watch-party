@@ -55,7 +55,7 @@ function rtcOpening({ room, epoch, version, host, visitor = null, adapter, clock
   }
 
   function isCurrent() {
-    return !stop.signal.aborted && clock() < cutoff && retainsAuthority();
+    return !stop.signal.aborted && clock() < cutoff && publisher?.credentialsCurrent?.() !== false && retainsAuthority();
   }
 
   function retire(reason) {
@@ -130,7 +130,8 @@ function rtcOpening({ room, epoch, version, host, visitor = null, adapter, clock
     if (!roles.every(role => seats[role]?.readyAt != null)) return;
     phase = 'releasing';
     const expiresAt = Math.min(cutoff, ...roles.map(role => seats[role].readyAt + readyLeaseMs));
-    const canReleaseAt = now => phase === 'releasing' && !stop.signal.aborted && now < expiresAt && retainsAuthority();
+    const canReleaseAt = now => phase === 'releasing' && !stop.signal.aborted && now < expiresAt &&
+      publisher.credentialsCurrent?.() !== false && retainsAuthority();
     const isAdmittedToSend = () => canReleaseAt(clock());
     const origin = target ?? Object.freeze({ frame: 0, sample: 0 });
     Promise.resolve().then(() => {

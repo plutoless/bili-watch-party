@@ -13,6 +13,7 @@ import { openRooms } from './rooms.js';
 import { openingSourceIdentity } from './opening-native.js';
 import { createRtcRoomOpening } from './rtc-room-opening.js';
 import { createRtcPublisher } from './rtc-publisher.js';
+import { configuredAgoraRtc } from './agora-rtc.js';
 
 const lifetime = 12 * 60 * 60;
 const cookieName = 'watch_party_host';
@@ -253,6 +254,7 @@ export async function startServer({
       const identity = role === 'host' ? getCookie(req, cookieName) : visitorToken(req, id);
       const isAdmitted = () => role === 'host' ? sessions.verify(req) : admission.isApproved(id, identity);
       const result = rtcRooms.get(id)?.opening.update(body, identity, isAdmitted);
+      res.setHeader('Cache-Control', 'no-store');
       if (result) return send(res, result.conflict ? 409 : 200, result.state);
       return send(res, action === 'observe' ? 200 : 409, { phase: 'waiting', position: null });
     }
@@ -497,18 +499,24 @@ export async function startServer({
   };
 }
 
-if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
-  const app = await startServer({
-    dataDir: process.env.DATA_DIR,
-    password: process.env.HOST_PASSWORD,
-    retentionMs: Number(process.env.ENDED_ROOM_RETENTION_HOURS ?? 24) * 60 * 60_000,
-    port: Number(process.env.PORT ?? 3000),
-    publicOrigin: process.env.PUBLIC_ORIGIN,
-    webOrigin: process.env.WEB_ORIGIN,
-    releaseSha: process.env.RELEASE_SHA,
-    r2Media: configuredR2Media(process.env, process.env.WEB_ORIGIN || process.env.PUBLIC_ORIGIN),
-    importVideo: createImporter({ ffmpeg: process.env.FFMPEG_PATH, ffprobe: process.env.FFPROBE_PATH }),
+export async function startService({ env = process.env, rtcRuntime, importVideo } = {}) {
+  const rtc = configuredAgoraRtc(env, rtcRuntime);
+  return startServer({
+    dataDir: env.DATA_DIR,
+    password: env.HOST_PASSWORD,
+    retentionMs: Number(env.ENDED_ROOM_RETENTION_HOURS ?? 24) * 60 * 60_000,
+    port: Number(env.PORT ?? 3000),
+    publicOrigin: env.PUBLIC_ORIGIN,
+    webOrigin: env.WEB_ORIGIN,
+    releaseSha: env.RELEASE_SHA,
+    r2Media: configuredR2Media(env, env.WEB_ORIGIN || env.PUBLIC_ORIGIN),
+    importVideo: importVideo ?? createImporter({ ffmpeg: env.FFMPEG_PATH, ffprobe: env.FFPROBE_PATH }),
+    rtc,
   });
+}
+
+if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
+  const app = await startService();
   console.log('房主入口已启动。');
   function shutdown() {
     app.close().catch(() => { process.exitCode = 1; });

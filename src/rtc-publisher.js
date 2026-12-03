@@ -15,7 +15,7 @@ export function createRtcPublisher({ root, acquire, materializeSource }) {
         let descriptor = materializeSource ? undefined : openOpeningSource(source, identity);
         let snapshot;
         const seats = new Map();
-        let inputDir, native, audience, readerStop, owner, permit, preparedOrigin;
+        let inputDir, native, transport, readerStop, owner, permit, preparedOrigin;
         let accepted = false;
         let profileId;
         let mayOwnChild = false;
@@ -32,8 +32,8 @@ export function createRtcPublisher({ root, acquire, materializeSource }) {
             descriptor = openOpeningSource(snapshot.path, snapshot.identity);
           }
           const mediaPath = snapshot?.path ?? source;
-          const transport = acquire({ scope, target, generation: nativeGeneration });
-          audience = transport.audience;
+          if (!isCurrent()) throw new Error('Retired RTC preparation');
+          transport = acquire({ scope, target, generation: nativeGeneration, isCurrent });
           native = createNativeOpening({
             sample: transport.sample, launchReader: transport.launchReader, controlReplyFd: 6,
             nativeStartup: true, preReadyNeutral: true,
@@ -115,11 +115,13 @@ export function createRtcPublisher({ root, acquire, materializeSource }) {
           // A retired generation no longer owns the snapshot. A successor must
           // acquire the same current publication independently.
           ownedSnapshotMatches: () => closed || !snapshot || openingSourceIdentity(snapshot.path) === snapshot.identity,
+          credentialsCurrent: () => transport?.credentialsCurrent?.() !== false,
           bind(role) {
             if (seats.has(role)) throw new Error('RTC seat already bound');
             const proof = randomUUID();
+            const rtc = transport.audience(role);
             seats.set(role, proof);
-            return { proof, rtc: audience(role), scope, receiverId: randomUUID() };
+            return { proof, rtc, scope, receiverId: randomUUID() };
           },
           verify(role, _binding, proof) { return seats.get(role) === proof; },
           async release(grant) {

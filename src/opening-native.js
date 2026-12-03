@@ -4,6 +4,7 @@ import { closeSync, constants, fstatSync, lstatSync, openSync } from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
+import { withoutAgoraCredentials } from './agora-rtc.js';
 import { createDetachedOpeningOwner } from './detached-opening-owner.js';
 import { openingTarget, readOpeningRecord, readTargetOpening, requireOpeningReaderEnd } from './opening-reader-frame.js';
 
@@ -81,7 +82,7 @@ export function launchOpeningReader({ mediaPath, ownCursor, signal, sourceIdenti
     signal.throwIfAborted();
     // Registration can call the reaper synchronously, before a child exists.
     if (stopping) throw new DOMException('Opening reader stopped before launch', 'AbortError');
-    child = spawn(binary, [], { stdio: ['pipe', 'pipe', 'inherit', fd] });
+    child = spawn(binary, [], { env: withoutAgoraCredentials(), stdio: ['pipe', 'pipe', 'inherit', fd] });
     child.once('close', () => { closed = true; });
     child.on('error', () => {});
     child.stdin.on('error', () => {});

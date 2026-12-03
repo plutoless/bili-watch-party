@@ -35,6 +35,10 @@ For releases that reach production, a successful CI run covers the build, deploy
 
 CI 的 R2 后台配置由两项 R2 Variable 和两项 R2 Secret 组成。四项均留空时，后台沿用主机的 `compose.env`。填写任一项时，四项和 `MEDIA_ORIGIN` 都必填。先按 [R2 公开媒体](r2-media.md#应用配置) 发布支持媒体域的网页，再配置后台。
 
+### RTC 签发配置
+
+`AGORA_APP_ID` 和 `AGORA_APP_CERTIFICATE` 仅由服务进程读取，必须成对配置。显式选择 `BILI_RTC_RUNTIME=owned` 还需要由服务入口提供经过验证的发布运行时，当前生产 CLI 不提供该运行时。服务只为当前房间和代次的已授权席位签发观众 token，发布 token 经私有 FD 7 交给发布进程。签发有效期以代次开始计，最长 15 分钟，此版本没有同代刷新。Agora 侧限制观众发流取决于项目启用 [Co-host token authentication](https://docs.agora.io/en/realtime-media/rtc/build/authenticate-users/deploy-token-server#co-host-token-authentication)。
+
 ## 失败与恢复
 
 - **缺少配置、SSH 不可达或主机密钥异常。** 先核对环境变量、专用账号、runner 网络路径及公开主机密钥。SSH 连通和身份探测通过后才传输后台源码。保留严格校验。

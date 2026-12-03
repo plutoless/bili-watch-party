@@ -1,0 +1,221 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { fstatSync, readSync } from 'node:fs';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import test from 'node:test';
+import { startService } from '../src/server.js';
+import { launchOpeningReader } from '../src/opening-native.js';
+
+const { AccessToken2, ServiceRtc } = createRequire(import.meta.url)('agora-token/src/AccessToken2');
+const appId = '0'.repeat(32);
+const certificate = '1'.repeat(32);
+const password = 'synthetic-issuer-password';
+const url = 'https://www.bilibili.com/video/BV1TDyazeEuY';
+const domain = 'linux-boottime:abcd:time:[1]';
+const env = { HOST_PASSWORD: password, PORT: '0', AGORA_APP_ID: appId, AGORA_APP_CERTIFICATE: certificate };
+
+const readerScript = `
+  if ('AGORA_APP_CERTIFICATE' in process.env || 'AGORA_APP_ID' in process.env ||
+      !require('node:fs').fstatSync(3).isFile()) process.exit(2);
+  let index = 0;
+  process.stdin.on('data', data => {
+    for (const byte of data) {
+      if (byte !== 78) process.exit(2);
+      const header = Buffer.alloc(24);
+      header[0] = index++ === 0 ? 86 : 65;
+      header[1] = index === 1 ? 1 : 0;
+      header.writeUInt32LE(2, 4);
+      process.stdout.write(Buffer.concat([header, Buffer.alloc(2)]));
+    }
+  });
+`;
+const publisherScript = `
+  const fs = require('node:fs');
+  const { Socket } = require('node:net');
+  const { createInterface } = require('node:readline');
+  const startup = JSON.parse(process.argv[1]);
+  if ('AGORA_APP_CERTIFICATE' in process.env || 'AGORA_APP_ID' in process.env ||
+      !fs.fstatSync(7).isFile() || fs.fstatSync(7).nlink !== 0 || !fs.readFileSync(7).length) process.exit(2);
+  const reply = row => fs.writeSync(6, JSON.stringify(row) + '\\n');
+  const stop = new Socket({ fd: 8, readable: true, writable: false });
+  stop.on('end', () => {
+    reply({ event: 'startup-close', startupId: startup.id, generation: startup.generation,
+      domain: startup.domain, nativeCleanup: 'confirmed' });
+    process.exit(0);
+  });
+  stop.resume();
+  const lines = createInterface({ input: process.stdin });
+  lines.on('line', line => {
+    const command = JSON.parse(line);
+    if (command.op !== 'hello') process.exit(3);
+    reply({ id: command.id, event: 'hello', generation: 0, incarnation: 'issuer-test',
+      permitId: '', domain: startup.domain });
+  });
+`;
+
+function checkToken(binding, privileges) {
+  const token = new AccessToken2();
+  assert(token.from_string(binding.token));
+  assert(token.verifySignature(certificate));
+  assert.equal(String(token.appId), appId);
+  assert.equal(token.services.length, 1);
+  const [rtc] = token.services;
+  assert(rtc instanceof ServiceRtc);
+  assert.equal(String(rtc.__channel_name), binding.channel);
+  assert.equal(String(rtc.__uid), String(binding.uid));
+  assert(token.expire > 0 && token.expire <= 900);
+  assert.deepEqual(Object.keys(rtc.__privileges).map(Number), privileges);
+  assert(Object.values(rtc.__privileges).every(seconds => seconds === token.expire));
+}
+
+test('service config issues authenticated audience and private publisher credentials for a single owned generation', async t => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'rtc-issuer-'));
+  const readerExecutable = join(dataDir, 'reader');
+  await writeFile(readerExecutable, '#!' + process.execPath + '\n' + readerScript, { mode: 0o700 });
+  for (const name of ['AGORA_APP_ID', 'AGORA_APP_CERTIFICATE']) {
+    const previous = process.env[name];
+    process.env[name] = env[name];
+    t.after(() => {
+      if (previous === undefined) delete process.env[name];
+      else process.env[name] = previous;
+    });
+  }
+  const options = { env: { ...env, DATA_DIR: dataDir },
+    importVideo: async ({ output }) => { await writeFile(output, 'inert source'); return 15; } };
+  let app;
+  t.after(async () => {
+    try { await app?.close(); }
+    finally { await rm(dataDir, { recursive: true, force: true }); }
+  });
+  let clock = 1_000;
+  const scopes = [];
+  let input, publisherClosed, readerFailure;
+  const rtcRuntime = {
+    clockNow: () => clock,
+    acquirePublisher({ scope, generation }) {
+      scopes.push(scope);
+      return {
+        sample: () => ({ domain, ns: BigInt(clock) * 1_000_000n }),
+        publisherVideo: { width: 320, height: 180 },
+        launchReader(request) {
+          const child = launchOpeningReader(request, readerExecutable);
+          child.on('error', error => { readerFailure = error.code; });
+          child.on('exit', code => { if (code !== 0) readerFailure = code; });
+          return child;
+        },
+        launchPublisher(request, _cursor, { fd, env: childEnv }) {
+          const file = fstatSync(fd);
+          assert(file.isFile() && file.nlink === 0 && (file.mode & 0o777) === 0o600 && file.size <= 4096);
+          // Positioned read leaves the inherited file offset available to the child.
+          const bytes = Buffer.alloc(file.size);
+          assert.equal(readSync(fd, bytes, 0, bytes.length, 0), bytes.length);
+          input = JSON.parse(bytes);
+          assert.equal(request.startup.generation, generation);
+          assert.equal(request.roomId, scope.roomId);
+          assert.equal(request.attempt, scope.attempt);
+          const child = spawn(process.execPath, ['-e', publisherScript, JSON.stringify(request.startup)], {
+            env: childEnv, stdio: ['pipe', 'ignore', 'ignore', 'pipe', 'pipe', 'ignore', 'pipe', fd, 'pipe'],
+          });
+          publisherClosed = once(child, 'close');
+          return child;
+        },
+      };
+    },
+  };
+
+  await assert.rejects(startService({ ...options, env: { ...options.env, AGORA_APP_ID: undefined } }), /Agora signing configuration/);
+  await assert.rejects(startService({ ...options, env: { ...options.env, AGORA_APP_CERTIFICATE: 'invalid' } }), /Agora signing configuration/);
+  const selected = { ...options, env: { ...options.env, BILI_RTC_RUNTIME: 'owned' } };
+  await assert.rejects(startService(selected), /owned RTC runtime/);
+  await assert.rejects(startService({ ...selected, env: { ...selected.env, BILI_RTC_RUNTIME: 'unknown' }, rtcRuntime }), /owned RTC runtime/);
+  await assert.rejects(startService({ ...selected, env: {
+    ...selected.env, AGORA_APP_ID: undefined, AGORA_APP_CERTIFICATE: undefined,
+  }, rtcRuntime }), /requires Agora signing configuration/);
+  app = await startService({ ...options, env: { ...options.env, DATA_DIR: join(dataDir, 'default') }, rtcRuntime });
+  const send = (path, body, cookie) => fetch(app.localOrigin + path, {
+    method: body === undefined ? 'GET' : 'POST',
+    headers: { ...(cookie && { Cookie: cookie }),
+      ...(body !== undefined && { Origin: app.origin, 'Content-Type': 'application/json' }) },
+    body: body === undefined ? undefined : JSON.stringify(body),
+    signal: AbortSignal.timeout(2000),
+  });
+  const cookieOf = response => response.headers.get('set-cookie').split(';')[0];
+  let host = cookieOf(await send('/api/session', { password }));
+  const defaultRoom = await (await send('/api/rooms', { url }, host)).json();
+  assert.equal(defaultRoom.delivery, undefined);
+  assert.equal(scopes.length, 0);
+  await app.close();
+  app = await startService({ ...selected, rtcRuntime });
+  host = cookieOf(await send('/api/session', { password }));
+  const room = await (await send('/api/rooms', { url }, host)).json();
+  assert.equal(room.delivery, 'rtc');
+  assert.equal(room.mediaUrl, null);
+  const path = '/api/rooms/' + room.id;
+  let readyRoom;
+  for (let i = 0; i < 250 && readyRoom?.status !== 'ready'; i++) {
+    readyRoom = await (await send(path, undefined, host)).json();
+    if (readyRoom.status !== 'ready') await delay(10);
+  }
+  assert.equal(readyRoom?.status, 'ready');
+  const joined = await send(path + '/join', { token: room.invitation.token });
+  const visitor = cookieOf(joined), { requestId } = await joined.json();
+  const hostPage = randomUUID(), visitorPage = randomUUID();
+  const observe = async (role, playerId, cookie, fields = {}) => {
+    const response = await send(path + '/playback', { role, playerId, action: 'observe', ...fields }, cookie);
+    const body = await response.json();
+    if (body.binding) assert.equal(response.headers.get('cache-control'), 'no-store');
+    return body;
+  };
+  const noBinding = response => assert.equal(response.binding, undefined);
+  noBinding(await observe('visitor', visitorPage, visitor));
+  assert.equal(scopes.length, 0);
+  assert.equal((await send(path + '/approve', { requestId, playerId: hostPage, startPlayback: true }, host)).status, 200);
+  noBinding(await observe('host', randomUUID(), host));
+  noBinding(await observe('visitor', visitorPage));
+  noBinding(await observe('host', hostPage, visitor));
+  let hostView;
+  for (let i = 0; i < 250 && !hostView?.binding; i++) {
+    hostView = await observe('host', hostPage, host, { channel: 'foreign', uid: 0, expiry: 100000 });
+    if (!hostView.binding) await delay(10);
+  }
+  assert(hostView?.binding, 'expected owned binding; phase=' + hostView?.phase +
+    ', acquired=' + scopes.length + ', fd-read=' + Boolean(input) + ', reader=' + readerFailure);
+  const guestView = await observe('visitor', visitorPage, visitor);
+  assert(guestView.binding);
+  noBinding(await observe('visitor', randomUUID(), visitor));
+  const h = hostView.binding.rtc, g = guestView.binding.rtc;
+  assert.deepEqual(hostView.binding.scope, scopes[0]);
+  assert.deepEqual(guestView.binding.scope, scopes[0]);
+  assert.equal(scopes.length, 1);
+  assert(input && input.appId === appId);
+  assert.equal(h.channel, g.channel);
+  assert.equal(h.channel, input.channel);
+  assert.match(input.channel, /^bwp-[a-f0-9]{32}$/);
+  assert.equal(h.publisher, Number(input.uid));
+  assert.equal(g.publisher, h.publisher);
+  assert([Number(input.uid), h.uid, g.uid].every(uid => Number.isInteger(uid) && uid > 0 && uid <= 0xffffffff));
+  assert.equal(new Set([Number(input.uid), h.uid, g.uid]).size, 3);
+  checkToken(h, [1]);
+  checkToken(g, [1]);
+  checkToken(input, [1, 2, 3, 4]);
+  for (const view of [hostView, guestView]) {
+    const wire = JSON.stringify(view);
+    assert(!wire.includes(certificate) && !wire.includes(input.token));
+  }
+  const cached = await observe('host', hostPage, host);
+  assert.deepEqual(cached.binding, hostView.binding);
+  clock = 6_000; // Exclusive owner cutoff at equality.
+  noBinding(await observe('host', hostPage, host));
+  const expired = await send(path + '/playback', { role: 'visitor', playerId: visitorPage, action: 'ready',
+    scope: guestView.scope, proof: guestView.binding.proof, position: 0 }, visitor);
+  assert.equal(expired.status, 409);
+  noBinding(await expired.json());
+  assert.equal((await publisherClosed)[0], 0);
+  assert.equal(scopes.length, 1);
+});

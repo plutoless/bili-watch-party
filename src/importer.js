@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
+import { withoutAgoraCredentials } from './agora-rtc.js';
 
 const run = promisify(execFile);
 const bilibiliApi = 'https://api.bilibili.com';
@@ -199,15 +200,16 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     await download(audio, audioFile, referer, signal);
     update({ status: 'preparing' });
     try {
+      const env = withoutAgoraCredentials();
       await run(ffmpeg, [
         '-nostdin', '-v', 'error', '-protocol_whitelist', 'file', '-f', 'mov', '-i', videoFile,
         '-protocol_whitelist', 'file', '-f', 'mov', '-i', audioFile,
         '-map', '0:v:0', '-map', '1:a:0', '-c', 'copy', '-movflags', '+faststart', output,
-      ], { signal, timeout: 120_000 });
+      ], { env, signal, timeout: 120_000 });
       const { stdout } = await run(ffprobe, [
         '-v', 'error', '-protocol_whitelist', 'file',
         '-show_entries', 'stream=codec_name,codec_type,duration:format=duration', '-of', 'json', output,
-      ], { signal, timeout: 30_000 });
+      ], { env, signal, timeout: 30_000 });
       const media = JSON.parse(stdout);
       const types = [['video', 'h264'], ['audio', 'aac']];
       for (const [type, codec] of types) {
