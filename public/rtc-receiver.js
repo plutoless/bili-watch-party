@@ -1,10 +1,13 @@
+const publicationFlags = { audio: 'hasAudio', video: 'hasVideo' };
+
 // Attach only the two tracks of this room's publisher to the selected elements.
 async function joinAudience({ sdk, binding, video, audio, mediaStream, signal, lost }) {
   sdk.disableLogUpload();
   const client = sdk.createClient({ mode: 'live', codec: 'h264' });
   const tracks = new Map();
   const pending = new Set();
-  let closing, joining, connected = false, qualified = false;
+  const earlyPublications = new Map();
+  let closing, joining, joined = false, connected = false, qualified = false;
 
   function cease() {
     if (closing) return;
@@ -18,8 +21,13 @@ async function joinAudience({ sdk, binding, video, audio, mediaStream, signal, l
   }
 
   async function published(user, type) {
-    if (closing || user.uid !== binding.publisher || !['video', 'audio'].includes(type) ||
+    if (closing || signal.aborted || user.uid !== binding.publisher || !Object.hasOwn(publicationFlags, type) ||
         tracks.has(type) || pending.has(type)) return;
+    if (!joined) {
+      // Agora may report existing publications before join has returned our exact UID.
+      earlyPublications.set(type, user);
+      return;
+    }
     pending.add(type);
     try {
       await client.subscribe(user, type);
@@ -72,6 +80,17 @@ async function joinAudience({ sdk, binding, video, audio, mediaStream, signal, l
     return closing;
   }
 
+  function reconcile() {
+    if (closing || signal.aborted || client.connectionState !== 'CONNECTED' ||
+        tracks.size + pending.size >= 2) return;
+    const user = client.remoteUsers?.find(remote => remote.uid === binding.publisher);
+    for (const [type, flag] of Object.entries(publicationFlags)) {
+      if (tracks.has(type) || pending.has(type)) continue;
+      const visible = user?.[flag] === true;
+      if (visible) void published(user, type);
+    }
+  }
+
   function live() {
     if (!connected || closing || client.connectionState !== 'CONNECTED' || tracks.size !== 2) return false;
     const selected = [...tracks.values()].every(({ native, element, stream }) =>
@@ -88,7 +107,12 @@ async function joinAudience({ sdk, binding, video, audio, mediaStream, signal, l
     joining = Promise.resolve(client.join(binding.app, binding.channel, binding.token, binding.uid));
     if (await joining !== binding.uid || closing) throw new Error('Wrong audience join');
     connected = true;
-    return { live, qualify() { return qualified = live(); }, close };
+    joined = true;
+    for (const [type, user] of earlyPublications) {
+      if (user[publicationFlags[type]] !== false) void published(user, type);
+    }
+    earlyPublications.clear();
+    return { live, reconcile, qualify() { return qualified = live(); }, close };
   } catch (error) {
     await close();
     throw error;
@@ -122,7 +146,10 @@ export function createRtcReceiver({
         joinAudience({ sdk, binding: binding.rtc, video, audio, mediaStream, signal: controller.signal, lost }));
       const tracks = joined.then(async selection => {
         const until = performance.now() + 4500;
-        while (same() && !selection.live() && performance.now() < until) await delay();
+        while (same() && !selection.live() && performance.now() < until) {
+          selection.reconcile();
+          await delay();
+        }
         if (!same() || !selection.live()) throw new Error('No current selected tracks');
         remote = selection;
       });
