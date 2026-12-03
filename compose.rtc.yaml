@@ -1,5 +1,6 @@
 services:
   app:
+    init: true
     environment:
       AGORA_APP_ID: ${AGORA_APP_ID:?Set the owned RTC project ID}
       AGORA_APP_CERTIFICATE: ${AGORA_APP_CERTIFICATE:?Set the owned RTC signing certificate}
