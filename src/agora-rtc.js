@@ -12,7 +12,7 @@ export function withoutAgoraCredentials(env = process.env) {
   return rest;
 }
 
-export function configuredAgoraRtc(env, runtime) {
+export function configuredAgoraRtc(env, runtime, { wallNow = Date.now } = {}) {
   const { AGORA_APP_ID: app, AGORA_APP_CERTIFICATE: certificate, BILI_RTC_RUNTIME: selection } = env;
   const configured = typeof app === 'string' && key.test(app) &&
     typeof certificate === 'string' && key.test(certificate);
@@ -27,7 +27,7 @@ export function configuredAgoraRtc(env, runtime) {
   if (!configured) throw new Error('RTC selection requires Agora signing configuration');
   const clock = runtime.clockNow();
   if (!Number.isSafeInteger(clock) || clock < 0) throw new Error('Invalid owned RTC runtime clock');
-  const { RtcTokenBuilder, RtcRole } = require('agora-token');
+  const { AccessToken2, ServiceRtc } = require('agora-token/src/AccessToken2');
   const clockNow = () => runtime.clockNow();
   return {
     clockNow,
@@ -42,34 +42,50 @@ export function configuredAgoraRtc(env, runtime) {
       // Three nearby uint32 values on a fresh channel are distinct without retries.
       const publisher = randomInt(1, 0xfffffffe);
       const seats = { host: publisher + 1, visitor: publisher + 2 };
-      const began = clockNow();
-      const wallBegan = Date.now();
-      const secondsLeft = () => Math.floor((credentialLifetimeMs -
-        Math.max(0, clockNow() - began, Date.now() - wallBegan)) / 1000);
+      const monotonicEnd = clockNow() + credentialLifetimeMs;
+      const wallEnd = wallNow() + credentialLifetimeMs;
+      function times() {
+        const wall = wallNow();
+        const remaining = monotonicEnd - clockNow();
+        const issued = Math.floor(wall / 1000);
+        const expiry = Math.floor(Math.min(wallEnd, wall + remaining) / 1000);
+        if (Number.isSafeInteger(issued) && issued > 0 && issued <= 0xffffffff &&
+            Number.isSafeInteger(expiry) && expiry > issued && remaining > 0) return { issued, expiry };
+      }
       let publisherTaken = false;
-      function issue(uid, role) {
-        const seconds = secondsLeft();
-        if (!Number.isSafeInteger(seconds) || seconds < 1 || !isCurrent()) {
-          throw new Error('RTC credentials are no longer current');
+      function issue(uid, publishes = false) {
+        if (!isCurrent()) throw new Error('RTC credentials are no longer current');
+        const time = times();
+        if (!time) throw new Error('RTC credentials are no longer current');
+        const seconds = time.expiry - time.issued;
+        const rtc = new ServiceRtc(channel, uid);
+        rtc.add_privilege(ServiceRtc.kPrivilegeJoinChannel, seconds);
+        if (publishes) {
+          rtc.add_privilege(ServiceRtc.kPrivilegePublishAudioStream, seconds);
+          rtc.add_privilege(ServiceRtc.kPrivilegePublishVideoStream, seconds);
+          rtc.add_privilege(ServiceRtc.kPrivilegePublishDataStream, seconds);
         }
-        const token = RtcTokenBuilder.buildTokenWithUid(app, certificate, channel, uid, role, seconds, seconds);
+        // The official builder signs this timestamp without sampling its own wall clock.
+        const builder = new AccessToken2(app, certificate, time.issued, seconds);
+        builder.add_service(rtc);
+        const token = builder.build();
         if (typeof token !== 'string' || !token.startsWith('007')) throw new Error('RTC token issuance failed');
         return token;
       }
       return {
         ...transport,
-        credentialsCurrent: () => secondsLeft() > 0,
+        credentialsCurrent: () => times() !== undefined,
         audience(role) {
           if (!Object.hasOwn(seats, role)) throw new Error('Invalid owned RTC audience role');
           const uid = seats[role];
-          return { app, channel, publisher, uid, token: issue(uid, RtcRole.SUBSCRIBER) };
+          return { app, channel, publisher, uid, token: issue(uid) };
         },
         launchPublisher(request, cursor) {
           if (publisherTaken || request.generation !== generation || request.startup?.generation !== generation ||
               request.roomId !== scope.roomId || request.attempt !== scope.attempt) {
             throw new Error('Invalid owned RTC publisher launch');
           }
-          const token = issue(publisher, RtcRole.PUBLISHER);
+          const token = issue(publisher, true);
           publisherTaken = true;
           const bytes = Buffer.from(JSON.stringify({ appId: app, channel, uid: String(publisher), token, width, height }));
           return withPublisherInput(join(request.inputDir, 'publisher.input'), bytes, fd =>
