@@ -1,6 +1,10 @@
 # B 站一起看
 
-房主登录后粘贴 B 站普通投稿链接，一次提交即可进入房间。后台导入可公开播放的对应分 P 并合并为 MP4，同时房主可以分享或复制自动生成的私密邀请。剪贴板不可用时，页面会选中链接供手动复制。访客在手机浏览器打开链接就会发出加入申请，无需安装或注册。房主可直接批准单份申请，有多份申请时可用申请编号核对。房主批准后，访客占用唯一席位。房主也可以从同一浏览器的首页继续最近打开且仍然有效的房间。
+Sign in as the host and paste a public Bilibili BV link into **Create viewing**. Each new viewing opens a distinct Room URL and starts preparing the selected part. The page shows the import status and offers an in-place retry for recoverable failures.
+
+Use **Pairing management** on the host homepage to create a one-time invitation. Open it in the guest browser and use the request code to approve the pairing as host. The guest browser can bookmark `/pair`, which opens the latest Room assigned to its active Pairing. A new Room gets the Pairing active at creation. Approval can assign the latest viewing if its guest seat has never been assigned. Revoking the pairing removes that browser's access, and rooms already assigned to it keep their original audience.
+
+Paired Rooms can show both seats' presence during import. Issue #39 covers the flow through source readiness. The playback and per-room invitation behavior below applies to legacy Rooms, including those created by the prior web revision during a backend-first update.
 
 视频就绪后，两端各点一次「准备好了」。页面显示双方的就绪情况，房主可播放、暂停或拖动进度。访客的播放器自动跟随。跳转时，两端会暂停并等待在目标位置就绪，随后按房主原先的播放状态继续或保持暂停。如果浏览器阻止起播，页面会提示再次点按，房间会等待。
 
@@ -67,7 +71,7 @@ HTTPS 模式下房主和访客 Cookie 都带 `Secure`、`HttpOnly` 和 `SameSite
 
 ## 支持的片源与恢复
 
-- 支持 `https://www.bilibili.com/video/BV1TDyazeEuY` 形式的 BV 投稿地址。用 `?p=2` 等参数指定分 P，省略时导入 P1。同一投稿和分 P 的再次提交打开原有活动房间。结束后可以为同一片源创建新房间。
+- The importer accepts public BV submissions such as `https://www.bilibili.com/video/BV1TDyazeEuY`. Add `?p=2` for part 2. The default is part 1. Retrying a create request returns its original Room. Submitting the same part as a new viewing creates a different Room.
 - 导入页显示等待、下载、准备、就绪或失败。网络异常、服务重启导致中断等可恢复错误可在原房间重试。重试请求针对页面上显示的失败尝试，同一请求只会启动一次新尝试。
 - 使用可公开获取的 H.264/AAC 分离轨道（至多 480p，每条轨道最大 512 MiB）。支持范围为 BV 投稿及其分 P。
 
@@ -78,9 +82,18 @@ npm run check
 npm test
 ```
 
+The pairing and import browser check uses three fresh desktop WebKit contexts and a controlled local importer.
+
+```sh
+npx playwright install webkit
+node --test test/pairing-browser.test.js
+```
+
 需要浏览器验证时按 [项目验收规则](AGENTS.md#validation) 使用桌面 WebKit。使用 Playwright 时可用 `npx playwright install webkit` 安装所需浏览器。多人流程使用独立会话。
 
 ### 明确要求 Chromium 或混合引擎时
+
+The Chromium and mixed-engine commands below describe the legacy viewing flow. Run them against a revision or deployment that still offers that flow from its homepage.
 
 现有 `npm run test:browser` 会启动 Chromium 和 WebKit。仅在项目负责人明确要求本轮使用 Chromium 时，才运行下列命令。
 

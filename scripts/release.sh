@@ -145,7 +145,7 @@ active_web() {
 check_web() {
   local origin=$1 status path
   shift
-  for path in / /rooms/00000000-0000-4000-8000-000000000000 /invite/00000000-0000-4000-8000-000000000000; do
+  for path in / /pair /rooms/00000000-0000-4000-8000-000000000000 /invite/00000000-0000-4000-8000-000000000000; do
     status=$(curl_request "$@" -o "$work/page" -w '%{http_code}' "$origin$path?release=$RELEASE_SHA") &&
       [[ $status == 200 ]] && cmp -s "$index" "$work/page" || return 1
   done

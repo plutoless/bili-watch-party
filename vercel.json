@@ -5,6 +5,7 @@
   "buildCommand": "npm run build:web",
   "outputDirectory": "dist",
   "rewrites": [
+    { "source": "/pair", "destination": "/index.html" },
     { "source": "/rooms/:id([a-f0-9-]+)", "destination": "/index.html" },
     { "source": "/invite/:id([a-f0-9-]+)", "destination": "/index.html" }
   ],

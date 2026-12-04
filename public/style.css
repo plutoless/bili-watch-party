@@ -58,8 +58,6 @@ button, .button-link {
   cursor: pointer;
 }
 .button-link { border-radius: .65rem; text-decoration: none; }
-#recent-room h2 { font-size: 1.125rem; margin: 0; }
-#recent-room-title { overflow-wrap: anywhere; }
 form button { width: 100%; margin-top: 1rem; }
 button:disabled { opacity: .62; cursor: wait; }
 :focus-visible { outline: 2px solid #9bd9ff; outline-offset: 3px; }
@@ -134,3 +132,61 @@ html.room-fullscreen { overflow: hidden; }
 .secondary { color: #e6f0fa; background: #263649; border-color: #516071; }
 #join-requests { list-style: none; display: grid; gap: .5rem; padding: 0; }
 #join-requests:empty { display: none; }
+
+.viewing-home, .paired-room { padding: clamp(1rem, 4vw, 1.5rem); }
+.viewing-home {
+  color-scheme: light;
+  color: #17332b;
+  background: #f2f8f5;
+  border: 1px solid #cadad2;
+}
+.viewing-home h1, .paired-room h1 { margin-bottom: .75rem; }
+.viewing-home label, .viewing-home .viewing-banner { color: #49665b; }
+.viewing-home input { background: #fff; border-color: #abc5bb; }
+.viewing-home input::placeholder { color: #526e63; }
+.viewing-home .error { color: #932e23; }
+.viewing-home form button { margin-top: 2.5rem; color: #fff; background: #115b47; }
+.viewing-banner {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: .625rem;
+  color: #b3c3d2;
+  font-size: .875rem;
+  font-weight: 650;
+}
+.viewing-banner a { color: inherit; text-decoration: none; font-weight: inherit; }
+.text-button { background: transparent; color: inherit; padding: 0 .25rem; }
+.paired-room {
+  max-width: 34rem;
+  background: #111b25;
+  border: 1px solid #344452;
+}
+.paired-room #status { margin-bottom: .25rem; }
+#room-preview {
+  display: flex;
+  justify-content: space-between;
+  align-items: end;
+  gap: .5rem;
+  min-height: 6.5rem;
+  padding: .625rem;
+  border-radius: .65rem;
+  background: linear-gradient(155deg, #293844, #17252d);
+  color: #c5d5e0;
+  font-size: .875rem;
+}
+#presence-status { margin: 0; }
+#room-duration { padding: .125rem .4rem; border-radius: .25rem; background: #0e1923; font-variant-numeric: tabular-nums; }
+.paired-room #retry { width: 100%; }
+#pairing-tools {
+  width: min(100% - 2rem, 30rem);
+  padding: 1rem;
+  background: #1b2632;
+  color: #f1f5f9;
+  border: 1px solid #516071;
+  border-radius: 1rem;
+}
+#pairing-tools::backdrop { background: #0009; }
+#pairing-tools form { float: right; }
+#pairing-tools form button { margin: 0; }
+#copy-pairing { margin-top: .5rem; }
