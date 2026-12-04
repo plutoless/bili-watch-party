@@ -53,8 +53,13 @@ test('host, paired guest and unpaired desktop WebKit sessions exercise the impor
   await host.locator('#invite-pairing').click();
   const link = host.locator('#pairing-url');
   await link.waitFor();
-  await guest.goto(await link.inputValue());
+  const invitation = await link.inputValue();
+  await guest.goto(invitation);
   await visibleText(guest, 'entry-status', '等待房主批准');
+  const secondGuestTab = await guest.context().newPage();
+  await secondGuestTab.goto(invitation);
+  await visibleText(secondGuestTab, 'entry-error', '已使用');
+  await secondGuestTab.close();
   await host.locator('#approve-pairing').click();
   await visibleText(guest, 'entry-status', '等待房主新建观影');
   await visibleText(host, 'pairing-status', '已配对');
@@ -84,6 +89,9 @@ test('host, paired guest and unpaired desktop WebKit sessions exercise the impor
   await stranger.goto(firstUrl);
   await waitForStatus(stranger, 'unauthorized');
   assert.equal(await stranger.locator('#title').textContent(), '观影房间');
+  await guest.evaluate(() => {
+    sessionStorage.setItem('watch-party-seat:' + location.pathname, JSON.stringify({ tabId: 'invalid', generation: '1' }));
+  });
   await Promise.all([host.reload(), guest.reload()]);
   assert.equal(host.url(), firstUrl);
   assert.equal(guest.url(), firstUrl);
@@ -114,4 +122,15 @@ test('host, paired guest and unpaired desktop WebKit sessions exercise the impor
   await host.locator('#open-pairing').click();
   await host.locator('#revoke-pairing').click();
   await Promise.all([waitForStatus(guest, 'unauthorized'), waitForStatus(entry, 'unauthorized')]);
+
+  await host.locator('#invite-pairing').click();
+  await link.waitFor();
+  await stranger.goto(await link.inputValue());
+  await visibleText(stranger, 'entry-status', '等待房主批准');
+  await host.locator('#approve-pairing').click();
+  await visibleText(stranger, 'entry-status', '等待房主新建观影');
+  await stranger.goto(latest);
+  await waitForStatus(stranger, 'unauthorized');
+  await stranger.goto(firstUrl);
+  await waitForStatus(stranger, 'unauthorized');
 });

@@ -2,50 +2,67 @@ import { randomUUID } from 'node:crypto';
 
 const leaseMs = 8_000;
 
-export function createPresence(now) {
-  const rooms = new Map();
+export function createPresence(db, now) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS room_pages (
+      roomId TEXT NOT NULL REFERENCES paired_rooms(id) ON DELETE CASCADE,
+      role TEXT NOT NULL,
+      tabId TEXT NOT NULL,
+      pageId TEXT NOT NULL,
+      generation INTEGER NOT NULL,
+      binding TEXT,
+      PRIMARY KEY (roomId, role, tabId)
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS current_room_page ON room_pages(roomId, role) WHERE binding IS NOT NULL;
+  `);
+  const tab = db.prepare('SELECT pageId, generation, binding FROM room_pages WHERE roomId = ? AND role = ? AND tabId = ?');
+  const owner = db.prepare('SELECT binding FROM room_pages WHERE roomId = ? AND role = ? AND binding IS NOT NULL');
+  const retire = db.prepare('UPDATE room_pages SET binding = NULL WHERE roomId = ? AND role = ? AND binding IS NOT NULL');
+  const claim = db.prepare(`
+    INSERT INTO room_pages VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT (roomId, role, tabId) DO UPDATE
+    SET pageId = excluded.pageId, generation = excluded.generation, binding = excluded.binding
+  `);
+  const leases = new Map();
 
-  function seat(id, role, identity) {
-    let room = rooms.get(id);
-    if (!room) rooms.set(id, room = {});
-    if (room[role]?.identity !== identity) {
-      room[role] = { identity, generations: new Map(), current: null };
-    }
-    return room[role];
+  function occupy(id, role) {
+    if (!leases.has(id)) leases.set(id, {});
+    leases.get(id)[role] = now() + leaseMs;
   }
 
   return {
-    open(id, role, identity, { tabId, pageId, generation }) {
-      const entry = seat(id, role, identity);
-      const previous = entry.generations.get(tabId) ?? 0;
-      const current = entry.current;
-      if (generation < previous) return null;
-      if (generation === previous) {
-        if (current?.pageId !== pageId || current.tabId !== tabId || current.generation !== generation) return null;
-        current.until = now() + leaseMs;
-        return current.binding;
+    open(id, role, { tabId, pageId, generation }) {
+      const previous = tab.get(id, role, tabId);
+      if (previous && generation <= previous.generation) {
+        if (!previous.binding || pageId !== previous.pageId || generation !== previous.generation) return null;
+        occupy(id, role);
+        return previous.binding;
       }
-      entry.generations.set(tabId, generation);
       const binding = randomUUID();
-      entry.current = { tabId, pageId, generation, binding, until: now() + leaseMs };
+      db.exec('BEGIN');
+      try {
+        retire.run(id, role);
+        claim.run(id, role, tabId, pageId, generation, binding);
+        db.exec('COMMIT');
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
+      occupy(id, role);
       return binding;
     },
-    renew(id, role, identity, binding) {
-      const entry = rooms.get(id)?.[role];
-      if (!entry) return 'missing';
-      if (entry.identity !== identity) return 'superseded';
-      if (entry.current?.binding !== binding) return 'superseded';
-      entry.current.until = now() + leaseMs;
-      return 'current';
+    renew(id, role, binding) {
+      if (owner.get(id, role)?.binding !== binding) return false;
+      occupy(id, role);
+      return true;
     },
-    view(id, guestIdentity) {
-      const room = rooms.get(id);
+    view(id, guestEligible) {
+      const room = leases.get(id);
       const time = now();
       return {
-        host: (room?.host?.current?.until ?? -Infinity) > time,
-        guest: Boolean(guestIdentity) && room?.guest?.identity === guestIdentity && room.guest.current.until > time,
+        host: (room?.host ?? -Infinity) > time,
+        guest: guestEligible && (room?.guest ?? -Infinity) > time,
       };
     },
-    end: id => rooms.delete(id),
   };
 }

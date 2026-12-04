@@ -6,10 +6,10 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout } from 'node:timers/promises';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
 import { createImporter, ImportError } from '../src/importer.js';
 import { createR2Media } from '../src/r2-media.js';
 import { startServer } from '../src/server.js';
-import { legacyRoom } from './legacy-room-fixture.js';
 import { startR2Fixture } from './r2-fixture.js';
 
 const source = 'https://www.bilibili.com/video/BV1TDyazeEuY';
@@ -43,22 +43,22 @@ test('R2 retries preserve one publication across an ambiguous write and restart'
 
   storage.publicReadable = false;
   storage.nextUpload = 'dropResponse';
-  await Promise.all([retry(2), retry(2)]);
-  assert.equal((await app.status(cookie, id, 'failed')).attempt, 3);
+  await Promise.all([retry(1), retry(1)]);
+  assert.equal((await app.status(cookie, id, 'failed')).attempt, 2);
   assert.equal(storage.objects.size, 1);
   await app.restart();
   cookie = await app.login();
   // A previous PUT can commit just after the retry observes an absent object.
   storage.nextHeadMissing = true;
-  await retry(3);
+  await retry(2);
   const unreadable = await app.status(cookie, id, 'failed');
-  assert.equal(unreadable.attempt, 4);
+  assert.equal(unreadable.attempt, 3);
   assert.equal(unreadable.mediaUrl, null);
   assert.equal(storage.writes, 1);
   assert.equal(storage.conflicts, 1);
 
   storage.publicReadable = true;
-  await retry(4);
+  await retry(3);
   const ready = await app.status(cookie, id, 'ready');
   assert.equal(await (await fetch(ready.mediaUrl)).text(), 'synthetic object');
   assert.equal(storage.writes, 1);
@@ -107,8 +107,8 @@ async function setup(t, importVideo, { prepareData, ...options } = {}) {
     await app?.close();
     await rm(dataDir, { recursive: true, force: true });
   });
-  async function start() {
-    app = await startServer({ dataDir, password: fixturePassword, port: 0, importVideo, ...options });
+  async function start(startBackend = startServer) {
+    app = await startBackend({ dataDir, password: fixturePassword, port: 0, importVideo, ...options });
   }
   await prepareData?.(dataDir);
   await start();
@@ -131,8 +131,8 @@ async function setup(t, importVideo, { prepareData, ...options } = {}) {
     return response.headers.get('set-cookie').split(';')[0];
   }
   async function submit(cookie, url = source) {
-    return legacyRoom(dataDir, url, options.now ?? Date.now, (path, body) =>
-      request(path, { cookie, ...(body && { method: 'POST', body }) }));
+    const response = await request('/api/rooms', { cookie, method: 'POST', body: { url } });
+    return [response.status, await response.json()];
   }
   async function create(cookie, url = source, requestId = randomUUID()) {
     const response = await request('/api/rooms', { cookie, method: 'POST', body: { url, requestId } });
@@ -151,10 +151,10 @@ async function setup(t, importVideo, { prepareData, ...options } = {}) {
   return {
     request, login, submit, create, status,
     dataDir,
-    async restart() {
+    async restart(startBackend) {
       await app.close();
       app = null;
-      await start();
+      await start(startBackend);
     },
   };
 }
@@ -271,20 +271,21 @@ async function issuePairing(app, host) {
   return (await response.json()).token;
 }
 
-async function guestBrowser(app, previousCookie) {
-  const response = await post(app, guestEntry, previousCookie, {});
-  assert.equal(response.status, 200);
-  const cookie = response.headers.get('set-cookie');
+function guestCookie(response) {
+  const [cookie] = response.headers.getSetCookie();
   assert.match(cookie, /; HttpOnly; SameSite=Strict; Max-Age=\d+$/);
   return cookie.split(';')[0];
 }
 
-async function approvePairing(app, host, guest, invitation) {
-  const response = await post(app, guestEntry, guest, { token: invitation });
+async function approvePairing(app, host, previousCookie) {
+  const response = await post(app, guestEntry, previousCookie, {
+    token: await issuePairing(app, host), attemptId: randomUUID(),
+  });
   assert.equal(response.status, 200);
   const { state, requestId } = await response.json();
   assert.equal(state, 'pending');
   assert.equal((await post(app, pairingPath, host, { action: 'approve', requestId })).status, 200);
+  return guestCookie(response);
 }
 
 test('Pairing authorizes one browser, persists across restart, and revokes every paired Room', async t => {
@@ -294,18 +295,24 @@ test('Pairing authorizes one browser, persists across restart, and revokes every
   });
   let host = await app.login();
   assert.equal((await app.request('/pair')).status, 200);
+  const [, earlierUnassigned] = await app.create(host);
   const [, room] = await app.create(host);
   const roomPath = '/api/rooms/' + room.id;
-  assert.equal((await post(app, '/api/rooms', host, { url: source })).status, 400);
+  assert.equal((await post(app, '/api/rooms', host, { url: source, requestId: null })).status, 400);
   assert.equal((await post(app, pairingPath, null, { action: 'invite' })).status, 401);
-  const invite = await issuePairing(app, host);
-  const [guest, stranger] = await Promise.all([guestBrowser(app), guestBrowser(app)]);
-  const pending = await post(app, guestEntry, guest, { token: invite });
+  const redeem = { token: await issuePairing(app, host), attemptId: randomUUID() };
+  const pending = await post(app, guestEntry, null, redeem);
   assert.equal(pending.status, 200);
+  const guest = guestCookie(pending);
   const { requestId } = await pending.json();
-  assert.deepEqual(await (await post(app, guestEntry, guest, { token: invite })).json(),
-    { state: 'pending', requestId });
-  assert.equal((await post(app, guestEntry, stranger, { token: invite })).status, 409);
+  const replay = await post(app, guestEntry, null, redeem);
+  assert.equal(guestCookie(replay), guest);
+  assert.deepEqual(await replay.json(), { state: 'pending', requestId });
+  for (const invalid of [{}, { ...redeem, attemptId: randomUUID() }]) {
+    const other = await post(app, guestEntry, null, invalid);
+    assert.equal(other.status, invalid.attemptId ? 409 : 400);
+    assert.equal(other.headers.get('set-cookie'), null);
+  }
   assert.equal((await post(app, pairingPath, guest, { action: 'approve', requestId })).status, 401);
   assert.equal((await app.request(roomPath, { cookie: guest })).status, 401);
   assert.equal((await post(app, pairingPath, host, { action: 'approve', requestId })).status, 200);
@@ -313,12 +320,13 @@ test('Pairing authorizes one browser, persists across restart, and revokes every
   assert.equal((await post(app, roomPath + '/invitation', host, { action: 'generate' })).status, 404);
 
   const getEntry = cookie => app.request(guestEntry, { cookie }).then(response => response.json());
-  assert.deepEqual(await getEntry(stranger), { state: 'unpaired' });
+  assert.deepEqual(await getEntry(), { state: 'unpaired' });
   assert.deepEqual(await getEntry(guest), { state: 'paired', roomId: room.id });
+  assert.equal((await app.request('/api/rooms/' + earlierUnassigned.id, { cookie: guest })).status, 401);
   const ready = await app.status(host, room.id, 'ready');
   assert.equal(ready.mediaUrl, null);
   const media = '/media/' + room.id + '.mp4';
-  assert.equal((await app.request(media, { cookie: stranger })).status, 401);
+  assert.equal((await app.request(media)).status, 401);
   assert.equal((await app.request(media, { cookie: guest })).status, 404);
   assert.equal((await post(app, roomPath + '/playback', guest, {})).status, 404);
 
@@ -339,10 +347,18 @@ test('Pairing authorizes one browser, persists across restart, and revokes every
   assert.equal((await post(app, '/api/rooms/' + latest.id + '/open', guest, guestClaim)).status, 401);
   assert.equal((await app.request(roomPath, { cookie: host }).then(response => response.json())).presence.guest, false);
 
-  const newGuest = await guestBrowser(app, guest);
-  await approvePairing(app, host, newGuest, await issuePairing(app, host));
+  const newGuest = await approvePairing(app, host, guest);
   assert.deepEqual(await getEntry(guest), { state: 'unpaired' });
-  assert.equal((await post(app, roomPath + '/presence', newGuest, { binding: old.binding })).status, 409);
+  assert.deepEqual(await getEntry(newGuest), { state: 'paired', roomId: null });
+  for (const id of [room.id, latest.id]) {
+    const prior = '/api/rooms/' + id;
+    assert.equal((await app.request(prior, { cookie: newGuest })).status, 401);
+    assert.equal((await post(app, prior + '/open', newGuest, guestClaim)).status, 401);
+    assert.equal((await post(app, prior + '/presence', newGuest, { binding: old.binding })).status, 401);
+  }
+  const [, next] = await app.create(host);
+  assert.deepEqual(await getEntry(newGuest), { state: 'paired', roomId: next.id });
+  assert.equal((await app.request('/api/rooms/' + next.id, { cookie: newGuest })).status, 200);
 });
 
 test('Watch Room retry keys keep the latest entry and leave occupied older Rooms accessible', async t => {
@@ -351,8 +367,7 @@ test('Watch Room retry keys keep the latest entry and leave occupied older Rooms
     return 30;
   });
   const host = await app.login();
-  const guest = await guestBrowser(app);
-  await approvePairing(app, host, guest, await issuePairing(app, host));
+  const guest = await approvePairing(app, host);
   const entry = () => app.request(guestEntry, { cookie: guest }).then(response => response.json());
   assert.deepEqual(await entry(), { state: 'paired', roomId: null });
 
@@ -381,7 +396,7 @@ test('Watch Room retry keys keep the latest entry and leave occupied older Rooms
   assert.equal((await entry()).roomId, latest.id);
 });
 
-test('Watch Room migration preserves legacy room IDs and their original invitations', async t => {
+test('Watch Room mixed revisions preserve URL-only creation and legacy invitations', async t => {
   const id = randomUUID();
   const token = 'a'.repeat(64);
   const app = await setup(t, async ({ output }) => {
@@ -416,11 +431,93 @@ test('Watch Room migration preserves legacy room IDs and their original invitati
   const legacy = await (await app.request(legacyPath, { cookie: host })).json();
   assert.equal(legacy.id, id);
   assert.equal(legacy.invitation.token, token);
+  const [replayed, duplicate] = await app.submit(host);
+  assert.equal(replayed, 200);
+  assert.equal(duplicate.id, id);
+  assert.equal(duplicate.invitation.token, token);
+  const [legacyCreated, newLegacy] = await app.submit(host, source + '?p=2');
+  assert.equal(legacyCreated, 201);
+  assert.equal((await app.submit(host, source + '?p=2'))[1].id, newLegacy.id);
+  assert.equal((await app.status(host, newLegacy.id, 'ready')).mediaUrl, '/media/' + newLegacy.id + '.mp4');
   const [status, newRoom] = await app.create(host);
   assert.equal(status, 201);
   assert.notEqual(newRoom.id, id);
   const join = await post(app, legacyPath + '/join', null, { token });
   assert.equal((await join.json()).state, 'pending');
+});
+
+test('Watch Room rollback preserves paired sources without exposing their queue to the previous binary', {
+  skip: !process.env.WATCH_PREVIOUS_SERVER && 'Set WATCH_PREVIOUS_SERVER to the previous server.js',
+  timeout: 15_000,
+}, async t => {
+  const previous = await import(pathToFileURL(process.env.WATCH_PREVIOUS_SERVER));
+  const started = Promise.withResolvers();
+  const imports = [];
+  const publications = [];
+  let interruptPartTwo = true;
+  const app = await setup(t, async ({ source, output, signal }) => {
+    imports.push(source.part);
+    if (source.part === 2 && interruptPartTwo) {
+      started.resolve();
+      await setTimeout(60_000, undefined, { signal, ref: false });
+    }
+    await writeFile(output, 'Synthetic part ' + source.part);
+    return 20;
+  }, {
+    r2Media: {
+      origin: 'https://media.fixture.test',
+      url: key => 'https://media.fixture.test/' + key,
+      exists: async () => true,
+      async publish(key, path) { publications.push(await readFile(path, 'utf8')); },
+    },
+  });
+  let host = await app.login();
+  const guest = await approvePairing(app, host);
+  const [, legacy] = await app.submit(host, source + '?p=10');
+  const legacyReady = await app.status(host, legacy.id, 'ready');
+  const [, ready] = await app.create(host);
+  await app.status(host, ready.id, 'ready');
+  const [, interrupted] = await app.create(host, source + '?p=2');
+  await started.promise;
+  const requestId = randomUUID();
+  const [, queued] = await app.create(host, source + '?p=3', requestId);
+  assert.equal(queued.status, 'queued');
+
+  await app.restart(previous.startServer);
+  host = await app.login();
+  const [replayed, existing] = await app.submit(host, source + '?p=10');
+  assert.equal(replayed, 200);
+  assert.equal(existing.id, legacy.id);
+  assert.equal(existing.invitation.token, legacy.invitation.token);
+  assert.equal(existing.mediaUrl, legacyReady.mediaUrl);
+  for (const { id } of [ready, interrupted, queued]) {
+    assert.equal((await app.request('/api/rooms/' + id, { cookie: host })).status, 404);
+    assert.equal((await app.request('/media/' + id + '.mp4', { cookie: host })).status, 404);
+  }
+  const [, legacyAfter] = await app.submit(host, source + '?p=11');
+  await app.status(host, legacyAfter.id, 'ready');
+  assert.deepEqual(imports, [10, 1, 2, 11]);
+  assert.deepEqual(publications, ['Synthetic part 10', 'Synthetic part 11']);
+
+  interruptPartTwo = false;
+  await app.restart();
+  host = await app.login();
+  assert.equal((await app.request(guestEntry, { cookie: guest }).then(res => res.json())).roomId, queued.id);
+  assert.equal((await app.create(host, source + '?p=3', requestId))[1].id, queued.id);
+  const restored = await app.status(host, ready.id, 'ready');
+  assert.equal(restored.mediaUrl, null);
+  assert.equal(await readFile(join(app.dataDir, 'paired', 'media', ready.id + '.mp4'), 'utf8'), 'Synthetic part 1');
+  await app.status(host, queued.id, 'ready');
+  const failed = await app.status(host, interrupted.id, 'failed');
+  assert.equal(failed.error.code, 'interrupted');
+  const path = '/api/rooms/' + interrupted.id;
+  const seat = await (await post(app, path + '/open', host, {
+    tabId: randomUUID(), pageId: randomUUID(), generation: 1,
+  })).json();
+  assert.equal((await post(app, path + '/retry', host, { binding: seat.binding, attempt: failed.attempt })).status, 200);
+  await app.status(host, interrupted.id, 'ready');
+  assert.deepEqual(imports, [10, 1, 2, 11, 3, 2]);
+  assert.deepEqual(publications, ['Synthetic part 10', 'Synthetic part 11']);
 });
 
 test('Watch Room refresh fences stale pages and presence works before import is ready', async t => {
@@ -439,8 +536,7 @@ test('Watch Room refresh fences stale pages and presence works before import is 
     return 30;
   }, { now: () => time });
   const host = await app.login();
-  const guest = await guestBrowser(app);
-  await approvePairing(app, host, guest, await issuePairing(app, host));
+  const guest = await approvePairing(app, host);
   const [, room] = await app.create(host);
   const path = '/api/rooms/' + room.id;
   await importing.promise;
@@ -460,7 +556,7 @@ test('Watch Room refresh fences stale pages and presence works before import is 
     assert.notEqual(current.binding, old.binding);
     assert.equal((await open(cookie, first)).status, 409);
     assert.equal((await renew(cookie, old.binding)).status, 409);
-    seats.push({ cookie, old, current });
+    seats.push({ first, next, old, current });
   }
   const [hostSeat, guestSeat] = seats;
   assert.deepEqual(guestSeat.current.presence, { host: true, guest: true });
@@ -486,6 +582,22 @@ test('Watch Room refresh fences stale pages and presence works before import is 
   assert.equal(ready.attempt, failed.attempt + 1);
   assert.equal(ready.duration, 30);
   assert.equal(imports, 2);
+
+  const otherTab = { tabId: randomUUID(), pageId: randomUUID(), generation: 1 };
+  const guestTakeover = await (await open(guest, otherTab)).json();
+  await app.restart();
+  const recoveredHost = await app.login();
+  const readAfterRestart = await app.request(path, { cookie: recoveredHost });
+  assert.deepEqual((await readAfterRestart.json()).presence, { host: false, guest: false });
+  assert.equal((await renew(recoveredHost, hostSeat.old.binding)).status, 409);
+  assert.equal((await open(recoveredHost, hostSeat.first)).status, 409);
+  assert.equal((await renew(guest, guestSeat.current.binding)).status, 409);
+  assert.equal((await open(guest, guestSeat.next)).status, 409);
+  assert.equal((await renew(guest, guestTakeover.binding)).status, 200);
+  assert.equal((await (await open(recoveredHost, hostSeat.next)).json()).binding, hostSeat.current.binding);
+  const refreshed = await (await open(guest, { ...otherTab, pageId: randomUUID(), generation: 2 })).json();
+  assert.notEqual(refreshed.binding, guestTakeover.binding);
+  assert.deepEqual(refreshed.presence, { host: true, guest: true });
 });
 
 test('a transient first failure can be retried once in the same room and publishes media only when ready', async t => {

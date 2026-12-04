@@ -121,7 +121,7 @@ export function openPairing(db, now) {
     UPDATE pairing SET invitation = NULL, requestId = ?, tokenHash = ? WHERE singleton = 1
   `);
   const approve = db.prepare(`
-    UPDATE pairing SET approved = 1 WHERE singleton = 1 AND requestId = ? AND expiresAt > ?
+    UPDATE pairing SET approved = 1 WHERE singleton = 1 AND requestId = ? AND approved = 0 AND expiresAt > ?
   `);
   const revoke = db.prepare('DELETE FROM pairing WHERE singleton = 1');
   const approved = db.prepare('SELECT requestId FROM pairing WHERE singleton = 1 AND approved = 1');
@@ -139,7 +139,7 @@ export function openPairing(db, now) {
 
   return {
     active,
-    newBrowserToken: newToken,
+    requestId: () => current()?.requestId,
     guest(token) {
       const state = member(token);
       return state ? { state: state.approved ? 'paired' : 'pending', requestId: state.requestId } : { state: 'unpaired' };
@@ -160,14 +160,19 @@ export function openPairing(db, now) {
       generate.run(newToken(), now() + invitationLifetime);
       return true;
     },
-    redeem(invitation, token) {
-      if (member(token)) return true;
+    redeem(invitation, attemptId) {
+      if (typeof invitation !== 'string' || !tokenPattern.test(invitation)) return null;
+      // The browser saves its random attempt ID before submitting, so a lost
+      // response can be retried without rotating another tab's credential.
+      const token = digest(`pairing:${invitation}:${attemptId}`);
+      const existing = member(token);
+      if (existing) return { requestId: existing.requestId, token };
       const state = current();
-      if (!state?.invitation || typeof invitation !== 'string' || !tokenPattern.test(invitation) ||
-          !tokenPattern.test(token ?? '') ||
-          !timingSafeEqual(Buffer.from(state.invitation), Buffer.from(invitation))) return false;
-      redeem.run(randomUUID(), digest(token));
-      return true;
+      if (!state?.invitation ||
+          !timingSafeEqual(Buffer.from(state.invitation), Buffer.from(invitation))) return null;
+      const requestId = randomUUID();
+      redeem.run(requestId, digest(token));
+      return { requestId, token };
     },
     approve: id => approve.run(id, now()).changes === 1,
     revoke: () => revoke.run(),

@@ -161,7 +161,7 @@ switch (command) {
         if (stage('stage-player')) status = 404;
         body = state.candidatePlayer;
       } else {
-        if (stage('stage-https')) status = 404;
+        if (stage('stage-https') || (url.pathname === '/pair' && stage('stage-pair'))) status = 404;
         body = state.candidate;
       }
     } else {
@@ -169,6 +169,7 @@ switch (command) {
       if (url.pathname === '/' && !url.search) stage('check-current-web');
       const isNew = state.liveId === 'dpl_' + process.env.RELEASE_SHA;
       if (!state.liveId || (isNew && state.failure === 'live-https')) status = 502;
+      if (isNew && url.pathname === '/pair' && state.failure === 'live-pair') status = 404;
       if (url.pathname === '/xgplayer.js') {
         if (isNew && state.failure === 'live-player') status = 404;
         body = state.players[state.liveId] ?? '';

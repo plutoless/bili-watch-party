@@ -10,6 +10,8 @@ Production is skipped when a two-parent PR merge on `main` changes only regular 
 
 For releases that reach production, a successful CI run covers the build, deployment, and live HTTP checks. Record a successful HTTPS `GET /api/release` with `200` and the expected SHA as backend health. Record the first real R2 upload and public `Range` read separately, using the [R2 acceptance steps](r2-media.md#验收).
 
+The web checks include the stable guest entry at `/pair`. During a backend-first release, the previous web revision can still create and reuse legacy Rooms by source and use their invitations and media. The shared volume keeps the legacy queue and media paths available to the previous backend. Paired Room records, seat bindings, and private sources survive a backend rollback and become available again on a compatible web and backend revision. During the rollback, the previous backend serves legacy Rooms.
+
 ## 首次设置
 
 1. 在同一可注册域名下准备两个 HTTPS 子域，例如 `watch.example.org` 和 `api-watch.example.org`。网页域按 Vercel 项目要求配置 DNS，并绑定为项目的生产域名。后台域解析到 Vultr，放行 HTTP 80 和 HTTPS 443，供 Caddy 获取证书和向浏览器提供服务。SSH 地址可以与 HTTPS 地址不同。

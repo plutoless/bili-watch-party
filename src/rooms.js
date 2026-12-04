@@ -8,7 +8,7 @@ import { ImportError } from './importer.js';
 import { createPresence } from './presence.js';
 
 const roomColumns = 'id, bvid, part, title, partTitle, status, attempt, error, duration';
-const roomSchema = `(
+const roomColumnsSchema = `
   id TEXT PRIMARY KEY,
   bvid TEXT NOT NULL,
   part INTEGER NOT NULL,
@@ -17,34 +17,41 @@ const roomSchema = `(
   status TEXT NOT NULL DEFAULT 'queued',
   attempt INTEGER NOT NULL DEFAULT 1,
   error TEXT,
-  duration REAL
-)`;
+  duration REAL`;
 
-function removeSourceUniqueness(db) {
-  const indexColumns = db.prepare('SELECT name FROM pragma_index_info(?) ORDER BY seqno');
-  const hasSourceConstraint = db.prepare("PRAGMA index_list('rooms')").all()
-    .some(index => index.origin === 'u' &&
-      indexColumns.all(index.name).map(column => column.name).join(',') === 'bvid,part');
-  if (!hasSourceConstraint) return;
-
-  // Rebuild the parent table while preserving IDs and the existing room children.
-  db.exec('PRAGMA foreign_keys = OFF');
+function transaction(db, change) {
   db.exec('BEGIN');
   try {
-    db.exec(`
-      CREATE TABLE rooms_migrated ${roomSchema};
-      INSERT INTO rooms_migrated (${roomColumns}) SELECT ${roomColumns} FROM rooms ORDER BY rowid;
-      DROP TABLE rooms;
-      ALTER TABLE rooms_migrated RENAME TO rooms;
-    `);
-    if (db.prepare('PRAGMA foreign_key_check').get()) throw new Error('Room migration broke a foreign key');
+    const result = change();
     db.exec('COMMIT');
+    return result;
   } catch (error) {
     db.exec('ROLLBACK');
     throw error;
-  } finally {
-    db.exec('PRAGMA foreign_keys = ON');
   }
+}
+
+function openImportQueue(db, table, workRoot, mediaRoot) {
+  const mediaPath = id => join(mediaRoot, id + '.mp4');
+  rmSync(workRoot, { recursive: true, force: true });
+  mkdirSync(workRoot, { recursive: true, mode: 0o700 });
+  mkdirSync(mediaRoot, { recursive: true, mode: 0o700 });
+  db.exec(`
+    UPDATE ${table} SET status = 'failed', error = 'interrupted'
+    WHERE status IN ('downloading', 'preparing', 'publishing')
+  `);
+  return {
+    workRoot,
+    mediaPath,
+    find: db.prepare(`SELECT ${roomColumns} FROM ${table} WHERE id = ?`),
+    next: db.prepare(`SELECT ${roomColumns} FROM ${table} WHERE status = 'queued' ORDER BY rowid LIMIT 1`),
+    requeue: db.prepare(`
+      UPDATE ${table} SET status = 'queued', error = NULL, duration = NULL, attempt = attempt + 1
+      WHERE id = ? AND status IN ('failed', 'media-expired') AND attempt = ?
+    `),
+    setStatus: db.prepare(`UPDATE ${table} SET status = ?, error = ?, duration = ? WHERE id = ?`),
+    setMetadata: db.prepare(`UPDATE ${table} SET title = ?, partTitle = ? WHERE id = ?`),
+  };
 }
 
 export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media }) {
@@ -53,20 +60,18 @@ export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media }) {
   let db;
   let admission;
   let pairing;
-  const workRoot = join(dataDir, 'work');
-  const mediaRoot = join(dataDir, 'media');
-  const mediaPath = id => join(mediaRoot, id + '.mp4');
+  let presence;
+  let legacy;
+  let paired;
   try {
     // A second server must not recover or process the same local queue.
     lock.exec('BEGIN IMMEDIATE');
-    rmSync(workRoot, { recursive: true, force: true });
-    mkdirSync(workRoot, { mode: 0o700 });
-    mkdirSync(mediaRoot, { recursive: true, mode: 0o700 });
     db = new DatabaseSync(join(dataDir, 'rooms.sqlite'));
     db.exec(`
       PRAGMA foreign_keys = ON;
       PRAGMA secure_delete = ON;
-      CREATE TABLE IF NOT EXISTS rooms ${roomSchema};
+      CREATE TABLE IF NOT EXISTS rooms (${roomColumnsSchema}, UNIQUE (bvid, part));
+      CREATE TABLE IF NOT EXISTS paired_rooms (${roomColumnsSchema}, pairingId TEXT);
       CREATE TABLE IF NOT EXISTS room_creations (
         requestId TEXT PRIMARY KEY,
         roomId TEXT NOT NULL UNIQUE,
@@ -80,34 +85,43 @@ export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media }) {
         duration REAL NOT NULL
       );
     `);
-    removeSourceUniqueness(db);
     admission = openAdmission(db, now);
     pairing = openPairing(db, now);
-    db.prepare(`
-      UPDATE rooms SET status = 'failed', error = 'interrupted'
-      WHERE status IN ('downloading', 'preparing', 'publishing')
-    `).run();
+    legacy = openImportQueue(db, 'rooms', join(dataDir, 'work'), join(dataDir, 'media'));
+    // A rollback binary only reads the legacy table and legacy media paths.
+    paired = openImportQueue(db, 'paired_rooms', join(dataDir, 'paired', 'work'), join(dataDir, 'paired', 'media'));
+    presence = createPresence(db, now === Date.now ? () => performance.now() : now);
     for (const { id } of db.prepare(`
       SELECT id FROM rooms
       WHERE (status IN ('ready', 'media-expired') AND id IN (SELECT roomId FROM room_publications))
          OR (error = 'interrupted' AND id NOT IN (SELECT roomId FROM room_publications))
-    `).all()) rmSync(mediaPath(id), { force: true });
+    `).all()) rmSync(legacy.mediaPath(id), { force: true });
+    for (const { id } of db.prepare("SELECT id FROM paired_rooms WHERE error = 'interrupted'").all()) {
+      rmSync(paired.mediaPath(id), { force: true });
+    }
   } catch (error) {
     db?.close();
     lock.close();
     throw error;
   }
 
-  const presence = createPresence(now === Date.now ? () => performance.now() : now);
-  const find = db.prepare('SELECT * FROM rooms WHERE id = ?');
+  const findLegacySource = db.prepare('SELECT id FROM rooms WHERE bvid = ? AND part = ?');
   // A deployment has one host account. Keep its request keys even after End.
   const findCreation = db.prepare('SELECT roomId, bvid, part FROM room_creations WHERE requestId = ?');
   const insertCreation = db.prepare('INSERT INTO room_creations VALUES (?, ?, ?, ?)');
-  const newestCreation = db.prepare('SELECT roomId FROM room_creations ORDER BY rowid DESC LIMIT 1');
+  const newestEligibleRoom = db.prepare(`
+    SELECT id FROM paired_rooms WHERE pairingId = ? ORDER BY rowid DESC LIMIT 1
+  `);
+  const ownsGuestSeat = db.prepare('SELECT 1 FROM paired_rooms WHERE id = ? AND pairingId = ?');
+  // Approval may admit a guest to the viewing the host just created while unpaired.
+  const assignLatestUnpairedRoom = db.prepare(`
+    UPDATE paired_rooms SET pairingId = ?
+    WHERE id = (SELECT roomId FROM room_creations ORDER BY rowid DESC LIMIT 1) AND pairingId IS NULL
+  `);
   const pairedRoom = db.prepare('SELECT 1 FROM room_creations WHERE roomId = ?');
   const usesPairing = id => Boolean(pairedRoom.get(id));
-  const insert = db.prepare('INSERT INTO rooms (id, bvid, part) VALUES (?, ?, ?)');
-  const next = db.prepare("SELECT * FROM rooms WHERE status = 'queued' ORDER BY rowid LIMIT 1");
+  const insertLegacy = db.prepare('INSERT INTO rooms (id, bvid, part) VALUES (?, ?, ?)');
+  const insertPaired = db.prepare('INSERT INTO paired_rooms (id, bvid, part, pairingId) VALUES (?, ?, ?, ?)');
   const publication = db.prepare('SELECT objectKey, duration FROM room_publications WHERE roomId = ?');
   const stage = db.prepare('INSERT INTO room_publications VALUES (?, ?, ?)');
   const expire = db.prepare(`
@@ -116,12 +130,6 @@ export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media }) {
       AND id IN (SELECT roomId FROM room_publications WHERE objectKey = ?)
   `);
   const discardPublication = db.prepare('DELETE FROM room_publications WHERE roomId = ?');
-  const requeue = db.prepare(`
-    UPDATE rooms SET status = 'queued', error = NULL, duration = NULL, attempt = attempt + 1
-    WHERE id = ? AND status IN ('failed', 'media-expired') AND attempt = ?
-  `);
-  const setStatus = db.prepare('UPDATE rooms SET status = ?, error = ?, duration = ? WHERE id = ?');
-  const setMetadata = db.prepare('UPDATE rooms SET title = ?, partTitle = ? WHERE id = ?');
   const findEnded = db.prepare('SELECT 1 FROM ended_rooms WHERE id = ?');
   const markEnded = db.prepare('INSERT INTO ended_rooms VALUES (?, ?)');
   const removeRoom = db.prepare('DELETE FROM rooms WHERE id = ?');
@@ -131,14 +139,15 @@ export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media }) {
   let active;
   let scheduled;
   let closing = false;
+  let preferredQueue = legacy;
   const mediaChecks = new Map();
 
-  function get(id) {
-    const room = find.get(id);
+  function get(id, queue = legacy) {
+    const room = queue.find.get(id);
     if (!room) return null;
-    const published = publication.get(id);
+    const published = queue === legacy && publication.get(id);
     let mediaUrl = null;
-    if (room.status === 'ready' && !usesPairing(id)) {
+    if (room.status === 'ready' && queue === legacy) {
       mediaUrl = published ? r2Media?.url(published.objectKey) ?? null : '/media/' + id + '.mp4';
     }
     return {
@@ -151,7 +160,7 @@ export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media }) {
 
   async function refreshMedia(id) {
     const published = r2Media && publication.get(id);
-    if (!published || find.get(id)?.status !== 'ready') return;
+    if (!published || legacy.find.get(id)?.status !== 'ready') return;
     const { objectKey } = published;
     let check = mediaChecks.get(id);
     if (check?.objectKey !== objectKey || (check.nextAt !== undefined && check.nextAt <= now())) {
@@ -168,10 +177,11 @@ export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media }) {
     await check.pending;
   }
 
-  async function process(room, signal) {
+  async function process(room, queue, signal) {
     let workDir;
     const { id } = room;
-    let staged = publication.get(id);
+    const { setStatus, setMetadata, workRoot, mediaPath } = queue;
+    let staged = queue === legacy && publication.get(id);
     let publishing = Boolean(staged);
     try {
       let duration = staged?.duration;
@@ -193,7 +203,7 @@ export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media }) {
         await rename(output, mediaPath(id));
         // Room end or shutdown can race the asynchronous rename.
         signal.throwIfAborted();
-        if (r2Media && !usesPairing(id)) {
+        if (r2Media && queue === legacy) {
           const objectKey = randomUUID();
           stage.run(id, objectKey, duration);
           staged = { objectKey, duration };
@@ -222,10 +232,14 @@ export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media }) {
     if (active || scheduled || closing) return;
     scheduled = setImmediate(() => {
       scheduled = null;
-      const room = next.get();
+      const otherQueue = preferredQueue === legacy ? paired : legacy;
+      const preferred = preferredQueue.next.get();
+      const queue = preferred ? preferredQueue : otherQueue;
+      const room = preferred ?? otherQueue.next.get();
       if (!room) return;
+      preferredQueue = queue === legacy ? paired : legacy;
       job = { id: room.id, controller: new AbortController() };
-      active = process(room, job.controller.signal)
+      active = process(room, queue, job.controller.signal)
         .catch(() => console.error('无法保存导入状态或清理临时文件。请检查数据目录。'))
         .finally(() => {
           job = null;
@@ -240,7 +254,7 @@ export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media }) {
     for (const { id } of expiredRooms.all(now() - retentionMs)) {
       if (job?.id === id) continue;
       try {
-        rmSync(mediaPath(id), { force: true });
+        rmSync(legacy.mediaPath(id), { force: true });
         removeEnded.run(id);
       } catch {
         console.error('无法清理已结束房间的文件。请检查数据目录。');
@@ -257,49 +271,54 @@ export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media }) {
     pairing,
     presence,
     usesPairing,
-    latestRoom() {
-      const id = newestCreation.get()?.roomId;
-      return id && find.get(id) ? id : null;
+    latestRoom: pairingId => newestEligibleRoom.get(pairingId)?.id ?? null,
+    guestEligible: (id, pairingId) => Boolean(pairingId && ownsGuestSeat.get(id, pairingId)),
+    approvePairing(requestId) {
+      return transaction(db, () => {
+        if (!pairing.approve(requestId)) return false;
+        assignLatestUnpairedRoom.run(requestId);
+        return true;
+      });
     },
     isEnded: id => Boolean(findEnded.get(id)),
     end(id) {
-      if (!find.get(id)) return false;
-      db.exec('BEGIN');
-      try {
+      if (!legacy.find.get(id)) return false;
+      transaction(db, () => {
         markEnded.run(id, now());
         removeRoom.run(id);
-        db.exec('COMMIT');
-      } catch (error) {
-        db.exec('ROLLBACK');
-        throw error;
-      }
+      });
       if (job?.id === id) job.controller.abort();
       mediaChecks.delete(id);
-      presence.end(id);
       return true;
     },
     get,
+    getPaired: id => get(id, paired),
     refreshMedia,
-    mediaPath,
+    mediaPath: legacy.mediaPath,
+    submitLegacy({ bvid, part }) {
+      const existing = findLegacySource.get(bvid, part);
+      if (existing) return { created: false, room: get(existing.id) };
+      const id = randomUUID();
+      transaction(db, () => {
+        insertLegacy.run(id, bvid, part);
+        admission.createInvitation(id);
+      });
+      schedule();
+      return { created: true, room: get(id) };
+    },
     submit({ bvid, part }, requestId) {
       const existing = findCreation.get(requestId);
       if (existing) {
         if (existing.bvid !== bvid || existing.part !== part) return null;
-        return { created: false, room: get(existing.roomId) ?? { id: existing.roomId, status: 'ended' } };
+        return { created: false, room: get(existing.roomId, paired) ?? { id: existing.roomId, status: 'ended' } };
       }
       const id = randomUUID();
-      db.exec('BEGIN');
-      try {
-        insert.run(id, bvid, part);
-        // The latest committed creation is the stable entry's pointer.
+      transaction(db, () => {
+        insertPaired.run(id, bvid, part, pairing.active() ?? null);
         insertCreation.run(requestId, id, bvid, part);
-        db.exec('COMMIT');
-      } catch (error) {
-        db.exec('ROLLBACK');
-        throw error;
-      }
+      });
       schedule();
-      return { created: true, room: get(id) };
+      return { created: true, room: get(id, paired) };
     },
     retry(id, attempt) {
       const room = get(id);
@@ -307,22 +326,22 @@ export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media }) {
       if (room.error?.retryable && attempt === room.attempt) {
         if (room.status === 'media-expired') {
           // Allocate a fresh public key on reimport; the expired URL stays dead.
-          db.exec('BEGIN');
-          try {
+          transaction(db, () => {
             discardPublication.run(id);
-            requeue.run(id, attempt);
-            db.exec('COMMIT');
-          } catch (error) {
-            db.exec('ROLLBACK');
-            throw error;
-          }
+            legacy.requeue.run(id, attempt);
+          });
           mediaChecks.delete(id);
         } else {
-          requeue.run(id, attempt);
+          legacy.requeue.run(id, attempt);
         }
         schedule();
       }
       return get(id);
+    },
+    retryPaired(id, attempt) {
+      const room = get(id, paired);
+      if (room?.error?.retryable && paired.requeue.run(id, attempt).changes) schedule();
+      return get(id, paired);
     },
     async close() {
       closing = true;

@@ -13,7 +13,7 @@ import { openRooms } from './rooms.js';
 
 const lifetime = 12 * 60 * 60;
 const cookieName = 'watch_party_host';
-const pairingCookieName = 'watch_party_pairing';
+const pairingCookieName = id => 'watch_party_pairing_' + id;
 const uuid = '[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}';
 const uuidPattern = new RegExp('^' + uuid + '$');
 const isUuid = value => typeof value === 'string' && uuidPattern.test(value);
@@ -196,22 +196,31 @@ export async function startServer({
 
   const visitorCookieName = id => 'watch_party_visitor_' + id;
   const visitorToken = (req, id) => getCookie(req, visitorCookieName(id));
-  const pairingToken = req => getCookie(req, pairingCookieName);
+  function pairingToken(req) {
+    const id = pairing.requestId();
+    return id ? getCookie(req, pairingCookieName(id)) : null;
+  }
 
   async function pairingEntry(req, res) {
-    const body = req.method === 'POST' ? await readJson(req) : null;
-    const token = pairingToken(req);
-    const before = pairing.guest(token);
+    let token = pairingToken(req);
     if (req.method === 'POST') {
-      if (body?.token !== undefined) {
-        if (!pairing.redeem(body.token, token)) throw new HttpError(409, '此配对邀请已使用、过期或被撤销。');
-      } else if (before.state === 'unpaired') {
-        res.setHeader('Set-Cookie', sessionCookie(pairingCookieName, pairing.newBrowserToken(), secure) +
-          '; Max-Age=34560000');
-      }
+      const body = await readJson(req);
+      if (!isUuid(body?.attemptId)) throw new HttpError(400, '缺少配对请求标识。');
+      const result = pairing.redeem(body.token, body.attemptId);
+      if (!result) throw new HttpError(409, '此配对邀请已使用、过期或被撤销。');
+      token = result.token;
+      const name = pairingCookieName(result.requestId);
+      const oldCookies = (req.headers.cookie ?? '').split(';').map(cookie => cookie.trim().split('=')[0])
+        .filter(cookie => cookie !== name && cookie.startsWith(pairingCookieName('')) &&
+          isUuid(cookie.slice(pairingCookieName('').length)));
+      res.setHeader('Set-Cookie', [
+        sessionCookie(name, token, secure) + '; Max-Age=34560000',
+        ...oldCookies.map(cookie => sessionCookie(cookie, '', secure) + '; Max-Age=0'),
+      ]);
     }
     const guest = pairing.guest(token);
-    return send(res, 200, guest.state === 'paired' ? { state: 'paired', roomId: rooms.latestRoom() } : guest);
+    return send(res, 200, guest.state === 'paired'
+      ? { state: 'paired', roomId: rooms.latestRoom(guest.requestId) } : guest);
   }
 
   async function managePairing(req, res) {
@@ -223,7 +232,7 @@ export async function startServer({
           if (!pairing.generate()) throw new HttpError(409, '请先撤销当前配对。');
           break;
         case 'approve':
-          if (!isUuid(body.requestId) || !pairing.approve(body.requestId)) {
+          if (!isUuid(body.requestId) || !rooms.approvePairing(body.requestId)) {
             throw new HttpError(409, '此配对申请已失效。');
           }
           break;
@@ -239,14 +248,13 @@ export async function startServer({
   async function pairedRoom(req, res, id, action) {
     const body = action ? await readJson(req) : null;
     const guest = pairing.identity(pairingToken(req));
-    const role = sessions.verify(req) ? 'host' : guest ? 'guest' : null;
+    const role = sessions.verify(req) ? 'host' : rooms.guestEligible(id, guest) ? 'guest' : null;
     if (!role) throw new HttpError(401, '请使用已配对的浏览器，或以房主身份登录。');
     if (action && !['open', 'presence', 'retry'].includes(action)) {
       throw new HttpError(404, '此房间不支持该操作。');
     }
-    const identity = role === 'host' ? 'host' : guest;
-    const view = room => ({ ...room, role, presence: presence.view(id, pairing.active()) });
-    let room = rooms.get(id);
+    const view = room => ({ ...room, role, presence: presence.view(id, rooms.guestEligible(id, pairing.active())) });
+    let room = rooms.getPaired(id);
     if (!room) return send(res, 200, { id, role, status: 'ended' });
     if (!action) return send(res, 200, view(room));
 
@@ -255,7 +263,7 @@ export async function startServer({
           !Number.isSafeInteger(body?.generation) || body.generation < 1) {
         throw new HttpError(400, '房间页面标识无效。');
       }
-      const binding = presence.open(id, role, identity, body);
+      const binding = presence.open(id, role, body);
       return binding ? send(res, 200, { ...view(room), binding }) : send(res, 409, view(room));
     }
 
@@ -264,9 +272,8 @@ export async function startServer({
     if (action === 'retry' && (!Number.isSafeInteger(body.attempt) || body.attempt < 1)) {
       throw new HttpError(400, '缺少导入次数。请刷新房间后重试。');
     }
-    const seat = presence.renew(id, role, identity, body.binding);
-    if (seat !== 'current') return send(res, seat === 'missing' ? 428 : 409, view(room));
-    if (action === 'retry') room = rooms.retry(id, body.attempt);
+    if (!presence.renew(id, role, body.binding)) return send(res, 409, view(room));
+    if (action === 'retry') room = rooms.retryPaired(id, body.attempt);
     return send(res, 200, view(room));
   }
 
@@ -367,7 +374,7 @@ export async function startServer({
 
   async function roomMedia(req, res, id) {
     if (rooms.usesPairing(id)) {
-      if (!sessions.verify(req) && !pairing.identity(pairingToken(req))) {
+      if (!sessions.verify(req) && !rooms.guestEligible(id, pairing.identity(pairingToken(req)))) {
         throw new HttpError(401, '仅房主和已配对的访客可访问房间。');
       }
       throw new HttpError(404, '视频还不可用。');
@@ -449,6 +456,10 @@ export async function startServer({
         const body = await readJson(req);
         requireHost(req);
         const source = parseSource(body?.url);
+        if (body.requestId === undefined) {
+          const { created, room } = rooms.submitLegacy(source);
+          return send(res, created ? 201 : 200, { ...room, ...admission.hostView(room.id) });
+        }
         if (!isUuid(body?.requestId)) throw new HttpError(400, '缺少新建观影请求标识。');
         const result = rooms.submit(source, body.requestId);
         if (!result) throw new HttpError(409, '此请求已用于其他影片。请重新提交。');

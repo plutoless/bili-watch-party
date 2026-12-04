@@ -2,9 +2,9 @@
 
 Sign in as the host and paste a public Bilibili BV link into **Create viewing**. Each new viewing opens a distinct Room URL and starts preparing the selected part. The page shows the import status and offers an in-place retry for recoverable failures.
 
-Use **Pairing management** on the host homepage to create a one-time invitation. Open it in the guest browser and use the request code to approve the pairing as host. The same guest browser can then bookmark `/pair`, which opens the latest successfully created Room. Both participants can return to an earlier viewing at its own URL. Revoking the pairing removes the guest's access to paired Rooms.
+Use **Pairing management** on the host homepage to create a one-time invitation. Open it in the guest browser and use the request code to approve the pairing as host. The guest browser can bookmark `/pair`, which opens the latest Room assigned to its active Pairing. A new Room gets the Pairing active at creation. Approval can assign the latest viewing if its guest seat has never been assigned. Revoking the pairing removes that browser's access, and rooms already assigned to it keep their original audience.
 
-Paired Rooms can show both seats' presence during import. Issue #39 covers the flow through source readiness. The playback and per-room invitation behavior below applies to legacy Rooms created before pairing.
+Paired Rooms can show both seats' presence during import. Issue #39 covers the flow through source readiness. The playback and per-room invitation behavior below applies to legacy Rooms, including those created by the prior web revision during a backend-first update.
 
 视频就绪后，两端各点一次「准备好了」。页面显示双方的就绪情况，房主可播放、暂停或拖动进度。访客的播放器自动跟随。跳转时，两端会暂停并等待在目标位置就绪，随后按房主原先的播放状态继续或保持暂停。如果浏览器阻止起播，页面会提示再次点按，房间会等待。
 

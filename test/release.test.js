@@ -150,6 +150,7 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   assert.equal(release(first, 'missing-player-build', /产物缺少播放器脚本/).backend, undefined);
   assert.equal(release(first, 'stage-web', /候选网页部署失败/).backend, undefined);
   assert.equal(release(first, 'stage-https', /候选网页 HTTPS/).backend, undefined);
+  assert.equal(release(first, 'stage-pair', /候选网页 HTTPS/).backend, undefined);
   assert.equal(release(first, 'stage-player', /候选网页 HTTPS/).backend, undefined);
   assert.equal(release(first, 'candidate-project', /候选网页不属于配置的项目/).backend, undefined);
   assert.equal(release(first, 'backend-build', /镜像构建或拉取失败/).backend, undefined);
@@ -170,6 +171,9 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   state = release(second, 'live-https', /上一个正式网页部署已恢复/, custom);
   assert.ok(state.stages.includes('restore-web'));
   assert.equal(state.liveId, 'dpl_' + first);
+  state = release(second, 'live-pair', /上一个正式网页部署已恢复/, custom);
+  assert.equal(state.liveId, 'dpl_' + first);
+  assert.equal(state.backend, second);
   assert.equal(release(second, '', undefined, custom).liveId, 'dpl_' + second);
 
   const third = advance();

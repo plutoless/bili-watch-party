@@ -27,6 +27,7 @@ let roomClaim;
 let binding;
 let viewingDraft;
 const draftKey = 'watch-party-create';
+const uuidPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 
 const statusLabels = {
   queued: '等待导入',
@@ -122,8 +123,10 @@ function pageClaim() {
   if (!roomClaim) {
     const key = 'watch-party-seat:' + path;
     const previous = readTabState(key);
-    const tabId = previous?.tabId ?? crypto.randomUUID();
-    const generation = (previous?.generation ?? 0) + 1;
+    const recoverable = typeof previous?.tabId === 'string' && uuidPattern.test(previous.tabId) &&
+      Number.isSafeInteger(previous.generation) && previous.generation > 0 && previous.generation < Number.MAX_SAFE_INTEGER;
+    const tabId = recoverable ? previous.tabId : crypto.randomUUID();
+    const generation = recoverable ? previous.generation + 1 : 1;
     writeTabState(key, { tabId, generation });
     roomClaim = { tabId, generation, pageId: crypto.randomUUID() };
   }
@@ -336,7 +339,6 @@ async function refreshRoom(claim = false) {
     if (room.status !== 'ended') schedulePoll(1000);
   } catch (error) {
     if (version !== pollVersion) return;
-    if (error.status === 428 && !claim) return refreshRoom(true);
     if (error.status === 401) return pairedTerminal('unauthorized');
     if (error.status === 409) return pairedTerminal('superseded');
     if (error.status === 404) return showTerminal('missing');
@@ -473,10 +475,13 @@ for (const id of ['end-room', 'end-after-playback']) {
 
 const pairingDialog = byId('pairing-tools');
 const pairingEntry = '/api/pairing/entry';
+const pairingAttemptKey = 'watch-party-pairing-attempt';
 let pairingState;
 let pairingTimer;
 let pairingVersion = 0;
 let pairingActionPending = false;
+let entryTimer;
+let entryVersion = 0;
 
 function renderPairing(state) {
   pairingState = state;
@@ -559,13 +564,28 @@ byId('copy-pairing').addEventListener('click', async () => {
 });
 
 async function enterPairing() {
+  clearTimeout(entryTimer);
+  const version = ++entryVersion;
+  const hash = location.hash;
   const token = location.hash.slice(1);
+  const current = () => entryVersion === version && location.hash === hash;
   const status = byId('entry-status');
   const errorMessage = byId('entry-error');
   try {
-    if (token) await request(pairingEntry, {});
-    const entry = await request(pairingEntry, token ? { token } : undefined);
-    if (token) history.replaceState(null, '', path);
+    let body;
+    if (token) {
+      const saved = readTabState(pairingAttemptKey);
+      const attemptId = saved?.token === token && typeof saved.attemptId === 'string' &&
+        uuidPattern.test(saved.attemptId) ? saved.attemptId : crypto.randomUUID();
+      body = { token, attemptId };
+      writeTabState(pairingAttemptKey, body);
+    }
+    const entry = await request(pairingEntry, body);
+    if (!current()) return;
+    if (token) {
+      history.replaceState(null, '', path);
+      writeTabState(pairingAttemptKey, null);
+    }
     setText(errorMessage, '');
     if (entry.state === 'paired' && entry.roomId) {
       location.replace('/rooms/' + entry.roomId);
@@ -580,6 +600,7 @@ async function enterPairing() {
       return;
     }
   } catch (error) {
+    if (!current()) return;
     if (error.status === 409) {
       setText(status, '请向房主索取新的配对邀请。');
       setText(errorMessage, error.message);
@@ -587,7 +608,7 @@ async function enterPairing() {
     }
     setText(errorMessage, error.message);
   }
-  setTimeout(enterPairing, 1500);
+  entryTimer = setTimeout(enterPairing, 1500);
 }
 
 async function connect() {
@@ -610,6 +631,7 @@ if (visitor) {
   startVisitorJoin();
 } else if (path === '/pair') {
   show('pair');
+  window.addEventListener('hashchange', enterPairing);
   enterPairing();
 } else if (roomPath) {
   show('room');

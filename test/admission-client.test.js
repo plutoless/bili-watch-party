@@ -8,7 +8,6 @@ import { setImmediate as turn } from 'node:timers/promises';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { startServer } from '../src/server.js';
-import { legacyRoom } from './legacy-room-fixture.js';
 
 const source = (await readFile(new URL('../public/app.js', import.meta.url), 'utf8')).replace(/^import .*\n/, '');
 const pending = requestId => ({ state: 'pending', requestId });
@@ -285,8 +284,8 @@ async function visitorGateway(t, beforeHeaders) {
     body: body && JSON.stringify(body),
   });
   const host = (await call('/api/session', { body: { password } })).headers.get('set-cookie').split(';')[0];
-  const [, room] = await legacyRoom(dataDir, 'https://www.bilibili.com/video/BV1TDyazeEuY', Date.now,
-    (path, body) => call(path, { cookie: host, body }));
+  const room = await (await call('/api/rooms', { cookie: host,
+    body: { url: 'https://www.bilibili.com/video/BV1TDyazeEuY' } })).json();
   const roomPath = '/api/rooms/' + room.id;
   const rotate = async () => (await (await call(roomPath + '/invitation', {
     cookie: host, body: { action: 'generate' },
