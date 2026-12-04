@@ -83,6 +83,7 @@ test('paired opening keeps the local permission action through a replacement pub
         attach() {
           return {
             tracksReady: Promise.resolve(),
+            tracksPresent: () => true,
             async authorize({ gesture }) {
               gestures.push(gesture);
               if (blocked && !gesture) throw new DOMException('Playback gesture required', 'NotAllowedError');
@@ -114,6 +115,9 @@ test('paired opening keeps the local permission action through a replacement pub
   await host.client.tick();
   assert.equal(JSON.parse(host.client.requests[1].options.body).action, 'ready');
   await guest.client.tick();
+  const pending = JSON.parse(guest.client.requests[1].options.body);
+  assert.equal(pending.action, 'permission-pending');
+  assert.equal(pending.publication, first.playback.publication);
   await guest.client.reply(1, { ...guest.room, playback: {
     revision: guest.revision, phase: 'waiting', failure: 'window', retiring: true, seats: guest.seats,
   } });
@@ -124,12 +128,16 @@ test('paired opening keeps the local permission action through a replacement pub
   await guest.client.reply(2, replacement);
   assert.equal(guest.client.element('confirm-opening').hidden, true);
   assert.equal(guest.client.element('allow-opening').disabled, false);
+  await guest.client.tick();
+  const renewedWait = JSON.parse(guest.client.requests[3].options.body);
+  assert.equal(renewedWait.action, 'permission-pending');
+  assert.equal(renewedWait.publication, replacement.playback.publication);
   guest.client.element('allow-opening').dispatchEvent(new Event('click'));
   await turn();
   await guest.client.tick();
   assert.deepEqual(guest.gestures, [false, true]);
   assert.equal(guest.client.element('allow-opening').hidden, true);
-  const report = JSON.parse(guest.client.requests[3].options.body);
+  const report = JSON.parse(guest.client.requests[4].options.body);
   assert.equal(report.action, 'ready');
   assert.equal(report.publication, replacement.playback.publication);
 });

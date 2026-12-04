@@ -13,7 +13,7 @@ export function createRtcPublisher({ root, acquire }) {
   return {
     prepare(scope, signal, authority) {
       const nativeGeneration = ++generation;
-      const { source, identity, duration, startupWindow, isCurrent, onLoss } = authority;
+      const { source, identity, duration, startupWindow, isCurrent, audienceReason, onLoss } = authority;
       const descriptor = openOpeningSource(source, identity);
       const bindingRoles = new WeakMap();
       let inputDir, native, transport, readerStop, owner, permit;
@@ -25,7 +25,7 @@ export function createRtcPublisher({ root, acquire }) {
       const prepared = (async () => {
         const mediaPath = source;
         if (!isCurrent()) throw new Error('Retired RTC preparation');
-        transport = acquire({ scope, generation: nativeGeneration, duration, isCurrent });
+        transport = acquire({ scope, generation: nativeGeneration, duration, isCurrent, audienceReason });
         if (transport.initialRecordCount === extendedOpeningRecords && typeof transport.prepareProfile !== 'function') {
           throw new Error('Extended RTC opening requires an exact prepared profile');
         }
@@ -123,10 +123,10 @@ export function createRtcPublisher({ root, acquire }) {
 
       return {
         prepared,
-        credentialsCurrent: () => transport?.credentialsCurrent?.() !== false,
-        bind(role) {
+        credentialsCurrent: monotonic => transport?.credentialsCurrent?.(monotonic) === true,
+        bind(role, seatCurrent) {
           const proof = randomUUID();
-          const rtc = transport.audience(role);
+          const rtc = transport.audience(role, seatCurrent);
           const displayAspect = transport.displayAspect?.();
           const binding = { proof, rtc, scope, receiverId: randomUUID(), ...(displayAspect && { displayAspect }) };
           bindingRoles.set(binding, role);

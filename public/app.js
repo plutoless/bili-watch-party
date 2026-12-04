@@ -265,8 +265,9 @@ async function authorizeRtc(selected, gesture) {
     queueRtcReport(selected, 'ready');
   } catch (error) {
     if (rtcSelection !== selected || selected.lost) return;
-    if (error.name === 'NotAllowedError') {
+    if (error.name === 'NotAllowedError' && selected.connection.tracksPresent()) {
       rtcNeedsGesture = true;
+      queueRtcReport(selected, 'permission-pending');
     } else rtcLost(selected);
   } finally {
     selected.authorizing = false;
@@ -309,7 +310,9 @@ function renderRtc(room, otherRole, other) {
         if (rtcSelection !== selected || selected.lost) return;
         selected.tracksReady = true;
         renderRtcPermission();
-        if (!rtcNeedsGesture) void authorizeRtc(selected, false);
+        if (!selected.connection.tracksPresent()) rtcLost(selected);
+        else if (rtcNeedsGesture) queueRtcReport(selected, 'permission-pending');
+        else void authorizeRtc(selected, false);
       }, () => rtcLost(selected));
     } catch {
       rtcLost(selected);

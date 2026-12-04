@@ -304,8 +304,9 @@ export async function startServer({
     opening()?.refresh();
     presence.renew(id, role, body.binding);
     if (action === 'playback') {
-      if (!isUuid(body.revision) || !['confirm', 'cancel', 'ready', 'lost'].includes(body.action) ||
-          (['ready', 'lost'].includes(body.action) && (!isUuid(body.publication) || !isUuid(body.proof)))) {
+      const receiverActions = ['ready', 'lost', 'permission-pending'];
+      if (!isUuid(body.revision) || !['confirm', 'cancel', ...receiverActions].includes(body.action) ||
+          (receiverActions.includes(body.action) && (!isUuid(body.publication) || !isUuid(body.proof)))) {
         throw new HttpError(400, '观影操作无效。');
       }
       if (body.action === 'cancel' && role !== 'host') throw new HttpError(403, '只有房主可以取消开播。');

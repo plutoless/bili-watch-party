@@ -48,6 +48,19 @@ export function createRoomOpening(id, { media, room, source, seatCurrent, guestE
     return guestEligible() && roles.every(role => seats[role] && seatCurrent(role, seats[role]));
   }
 
+  function publicationFailed(opening, reason) {
+    if (active !== opening) return;
+    if (reason?.code === 'unsupported-source') {
+      unsupportedAttempt = attempt;
+      retireOpening();
+      return;
+    }
+    const expired = reason === 'window' || reason?.code === 'rtc-neutral-window-expired';
+    const permissionWait = roles.some(role => opening.receivers[role]?.permissionPending);
+    retireOpening(expired && phase === 'receiving' && !opening.dispatched && bothCurrent() && permissionWait
+      ? 'window' : 'unavailable');
+  }
+
   function refresh() {
     const current = room();
     if (phase === 'playing') {
@@ -85,14 +98,7 @@ export function createRoomOpening(id, { media, room, source, seatCurrent, guestE
       const currentRoom = room();
       return currentRoom?.attempt === attempt && currentRoom.status === 'ready' && bothCurrent();
     };
-    const lost = reason => {
-      if (active !== opening) return;
-      const rearm = reason === 'window' && phase !== 'preparing' && !opening.dispatched;
-      if (reason?.code === 'unsupported-source') {
-        unsupportedAttempt = attempt;
-        retireOpening();
-      } else retireOpening(rearm ? 'window' : 'unavailable');
-    };
+    const lost = reason => publicationFailed(opening, reason);
     try {
       opening.publication = media.prepare({ roomId: id, attempt, revision, source: admitted, isCurrent: current,
         onLoss: reason => queueMicrotask(() => lost(reason)) });
@@ -121,8 +127,8 @@ export function createRoomOpening(id, { media, room, source, seatCurrent, guestE
     void Promise.resolve().then(() => current() && opening.publication.release(current, dispatch)).then(receipt => {
       if (active !== opening) return;
       if (receipt === true && current()) phase = 'playing';
-      else retireOpening(receipt === 'window' && !opening.dispatched ? 'window' : 'unavailable');
-    }, () => { if (active === opening) retireOpening('unavailable'); });
+      else publicationFailed(opening);
+    }, () => publicationFailed(opening));
   }
 
   function receiverFor(role, seat) {
@@ -137,10 +143,7 @@ export function createRoomOpening(id, { media, room, source, seatCurrent, guestE
     function refused(error) {
       if (!current()) return;
       if (phase === 'playing') delete opening.receivers[role];
-      else {
-        const expired = error?.code === 'rtc-neutral-window-expired' && phase === 'receiving' && !opening.dispatched;
-        retireOpening(expired ? 'window' : 'unavailable');
-      }
+      else publicationFailed(opening, error);
     }
     try {
       const binding = opening.publication.bind(role, current);
@@ -194,14 +197,22 @@ export function createRoomOpening(id, { media, room, source, seatCurrent, guestE
         return true;
       }
       const receiver = active?.receivers[role];
+      const withdrawal = action === 'lost';
       if (!['receiving', 'releasing'].includes(phase) || !receiver || seats[role] !== binding ||
-          active.publication.id !== publication || !active.publication.verify(role, receiver.binding, proof)) return false;
-      if (action === 'lost') {
-        retireOpening('unavailable');
+          active.publication.id !== publication ||
+          !active.publication.verify(role, receiver.binding, proof, withdrawal)) return false;
+      if (withdrawal) {
+        publicationFailed(active);
+        return true;
+      }
+      if (action === 'permission-pending') {
+        if (phase !== 'receiving' || receiver.ready) return false;
+        receiver.permissionPending = true;
         return true;
       }
       if (phase === 'releasing') return action === 'ready' && receiver.ready;
       if (action !== 'ready') return false;
+      receiver.permissionPending = false;
       receiver.ready = true;
       if (bothCurrent() && roles.every(role => active.receivers[role]?.ready)) release(active);
       return true;

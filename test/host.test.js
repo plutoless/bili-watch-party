@@ -429,6 +429,7 @@ test('RTC neutral window expires without discarding either current seat’s inte
   await r.importSource();
   const [expired, oldHost, oldGuest] = await r.prepare();
   await r.command('host', 'ready', r.report(oldHost, 'ready'));
+  assert.equal((await r.command('guest', 'permission-pending', r.report(oldGuest, 'permission-pending'))).status, 200);
   expired.request.onLoss('window');
   await setImmediate();
   const [, hostReceiver, guestReceiver] = await r.prepare();
