@@ -66,6 +66,16 @@ Keep temporary references out of tracked docs.
 - Use desktop WebKit by default for browser tests and acceptance, including
   first playback, reconnect, and sync. Use independent browser sessions when
   validating multiple participants.
+- The RTC provider owns playback performance and synchronization across
+  receivers. Network jitter can briefly desynchronize receivers. Keep
+  quantitative cross-receiver accuracy targets (for example, 95% within 0.5 s)
+  outside application acceptance and merge criteria.
+- For issue #40, use two independent desktop WebKit sessions in the isolated
+  RTC environment. Verify that both current seats receive actual opening audio
+  and video and that neither hears the film while the other is waiting. Verify
+  the issue's playback-authorization and receiver-access requirements. Confirm
+  that host cancellation prevents the opening, including after stale or late
+  Ready events.
 - Run Chromium tests only when the project owner explicitly requests Chromium
   for the current work. This includes mixed-engine checks and any script that
   launches Chromium, including the existing `npm run test:browser` command.
@@ -76,7 +86,8 @@ Keep temporary references out of tracked docs.
   when it exercises the intended behavior. Record the browser, OS, and emulation
   used as relevant to the check.
 - Reuse valid evidence while the tested behavior and its relevant dependencies
-  are unchanged.
+  are unchanged. This includes evidence from the initial isolated-environment
+  preflight. Rerun the checks affected by changes to their relevant inputs.
 - Run remote end-to-end checks only for an explicit acceptance requirement that
   depends on the deployed environment, a provider, a device, or cross-host
   behavior. Scope each check to that gap and record any required checks you defer.
