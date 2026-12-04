@@ -103,3 +103,73 @@ export function openAdmission(db, now) {
     },
   };
 }
+
+export function openPairing(db, now) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS pairing (
+      singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+      invitation TEXT,
+      expiresAt INTEGER NOT NULL,
+      requestId TEXT,
+      tokenHash TEXT,
+      approved INTEGER NOT NULL DEFAULT 0
+    );
+  `);
+  const read = db.prepare('SELECT * FROM pairing WHERE singleton = 1');
+  const generate = db.prepare('REPLACE INTO pairing (singleton, invitation, expiresAt) VALUES (1, ?, ?)');
+  const redeem = db.prepare(`
+    UPDATE pairing SET invitation = NULL, requestId = ?, tokenHash = ? WHERE singleton = 1
+  `);
+  const approve = db.prepare(`
+    UPDATE pairing SET approved = 1 WHERE singleton = 1 AND requestId = ? AND expiresAt > ?
+  `);
+  const revoke = db.prepare('DELETE FROM pairing WHERE singleton = 1');
+  const approved = db.prepare('SELECT requestId FROM pairing WHERE singleton = 1 AND approved = 1');
+  const active = () => approved.get()?.requestId;
+
+  function current() {
+    const state = read.get();
+    return state && (state.approved || state.expiresAt > now()) ? state : null;
+  }
+
+  function member(token) {
+    const state = current();
+    return state?.tokenHash && tokenPattern.test(token ?? '') && state.tokenHash === digest(token) ? state : null;
+  }
+
+  return {
+    active,
+    newBrowserToken: newToken,
+    guest(token) {
+      const state = member(token);
+      return state ? { state: state.approved ? 'paired' : 'pending', requestId: state.requestId } : { state: 'unpaired' };
+    },
+    identity(token) {
+      const state = member(token);
+      return state?.approved ? state.requestId : null;
+    },
+    hostView() {
+      const state = current();
+      if (!state) return { state: 'unpaired' };
+      if (state.approved) return { state: 'paired' };
+      if (state.requestId) return { state: 'pending', requestId: state.requestId };
+      return { state: 'invited', token: state.invitation, expiresAt: state.expiresAt };
+    },
+    generate() {
+      if (active()) return false;
+      generate.run(newToken(), now() + invitationLifetime);
+      return true;
+    },
+    redeem(invitation, token) {
+      if (member(token)) return true;
+      const state = current();
+      if (!state?.invitation || typeof invitation !== 'string' || !tokenPattern.test(invitation) ||
+          !tokenPattern.test(token ?? '') ||
+          !timingSafeEqual(Buffer.from(state.invitation), Buffer.from(invitation))) return false;
+      redeem.run(randomUUID(), digest(token));
+      return true;
+    },
+    approve: id => approve.run(id, now()).changes === 1,
+    revoke: () => revoke.run(),
+  };
+}

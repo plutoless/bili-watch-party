@@ -3,14 +3,56 @@ import { mkdirSync, rmSync } from 'node:fs';
 import { mkdtemp, rename, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { openAdmission } from './admission.js';
+import { openAdmission, openPairing } from './admission.js';
 import { ImportError } from './importer.js';
+import { createPresence } from './presence.js';
+
+const roomColumns = 'id, bvid, part, title, partTitle, status, attempt, error, duration';
+const roomSchema = `(
+  id TEXT PRIMARY KEY,
+  bvid TEXT NOT NULL,
+  part INTEGER NOT NULL,
+  title TEXT,
+  partTitle TEXT,
+  status TEXT NOT NULL DEFAULT 'queued',
+  attempt INTEGER NOT NULL DEFAULT 1,
+  error TEXT,
+  duration REAL
+)`;
+
+function removeSourceUniqueness(db) {
+  const indexColumns = db.prepare('SELECT name FROM pragma_index_info(?) ORDER BY seqno');
+  const hasSourceConstraint = db.prepare("PRAGMA index_list('rooms')").all()
+    .some(index => index.origin === 'u' &&
+      indexColumns.all(index.name).map(column => column.name).join(',') === 'bvid,part');
+  if (!hasSourceConstraint) return;
+
+  // Rebuild the parent table while preserving IDs and the existing room children.
+  db.exec('PRAGMA foreign_keys = OFF');
+  db.exec('BEGIN');
+  try {
+    db.exec(`
+      CREATE TABLE rooms_migrated ${roomSchema};
+      INSERT INTO rooms_migrated (${roomColumns}) SELECT ${roomColumns} FROM rooms ORDER BY rowid;
+      DROP TABLE rooms;
+      ALTER TABLE rooms_migrated RENAME TO rooms;
+    `);
+    if (db.prepare('PRAGMA foreign_key_check').get()) throw new Error('Room migration broke a foreign key');
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  } finally {
+    db.exec('PRAGMA foreign_keys = ON');
+  }
+}
 
 export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media }) {
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   const lock = new DatabaseSync(join(dataDir, 'worker.sqlite'));
   let db;
   let admission;
+  let pairing;
   const workRoot = join(dataDir, 'work');
   const mediaRoot = join(dataDir, 'media');
   const mediaPath = id => join(mediaRoot, id + '.mp4');
@@ -24,17 +66,12 @@ export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media }) {
     db.exec(`
       PRAGMA foreign_keys = ON;
       PRAGMA secure_delete = ON;
-      CREATE TABLE IF NOT EXISTS rooms (
-        id TEXT PRIMARY KEY,
+      CREATE TABLE IF NOT EXISTS rooms ${roomSchema};
+      CREATE TABLE IF NOT EXISTS room_creations (
+        requestId TEXT PRIMARY KEY,
+        roomId TEXT NOT NULL UNIQUE,
         bvid TEXT NOT NULL,
-        part INTEGER NOT NULL,
-        title TEXT,
-        partTitle TEXT,
-        status TEXT NOT NULL DEFAULT 'queued',
-        attempt INTEGER NOT NULL DEFAULT 1,
-        error TEXT,
-        duration REAL,
-        UNIQUE (bvid, part)
+        part INTEGER NOT NULL
       );
       CREATE TABLE IF NOT EXISTS ended_rooms (id TEXT PRIMARY KEY, endedAt INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS room_publications (
@@ -43,7 +80,9 @@ export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media }) {
         duration REAL NOT NULL
       );
     `);
+    removeSourceUniqueness(db);
     admission = openAdmission(db, now);
+    pairing = openPairing(db, now);
     db.prepare(`
       UPDATE rooms SET status = 'failed', error = 'interrupted'
       WHERE status IN ('downloading', 'preparing', 'publishing')
@@ -59,8 +98,14 @@ export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media }) {
     throw error;
   }
 
+  const presence = createPresence(now === Date.now ? () => performance.now() : now);
   const find = db.prepare('SELECT * FROM rooms WHERE id = ?');
-  const findSource = db.prepare('SELECT * FROM rooms WHERE bvid = ? AND part = ?');
+  // A deployment has one host account. Keep its request keys even after End.
+  const findCreation = db.prepare('SELECT roomId, bvid, part FROM room_creations WHERE requestId = ?');
+  const insertCreation = db.prepare('INSERT INTO room_creations VALUES (?, ?, ?, ?)');
+  const newestCreation = db.prepare('SELECT roomId FROM room_creations ORDER BY rowid DESC LIMIT 1');
+  const pairedRoom = db.prepare('SELECT 1 FROM room_creations WHERE roomId = ?');
+  const usesPairing = id => Boolean(pairedRoom.get(id));
   const insert = db.prepare('INSERT INTO rooms (id, bvid, part) VALUES (?, ?, ?)');
   const next = db.prepare("SELECT * FROM rooms WHERE status = 'queued' ORDER BY rowid LIMIT 1");
   const publication = db.prepare('SELECT objectKey, duration FROM room_publications WHERE roomId = ?');
@@ -93,7 +138,7 @@ export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media }) {
     if (!room) return null;
     const published = publication.get(id);
     let mediaUrl = null;
-    if (room.status === 'ready') {
+    if (room.status === 'ready' && !usesPairing(id)) {
       mediaUrl = published ? r2Media?.url(published.objectKey) ?? null : '/media/' + id + '.mp4';
     }
     return {
@@ -148,7 +193,7 @@ export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media }) {
         await rename(output, mediaPath(id));
         // Room end or shutdown can race the asynchronous rename.
         signal.throwIfAborted();
-        if (r2Media) {
+        if (r2Media && !usesPairing(id)) {
           const objectKey = randomUUID();
           stage.run(id, objectKey, duration);
           staged = { objectKey, duration };
@@ -209,6 +254,13 @@ export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media }) {
   schedule();
   return {
     admission,
+    pairing,
+    presence,
+    usesPairing,
+    latestRoom() {
+      const id = newestCreation.get()?.roomId;
+      return id && find.get(id) ? id : null;
+    },
     isEnded: id => Boolean(findEnded.get(id)),
     end(id) {
       if (!find.get(id)) return false;
@@ -223,19 +275,24 @@ export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media }) {
       }
       if (job?.id === id) job.controller.abort();
       mediaChecks.delete(id);
+      presence.end(id);
       return true;
     },
     get,
     refreshMedia,
     mediaPath,
-    submit({ bvid, part }) {
-      const existing = findSource.get(bvid, part);
-      if (existing) return { created: false, room: get(existing.id) };
+    submit({ bvid, part }, requestId) {
+      const existing = findCreation.get(requestId);
+      if (existing) {
+        if (existing.bvid !== bvid || existing.part !== part) return null;
+        return { created: false, room: get(existing.roomId) ?? { id: existing.roomId, status: 'ended' } };
+      }
       const id = randomUUID();
       db.exec('BEGIN');
       try {
         insert.run(id, bvid, part);
-        admission.createInvitation(id);
+        // The latest committed creation is the stable entry's pointer.
+        insertCreation.run(requestId, id, bvid, part);
         db.exec('COMMIT');
       } catch (error) {
         db.exec('ROLLBACK');

@@ -10,7 +10,7 @@
 </head>
 <body>
   <main>
-    <header><a href="/">B 站一起看</a><span>私密观影</span></header>
+    <header id="site-header"><a href="/">B 站一起看</a><span>私密观影</span></header>
 
     <p id="startup" role="status">正在连接服务…</p>
     <section id="signin" class="panel form-panel" hidden>
@@ -24,33 +24,62 @@
     </section>
 
     <section id="home" hidden>
-      <section id="recent-room" class="panel form-panel" hidden>
-        <h2>最近打开的房间</h2>
-        <p id="recent-room-title"></p>
-        <a id="continue-room" class="button-link">继续观影</a>
-      </section>
-      <section class="panel form-panel">
-        <h1>创建观影房间</h1>
+      <section class="panel form-panel viewing-home">
+        <div class="viewing-banner">
+          <span>一起看</span>
+          <button id="open-pairing" class="text-button" type="button">房主 · 搭档管理</button>
+        </div>
+        <h1>新建观影</h1>
         <form id="source-form">
-          <label for="source">B 站视频链接</label>
+          <label for="source">粘贴 B 站视频链接</label>
           <input id="source" type="url" inputmode="url" autocapitalize="off" spellcheck="false"
-            required maxlength="2048" placeholder="https://www.bilibili.com/video/BV…"
-            aria-describedby="source-help">
-          <p id="source-help" class="hint">支持可公开播放的 BV 投稿，链接中的分 P 会一起导入。</p>
+            required maxlength="2048" placeholder="https://www.bilibili.com/video/…">
           <p id="source-error" class="error" role="alert"></p>
-          <button type="submit">创建房间并导入</button>
+          <button type="submit">新建观影</button>
         </form>
       </section>
+      <dialog id="pairing-tools" aria-labelledby="pairing-title">
+        <form method="dialog"><button class="text-button" aria-label="关闭搭档管理">关闭</button></form>
+        <h2 id="pairing-title">搭档管理</h2>
+        <p id="pairing-status" role="status"></p>
+        <p id="pairing-error" class="error" role="alert"></p>
+        <div id="pairing-link" hidden>
+          <label for="pairing-url">搭档链接</label>
+          <input id="pairing-url" type="text" readonly spellcheck="false">
+          <button id="copy-pairing" type="button">复制链接</button>
+          <p id="pairing-copy-status" class="hint" role="status"></p>
+        </div>
+        <div class="actions">
+          <button id="invite-pairing" type="button" hidden>生成配对邀请</button>
+          <button id="approve-pairing" type="button" hidden>批准配对</button>
+          <button id="revoke-pairing" type="button" class="secondary" hidden>撤销配对</button>
+        </div>
+      </dialog>
+    </section>
+
+    <section id="pair" class="panel form-panel paired-room" hidden>
+      <div class="viewing-banner"><span>一起看</span><span>访客</span></div>
+      <h1>搭档入口</h1>
+      <p id="entry-status" role="status">正在连接服务…</p>
+      <p id="entry-error" class="error" role="alert"></p>
     </section>
 
     <section id="room" class="panel room-panel" hidden>
+      <div id="room-banner" class="viewing-banner" hidden>
+        <a id="room-home" href="/">一起看</a><span id="room-role"></span>
+      </div>
       <div class="room-heading">
-        <p id="status" role="status" data-status="queued"></p>
         <h1 id="title">观影房间</h1>
+        <p id="status" role="status" data-status="queued"></p>
         <p id="source-detail" class="hint" hidden></p>
+      </div>
+      <div id="room-preview" hidden>
+        <p id="presence-status" role="status"></p>
+        <span id="room-duration" hidden></span>
       </div>
       <p id="room-error" class="error" role="alert"></p>
       <button id="retry" type="button" hidden>重试导入</button>
+      <button id="room-signin" type="button" class="secondary" hidden>房主登录</button>
       <p id="request-code" class="hint" hidden></p>
       <section id="host-tools" aria-label="访客邀请与审批" hidden>
         <p id="admission-status" role="status"></p>

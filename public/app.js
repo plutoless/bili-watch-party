@@ -12,8 +12,6 @@ const path = visitor ? location.pathname.replace('/invite/', '/rooms/') : locati
 const roomPath = path.startsWith('/rooms/') ? '/api' + path : null;
 const player = createPlayer({ apiOrigin, roomPath, role: visitor ? 'visitor' : 'host' });
 let fullscreen;
-const recentRoomKey = 'watch-party-recent-room';
-const recentRoomPath = /^\/rooms\/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const visitorPollMs = 1500;
 const canShare = typeof navigator.share === 'function';
 let pollVersion = 0;
@@ -24,7 +22,11 @@ let displayedRequests = '';
 let pollTimer;
 let failedAttempt;
 let publicMedia;
-let rememberRoom = true;
+let roomMode;
+let roomClaim;
+let binding;
+let viewingDraft;
+const draftKey = 'watch-party-create';
 
 const statusLabels = {
   queued: '等待导入',
@@ -40,11 +42,14 @@ const statusLabels = {
   full: '唯一访客席位已被占用。',
   ended: '房间已结束。',
   missing: '找不到房间。',
+  unauthorized: '请使用已配对的浏览器，或以房主身份登录。',
+  superseded: '此席位已在另一个页面打开。刷新可重新进入。',
 };
 
 function show(section) {
   byId('startup').hidden = true;
-  for (const name of ['signin', 'home', 'room']) byId(name).hidden = name !== section;
+  for (const name of ['signin', 'home', 'room', 'pair']) byId(name).hidden = name !== section;
+  byId('site-header').hidden = section === 'home' || section === 'pair' || (section === 'room' && roomMode === 'paired');
   if (section === 'signin') {
     pollVersion++;
     clearTimeout(pollTimer);
@@ -91,41 +96,38 @@ function setStatus(state) {
   status.textContent = statusLabels[state];
 }
 
-function readRecentRoom() {
+function readTabState(key) {
   try {
-    return localStorage.getItem(recentRoomKey);
+    return JSON.parse(sessionStorage.getItem(key));
   } catch {
     return null;
   }
 }
 
-function writeRecentRoom(room) {
+function writeTabState(key, value) {
   try {
-    if (room) localStorage.setItem(recentRoomKey, room);
-    else localStorage.removeItem(recentRoomKey);
+    if (value) sessionStorage.setItem(key, JSON.stringify(value));
+    else sessionStorage.removeItem(key);
   } catch {
     // The room remains usable in browsers that block local storage.
   }
 }
 
-async function validateRecentRoom() {
-  const entry = byId('recent-room');
-  entry.hidden = true;
-  const recent = readRecentRoom();
-  if (!recent) return;
-  if (!recentRoomPath.test(recent)) return writeRecentRoom(null);
-  try {
-    const room = await request('/api' + recent);
-    if (readRecentRoom() !== recent) return;
-    if (room.status === 'ended') return writeRecentRoom(null);
-    byId('recent-room-title').textContent = room.title || room.bvid + ' · P' + room.part;
-    byId('continue-room').href = recent;
-    entry.hidden = false;
-  } catch (error) {
-    if (readRecentRoom() !== recent) return;
-    if ([401, 403, 404, 410].includes(error.status)) writeRecentRoom(null);
-    if (error.status === 401) show('signin');
+function saveDraft(draft) {
+  viewingDraft = draft;
+  writeTabState(draftKey, draft);
+}
+
+function pageClaim() {
+  if (!roomClaim) {
+    const key = 'watch-party-seat:' + path;
+    const previous = readTabState(key);
+    const tabId = previous?.tabId ?? crypto.randomUUID();
+    const generation = (previous?.generation ?? 0) + 1;
+    writeTabState(key, { tabId, generation });
+    roomClaim = { tabId, generation, pageId: crypto.randomUUID() };
   }
+  return roomClaim;
 }
 
 function stopPlayer() {
@@ -134,7 +136,6 @@ function stopPlayer() {
 }
 
 function showTerminal(state) {
-  if (!visitor && readRecentRoom() === path) writeRecentRoom(null);
   setStatus(state);
   stopPlayer();
   byId('title').textContent = '观影房间';
@@ -163,12 +164,42 @@ function render(room) {
     fullscreen ??= createPageFullscreen();
     player.load(room.mediaUrl, publicMedia);
   } else stopPlayer();
-  if (!visitor) {
-    if (rememberRoom) {
-      writeRecentRoom(path);
-      rememberRoom = false;
-    }
-    renderHostTools(room);
+  if (!visitor) renderHostTools(room);
+}
+
+function pairedTerminal(state) {
+  showTerminal(state);
+  byId('room-preview').hidden = true;
+  byId('room-signin').hidden = state !== 'unauthorized';
+}
+
+function renderPairedRoom(room) {
+  roomMode = 'paired';
+  byId('site-header').hidden = true;
+  byId('room').classList.add('paired-room');
+  byId('room-banner').hidden = false;
+  byId('room-role').textContent = room.role === 'host' ? '房主' : '访客';
+  byId('room-home').href = room.role === 'host' ? '/' : '/pair';
+  byId('back').hidden = room.role === 'guest';
+  byId('room-signin').hidden = true;
+  if (room.status === 'ended') return pairedTerminal('ended');
+  setStatus(room.status);
+  setText(byId('title'), room.title || room.bvid + ' · P' + room.part);
+  const detail = byId('source-detail');
+  detail.hidden = !room.partTitle || room.partTitle === room.title;
+  setText(detail, room.partTitle ?? '');
+  setText(roomError, room.error?.message ?? '');
+  failedAttempt = room.error?.retryable ? room.attempt : undefined;
+  retry.hidden = room.role !== 'host' || !failedAttempt;
+  const otherRole = room.role === 'host' ? 'guest' : 'host';
+  const other = otherRole === 'guest' ? '访客' : '房主';
+  setText(byId('presence-status'), room.presence[otherRole] ? other + '在线' : '等待' + other + '进入');
+  byId('room-preview').hidden = false;
+  const duration = byId('room-duration');
+  duration.hidden = !Number.isFinite(room.duration);
+  if (!duration.hidden) {
+    const seconds = Math.floor(room.duration);
+    setText(duration, Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0'));
   }
 }
 
@@ -288,27 +319,34 @@ async function refreshVisitor(join) {
   }
 }
 
-async function refreshRoom() {
+async function refreshRoom(claim = false) {
   clearTimeout(pollTimer);
   const version = ++pollVersion;
   try {
-    const room = await request(roomPath);
+    const action = claim ? '/open' : roomMode === 'paired' ? '/presence' : '';
+    const room = await request(roomPath + action, claim ? pageClaim() : action ? { binding } : undefined);
     if (version !== pollVersion) return;
-    render(room);
+    if (room.role) {
+      if (room.binding) binding = room.binding;
+      renderPairedRoom(room);
+    } else {
+      roomMode = 'legacy';
+      render(room);
+    }
     if (room.status !== 'ended') schedulePoll(1000);
   } catch (error) {
     if (version !== pollVersion) return;
-    if (error.status === 401) return show('signin');
-    if (error.status === 404) showTerminal('missing');
-    else {
-      roomError.textContent = error.message;
-      schedulePoll(2000);
-    }
+    if (error.status === 428 && !claim) return refreshRoom(true);
+    if (error.status === 401) return pairedTerminal('unauthorized');
+    if (error.status === 409) return pairedTerminal('superseded');
+    if (error.status === 404) return showTerminal('missing');
+    roomError.textContent = error.message;
+    pollTimer = setTimeout(() => refreshRoom(claim), 2000);
   }
 }
 
 async function hostAction(action, body, button, message = actionMessage) {
-  if (actionPending) return;
+  if (actionPending || button.disabled) return;
   actionPending = true;
   pollVersion++;
   clearTimeout(pollTimer);
@@ -316,11 +354,15 @@ async function hostAction(action, body, button, message = actionMessage) {
   message.textContent = '';
   let resume = true;
   try {
-    const room = await request(roomPath + '/' + action, body);
-    render(room);
+    const room = await request(roomPath + '/' + action, roomMode === 'paired' ? { ...body, binding } : body);
+    if (roomMode === 'paired') renderPairedRoom(room);
+    else render(room);
     resume = room.status !== 'ended';
   } catch (error) {
-    if (error.status === 401) {
+    if (roomMode === 'paired' && [401, 409].includes(error.status)) {
+      resume = false;
+      pairedTerminal(error.status === 401 ? 'unauthorized' : 'superseded');
+    } else if (error.status === 401) {
       resume = false;
       show('signin');
     } else {
@@ -335,9 +377,10 @@ async function hostAction(action, body, button, message = actionMessage) {
 
 function openHostPage() {
   show(roomPath ? 'room' : 'home');
-  if (roomPath) refreshRoom();
-  else validateRecentRoom();
+  if (roomPath) refreshRoom(true);
 }
+
+byId('room-signin').addEventListener('click', () => show('signin'));
 
 loginForm.addEventListener('submit', async event => {
   event.preventDefault();
@@ -355,22 +398,36 @@ loginForm.addEventListener('submit', async event => {
   }
 });
 
+byId('source').addEventListener('input', () => {
+  if (viewingDraft && byId('source').value.trim() !== viewingDraft.url) saveDraft(null);
+});
+
 sourceForm.addEventListener('submit', async event => {
   event.preventDefault();
   const button = sourceForm.querySelector('button');
+  if (button.disabled) return;
+  const input = byId('source');
   button.disabled = true;
+  input.readOnly = true;
   byId('source-error').textContent = '';
+  const url = input.value.trim();
+  if (viewingDraft?.url !== url) saveDraft({ url, requestId: crypto.randomUUID() });
   try {
-    const created = await request('/api/rooms', { url: byId('source').value });
+    const created = await request('/api/rooms', viewingDraft);
+    saveDraft(null);
+    input.value = '';
     location.assign('/rooms/' + created.id);
   } catch (error) {
+    if ([400, 409].includes(error.status)) saveDraft(null);
     if (error.status === 401) show('signin');
     else byId('source-error').textContent = error.message;
+  } finally {
+    input.readOnly = false;
     button.disabled = false;
   }
 });
 
-retry.addEventListener('click', () => hostAction('retry', { attempt: failedAttempt }, retry));
+retry.addEventListener('click', () => hostAction('retry', { attempt: failedAttempt }, retry, roomError));
 for (const [id, action] of [
   ['generate-invite', 'generate'], ['replace-invite', 'generate'], ['revoke-invite', 'revoke'],
 ]) {
@@ -414,6 +471,125 @@ for (const id of ['end-room', 'end-after-playback']) {
   });
 }
 
+const pairingDialog = byId('pairing-tools');
+const pairingEntry = '/api/pairing/entry';
+let pairingState;
+let pairingTimer;
+let pairingVersion = 0;
+let pairingActionPending = false;
+
+function renderPairing(state) {
+  pairingState = state;
+  const labels = {
+    unpaired: '还没有配对的搭档。',
+    invited: '请让搭档在自己的浏览器中打开邀请链接。',
+    pending: '申请编号 ' + state.requestId?.slice(0, 8) + '，请核对后批准。',
+    paired: '已配对。搭档可收藏固定入口，下次直接进入最新观影。',
+  };
+  setText(byId('pairing-status'), labels[state.state]);
+  byId('invite-pairing').hidden = state.state === 'paired';
+  setText(byId('invite-pairing'), state.state === 'unpaired' ? '生成配对邀请' : '更换配对邀请');
+  byId('approve-pairing').hidden = state.state !== 'pending';
+  byId('revoke-pairing').hidden = state.state === 'unpaired';
+  setText(byId('revoke-pairing'), state.state === 'paired' ? '撤销配对' : '撤销邀请');
+  const url = location.origin + '/pair';
+  const link = state.state === 'invited' ? url + '#' + state.token : state.state === 'paired' ? url : '';
+  byId('pairing-link').hidden = !link;
+  if (byId('pairing-url').value !== link) {
+    byId('pairing-url').value = link;
+    setText(byId('pairing-copy-status'), '');
+  }
+}
+
+async function refreshPairing(body) {
+  clearTimeout(pairingTimer);
+  const version = ++pairingVersion;
+  try {
+    const state = await request('/api/pairing', body);
+    if (version !== pairingVersion || !pairingDialog.open) return;
+    renderPairing(state);
+    setText(byId('pairing-error'), '');
+  } catch (error) {
+    if (version !== pairingVersion || !pairingDialog.open) return;
+    if (error.status === 401) {
+      pairingDialog.close();
+      return show('signin');
+    }
+    setText(byId('pairing-error'), error.message);
+  }
+  if (version === pairingVersion && pairingDialog.open) pairingTimer = setTimeout(refreshPairing, 1500);
+}
+
+byId('open-pairing').addEventListener('click', () => {
+  pairingDialog.showModal();
+  refreshPairing();
+});
+pairingDialog.addEventListener('close', () => {
+  pairingVersion++;
+  clearTimeout(pairingTimer);
+});
+for (const [id, action] of [
+  ['invite-pairing', 'invite'], ['approve-pairing', 'approve'], ['revoke-pairing', 'revoke'],
+]) {
+  const button = byId(id);
+  button.addEventListener('click', async () => {
+    if (pairingActionPending) return;
+    pairingActionPending = true;
+    button.disabled = true;
+    try {
+      await refreshPairing(action === 'approve' ? { action, requestId: pairingState.requestId } : { action });
+    } finally {
+      button.disabled = false;
+      pairingActionPending = false;
+    }
+  });
+}
+byId('copy-pairing').addEventListener('click', async () => {
+  const input = byId('pairing-url');
+  const link = input.value;
+  try {
+    await navigator.clipboard.writeText(link);
+    if (input.value === link) setText(byId('pairing-copy-status'), '链接已复制。');
+  } catch {
+    if (input.value !== link) return;
+    input.focus();
+    input.select();
+    setText(byId('pairing-copy-status'), '请复制已选中的链接。');
+  }
+});
+
+async function enterPairing() {
+  const token = location.hash.slice(1);
+  const status = byId('entry-status');
+  const errorMessage = byId('entry-error');
+  try {
+    if (token) await request(pairingEntry, {});
+    const entry = await request(pairingEntry, token ? { token } : undefined);
+    if (token) history.replaceState(null, '', path);
+    setText(errorMessage, '');
+    if (entry.state === 'paired' && entry.roomId) {
+      location.replace('/rooms/' + entry.roomId);
+      return;
+    }
+    if (entry.state === 'pending') {
+      setText(status, '等待房主批准配对。申请编号 ' + entry.requestId.slice(0, 8) + '。');
+    } else if (entry.state === 'paired') {
+      setText(status, '已配对，等待房主新建观影。可收藏此入口。');
+    } else {
+      setText(status, '此浏览器尚未配对，请向房主索取配对邀请。');
+      return;
+    }
+  } catch (error) {
+    if (error.status === 409) {
+      setText(status, '请向房主索取新的配对邀请。');
+      setText(errorMessage, error.message);
+      return;
+    }
+    setText(errorMessage, error.message);
+  }
+  setTimeout(enterPairing, 1500);
+}
+
 async function connect() {
   try {
     await request('/api/session');
@@ -432,14 +608,21 @@ if (visitor) {
   show('room');
   window.addEventListener('hashchange', startVisitorJoin);
   startVisitorJoin();
-} else {
+} else if (path === '/pair') {
+  show('pair');
+  enterPairing();
+} else if (roomPath) {
+  show('room');
+  refreshRoom(true);
+  window.addEventListener('pagehide', () => {
+    pollVersion++;
+    clearTimeout(pollTimer);
+  });
   window.addEventListener('pageshow', event => {
-    if (!event.persisted) return;
-    rememberRoom = true;
-    connect();
+    if (event.persisted && !byId('room').hidden) refreshRoom(!roomMode || (roomMode === 'paired' && !binding));
   });
-  window.addEventListener('storage', event => {
-    if (event.key === recentRoomKey && !byId('home').hidden) validateRecentRoom();
-  });
+} else {
+  viewingDraft = readTabState(draftKey);
+  if (viewingDraft) byId('source').value = viewingDraft.url;
   connect();
 }
