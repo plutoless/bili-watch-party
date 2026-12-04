@@ -5,9 +5,10 @@ import { openingSourceIdentity } from './opening-native.js';
 import { createRtcPublisher } from './rtc-publisher.js';
 
 // Native preparation and release use the established BOOTTIME grant window.
-export function createRtcMedia(agora) {
+export function createRtcMedia(agora, {
+  publisher = createRtcPublisher({ root: tmpdir(), acquire: agora.acquirePublisher }),
+} = {}) {
   const clock = agora.clockNow;
-  const publisher = createRtcPublisher({ root: tmpdir(), acquire: agora.acquirePublisher });
 
   return {
     supportsDuration: agora.supportsDuration,
@@ -20,15 +21,23 @@ export function createRtcMedia(agora) {
       const stop = new AbortController();
       let expiresAt = clock() + openingWindowMs;
       let released = false;
+      let releaseDispatched = false;
       let timer;
       const current = () => !stop.signal.aborted && isCurrent() &&
         (released || clock() < expiresAt && openingSourceIdentity(source.path) === identity);
       const lost = error => {
-        if (!stop.signal.aborted) onLoss(!released && clock() >= expiresAt && !error ? 'window' : error);
+        if (!stop.signal.aborted) {
+          const expired = !released && !releaseDispatched && clock() >= expiresAt;
+          onLoss(!error && expired ? 'window' : error);
+        }
       };
       const armWindow = () => {
         clearTimeout(timer);
-        timer = setTimeout(() => { if (!stop.signal.aborted) onLoss('window'); }, openingWindowMs);
+        timer = setTimeout(() => {
+          if (stop.signal.aborted || released) return;
+          if (clock() < expiresAt) armWindow();
+          else onLoss(releaseDispatched ? undefined : 'window');
+        }, Math.max(0, expiresAt - clock()));
         timer.unref();
       };
       const native = publisher.prepare(scope, stop.signal, {
@@ -47,7 +56,15 @@ export function createRtcMedia(agora) {
         id: generation,
         prepared: native.prepared,
         bind(role, seatCurrent) {
-          if (!authorized() || !seatCurrent()) throw new Error('The RTC publication is no longer current');
+          if (!seatCurrent() || stop.signal.aborted || !isCurrent() || !native.credentialsCurrent() ||
+              !released && openingSourceIdentity(source.path) !== identity) {
+            throw new Error('The RTC publication is no longer current');
+          }
+          if (!released && clock() >= expiresAt) {
+            const error = new Error('The RTC publication window expired');
+            if (!releaseDispatched) error.code = 'rtc-neutral-window-expired';
+            throw error;
+          }
           return native.bind(role === 'guest' ? 'visitor' : role);
         },
         verify: (role, binding, proof) => authorized() &&
@@ -55,9 +72,16 @@ export function createRtcMedia(agora) {
         async release(canRelease, dispatch) {
           const eligible = () => authorized() && canRelease();
           const receipt = await native.release({
-            scope, source: source.path, expiresAt, isCurrent: eligible, dispatch,
+            scope, source: source.path, expiresAt, isCurrent: eligible,
+            dispatch() {
+              if (!eligible() || !dispatch()) return false;
+              releaseDispatched = true;
+              return true;
+            },
           });
-          if (receipt?.scope !== scope || !eligible()) return clock() >= expiresAt ? 'window' : false;
+          if (receipt?.scope !== scope || !eligible()) {
+            return !releaseDispatched && clock() >= expiresAt ? 'window' : false;
+          }
           released = true;
           clearTimeout(timer);
           return true;

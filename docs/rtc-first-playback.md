@@ -16,6 +16,10 @@ The ordinary public BV and part import policy applies to both legacy and paired 
 
 The native startup grant and neutral media remain bounded. If a neutral publication expires while the current seats wait for a local playback gesture, the Room retains their confirmations and prepares a new publication after exact retirement. Both receivers report fresh Ready for the replacement. The affected browser keeps its permission action and enables it when the new tracks are attached.
 
+The shared credential lifetime begins when RTC Media issues the native publisher credential. Private profile preparation has its own deadline and consumes none of that lifetime. Audience issuance uses the same publication deadline, capped by both wall time and remaining BOOTTIME and rounded down to a whole second. The approved source duration still reserves one native opening window and one second of rounding headroom.
+
+The receiver-binding path checks BOOTTIME even when the JavaScript timeout is still pending. Only a current publication that has reached its neutral cutoff before dispatch can roll over on a bind failure. A browser or provider failure remains available for explicit retry.
+
 Receiver authorization uses the current room, seat and publication. A replaced page cannot obtain another credential or send current presence, Ready or playback commands. Before Release, replacement invalidates the old publication and waits for both current receivers. After Release, the Room can issue the replacement seat its own audience binding on the healthy publication. The full active rejoin journey belongs to #41.
 
 Agora audience credentials are bound to the publication channel and an audience UID. An already-issued credential remains subject to the provider’s original expiry, even after the Room closes issuance or the browser detaches. A retired pre-Release channel receives no source release and its successor has a fresh channel. An ordinary page change during playback keeps the active channel. The application relies on provider expiry for an already-issued audience credential from that channel.

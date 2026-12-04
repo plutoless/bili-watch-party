@@ -57,20 +57,24 @@ export function configuredAgoraRtc(env, runtime, { wallNow = Date.now } = {}) {
       const uidLimit = 0xffffffff;
       const publisher = randomInt(1, uidLimit);
       let receiverOffset = 0;
-      const monotonicEnd = clockNow() + credentialLifetimeMs;
-      const wallEnd = wallNow() + credentialLifetimeMs;
-      function times() {
-        const wall = wallNow();
-        const remaining = monotonicEnd - clockNow();
+      let deadline;
+      function times(wall, monotonic, end = deadline) {
+        if (!end) return;
+        const remaining = end.monotonic - monotonic;
         const issued = Math.floor(wall / 1000);
-        const expiry = Math.floor(Math.min(wallEnd, wall + remaining) / 1000);
+        const expiry = Math.floor(Math.min(end.wall, wall + remaining) / 1000);
         if (Number.isSafeInteger(issued) && issued > 0 && issued <= 0xffffffff &&
             Number.isSafeInteger(expiry) && expiry > issued && remaining > 0) return { issued, expiry };
       }
       let publisherTaken = false;
       function issue(uid, publishes = false) {
         if (!isCurrent()) throw new Error('RTC credentials are no longer current');
-        const time = times();
+        const wall = wallNow();
+        const monotonic = clockNow();
+        // Profile preparation has its own bound. Only the publisher starts
+        // the shared lifetime, before an audience credential can be issued.
+        const end = publishes ? { wall: wall + credentialLifetimeMs, monotonic: monotonic + credentialLifetimeMs } : deadline;
+        const time = times(wall, monotonic, end);
         if (!time) throw new Error('RTC credentials are no longer current');
         const seconds = time.expiry - time.issued;
         const rtc = new ServiceRtc(channel, uid);
@@ -85,15 +89,17 @@ export function configuredAgoraRtc(env, runtime, { wallNow = Date.now } = {}) {
         builder.add_service(rtc);
         const token = builder.build();
         if (typeof token !== 'string' || !token.startsWith('007')) throw new Error('RTC token issuance failed');
+        if (publishes) deadline = end;
         return token;
       }
       return {
         ...transport,
         launchReader: undefined,
         readerExecutable,
-        credentialsCurrent: () => times() !== undefined,
+        credentialsCurrent: () => times(wallNow(), clockNow()) !== undefined,
         audience(role) {
           if (role !== 'host' && role !== 'visitor') throw new Error('Invalid owned RTC audience role');
+          if (!deadline) throw new Error('RTC credentials are no longer current');
           if (receiverOffset >= uidLimit - 1) throw new Error('RTC audience UIDs exhausted');
           const uid = (publisher - 1 + ++receiverOffset) % uidLimit + 1;
           return { app, channel, publisher, uid, token: issue(uid) };

@@ -134,17 +134,20 @@ export function createRoomOpening(id, { media, room, source, seatCurrent, guestE
     function commit(binding) {
       if (current()) slot.binding = binding;
     }
-    function refused() {
+    function refused(error) {
       if (!current()) return;
       if (phase === 'playing') delete opening.receivers[role];
-      else retireOpening('unavailable');
+      else {
+        const expired = error?.code === 'rtc-neutral-window-expired' && phase === 'receiving' && !opening.dispatched;
+        retireOpening(expired ? 'window' : 'unavailable');
+      }
     }
     try {
       const binding = opening.publication.bind(role, current);
       if (binding?.then) void binding.then(commit, refused);
       else commit(binding);
-    } catch {
-      refused();
+    } catch (error) {
+      refused(error);
     }
     return slot;
   }
@@ -194,7 +197,7 @@ export function createRoomOpening(id, { media, room, source, seatCurrent, guestE
       if (!['receiving', 'releasing'].includes(phase) || !receiver || seats[role] !== binding ||
           active.publication.id !== publication || !active.publication.verify(role, receiver.binding, proof)) return false;
       if (action === 'lost') {
-        retireOpening(active.dispatched ? 'unavailable' : 'window');
+        retireOpening('unavailable');
         return true;
       }
       if (phase === 'releasing') return action === 'ready' && receiver.ready;
