@@ -14,15 +14,32 @@ function fixture(t) {
   const pages = { host: 'host-page', visitor: 'visitor-page' };
   const preparations = [];
   const releases = [];
+  const controls = [];
+  const retirements = [];
+  let losePublisher;
+  let nextReceiver = 0;
   const adapter = {
     successor: () => adapter,
-    prepare(scope, _signal, { target }) {
+    prepare(scope, _signal, { target, onLoss }) {
+      losePublisher = onLoss;
       preparations.push({ scope, target });
-      let spent = false, closed = false;
+      let spent = false, closed = false, playing = true, pts = target?.pts ?? 0;
       return {
         prepared: Promise.resolve(),
         ownedSnapshotMatches: () => true,
-        bind: role => ({ scope, proof: role + scope.generation }),
+        supportsPlaybackControl: () => true,
+        control(op, target, canControl) {
+          assert(canControl());
+          controls.push({ op, target, scope });
+          if (op === 'pause') playing = false;
+          if (op === 'resume') playing = true;
+          if (op === 'seek') pts = target.pts;
+          return { event: 'controlled', pts, playing };
+        },
+        bind: role => {
+          const receiverId = String(++nextReceiver);
+          return { scope, receiverId, proof: role + receiverId, rtc: { publisher: scope.generation } };
+        },
         verify: (_role, binding, proof) => binding.proof === proof,
         release(grant) {
           assert(grant.isCurrent());
@@ -32,6 +49,7 @@ function fixture(t) {
         },
         async retire(exact) {
           assert.equal(exact, scope);
+          retirements.push(exact);
           closed = retirementGate ? await retirementGate.promise : true;
           return closed;
         },
@@ -53,8 +71,8 @@ function fixture(t) {
   function send(role, action, changes = {}) {
     return opening.update({ role, playerId: pages[role], action, ...changes }, role, admitted);
   }
-  function control(action, { scope, version }, changes = {}) {
-    const result = send('host', action, { scope, version, ...changes });
+  async function control(action, { scope, version }, changes = {}) {
+    const result = await send('host', action, { scope, version, ...changes });
     assert.equal(result.conflict, false);
     return result.state;
   }
@@ -83,9 +101,9 @@ function fixture(t) {
   }
   async function playAtSeek({ refreshWhilePaused = false } = {}) {
     const initial = await release(await bindBoth());
-    control('pause', initial);
+    await control('pause', initial);
     await flush();
-    const selected = control('seek', send('host', 'observe').state, { position: 1 });
+    const selected = await control('seek', send('host', 'observe').state, { position: 1 });
     assert.deepEqual(selected.target, seekTarget);
     if (refreshWhilePaused) {
       const { state } = refresh(initial.scope);
@@ -94,22 +112,23 @@ function fixture(t) {
       send('host', 'observe');
       assert.deepEqual(releases, [start]);
     }
-    control('play', send('host', 'observe').state);
-    return await bindBoth();
+    await control('play', send('host', 'observe').state);
+    return send('host', 'observe').state;
   }
-  function refresh(scope) {
-    const previousPlayerId = pages.visitor;
-    pages.visitor = 'replacement-page';
-    const result = send('visitor', 'recover', { scope, previousPlayerId });
+  function refresh(scope, role = 'visitor') {
+    const previousPlayerId = pages[role];
+    pages[role] = previousPlayerId + '-replacement';
+    const result = send(role, 'recover', { scope, previousPlayerId });
     assert.equal(result.conflict, false);
     assert.equal(result.state.recovered, true);
     return result;
   }
   return {
-    send, control, ready, bindBoth, release, playAtSeek, refresh, preparations, releases,
-    lose(scope) {
-      return send('visitor', 'unavailable', { scope, reason: 'connection' });
+    send, control, ready, bindBoth, release, playAtSeek, refresh, preparations, releases, retirements, controls,
+    lose({ scope, binding }, role = 'visitor') {
+      return send(role, 'unavailable', { scope, receiverId: binding.receiverId, reason: 'connection' });
     },
+    failPublisher() { losePublisher(); },
     holdRetirement() {
       retirementGate = Promise.withResolvers();
       return retirementGate.resolve;
@@ -119,46 +138,89 @@ function fixture(t) {
   };
 }
 
-for (const interruption of ['refresh', 'connection loss']) {
-  test(`active visitor ${interruption} recovers the selected target after exact retirement and fresh Ready`, async t => {
+for (const role of ['host', 'visitor']) {
+  test(`active ${role} refresh keeps the publisher, peer binding and host authority`, async t => {
     const f = fixture(t);
-    const targeted = await f.playAtSeek();
-    const active = await f.release(targeted);
-    const finishRetirement = f.holdRetirement();
-    if (interruption === 'refresh') f.refresh(active.scope);
-    else assert.equal(f.lose(active.scope).conflict, false);
+    const active = await f.playAtSeek();
+    const peer = role === 'host' ? 'visitor' : 'host';
+    const before = f.send(role, 'observe').state;
+    const other = f.send(peer, 'observe').state;
+    const control = f.send('host', 'observe').state;
+    const reloaded = f.refresh(active.scope, role).state;
+    assert.equal(reloaded.phase, 'released');
+    assert.equal(reloaded.version, control.version);
+    assert.deepEqual(reloaded.target, seekTarget);
+    const joined = f.send(role, 'observe').state;
+    assert.equal(joined.binding.rtc.publisher, before.binding.rtc.publisher);
+    assert.notEqual(joined.binding.receiverId, before.binding.receiverId);
+    assert.deepEqual(f.send(peer, 'observe').state.binding, other.binding);
+    assert.equal(f.send(role, 'recover', { playerId: role + '-page', scope: active.scope,
+      previousPlayerId: role + '-page-replacement' }).conflict, true);
+    assert.equal(f.send(role, 'unavailable', { playerId: role + '-page', scope: active.scope,
+      receiverId: before.binding.receiverId, reason: 'connection' }).conflict, true);
+    assert.equal(f.ready(role, before).conflict, true);
+    assert.equal(f.ready(role, joined).conflict, true);
+    assert.equal(f.preparations.length, 1);
+    assert.equal(f.retirements.length, 0);
+    const currentHost = f.send('host', 'observe').state;
+    assert.equal(currentHost.canStop, true);
+    if (role === 'host') assert.equal(f.send('host', 'pause', { playerId: 'host-page',
+      scope: currentHost.scope, version: currentHost.version }).conflict, true);
+    if (role === 'visitor') await f.control('pause', control);
+    else await f.control('pause', currentHost);
     await flush();
-    const { state } = f.send('host', 'observe');
-    assert.equal(state.wantsPlay, true);
-    assert.deepEqual(state.target, seekTarget);
-    assert.equal(state.binding, undefined);
-    assert.equal(f.preparations.length, 2);
-    assert.equal(f.ready('visitor', targeted[1]).conflict, true);
+    const paused = f.send('host', 'observe').state;
+    assert.equal(paused.wantsPlay, false);
+    assert.equal(f.send('host', 'play', { scope: currentHost.scope, version: currentHost.version }).conflict, true);
+    const seek = await f.control('seek', paused, { position: 2 });
+    assert.equal(seek.wantsPlay, false);
+    f.refresh(active.scope, 'host');
+    const refreshedPaused = f.send('host', 'observe').state;
+    assert.equal(refreshedPaused.wantsPlay, false);
+    assert.equal(refreshedPaused.canPlay, true);
+    assert.deepEqual((await f.control('play', refreshedPaused)).target, { pts: 2_000_000, sample: 96_000 });
+    assert(f.controls.every(item => item.scope === active.scope));
+    assert.deepEqual(f.controls.map(({ op }) => op), ['pause', 'seek', 'resume', 'pause', 'seek', 'resume']);
+    assert.deepEqual(f.releases, [start]);
+    assert.equal(f.retirements.length, 0);
+  });
 
-    finishRetirement(true);
-    await flush();
-    const successor = await f.bindBoth();
-    assert.notDeepEqual(successor[1].scope, active.scope);
-    assert.deepEqual(successor[1].target, seekTarget);
-    assert.deepEqual(successor[1].ready, { host: false, visitor: false });
-    assert.equal(f.ready('visitor', targeted[1]).conflict, true);
-    assert.equal(f.ready('visitor', { ...successor[1], binding: targeted[1].binding }).conflict, true);
-    assert.equal(f.lose(active.scope).conflict, true);
-    if (interruption === 'refresh') {
-      assert.equal(f.send('visitor', 'observe', { playerId: 'visitor-page' }).conflict, true);
-    }
-    assert.deepEqual((await f.release(successor)).target, seekTarget);
-    assert.deepEqual(f.releases, [start, seekTarget, seekTarget]);
-    assert.equal(f.preparations.length, 3);
-    assert.deepEqual(f.preparations[2].target, seekTarget);
+  test(`active ${role} connection loss replaces only its receiver`, async t => {
+    const f = fixture(t);
+    await f.release(await f.bindBoth());
+    const peer = role === 'host' ? 'visitor' : 'host';
+    const before = f.send(role, 'observe').state;
+    const other = f.send(peer, 'observe').state;
+    assert.equal(f.lose(before, role).conflict, false);
+    const joined = f.send(role, 'observe').state;
+    assert.notEqual(joined.binding.receiverId, before.binding.receiverId);
+    assert.equal(joined.binding.rtc.publisher, before.binding.rtc.publisher);
+    assert.equal(f.lose(before, role).conflict, true);
+    assert.deepEqual(f.send(role, 'observe').state.binding, joined.binding);
+    assert.deepEqual(f.send(peer, 'observe').state.binding, other.binding);
+    assert.deepEqual(f.releases, [start]);
+    assert.equal(f.preparations.length, 1);
+    assert.equal(f.retirements.length, 0);
   });
 }
 
-test('Recovery after first playback reuses the validated first-opening origin', async t => {
+test('a playing seek keeps playing on the same released publisher', async t => {
+  const f = fixture(t);
+  const active = await f.release(await f.bindBoth());
+  const sought = await f.control('seek', active, { position: 1 });
+  assert.deepEqual(sought.scope, active.scope);
+  assert.deepEqual(sought.target, seekTarget);
+  assert.equal(sought.wantsPlay, true);
+  assert.equal(sought.canSeek, false);
+  assert.deepEqual(f.releases, [start]);
+  assert.equal(f.retirements.length, 0);
+});
+
+test('genuine publisher failure retries the validated first-opening origin after exact retirement', async t => {
   const f = fixture(t);
   const active = await f.release(await f.bindBoth());
   assert.deepEqual(active.target, start);
-  f.refresh(active.scope);
+  f.failPublisher();
   await flush();
   assert.deepEqual((await f.release(await f.bindBoth())).target, start);
   assert.deepEqual(f.releases, [start, start]);
@@ -167,31 +229,32 @@ test('Recovery after first playback reuses the validated first-opening origin', 
 
 test('host Pause during retirement suspends automatic Recovery at the selected target', async t => {
   const f = fixture(t);
-  const active = await f.release(await f.playAtSeek({ refreshWhilePaused: true }));
+  const active = await f.playAtSeek({ refreshWhilePaused: true });
   const finishRetirement = f.holdRetirement();
-  assert.equal(f.lose(active.scope).conflict, false);
+  f.failPublisher();
   await flush();
   assert.equal(f.send('host', 'observe').state.phase, 'unconfirmed');
-  assert.equal(f.control('pause', active).wantsPlay, false);
+  assert.equal((await f.control('pause', active)).wantsPlay, false);
   finishRetirement(true);
   await flush();
   const { state } = f.send('host', 'observe');
   assert.equal(state.wantsPlay, false);
   assert.equal(state.binding, undefined);
   assert.deepEqual(state.target, seekTarget);
-  assert.equal(f.preparations.length, 2);
-  f.control('play', state);
+  assert.equal(f.preparations.length, 1);
+  await f.control('play', state);
   await f.release(await f.bindBoth());
-  assert.deepEqual(f.releases, [start, seekTarget, seekTarget]);
+  assert.deepEqual(f.releases, [start, seekTarget]);
 });
 
 for (const fence of ['unconfirmed retirement', 'source replacement', 'attempt replacement']) {
   test(`Recovery respects ${fence}`, async t => {
     const f = fixture(t);
-    const targeted = await f.playAtSeek();
-    const active = await f.release(targeted);
+    await f.playAtSeek();
+    const targeted = await f.bindBoth();
+    const active = f.send('host', 'observe').state;
     const finishRetirement = f.holdRetirement();
-    assert.equal(f.lose(active.scope).conflict, false);
+    f.failPublisher();
     if (fence === 'source replacement') f.replaceSource();
     if (fence === 'attempt replacement') f.replaceAttempt();
     finishRetirement(fence !== 'unconfirmed retirement');
@@ -199,8 +262,8 @@ for (const fence of ['unconfirmed retirement', 'source replacement', 'attempt re
     const { state } = f.send('host', 'observe');
     assert.equal(state.binding, undefined);
     assert.equal(f.ready('visitor', targeted[1]).conflict, true);
-    assert.equal(f.preparations.length, 2);
-    assert.deepEqual(f.releases, [start, seekTarget]);
+    assert.equal(f.preparations.length, 1);
+    assert.deepEqual(f.releases, [start]);
     if (fence === 'unconfirmed retirement') {
       assert.equal(state.phase, 'unconfirmed');
       assert.deepEqual(state.target, seekTarget);
@@ -211,7 +274,7 @@ for (const fence of ['unconfirmed retirement', 'source replacement', 'attempt re
     if (fence === 'attempt replacement') {
       assert.equal(state.scope.attempt, active.scope.attempt + 1);
       assert.equal(state.canPlay, true);
-      f.control('play', state);
+      await f.control('play', state);
       assert.deepEqual((await f.release(await f.bindBoth())).target, start);
     }
   });

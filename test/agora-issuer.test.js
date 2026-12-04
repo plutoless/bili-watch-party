@@ -5,11 +5,13 @@ import { once } from 'node:events';
 import { fstatSync, readSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
+import { createInterface } from 'node:readline';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
+import { setImmediate as flush, setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
-import { startService } from '../src/server.js';
+import { startServer, startService } from '../src/server.js';
+import { configuredAgoraRtc } from '../src/agora-rtc.js';
 
 const { AccessToken2, ServiceRtc } = createRequire(import.meta.url)('agora-token/src/AccessToken2');
 const appId = '0'.repeat(32);
@@ -42,8 +44,10 @@ const publisherScript = `
   if ('AGORA_APP_CERTIFICATE' in process.env || 'AGORA_APP_ID' in process.env ||
       !fs.fstatSync(7).isFile() || fs.fstatSync(7).nlink !== 0 || !fs.readFileSync(7).length) process.exit(2);
   const reply = row => fs.writeSync(6, JSON.stringify(row) + '\\n');
+  let spent = false;
   const stop = new Socket({ fd: 8, readable: true, writable: false });
   stop.on('end', () => {
+    if (spent) return;
     reply({ event: 'startup-close', startupId: startup.id, generation: startup.generation,
       domain: startup.domain, nativeCleanup: 'confirmed' });
     process.exit(0);
@@ -52,9 +56,24 @@ const publisherScript = `
   const lines = createInterface({ input: process.stdin });
   lines.on('line', line => {
     const command = JSON.parse(line);
-    if (command.op !== 'hello') process.exit(3);
-    reply({ id: command.id, event: 'hello', generation: 0, incarnation: 'issuer-test',
-      permitId: '', domain: startup.domain });
+    const { id, generation, domain } = command;
+    const exact = { id, generation, domain, incarnation: 'issuer-test' };
+    if (command.op === 'hello') {
+      reply({ ...exact, event: 'hello', permitId: '' });
+    } else if (command.op === 'issue') {
+      reply({ ...exact, event: 'permit', permitId: 'issuer-permit', expiryNs: command.expiryNs });
+    } else if (command.permitId !== 'issuer-permit') {
+      process.exit(3);
+    } else if (command.op === 'release' && !spent) {
+      spent = true;
+      reply({ ...exact, permitId: command.permitId, event: 'sent', reason: 'pair-accepted',
+        outcome: 'sent', sent: true, spent, videoAccepted: true, audioAccepted: true });
+    } else if (command.op === 'retire' && spent) {
+      reply({ ...exact, permitId: command.permitId, event: 'retired', outcome: 'sent', spent, teardowns: 1 });
+      process.exit(0);
+    } else {
+      process.exit(3);
+    }
   });
 `;
 
@@ -73,7 +92,7 @@ function checkToken(binding, privileges) {
   assert(Object.values(rtc.__privileges).every(seconds => seconds === token.expire));
 }
 
-test('service config issues authenticated audience and private publisher credentials for a single owned generation', async t => {
+async function checkOwnedRoom(t, expiry) {
   const dataDir = await mkdtemp(join(tmpdir(), 'rtc-issuer-'));
   const readerExecutable = join(dataDir, 'reader');
   await writeFile(readerExecutable, '#!' + process.execPath + '\n' + readerScript, { mode: 0o700 });
@@ -94,7 +113,22 @@ test('service config issues authenticated audience and private publisher credent
   });
   let clock = 1_000;
   const scopes = [];
-  let input, publisherClosed;
+  let input, publisher, publisherClosed;
+  const wire = [];
+  const expiryTimers = new Map();
+  function rtcExpiryTimer(callback, delay) {
+    const key = Symbol();
+    expiryTimers.set(key, { at: clock + delay, callback });
+    return () => expiryTimers.delete(key);
+  }
+  function advance(ms) {
+    clock += ms;
+    for (const [key, entry] of expiryTimers) {
+      if (entry.at > clock) continue;
+      expiryTimers.delete(key);
+      entry.callback();
+    }
+  }
   const rtcRuntime = {
     clockNow: () => clock,
     acquirePublisher({ scope, generation }) {
@@ -116,7 +150,10 @@ test('service config issues authenticated audience and private publisher credent
           const child = spawn(process.execPath, ['-e', publisherScript, JSON.stringify(request.startup)], {
             env: childEnv, stdio: ['pipe', 'ignore', 'ignore', 'pipe', 'pipe', 'ignore', 'pipe', fd, 'pipe'],
           });
-          publisherClosed = once(child, 'close');
+          publisher = child;
+          publisherClosed = once(child, 'close', { signal: AbortSignal.timeout(5000) });
+          void publisherClosed.catch(() => {});
+          createInterface({ input: child.stdio[6] }).on('line', line => wire.push(JSON.parse(line)));
           return child;
         },
       };
@@ -145,7 +182,10 @@ test('service config issues authenticated audience and private publisher credent
   assert.equal(defaultRoom.delivery, undefined);
   assert.equal(scopes.length, 0);
   await app.close();
-  app = await startService({ ...selected, rtcRuntime });
+  if (expiry === 'empty') {
+    app = await startServer({ password, dataDir, port: 0, now: () => clock, rtcExpiryTimer,
+      importVideo: options.importVideo, rtc: configuredAgoraRtc(selected.env, rtcRuntime) });
+  } else app = await startService({ ...selected, rtcRuntime });
   host = cookieOf(await send('/api/session', { password }));
   const room = await (await send('/api/rooms', { url }, host)).json();
   assert.equal(room.delivery, 'rtc');
@@ -204,6 +244,40 @@ test('service config issues authenticated audience and private publisher credent
   }
   const cached = await observe('host', hostPage, host);
   assert.deepEqual(cached.binding, hostView.binding);
+  if (expiry === 'empty') {
+    const ready = (role, playerId, cookie, view) => send(path + '/playback', {
+      role, playerId, action: 'ready', scope: view.scope, proof: view.binding.proof, position: 0,
+    }, cookie);
+    assert.equal((await ready('host', hostPage, host, hostView)).status, 200);
+    assert.equal((await ready('visitor', visitorPage, visitor, guestView)).status, 200);
+    let live;
+    for (let i = 0; i < 250 && !live; i++) {
+      const state = await observe('host', hostPage, host);
+      if (state.phase === 'released' && state.spent) live = state;
+    }
+    assert.ok(live);
+    assert.equal(scopes.length, 1);
+
+    advance(64_999);
+    assert.equal((await (await send(path + '/join', undefined, visitor)).json()).state, 'approved');
+    advance(1);
+    await flush();
+    assert.equal(publisher.exitCode, null);
+    advance(64_998);
+    await flush();
+    assert.equal(publisher.exitCode, null);
+    assert.equal(wire.some(row => row.event === 'retired'), false);
+    advance(1);
+    // No HTTP request drives the timer or the native teardown.
+    assert.deepEqual(await publisherClosed, [0, null]);
+    const retirement = wire.filter(row => row.event === 'retired');
+    assert.equal(retirement.length, 1);
+    assert.equal(retirement[0].permitId, wire.find(row => row.event === 'sent').permitId);
+    assert.equal(retirement[0].teardowns, 1);
+    assert.deepEqual(await (await send(path, undefined, host)).json(), { status: 'ended' });
+    assert.deepEqual(await (await send(path + '/join', undefined, visitor)).json(), { state: 'ended' });
+    return;
+  }
   clock = 6_000; // Exclusive owner cutoff at equality.
   noBinding(await observe('host', hostPage, host));
   const expired = await send(path + '/playback', { role: 'visitor', playerId: visitorPage, action: 'ready',
@@ -212,4 +286,9 @@ test('service config issues authenticated audience and private publisher credent
   noBinding(await expired.json());
   assert.equal((await publisherClosed)[0], 0);
   assert.equal(scopes.length, 1);
-});
+}
+
+test('service config issues authenticated audience and private publisher credentials for a single owned generation',
+  t => checkOwnedRoom(t, 'cutoff'));
+test('a continuously empty RTC room ends and retires its spent publisher without another request',
+  t => checkOwnedRoom(t, 'empty'));

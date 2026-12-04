@@ -88,7 +88,8 @@ export async function loadPackagedRtcRuntime(env, {
     const rawFixture = profile.name === 'raw-opening-arm64-trial';
     const decodedInput = profile.publisherInput === 'decoded-fd';
     if (profile.publisherInput !== undefined && !decodedInput ||
-        rawFixture && (decodedInput || env.BILI_RAW_OPENING_TRIAL !== '1')) throw new Error();
+        rawFixture && (decodedInput || env.BILI_RAW_OPENING_TRIAL !== '1') ||
+        profile.roomPlaybackControls !== undefined && (!decodedInput || profile.roomPlaybackControls !== true)) throw new Error();
     const rawOpening = decodedInput || rawFixture;
     if (rawOpening && !extendedOpening) throw new Error();
     const entries = await readdir(directory);
@@ -139,7 +140,7 @@ export async function loadPackagedRtcRuntime(env, {
         const rawRecovery = Boolean(rawOpening && recovery);
         let prepared, profileJob, attachedAspect;
         return {
-          sample, initialRecordCount, rawRecovery, rawOpening,
+          sample, initialRecordCount, rawRecovery, rawOpening, roomPlaybackControls: profile.roomPlaybackControls === true,
           publisherVideo: { width: profile.width, height: profile.height }, readerExecutable: artifacts.reader,
           readerLibraryDirectory: snapshot,
           async prepareProfile(input, records) {

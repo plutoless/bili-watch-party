@@ -17,6 +17,8 @@ import { configuredAgoraRtc } from './agora-rtc.js';
 import { loadPackagedRtcRuntime } from './rtc-runtime.js';
 
 const lifetime = 12 * 60 * 60;
+const rtcPresenceLeaseMs = 5_000;
+const rtcEmptyRoomMs = 60_000;
 const cookieName = 'watch_party_host';
 const uuid = '[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}';
 const uuidPattern = new RegExp('^' + uuid + '$');
@@ -161,6 +163,12 @@ async function serveMedia(req, res, path) {
   }
 }
 
+function scheduleRoomExpiry(expire, delay) {
+  const timer = setTimeout(expire, delay);
+  timer.unref();
+  return () => clearTimeout(timer);
+}
+
 export async function startServer({
   dataDir = join(homedir(), '.bili-watch-party'),
   password,
@@ -173,6 +181,7 @@ export async function startServer({
   importVideo = createImporter(),
   r2Media,
   rtc,
+  rtcExpiryTimer = scheduleRoomExpiry,
 } = {}) {
   if (rtc && ((publicOrigin && !webOrigin) || typeof rtc.acquirePublisher !== 'function' ||
       typeof rtc.clockNow !== 'function' || (r2Media && (typeof r2Media.materializeOpeningSource !== 'function' ||
@@ -195,6 +204,7 @@ export async function startServer({
   const secure = Boolean(publicOrigin);
   const sessions = hostSession(password);
   const rtcRooms = rtc && new Map();
+  const rtcPresence = rtc && new Map();
   const rooms = openRooms(dataDir, importVideo, {
     now, retentionMs, r2Media, identifyLocalSource: rtc && openingSourceIdentity,
     onPublishedSourceLost(id, attempt) {
@@ -214,6 +224,58 @@ export async function startServer({
   let listenerClose, shutdown;
   const playbackNow = now === Date.now ? () => performance.now() : now;
   let origin = publicOrigin;
+
+  function endRoom(id) {
+    rooms.end(id);
+    rtcPresence?.get(id)?.cancelTimer();
+    rtcPresence?.delete(id);
+    const rtcRoom = rtcRooms?.get(id);
+    if (rtcRoom) void Promise.resolve(rtcRoom.opening.retire()).then(() => {
+      if (rtcRoom.opening.resourcesClosed()) rtcRooms.delete(id);
+    }, () => { /* Retain unresolved ownership for shutdown reconciliation. */ });
+    playback.delete(id);
+    for (const response of mediaResponses.get(id) ?? []) response.destroy();
+  }
+
+  function scheduleEmptyRoom(id, presence, delay) {
+    presence.cancelTimer = rtcExpiryTimer(() => {
+      if (closing || rtcPresence.get(id) !== presence) return;
+      const remaining = presence.endsAt - playbackNow();
+      if (remaining > 0) scheduleEmptyRoom(id, presence, remaining);
+      else {
+        try { endRoom(id); }
+        catch {
+          console.error('无法结束无人观影房间。');
+          scheduleEmptyRoom(id, presence, 1_000);
+        }
+      }
+    }, delay);
+  }
+
+  function expireEmptyRoom(id) {
+    const presence = rtcPresence?.get(id);
+    if (presence && playbackNow() >= presence.endsAt) endRoom(id);
+  }
+
+  function keepRtcRoomPresent(id) {
+    if (!rtcPresence || closing) return;
+    // A timely request extends the union of the two seats' presence leases.
+    const remaining = rtcPresenceLeaseMs + rtcEmptyRoomMs;
+    const endsAt = playbackNow() + remaining;
+    const presence = rtcPresence.get(id);
+    if (presence) presence.endsAt = endsAt;
+    else {
+      const initial = { endsAt };
+      rtcPresence.set(id, initial);
+      scheduleEmptyRoom(id, initial, remaining);
+    }
+  }
+
+  for (const id of rtcPresence ? rooms.openIds() : []) {
+    const presence = { endsAt: playbackNow() + rtcEmptyRoomMs };
+    rtcPresence.set(id, presence);
+    scheduleEmptyRoom(id, presence, rtcEmptyRoomMs);
+  }
 
   function requireHost(req) {
     if (!sessions.verify(req)) throw new HttpError(401, '请先以房主身份登录。');
@@ -249,14 +311,20 @@ export async function startServer({
     if (role !== 'host' && hostCommand) {
       throw new HttpError(403, '只有房主可以控制共享播放。');
     }
+    expireEmptyRoom(id);
     if (rooms.isEnded(id)) throw new HttpError(410, '房间已结束。');
     const room = rooms.get(id);
     if (rtcRooms && room) {
       const identity = role === 'host' ? getCookie(req, cookieName) : visitorToken(req, id);
       const isAdmitted = () => role === 'host' ? sessions.verify(req) : admission.isApproved(id, identity);
-      const result = rtcRooms.get(id)?.opening.update(body, identity, isAdmitted);
+      const accepted = rtcRooms.get(id)?.opening.update(body, identity, isAdmitted);
       res.setHeader('Cache-Control', 'no-store');
-      if (result) return send(res, result.conflict ? 409 : 200, result.state);
+      if (accepted instanceof Promise) keepRtcRoomPresent(id);
+      const result = accepted instanceof Promise ? await accepted : accepted;
+      if (result) {
+        if (!result.conflict && !rooms.isEnded(id)) keepRtcRoomPresent(id);
+        return send(res, result.conflict ? 409 : 200, result.state);
+      }
       return send(res, action === 'observe' ? 200 : 409, { phase: 'waiting', position: null });
     }
     if (!room?.mediaUrl) throw new HttpError(404, '视频还不可用。');
@@ -269,6 +337,7 @@ export async function startServer({
 
   async function joinRoom(req, res, id) {
     const body = req.method === 'POST' ? await readJson(req) : null;
+    expireEmptyRoom(id);
     const name = visitorCookieName(id);
     const token = visitorToken(req, id);
     let result;
@@ -283,6 +352,7 @@ export async function startServer({
       res.setHeader('Set-Cookie', sessionCookie(name, '', secure) + '; Max-Age=0');
     }
     if (status.state === 'approved') {
+      keepRtcRoomPresent(id);
       await rooms.refreshMedia(id);
       const current = rooms.get(id);
       if (!current) return send(res, 200, { state: rooms.isEnded(id) ? 'ended' : 'expired' });
@@ -295,7 +365,10 @@ export async function startServer({
   async function hostRoom(req, res, id, action) {
     requireHost(req);
     const body = action ? await readJson(req) : null;
+    expireEmptyRoom(id);
     if (rooms.isEnded(id)) return send(res, 200, { status: 'ended' });
+    const rtcRoom = rtcRooms?.get(id);
+    if (rtcPresence && (!rtcRoom || rtcRoom.host === getCookie(req, cookieName)) && rooms.get(id)) keepRtcRoomPresent(id);
     if (!action) await rooms.refreshMedia(id);
     if (closing) throw new HttpError(503, '服务正在停止。');
     let room = rooms.get(id);
@@ -348,13 +421,7 @@ export async function startServer({
         break;
       }
       case 'end': {
-        const rtcRoom = rtcRooms?.get(id);
-        if (rtcRoom) void Promise.resolve(rtcRoom.opening.retire()).then(() => {
-          if (rtcRoom.opening.resourcesClosed()) rtcRooms.delete(id);
-        });
-        rooms.end(id);
-        playback.delete(id);
-        for (const response of mediaResponses.get(id) ?? []) response.destroy();
+        endRoom(id);
         return send(res, 200, { status: 'ended' });
       }
     }
@@ -430,7 +497,14 @@ export async function startServer({
       if (path === '/api/session' && method === 'GET') return send(res, 204);
       if (path === '/api/rooms' && method === 'POST') {
         const body = await readJson(req);
-        const { created, room } = rooms.submit(parseSource(body?.url));
+        const source = parseSource(body?.url);
+        let result = rooms.submit(source);
+        if (rtcPresence) {
+          expireEmptyRoom(result.room.id);
+          if (rooms.isEnded(result.room.id)) result = rooms.submit(source);
+        }
+        const { created, room } = result;
+        if (!rtcRooms?.has(room.id) || rtcRooms.get(room.id).host === getCookie(req, cookieName)) keepRtcRoomPresent(room.id);
         return send(res, created ? 201 : 200, { ...roomView(room), ...admission.hostView(room.id) });
       }
     }
@@ -480,6 +554,7 @@ export async function startServer({
     close() {
       if (shutdown) return shutdown;
       closing = true;
+      for (const presence of rtcPresence?.values() ?? []) presence.cancelTimer();
       listenerClose ??= new Promise(resolve => {
         server.close(resolve);
         server.closeAllConnections();

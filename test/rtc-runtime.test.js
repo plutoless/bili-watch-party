@@ -66,6 +66,7 @@ test('owned manifests select decoded input independently of the private fixture 
   const encoded = await loadPackagedRtcRuntime(await bundle(t, { profile }), options);
   t.after(() => encoded.close());
   assert.equal(encoded.acquirePublisher(prepare).rawOpening, false);
+  assert.equal(encoded.acquirePublisher(prepare).roomPlaybackControls, false);
 
   const decoded = { ...profile, publisherInput: 'decoded-fd', initialRecordCount: 6 };
   const runtime = await loadPackagedRtcRuntime(await bundle(t, { profile: decoded }), options);
@@ -74,6 +75,12 @@ test('owned manifests select decoded input independently of the private fixture 
   assert.equal(transport.rawOpening, true);
   assert.equal(transport.rawRecovery, true);
   assert.equal(transport.initialRecordCount, 6);
+  assert.equal(transport.roomPlaybackControls, false);
+  const controllable = await loadPackagedRtcRuntime(
+    await bundle(t, { profile: { ...decoded, roomPlaybackControls: true } }), options,
+  );
+  t.after(() => controllable.close());
+  assert.equal(controllable.acquirePublisher(prepare).roomPlaybackControls, true);
 
   const fixture = { ...profile, name: 'raw-opening-arm64-trial', initialRecordCount: 6 };
   const fixtureEnv = await bundle(t, { profile: fixture });
@@ -83,7 +90,8 @@ test('owned manifests select decoded input independently of the private fixture 
   await assert.rejects(loadPackagedRtcRuntime(fixtureEnv, options), /does not match the approved bundle/);
 
   for (const invalid of [{ ...decoded, initialRecordCount: 4 }, { ...decoded, publisherInput: 'unknown' },
-    { ...fixture, publisherInput: 'decoded-fd' }]) {
+    { ...fixture, publisherInput: 'decoded-fd' }, { ...profile, roomPlaybackControls: true },
+    { ...decoded, roomPlaybackControls: 'true' }]) {
     await assert.rejects(loadPackagedRtcRuntime(await bundle(t, { profile: invalid }), options),
       /does not match the approved bundle/);
   }

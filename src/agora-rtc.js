@@ -54,9 +54,9 @@ export function configuredAgoraRtc(env, runtime, { wallNow = Date.now } = {}) {
       }
       const readerExecutable = readerPath(transport);
       const channel = 'bwp-' + randomBytes(16).toString('hex');
-      // Three nearby uint32 values on a fresh channel are distinct without retries.
-      const publisher = randomInt(1, 0xfffffffe);
-      const seats = { host: publisher + 1, visitor: publisher + 2 };
+      const uidLimit = 0xffffffff;
+      const publisher = randomInt(1, uidLimit);
+      let receiverOffset = 0;
       const monotonicEnd = clockNow() + credentialLifetimeMs;
       const wallEnd = wallNow() + credentialLifetimeMs;
       function times() {
@@ -93,8 +93,11 @@ export function configuredAgoraRtc(env, runtime, { wallNow = Date.now } = {}) {
         readerExecutable,
         credentialsCurrent: () => times() !== undefined,
         audience(role) {
-          if (!Object.hasOwn(seats, role)) throw new Error('Invalid owned RTC audience role');
-          const uid = seats[role];
+          if (role !== 'host' && role !== 'visitor') throw new Error('Invalid owned RTC audience role');
+          // A refreshing or disconnected page may still be leaving. Each
+          // replacement gets a fresh UID in the same publisher channel.
+          if (receiverOffset >= uidLimit - 1) throw new Error('RTC audience UIDs exhausted');
+          const uid = (publisher - 1 + ++receiverOffset) % uidLimit + 1;
           return { app, channel, publisher, uid, token: issue(uid) };
         },
         launchPublisher(request, cursor, sourceFd) {

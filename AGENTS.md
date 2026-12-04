@@ -24,7 +24,19 @@ decision.
 For RTC playback, Agora owns media timing and synchronization performance.
 Temporary skew between participants under network jitter is expected. The app
 owns approval, readiness, coordinated opening, host controls, and the shared
-playback target for seek and recovery.
+playback target for seek and recovery. The first opening requires both current
+seats to be Ready before Release.
+
+Refreshing either the host or visitor page preserves a healthy publisher.
+The returning admitted seat rejoins the room's RTC channel and subscribes to
+that publisher, including after a brief receiver disconnect. Pause, Resume
+and same-video Seek keep the room's RTC channel and publisher. The publisher
+owns the source position. The host can explicitly end the room.
+
+Authenticated room activity renews a five-second presence lease. When both
+leases have been continuously absent for 60 seconds, the app ends the room
+and retires its publisher. Either admitted seat returning before expiry
+cancels the countdown. A later absence starts a fresh countdown.
 
 Verify those app behaviors and confirm visible video and audible audio in two
 independent sessions. Cross-seat timing measurements are outside acceptance and

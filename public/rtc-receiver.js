@@ -1,7 +1,7 @@
 const publicationFlags = { audio: 'hasAudio', video: 'hasVideo' };
 
 // Attach only the two tracks of this room's publisher to the selected elements.
-async function joinAudience({ sdk, binding, video, audio, mediaStream, signal, closed, lost }) {
+async function joinAudience({ sdk, binding, video, audio, mediaStream, signal, closed, lost, opening }) {
   let client;
   try {
     signal.throwIfAborted();
@@ -44,7 +44,9 @@ async function joinAudience({ sdk, binding, video, audio, mediaStream, signal, c
       if (native.readyState !== 'live') throw new Error('Selected track ended');
       const element = type === 'video' ? video : audio;
       const stream = mediaStream(native);
-      const muted = () => { if (qualified && native.muted) cease(); };
+      // A running room can intentionally stop source frames on Pause or Seek
+      // while leaving both tracks published. Use the SDK loss events there.
+      const muted = () => { if (qualified && opening() && native.muted) cease(); };
       tracks.set(type, { track, native, element, stream, muted });
       native.addEventListener('ended', cease, { once: true });
       native.addEventListener('mute', muted);
@@ -101,7 +103,7 @@ async function joinAudience({ sdk, binding, video, audio, mediaStream, signal, c
   function live() {
     if (!connected || closing || client.connectionState !== 'CONNECTED' || tracks.size !== 2) return false;
     const selected = [...tracks.values()].every(({ native, element, stream }) =>
-      native.readyState === 'live' && !native.muted && element.srcObject === stream);
+      native.readyState === 'live' && (!opening() || !native.muted) && element.srcObject === stream);
     if (!selected && qualified) cease();
     return selected;
   }
@@ -146,7 +148,7 @@ export function createRtcReceiver({
     prime() {
       return Promise.all([document.getElementById('video').play(), audio.play()]);
     },
-    attach({ binding, scope, video, onLoss }) {
+    attach({ binding, scope, video, onLoss, opening = () => true }) {
       if (!canAttach() || !['roomId', 'attempt', 'epoch', 'version', 'generation'].every(
         key => scope[key] === binding.scope?.[key])) throw new Error('Invalid selected audience');
       const controller = owned = new AbortController();
@@ -158,7 +160,7 @@ export function createRtcReceiver({
       video.muted = true;
       let remote;
       const joined = Promise.resolve().then(() => loadSdk()).then(sdk =>
-        joinAudience({ sdk, binding: binding.rtc, video, audio, mediaStream, signal: controller.signal, closed, lost }), error => {
+        joinAudience({ sdk, binding: binding.rtc, video, audio, mediaStream, signal: controller.signal, closed, lost, opening }), error => {
         closed();
         throw error;
       });

@@ -6,7 +6,7 @@ const roles = ['host', 'visitor'];
 export const openingWindowMs = 5_000;
 const readyLeaseMs = 4_000;
 const retiredOpenings = new WeakMap();
-const firstOpeningOrigin = Object.freeze({ frame: 0, sample: 0 });
+export const firstOpeningOrigin = Object.freeze({ frame: 0, sample: 0 });
 
 export function createRtcSuccessor(previous, scope, target, options) {
   const retired = retiredOpenings.get(previous);
@@ -177,6 +177,12 @@ function rtcOpening({ room, epoch, version, host, visitor = null, adapter, clock
   const opening = {
     scope,
     retire,
+    released: () => phase === 'released',
+    supportsPlaybackControl: () => publisher?.supportsPlaybackControl?.() === true,
+    control(op, target) {
+      const canControl = () => phase === 'released' && isCurrent();
+      return publisher.control(op, target, canControl);
+    },
     resourcesClosed,
     canReplace: () => exactClose && resourcesClosed(),
     reconcileClose() {
@@ -186,6 +192,11 @@ function rtcOpening({ room, epoch, version, host, visitor = null, adapter, clock
     rebindUnpreparedSeat(role, next) {
       if (phase !== 'waiting' || preparedSource || publisher || stop.signal.aborted) return false;
       seats[role] = { ...next };
+      return true;
+    },
+    rebindReleasedSeat(role, next) {
+      if (phase !== 'released' || !isCurrent()) return false;
+      seats[role] = { ...next, readyAt: seats[role].readyAt };
       return true;
     },
     snapshot,
@@ -209,6 +220,11 @@ function rtcOpening({ room, epoch, version, host, visitor = null, adapter, clock
         return response();
       }
       if (action === 'unavailable' && command.reason === 'connection' && seat?.binding && matches(command.scope)) {
+        if (phase === 'released') {
+          if (typeof command.receiverId !== 'string' || command.receiverId !== seat.binding.receiverId) return response(true);
+          delete seat.binding;
+          return response();
+        }
         retire();
         // Revocation is synchronous. The checkpoint runs before the queued owner teardown.
         try { adapter.receiverLoss?.(role, scope); } catch { /* Receipt storage cannot prevent cleanup. */ }

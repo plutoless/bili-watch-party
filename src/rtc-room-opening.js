@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { createRtcOpening, createRtcSuccessor } from './rtc-opening.js';
+import { createRtcOpening, createRtcSuccessor, firstOpeningOrigin } from './rtc-opening.js';
 import { openingTarget } from './opening-reader-frame.js';
 
 export function createRtcRoomOpening(options) {
@@ -7,6 +7,7 @@ export function createRtcRoomOpening(options) {
   let room = options.room;
   const epoch = randomUUID();
   const seats = { host, visitor: null };
+  const obsoletePages = { host: new Set(), visitor: new Set() };
   let version = 0;
   let hostCommandVersion = version;
   let lastPause;
@@ -18,6 +19,8 @@ export function createRtcRoomOpening(options) {
   let awaitingStart = false;
   let active;
   let previous;
+  let pendingControl;
+  let unconfirmedControl;
 
   function openingOptions(exactAdapter) {
     const attempt = room.attempt;
@@ -70,14 +73,19 @@ export function createRtcRoomOpening(options) {
     const opening = active ?? previous;
     const state = snapshot?.state ?? opening?.snapshot(role, ownsSeat) ?? { phase: 'waiting' };
     const currentHost = !closed && !attemptRevoked && ownsSeat && role === 'host' && opening?.sourceStillMatches();
+    const released = active?.released() === true;
+    const playbackAvailable = !released || active.supportsPlaybackControl() &&
+      pendingControl?.opening !== active && unconfirmedControl !== active;
     return {
       conflict: conflict || snapshot?.conflict === true,
       state: {
         ...state, phase: awaitingStart ? 'stopped' : state.phase, recovery: true, version, target: target ?? null,
         position: null, wantsPlay,
-        canStop: currentHost && wantsPlay,
-        canSeek: Boolean(currentHost && !awaitingStart && !wantsPlay && options.currentRoom()?.status === 'ready'),
-        canPlay: Boolean(currentHost && !wantsPlay && (awaitingStart || target && previous?.canSucceed())),
+        canStop: currentHost && playbackAvailable && wantsPlay,
+        canSeek: Boolean(currentHost && playbackAvailable && !awaitingStart && !wantsPlay &&
+          options.currentRoom()?.status === 'ready'),
+        canPlay: Boolean(currentHost && playbackAvailable && !wantsPlay &&
+          (released || awaitingStart || target && previous?.canSucceed())),
         ...(currentHost && { hostControl: {
           version: hostCommandVersion, previousScope: previous?.scope, pause: lastPause,
         } }),
@@ -122,6 +130,48 @@ export function createRtcRoomOpening(options) {
     return true;
   }
 
+  function controlReleased(command, identity) {
+    const { scope, action, playerId } = command;
+    const response = conflict => project('host', seats.host.identity === identity && seats.host.playerId === playerId,
+      undefined, conflict);
+    const opening = active;
+    if (!sameScope(opening.scope, scope) || command.version !== version || !opening.supportsPlaybackControl() ||
+        pendingControl?.opening === opening || unconfirmedControl === opening ||
+        action === 'pause' && !wantsPlay || action === 'play' && wantsPlay) return response(true);
+
+    let seek;
+    if (action === 'seek') {
+      const { duration } = options.currentRoom();
+      if (!Number.isFinite(duration) || command.position >= duration) return response(true);
+      try {
+        seek = command.position === 0 ? { pts: 0, sample: 0 } :
+          openingTarget({ pts: command.position * 1_000_000, sample: command.position * 48_000 });
+      } catch { return response(true); }
+    }
+    const ticket = pendingControl = { opening };
+    hostCommandVersion = ++version;
+    const op = action === 'play' ? 'resume' : action;
+    const expectedPlaying = op === 'resume' || op === 'seek' && wantsPlay;
+    return Promise.resolve().then(() => opening.control(op, seek)).then(result => {
+      if (active !== opening || closed) return true;
+      if (result?.event === 'control-refused') return true;
+      if (result?.event !== 'controlled' || result.playing !== expectedPlaying || seek && result.pts !== seek.pts) {
+        unconfirmedControl = opening;
+        return true;
+      }
+      wantsPlay = result.playing;
+      if (seek) target = seek.pts === 0 ? firstOpeningOrigin : seek;
+      if (op === 'pause') lastPause = { scope, version: command.version };
+      return false;
+    }, () => {
+      if (active === opening) unconfirmedControl = opening;
+      return true;
+    }).then(conflict => {
+      if (pendingControl === ticket) pendingControl = undefined;
+      return response(conflict);
+    });
+  }
+
   return {
     retire,
     retireAttempt,
@@ -137,7 +187,7 @@ export function createRtcRoomOpening(options) {
       const missingVisitor = role === 'visitor' && !seat;
       const reject = () => project(role, ownsSeat, undefined, true);
       const currentRoom = options.currentRoom();
-      if (closed || !currentRoom) return reject();
+      if (closed || !currentRoom || obsoletePages[role].has(playerId)) return reject();
       if (currentRoom.attempt !== room.attempt) {
         retireAttempt(room.attempt);
         if (!['observe', 'recover'].includes(action) || !isAdmitted() ||
@@ -163,20 +213,22 @@ export function createRtcRoomOpening(options) {
         const lineage = matchesScope(scope) ? (active ?? previous).scope : seat.scope;
         if (command.previousPlayerId !== seat.playerId || !sameScope(lineage, scope)) return reject();
         const claim = { previousPlayerId: seat.playerId, scope: lineage };
+        obsoletePages[role].add(seat.playerId);
         seats[role] = { identity, playerId, isAdmitted, scope: lineage, claim };
-        if (role === 'host') lastPause = undefined;
+        if (active?.rebindReleasedSeat(role, seats[role])) return acknowledge();
         // The new attempt has no receiver. Transfer just the admitted page.
         if ((awaitingStart || role === 'host' && sameScope(active?.scope, lineage)) &&
             active?.rebindUnpreparedSeat(role, seats[role])) {
           version++;
           return acknowledge();
         }
-        advance();
+        if (active) advance();
         return acknowledge();
       }
       if (!ownsSeat && !(missingVisitor && action === 'observe')) return reject();
       if (['pause', 'seek', 'play'].includes(action)) {
         if (role !== 'host') return reject();
+        if (active?.released()) return controlReleased(command, identity);
         let acceptedPause;
         if (action === 'pause') {
           const viewVersion = command.version === undefined ? scope?.version : command.version;

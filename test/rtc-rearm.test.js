@@ -24,6 +24,7 @@ function harness() {
   let now = 0;
   let opening;
   const events = [], seats = {};
+  let nextUid = 2;
   const room = { id: 'synthetic', attempt: 1, status: 'ready', mediaPublic: false, duration: 15 };
   // The exact room controller consumes an inert owned publisher here. The browsers
   // use the actual product receiver but the SDK joins and playback are modeled.
@@ -34,8 +35,17 @@ function harness() {
       events.push(['prepare', scope]);
       return {
         prepared: Promise.resolve(),
-        bind: role => ({ scope, proof: role + scope.generation, rtc: { publisher: 1, uid: role === 'host' ? 2 : 3 } }),
-        verify: (role, binding, proof) => binding.scope === scope && proof === role + scope.generation,
+        bind() {
+          const uid = nextUid++;
+          return { scope, receiverId: String(uid), proof: 'proof-' + uid, rtc: { publisher: 1, uid } };
+        },
+        verify: (_role, binding, proof) => binding.scope === scope && proof === binding.proof,
+        supportsPlaybackControl: () => true,
+        control(op, target, current) {
+          assert(current());
+          events.push([op, scope]);
+          return { event: 'controlled', pts: target?.pts ?? 0, playing: op === 'resume' };
+        },
         release(grant) {
           assert.equal(grant.scope, scope);
           assert(grant.isCurrent());
@@ -58,9 +68,8 @@ function harness() {
   const file = new URL(import.meta.url).pathname;
   // Reuse the exact local descriptor identity primitive for the trusted source model.
   const source = file;
-  for (const role of roles) {
-    const uid = role === 'host' ? 2 : 3;
-    const elements = new Map(), clients = [], calls = [], tab = new Map();
+  function makeSeat(role, tab = new Map()) {
+    const elements = new Map(), clients = [], calls = [];
     let holdReply;
     const document = { hidden: false, getElementById(id) {
       if (!elements.has(id)) elements.set(id, createElement());
@@ -70,12 +79,16 @@ function harness() {
     const receiver = createRtcReceiver({ audio: createElement(), mediaStream: track => ({ track }),
       loadSdk: () => ({ disableLogUpload() {}, createClient() {
         const join = Promise.withResolvers();
+        const listeners = new Map();
+        let uid;
         const client = {
           connectionState: 'CONNECTING',
           remoteUsers: [],
-          on() {}, off() {}, async setClientRole() {},
+          on(event, listener) { listeners.set(event, listener); },
+          off(event) { listeners.delete(event); },
+          async setClientRole() {},
           join(_app, _channel, _token, requested) {
-            assert.equal(requested, uid);
+            uid = requested;
             return join.promise;
           },
           async subscribe(user, type) {
@@ -85,7 +98,10 @@ function harness() {
           },
           async leave() { client.left = true; },
         };
-        clients.push({ client, finish() {
+        clients.push({ client, lose() {
+          client.connectionState = 'DISCONNECTED';
+          listeners.get('connection-state-change')?.('DISCONNECTED');
+        }, finish() {
           client.connectionState = 'CONNECTED';
           client.remoteUsers = [{ uid: 1, hasAudio: true, hasVideo: true }];
           join.resolve(uid);
@@ -96,10 +112,12 @@ function harness() {
     const window = new EventTarget();
     const makePlayer = runInNewContext('(' + createRtcOpeningPlayer.toString() + ')', {
       document, window, crypto: { randomUUID }, AbortSignal, AbortController,
-      sessionStorage: { getItem: k => tab.get(k), setItem: (k, value) => tab.set(k, value) },
+      sessionStorage: { getItem: k => tab.get(k), setItem: (k, value) => tab.set(k, value),
+        removeItem: k => tab.delete(k) },
       async fetch(_url, { body }) {
         const command = JSON.parse(body);
-        const result = opening.update(command, role, admitted);
+        const update = opening.update(command, role, admitted);
+        const result = update instanceof Promise ? await update : update;
         calls.push({ action: command.action, scope: command.scope, conflict: result.conflict });
         const held = command.action === holdReply?.action && holdReply;
         if (held) holdReply = undefined;
@@ -111,12 +129,13 @@ function harness() {
           } };
       },
     });
-    seats[role] = { player: makePlayer({ roomPath: '/api/rooms/synthetic', role, receiver }),
-      clients, calls, elements, hold(action) {
+    return { player: makePlayer({ roomPath: '/api/rooms/synthetic', role, receiver }),
+      clients, calls, elements, tab, window, hold(action) {
         const held = holdReply = { action, ...Promise.withResolvers() };
         return held.resolve;
       } };
   }
+  for (const role of roles) seats[role] = makeSeat(role);
   globalThis.document = { hidden: false, getElementById: () => seats.host.elements.get('video') ?? createElement() };
   const { playerId } = seats.host.player.beginApproval();
   opening = createRtcRoomOpening({ room, currentRoom: () => room, source, adapter, clock: () => now,
@@ -124,6 +143,12 @@ function harness() {
   return {
     seats, events, opening,
     now: () => now,
+    reload(role) {
+      const previous = seats[role];
+      previous.window.dispatchEvent(new Event('pagehide'));
+      seats[role] = makeSeat(role, previous.tab);
+      return previous;
+    },
     async advance(ms) { now += ms; mock.timers.tick(ms); await setImmediate(); },
     async poll() { roles.forEach(role => seats[role].player.load(15)); await setImmediate(); },
     async finish(index, settling = roles) {
@@ -229,5 +254,42 @@ test('successive expiries keep at most two unclosed SDK clients per seat', async
     await h.poll();
     assert(roles.every(role => h.seats[role].clients.length === 3 && h.seats[role].clients[0].client.left));
     assert(roles.every(role => h.seats[role].calls.every(row => row.action !== 'ready')));
+  });
+});
+
+test('the released UI holds both published receivers on Pause and rejoins a refreshed seat while paused', async () => {
+  await run(async h => {
+    await h.finish(0);
+    await h.poll();
+    assert.deepEqual(h.events.map(row => row[0]), ['prepare', 'release']);
+    h.seats.host.elements.get('play').dispatchEvent(new Event('click'));
+    await h.poll();
+    assert.equal(h.seats.host.elements.get('play').textContent, '播放');
+    assert(roles.every(role => !h.seats[role].clients[0].client.left));
+
+    for (const role of roles) {
+      const previous = h.reload(role);
+      await h.poll();
+      await h.poll();
+      assert.equal(h.seats[role].calls[0].action, 'recover');
+      assert(previous.clients[0].client.left);
+      await h.finish(0, [role]);
+      assert.equal(h.seats[role].elements.get('playback-status').textContent, '播放已暂停。');
+      assert(h.seats[role].elements.get('video').paused);
+      assert(h.seats[role].calls.every(row => row.action !== 'ready'));
+    }
+
+    h.seats.host.elements.get('play').dispatchEvent(new Event('click'));
+    await h.poll();
+    await h.poll();
+    assert(roles.every(role => !h.seats[role].elements.get('video').paused));
+    h.seats.visitor.clients[0].lose();
+    await h.poll();
+    await h.poll();
+    await h.finish(1, ['visitor']);
+    assert(h.seats.visitor.clients[0].client.left);
+    assert(!h.seats.host.clients[0].client.left);
+    assert(roles.every(role => h.seats[role].calls.every(row => row.action !== 'ready')));
+    assert.deepEqual(h.events.map(row => row[0]), ['prepare', 'release', 'pause', 'resume']);
   });
 });

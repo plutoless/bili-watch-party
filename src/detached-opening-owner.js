@@ -241,6 +241,18 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
     return { ...reply, sent: ['sent', 'partial'].includes(reply.outcome) };
   }
 
+  function control({ op, target, canControl }) {
+    const current = () => !revoked && acceptedRelease !== undefined && transportLive() && canControl?.() === true;
+    if (!current() || !permit) return unknown('inactive-publisher');
+    const cutoff = sample().ns + 3_000_000_000n;
+    return exchange({
+      op, generation, permitId: permit.permitId, expiryNs: String(cutoff), ...target,
+    }, response => response.permitId === permit.permitId && response.op === op &&
+      (response.event === 'control-refused' || response.event === 'controlled' &&
+        Number.isSafeInteger(response.pts) && response.pts >= 0 && typeof response.playing === 'boolean'),
+    () => current() && sample().ns < cutoff, 3_000);
+  }
+
   return {
     transportLive,
     async awaitReady(signal) {
@@ -275,6 +287,7 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
     request(item) {
       if (item.generation !== generation) return Promise.resolve(unknown('wrong-generation'));
       if (item.op === 'release') return released ??= release(item);
+      if (['pause', 'resume', 'seek'].includes(item.op)) return control(item);
       if (item.op === 'retire' || item.op === 'cancel') {
         revoked = true;
         // Retry an unacknowledged retirement with the original permit. A valid

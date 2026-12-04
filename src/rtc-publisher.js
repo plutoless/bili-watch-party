@@ -151,6 +151,10 @@ export function createRtcPublisher({ root, acquire, materializeSource }) {
           // acquire the same current publication independently.
           ownedSnapshotMatches: () => closed || !snapshot || openingSourceIdentity(snapshot.path) === snapshot.identity,
           credentialsCurrent: () => transport?.credentialsCurrent?.() !== false,
+          supportsPlaybackControl: () => transport?.roomPlaybackControls === true,
+          control(op, target, canControl) {
+            return owner.request({ op, target, canControl, generation: nativeGeneration });
+          },
           bind(role) {
             const proof = randomUUID();
             const rtc = transport.audience(role);

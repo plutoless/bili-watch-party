@@ -72,6 +72,7 @@ export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media, ide
   }
 
   const find = db.prepare('SELECT * FROM rooms WHERE id = ?');
+  const roomIds = db.prepare('SELECT id FROM rooms');
   const findSource = db.prepare('SELECT * FROM rooms WHERE bvid = ? AND part = ?');
   const insert = db.prepare('INSERT INTO rooms (id, bvid, part) VALUES (?, ?, ?)');
   const next = db.prepare("SELECT * FROM rooms WHERE status = 'queued' ORDER BY rowid LIMIT 1");
@@ -280,6 +281,7 @@ export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media, ide
   schedule();
   return {
     admission,
+    openIds: () => roomIds.all().map(({ id }) => id),
     isEnded: id => Boolean(findEnded.get(id)),
     end(id) {
       if (!find.get(id)) return false;
