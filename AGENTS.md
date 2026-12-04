@@ -1,3 +1,8 @@
+## Project language
+
+Use either Chinese or English for day-to-day communication. Write all project
+documentation and GitHub issue content in English.
+
 ## Agent skills
 
 ### Issue tracker
