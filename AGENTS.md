@@ -21,6 +21,15 @@ reintroducing MP4/Range as an option, requires an explicit product decision.
 Source and import file formats and rollout are separate from this delivery
 decision.
 
+For RTC playback, Agora owns media timing and synchronization performance.
+Temporary skew between participants under network jitter is expected. The app
+owns approval, readiness, coordinated opening, host controls, and the shared
+playback target for seek and recovery.
+
+Verify those app behaviors and confirm visible video and audible audio in two
+independent sessions. Cross-seat timing measurements are outside acceptance and
+merge criteria. See the [packaged RTC acceptance runbook](docs/rtc-runtime-deployment.md).
+
 ## Evaluating a new capability or implementation direction
 
 Use this workflow for meaningful new capabilities or changes in implementation
