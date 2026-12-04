@@ -444,8 +444,8 @@ test('Watch Room mixed revisions preserve URL-only creation and legacy invitatio
   const [status, newRoom] = await app.create(host);
   assert.equal(status, 201);
   assert.notEqual(newRoom.id, id);
-  const join = await post(app, legacyPath + '/join', null, { token });
-  assert.equal((await join.json()).state, 'pending');
+  const joinResponse = await post(app, legacyPath + '/join', null, { token });
+  assert.equal((await joinResponse.json()).state, 'pending');
 });
 
 test('Watch Room rollback rejects paired creation on the previous binary and preserves private sources', {
