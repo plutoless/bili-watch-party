@@ -27,11 +27,13 @@ export function createRtcRoomOpening(options) {
       currentSource: options.currentSource && (() => options.currentSource(attempt)),
       epoch,
       version,
+      onRelease(opening, origin) {
+        if (active === opening) target ??= origin;
+      },
       onRetire(opening, retry) {
         if (active === opening) {
           active = undefined;
           previous = opening;
-          target = undefined;
           retryOpening = retry;
           version++;
         }
@@ -41,10 +43,9 @@ export function createRtcRoomOpening(options) {
 
   active = createRtcOpening(openingOptions(adapter));
 
-  function advance(keepTarget = false) {
+  function advance() {
     version++;
     if (active) {
-      if (!keepTarget && active.sourceEntered()) target = undefined;
       previous = active;
       active = undefined;
       void previous.retire();
@@ -200,7 +201,7 @@ export function createRtcRoomOpening(options) {
             wantsPlay = true;
           }
         }
-        advance(action === 'seek');
+        advance();
         hostCommandVersion = version;
         lastPause = acceptedPause;
         return project(role, true);

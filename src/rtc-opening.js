@@ -6,13 +6,16 @@ const roles = ['host', 'visitor'];
 export const openingWindowMs = 5_000;
 const readyLeaseMs = 4_000;
 const retiredOpenings = new WeakMap();
+const firstOpeningOrigin = Object.freeze({ frame: 0, sample: 0 });
 
 export function createRtcSuccessor(previous, scope, target, options) {
   const retired = retiredOpenings.get(previous);
   if (!retired || retired.scope !== scope || target === undefined && !retired.retry) {
     throw new Error('Exact predecessor retirement required');
   }
-  const successor = rtcOpening(options, { retired, target: target === undefined ? undefined : openingTarget(target) });
+  // A return to the first origin uses the ordinary reader startup path.
+  const seekTarget = target === firstOpeningOrigin || target === undefined ? undefined : openingTarget(target);
+  const successor = rtcOpening(options, { retired, target: seekTarget });
   retiredOpenings.delete(previous);
   return successor;
 }
@@ -21,7 +24,7 @@ export function createRtcOpening(options) {
   return rtcOpening(options);
 }
 
-function rtcOpening({ room, epoch, version, host, visitor = null, adapter, clock, currentRoom, source, currentSource, published = false, onRetire }, successor) {
+function rtcOpening({ room, epoch, version, host, visitor = null, adapter, clock, currentRoom, source, currentSource, published = false, onRelease, onRetire }, successor) {
   const retired = successor?.retired;
   const admittedSource = () => currentSource ? currentSource() : openingSourceIdentity(source);
   const exactSource = identity => published ? admittedSource() === identity : openingSourceIdentity(source) === identity;
@@ -134,7 +137,7 @@ function rtcOpening({ room, epoch, version, host, visitor = null, adapter, clock
     const canReleaseAt = now => phase === 'releasing' && !stop.signal.aborted && now < expiresAt &&
       publisher.credentialsCurrent?.() !== false && retainsAuthority();
     const isAdmittedToSend = () => canReleaseAt(clock());
-    const origin = target ?? Object.freeze({ frame: 0, sample: 0 });
+    const origin = target ?? firstOpeningOrigin;
     Promise.resolve().then(() => {
       const now = clock();
       if (!canReleaseAt(now)) {
@@ -152,6 +155,7 @@ function rtcOpening({ room, epoch, version, host, visitor = null, adapter, clock
       clearTimeout(timer);
       cutoff = Infinity;
       phase = 'released';
+      onRelease?.(opening, origin);
     }).catch(retire);
   }
 
@@ -186,7 +190,6 @@ function rtcOpening({ room, epoch, version, host, visitor = null, adapter, clock
     },
     snapshot,
     canSucceed: () => retiredOpenings.has(opening),
-    sourceEntered: () => sourceEntered,
     sourceStillMatches,
     update(command, identity, isAdmitted) {
       const { role, action, playerId } = command;
