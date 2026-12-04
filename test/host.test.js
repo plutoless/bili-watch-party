@@ -254,8 +254,9 @@ test('supported links normalize to one room per part; unsupported links fail bef
   assert.equal((await app.status(cookie, otherPart.id, 'ready')).part, 2);
 });
 
-test('a transient first failure can be retried once in the same room and publishes media only when ready', async t => {
+test('a transient first failure can be retried once in the same room and publishes media only when ready', { timeout: 5000 }, async t => {
   let attempts = 0;
+  const metadataPublished = Promise.withResolvers();
   const downloading = Promise.withResolvers();
   const preparing = Promise.withResolvers();
   const offline = createImporter({ fetch: async () => { throw new TypeError('Synthetic connection reset'); } });
@@ -263,6 +264,7 @@ test('a transient first failure can be retried once in the same room and publish
   const app = await setup(t, async job => {
     if (++attempts === 1) return offline(job);
     job.update({ title: '验收影片', partTitle: '第一部分' });
+    metadataPublished.resolve();
     await Promise.race([downloading.promise, setTimeout(2000, undefined, { signal: job.signal })]);
     job.update({ status: 'preparing' });
     await Promise.race([preparing.promise, setTimeout(2000, undefined, { signal: job.signal })]);
@@ -296,6 +298,7 @@ test('a transient first failure can be retried once in the same room and publish
     assert.equal(room.invitation.expiresAt, submitted.invitation.expiresAt);
     assert.ok(room.requests.length === 1 && room.requests[0].id === requestId, 'Retry must keep the pending request');
   }
+  await metadataPublished.promise;
   const pending = await app.status(cookie, submitted.id, 'downloading');
   assert.equal(pending.title, '验收影片');
   assert.equal(pending.partTitle, '第一部分');
