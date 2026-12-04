@@ -231,7 +231,7 @@ function detachRtc() {
 function renderRtcPermission() {
   const allow = byId('allow-opening');
   allow.hidden = !rtcNeedsGesture || !rtcState || rtcState.phase === 'playing';
-  allow.disabled = !rtcSelection?.tracksReady || rtcSelection.lost || rtcSelection.authorizing;
+  allow.disabled = !(rtcSelection?.tracksReady && !rtcSelection.lost && !rtcSelection.authorizing);
 }
 
 function queueRtcReport(selected, action) {
