@@ -1,4 +1,5 @@
 import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { readRtcSdk, rtcConnect, rtcSdkAsset, withRtcSdk } from '../src/rtc-web.js';
 
 const origin = URL.parse(process.env.API_ORIGIN ?? '');
 if (origin?.protocol !== 'https:' || origin.origin !== process.env.API_ORIGIN ||
@@ -19,8 +20,11 @@ if (mediaOrigin) {
 const output = new URL('../dist/', import.meta.url);
 const source = new URL('../public/', import.meta.url);
 const html = await readFile(new URL('index.html', source), 'utf8');
+const rtcSdk = process.env.RTC_WEB_SDK_FILE === undefined ? undefined : await readRtcSdk(process.env.RTC_WEB_SDK_FILE);
 const policy = "default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; " +
-  'connect-src ' + origin.origin + '; media-src ' + origin.origin + (mediaOrigin ? ' ' + mediaOrigin : '');
+  'connect-src ' + origin.origin + (rtcSdk ? ' ' + rtcConnect : '') +
+  '; media-src ' + origin.origin + (mediaOrigin ? ' ' + mediaOrigin : '') +
+  (rtcSdk ? " blob:; worker-src 'self' blob:" : '');
 const page = html.replace('<meta charset="utf-8">', `<meta charset="utf-8">
   <meta http-equiv="Content-Security-Policy" content="${policy}">
   <meta name="watch-api-origin" content="${origin.origin}">` +
@@ -28,8 +32,9 @@ const page = html.replace('<meta charset="utf-8">', `<meta charset="utf-8">
 
 await rm(output, { recursive: true, force: true });
 await mkdir(output);
-await writeFile(new URL('index.html', output), page);
-for (const file of ['app.js', 'player.js', 'style.css']) {
+if (rtcSdk) await writeFile(new URL(rtcSdkAsset, output), rtcSdk);
+await writeFile(new URL('index.html', output), rtcSdk ? withRtcSdk(page) : page);
+for (const file of ['app.js', 'player.js', 'rtc-receiver.js', 'style.css']) {
   await copyFile(new URL(file, source), new URL(file, output));
 }
 await copyFile(new URL(import.meta.resolve('xgplayer')), new URL('xgplayer.js', output));

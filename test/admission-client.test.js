@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -9,12 +10,14 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { startServer } from '../src/server.js';
 
-const source = (await readFile(new URL('../public/app.js', import.meta.url), 'utf8')).replace(/^import .*\n/, '');
+const source = (await readFile(new URL('../public/app.js', import.meta.url), 'utf8')).replace(/^import .*\n/gm, '');
 const pending = requestId => ({ state: 'pending', requestId });
 const importing = { state: 'approved', room: { status: 'preparing', attempt: 1, mediaUrl: null } };
 const ready = { state: 'approved', room: { status: 'ready', mediaUrl: '/media/synthetic.mp4' } };
 
-function visitorPage(transport, { path = '/invite/synthetic', hash = 'initial', transportClock = AbortSignal } = {}) {
+function visitorPage(transport, {
+  path = '/invite/synthetic', hash = 'initial', transportClock = AbortSignal, createRtcReceiver,
+} = {}) {
   const elements = new Map();
   const timers = new Map();
   const requests = [];
@@ -24,13 +27,16 @@ function visitorPage(transport, { path = '/invite/synthetic', hash = 'initial', 
   let now = 0;
   let historyWrites = 0;
   const element = id => {
-    if (!elements.has(id)) elements.set(id, Object.assign(new EventTarget(), { dataset: {} }));
+    if (!elements.has(id)) elements.set(id, Object.assign(new EventTarget(), {
+      dataset: {}, classList: { add() {}, remove() {} },
+    }));
     return elements.get(id);
   };
   runInNewContext(source, {
     window, location, navigator: {}, document: { getElementById: element, querySelector() {} },
     history: { replaceState() { historyWrites++; location.hash = ''; } },
     performance: { now: () => now }, AbortController, AbortSignal: transportClock,
+    crypto: { randomUUID }, createRtcReceiver,
     createPageFullscreen() { return {}; },
     createPlayer() { return { stop() {}, load: url => loads.push(url) }; },
     setTimeout(fn, delay) {
@@ -67,6 +73,46 @@ function visitorPage(transport, { path = '/invite/synthetic', hash = 'initial', 
     },
   };
 }
+
+test('paired opening asks for playback permission only on the locally blocked page', async () => {
+  function page(role, blocked) {
+    const gestures = [];
+    const client = visitorPage(undefined, {
+      path: '/rooms/synthetic',
+      createRtcReceiver: () => ({
+        attach() {
+          return {
+            async authorize({ gesture }) {
+              gestures.push(gesture);
+              if (blocked && !gesture) throw new DOMException('Playback gesture required', 'NotAllowedError');
+            },
+            detach() {},
+          };
+        },
+      }),
+    });
+    const receiver = { scope: { generation: randomUUID() }, proof: randomUUID() };
+    return { client, gestures, room: {
+      role, status: 'ready', presence: { host: true, guest: true }, binding: randomUUID(),
+      playback: { revision: randomUUID(), phase: 'receiving', seats: { host: 'confirmed', guest: 'confirmed' }, receiver },
+    } };
+  }
+  const host = page('host', false);
+  const guest = page('guest', true);
+  for (const { client, room } of [host, guest]) await client.reply(0, room);
+  assert.equal(host.client.element('allow-opening').hidden, true);
+  assert.equal(guest.client.element('allow-opening').hidden, false);
+  await host.client.tick();
+  assert.equal(JSON.parse(host.client.requests[1].options.body).action, 'ready');
+  await guest.client.tick();
+  assert.match(guest.client.requests[1].path, /\/presence$/);
+  guest.client.element('allow-opening').dispatchEvent(new Event('click'));
+  await turn();
+  await guest.client.tick();
+  assert.deepEqual(guest.gestures, [false, true]);
+  assert.equal(guest.client.element('allow-opening').hidden, true);
+  assert.equal(JSON.parse(guest.client.requests[2].options.body).action, 'ready');
+});
 
 test('a stalled old join cannot delay the new invitation or render on late success', async () => {
   const page = visitorPage();

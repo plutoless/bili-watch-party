@@ -1,0 +1,115 @@
+import { randomBytes, randomInt } from 'node:crypto';
+import { accessSync, constants, lstatSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { isAbsolute, join } from 'node:path';
+import { withPublisherInput } from './publisher-input.js';
+
+const require = createRequire(import.meta.url);
+export const credentialLifetimeMs = 15 * 60_000;
+const key = /^[a-fA-F0-9]{32}$/;
+
+function readerPath({ launchReader, readerExecutable }) {
+  if (launchReader !== undefined) throw new Error('RTC signing requires the service-controlled reader');
+  if (readerExecutable === undefined) return;
+  try {
+    if (typeof readerExecutable === 'string' && isAbsolute(readerExecutable) &&
+        lstatSync(readerExecutable).isFile()) {
+      accessSync(readerExecutable, constants.R_OK | constants.X_OK);
+      return readerExecutable;
+    }
+  } catch { /* Do not disclose the supplied path in any rejection. */ }
+  throw new Error('Invalid service-controlled reader executable');
+}
+
+export function withoutAgoraCredentials(env = process.env) {
+  const { AGORA_APP_ID, AGORA_APP_CERTIFICATE, ...rest } = env;
+  return rest;
+}
+
+export function configuredAgoraRtc(env, runtime, { wallNow = Date.now } = {}) {
+  const { AGORA_APP_ID: app, AGORA_APP_CERTIFICATE: certificate, BILI_RTC_RUNTIME: selection } = env;
+  const configured = typeof app === 'string' && key.test(app) &&
+    typeof certificate === 'string' && key.test(certificate);
+  if ((app !== undefined || certificate !== undefined) && !configured) {
+    throw new Error('Invalid Agora signing configuration');
+  }
+  if (selection === undefined) return;
+  if (selection !== 'owned' || typeof runtime?.clockNow !== 'function' ||
+      typeof runtime.acquirePublisher !== 'function') {
+    throw new Error('RTC selection requires an owned RTC runtime');
+  }
+  if (!configured) throw new Error('RTC selection requires Agora signing configuration');
+  const clock = runtime.clockNow();
+  if (!Number.isSafeInteger(clock) || clock < 0) throw new Error('Invalid owned RTC runtime clock');
+  const { AccessToken2, ServiceRtc } = require('agora-token/src/AccessToken2');
+  const clockNow = () => runtime.clockNow();
+  return {
+    clockNow,
+    acquirePublisher({ scope, generation, duration, isCurrent }) {
+      const transport = runtime.acquirePublisher({ scope, generation, duration, isCurrent });
+      const { width, height } = transport?.publisherVideo ?? {};
+      if (typeof transport?.launchPublisher !== 'function' ||
+          ![width, height].every(value => Number.isSafeInteger(value) && value > 0)) {
+        throw new Error('Invalid owned RTC publisher transport');
+      }
+      const readerExecutable = readerPath(transport);
+      const channel = 'bwp-' + randomBytes(16).toString('hex');
+      const uidLimit = 0xffffffff;
+      const publisher = randomInt(1, uidLimit);
+      let receiverOffset = 0;
+      const monotonicEnd = clockNow() + credentialLifetimeMs;
+      const wallEnd = wallNow() + credentialLifetimeMs;
+      function times() {
+        const wall = wallNow();
+        const remaining = monotonicEnd - clockNow();
+        const issued = Math.floor(wall / 1000);
+        const expiry = Math.floor(Math.min(wallEnd, wall + remaining) / 1000);
+        if (Number.isSafeInteger(issued) && issued > 0 && issued <= 0xffffffff &&
+            Number.isSafeInteger(expiry) && expiry > issued && remaining > 0) return { issued, expiry };
+      }
+      let publisherTaken = false;
+      function issue(uid, publishes = false) {
+        if (!isCurrent()) throw new Error('RTC credentials are no longer current');
+        const time = times();
+        if (!time) throw new Error('RTC credentials are no longer current');
+        const seconds = time.expiry - time.issued;
+        const rtc = new ServiceRtc(channel, uid);
+        rtc.add_privilege(ServiceRtc.kPrivilegeJoinChannel, seconds);
+        if (publishes) {
+          rtc.add_privilege(ServiceRtc.kPrivilegePublishAudioStream, seconds);
+          rtc.add_privilege(ServiceRtc.kPrivilegePublishVideoStream, seconds);
+          rtc.add_privilege(ServiceRtc.kPrivilegePublishDataStream, seconds);
+        }
+        // The official builder signs this timestamp without sampling its own wall clock.
+        const builder = new AccessToken2(app, certificate, time.issued, seconds);
+        builder.add_service(rtc);
+        const token = builder.build();
+        if (typeof token !== 'string' || !token.startsWith('007')) throw new Error('RTC token issuance failed');
+        return token;
+      }
+      return {
+        ...transport,
+        launchReader: undefined,
+        readerExecutable,
+        credentialsCurrent: () => times() !== undefined,
+        audience(role) {
+          if (role !== 'host' && role !== 'visitor') throw new Error('Invalid owned RTC audience role');
+          if (receiverOffset >= uidLimit - 1) throw new Error('RTC audience UIDs exhausted');
+          const uid = (publisher - 1 + ++receiverOffset) % uidLimit + 1;
+          return { app, channel, publisher, uid, token: issue(uid) };
+        },
+        launchPublisher(request, cursor, sourceFd) {
+          if (publisherTaken || request.generation !== generation || request.startup?.generation !== generation ||
+              request.roomId !== scope.roomId || request.attempt !== scope.attempt) {
+            throw new Error('Invalid owned RTC publisher launch');
+          }
+          const token = issue(publisher, true);
+          publisherTaken = true;
+          const bytes = Buffer.from(JSON.stringify({ appId: app, channel, uid: String(publisher), token, width, height }));
+          return withPublisherInput(join(request.inputDir, 'publisher.input'), bytes, fd =>
+            transport.launchPublisher(request, cursor, { fd, env: withoutAgoraCredentials() }, sourceFd));
+        },
+      };
+    },
+  };
+}

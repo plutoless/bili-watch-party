@@ -10,6 +10,11 @@ import { createImporter, ImportError, parseSource } from './importer.js';
 import { createPlayback } from './playback.js';
 import { configuredR2Media } from './r2-media.js';
 import { openRooms } from './rooms.js';
+import { configuredAgoraRtc, withoutAgoraCredentials } from './agora-rtc.js';
+import { createRoomOpening } from './room-opening.js';
+import { createRtcMedia } from './rtc-media.js';
+import { loadPackagedRtcRuntime } from './rtc-runtime.js';
+import { readRtcSdk, rtcConnect, rtcSdkAsset, withRtcSdk } from './rtc-web.js';
 
 const lifetime = 12 * 60 * 60;
 const cookieName = 'watch_party_host';
@@ -24,6 +29,7 @@ const assets = {
   '/index.html': 'text/html; charset=utf-8',
   '/app.js': 'text/javascript; charset=utf-8',
   '/player.js': 'text/javascript; charset=utf-8',
+  '/rtc-receiver.js': 'text/javascript; charset=utf-8',
   '/style.css': 'text/css; charset=utf-8',
   '/xgplayer.js': 'text/javascript; charset=utf-8',
 };
@@ -167,6 +173,8 @@ export async function startServer({
   releaseSha,
   importVideo = createImporter(),
   r2Media,
+  rtcMedia,
+  rtcSdk,
 } = {}) {
   if (typeof password !== 'string' || password.length < 16) {
     throw new Error('设置至少 16 字符的 HOST_PASSWORD。');
@@ -185,6 +193,7 @@ export async function startServer({
   const sessions = hostSession(password);
   const rooms = openRooms(dataDir, importVideo, { now, retentionMs, r2Media });
   const { admission, pairing, presence } = rooms;
+  const openings = new Map();
   const mediaResponses = new Map();
   const playback = new Map();
   const playbackNow = now === Date.now ? () => performance.now() : now;
@@ -238,6 +247,7 @@ export async function startServer({
           break;
         case 'revoke':
           pairing.revoke();
+          for (const opening of openings.values()) opening.refresh();
           break;
         default: throw new HttpError(400, '请选择配对操作。');
       }
@@ -250,21 +260,39 @@ export async function startServer({
     const guest = pairing.identity(pairingToken(req));
     const role = sessions.verify(req) ? 'host' : rooms.guestEligible(id, guest) ? 'guest' : null;
     if (!role) throw new HttpError(401, '请使用已配对的浏览器，或以房主身份登录。');
-    if (action && !['open', 'presence', 'retry'].includes(action)) {
+    if (action && !['open', 'presence', 'retry'].includes(action) && !(action === 'playback' && rtcMedia)) {
       throw new HttpError(404, '此房间不支持该操作。');
     }
-    const view = room => ({ ...room, role, presence: presence.view(id, rooms.guestEligible(id, pairing.active())) });
+    const guestEligible = () => rooms.guestEligible(id, pairing.active());
+    const view = (room, binding) => ({
+      ...room, role, presence: presence.view(id, guestEligible()),
+      ...(openings.has(id) && { playback: openings.get(id).observe(role, binding) }),
+    });
     let room = rooms.getPaired(id);
     if (!room) return send(res, 200, { id, role, status: 'ended' });
     if (!action) return send(res, 200, view(room));
+
+    function opening() {
+      if (rtcMedia && !openings.has(id)) {
+        openings.set(id, createRoomOpening(id, {
+          media: rtcMedia, room: () => rooms.getPaired(id), source: attempt => rooms.pairedSource(id, attempt),
+          seatCurrent: (role, binding) => (role !== 'guest' || guestEligible()) && presence.current(id, role, binding),
+          guestEligible,
+        }));
+      }
+      return openings.get(id);
+    }
 
     if (action === 'open') {
       if (!isUuid(body?.tabId) || !isUuid(body?.pageId) ||
           !Number.isSafeInteger(body?.generation) || body.generation < 1) {
         throw new HttpError(400, '房间页面标识无效。');
       }
+      openings.get(id)?.refresh();
       const binding = presence.open(id, role, body);
-      return binding ? send(res, 200, { ...view(room), binding }) : send(res, 409, view(room));
+      if (!binding) return send(res, 409, view(room));
+      opening();
+      return send(res, 200, { ...view(room, binding), binding });
     }
 
     if (action === 'retry' && role !== 'host') throw new HttpError(403, '只有房主可以重试导入。');
@@ -272,9 +300,21 @@ export async function startServer({
     if (action === 'retry' && (!Number.isSafeInteger(body.attempt) || body.attempt < 1)) {
       throw new HttpError(400, '缺少导入次数。请刷新房间后重试。');
     }
-    if (!presence.renew(id, role, body.binding)) return send(res, 409, view(room));
+    if (!presence.owns(id, role, body.binding)) return send(res, 409, view(room));
+    opening()?.refresh();
+    presence.renew(id, role, body.binding);
+    if (action === 'playback') {
+      if (!isUuid(body.revision) || !['confirm', 'cancel', 'ready', 'lost'].includes(body.action) ||
+          (['ready', 'lost'].includes(body.action) && (!isUuid(body.publication) || !isUuid(body.proof)))) {
+        throw new HttpError(400, '观影操作无效。');
+      }
+      if (body.action === 'cancel' && role !== 'host') throw new HttpError(403, '只有房主可以取消开播。');
+      if (!opening().command(role, body.binding, body)) {
+        return send(res, 409, { ...view(room), playbackConflict: true });
+      }
+    }
     if (action === 'retry') room = rooms.retryPaired(id, body.attempt);
-    return send(res, 200, view(room));
+    return send(res, 200, view(room, body.binding));
   }
 
   async function roomPlayback(req, res, id) {
@@ -469,10 +509,15 @@ export async function startServer({
     }
 
     const asset = path === '/' || path === '/pair' || pageRoute.test(path) ? '/index.html' : path;
+    if (method === 'GET' && rtcSdk && asset === '/' + rtcSdkAsset) {
+      res.writeHead(200, { 'Content-Type': 'text/javascript; charset=utf-8' }).end(rtcSdk);
+      return;
+    }
     if (method === 'GET' && Object.hasOwn(assets, asset)) {
       const source = asset === '/xgplayer.js' ? import.meta.resolve('xgplayer') : '../public' + asset;
       const file = await readFile(new URL(source, import.meta.url));
-      res.writeHead(200, { 'Content-Type': assets[asset] }).end(file);
+      const content = rtcSdk && asset === '/index.html' ? withRtcSdk(file.toString()) : file;
+      res.writeHead(200, { 'Content-Type': assets[asset] }).end(content);
       return;
     }
     throw new HttpError(404, '找不到这个页面。');
@@ -486,7 +531,8 @@ export async function startServer({
     res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
     res.setHeader('Content-Security-Policy',
       "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" +
-      (r2Media ? "; media-src 'self' " + r2Media.origin : ''));
+      (rtcSdk ? "; connect-src 'self' " + rtcConnect + "; worker-src 'self' blob:" : '') +
+      (r2Media || rtcSdk ? "; media-src 'self'" + (r2Media ? ' ' + r2Media.origin : '') + (rtcSdk ? ' blob:' : '') : ''));
     route(req, res).catch(error => {
       if (res.destroyed) return;
       if (res.headersSent) return res.destroy();
@@ -507,31 +553,63 @@ export async function startServer({
   }
   const localOrigin = 'http://127.0.0.1:' + server.address().port;
   origin ??= localOrigin;
+  let shutdown;
   return {
     origin,
     localOrigin,
-    async close() {
-      await new Promise(resolve => {
+    close() {
+      shutdown ??= new Promise(resolve => {
         server.close(resolve);
         server.closeAllConnections();
+      }).then(async () => {
+        const closed = await Promise.all([...openings.values()].map(opening => opening.close()));
+        if (closed.includes(false)) throw new Error('RTC reader or publisher cleanup remains unconfirmed');
+        await rooms.close();
+      }).catch(error => {
+        shutdown = undefined;
+        throw error;
       });
-      await rooms.close();
+      return shutdown;
     },
   };
 }
 
-if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
-  const app = await startServer({
-    dataDir: process.env.DATA_DIR,
-    password: process.env.HOST_PASSWORD,
-    retentionMs: Number(process.env.ENDED_ROOM_RETENTION_HOURS ?? 24) * 60 * 60_000,
-    port: Number(process.env.PORT ?? 3000),
-    publicOrigin: process.env.PUBLIC_ORIGIN,
-    webOrigin: process.env.WEB_ORIGIN,
-    releaseSha: process.env.RELEASE_SHA,
-    r2Media: configuredR2Media(process.env, process.env.WEB_ORIGIN || process.env.PUBLIC_ORIGIN),
-    importVideo: createImporter({ ffmpeg: process.env.FFMPEG_PATH, ffprobe: process.env.FFPROBE_PATH }),
-  });
+async function startService(env) {
+  const runtime = await loadPackagedRtcRuntime(env);
+  try {
+    const agora = configuredAgoraRtc(env, runtime);
+    const rtcSdk = env.RTC_WEB_SDK_FILE === undefined ? undefined : await readRtcSdk(env.RTC_WEB_SDK_FILE);
+    if (agora && !env.WEB_ORIGIN && !rtcSdk) throw new Error('Same-origin RTC requires a verified Web SDK file');
+    const app = await startServer({
+      dataDir: env.DATA_DIR,
+      password: env.HOST_PASSWORD,
+      retentionMs: Number(env.ENDED_ROOM_RETENTION_HOURS ?? 24) * 60 * 60_000,
+      port: Number(env.PORT ?? 3000),
+      publicOrigin: env.PUBLIC_ORIGIN,
+      webOrigin: env.WEB_ORIGIN,
+      releaseSha: env.RELEASE_SHA,
+      r2Media: configuredR2Media(env, env.WEB_ORIGIN || env.PUBLIC_ORIGIN),
+      importVideo: createImporter({ ffmpeg: env.FFMPEG_PATH, ffprobe: env.FFPROBE_PATH, env: withoutAgoraCredentials(env) }),
+      rtcMedia: agora && createRtcMedia(agora),
+      rtcSdk,
+    });
+    return { async close() { await app.close(); await runtime?.close(); } };
+  } catch (error) {
+    await runtime?.close();
+    throw error;
+  }
+}
+
+if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url && process.argv[2] === '--check-rtc-runtime') {
+  const runtime = await loadPackagedRtcRuntime(process.env);
+  try {
+    if (!configuredAgoraRtc(process.env, runtime)) throw new Error('Owned RTC is not configured');
+    if (process.env.RTC_WEB_SDK_FILE !== undefined) await readRtcSdk(process.env.RTC_WEB_SDK_FILE);
+  } finally {
+    await runtime?.close();
+  }
+} else if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
+  const app = await startService(process.env);
   console.log('房主入口已启动。');
   function shutdown() {
     app.close().catch(() => { process.exitCode = 1; });

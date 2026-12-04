@@ -1,0 +1,192 @@
+import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { constants, createReadStream, createWriteStream } from 'node:fs';
+import { access, chmod, lstat, mkdtemp, open, readdir, rm } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { isAbsolute, join } from 'node:path';
+import { pipeline } from 'node:stream/promises';
+import { pathToFileURL } from 'node:url';
+import { credentialLifetimeMs } from './agora-rtc.js';
+import { verifiedOpeningClock } from './opening-clock.js';
+import { openingWindowMs } from './opening-clock.js';
+import { defaultOpeningRecords, validOpeningRecordCount } from './opening-reader-frame.js';
+import { startRtcProfile } from './rtc-profile.js';
+import { openingDescriptorIdentity, openingSourceIdentity } from './opening-native.js';
+
+const require = createRequire(import.meta.url);
+const hash = /^[0-9a-f]{64}$/;
+const bundleDirectory = '/opt/bili-rtc';
+const manifestName = 'runtime.json';
+const required = ['profile.mjs', 'clock-binding.node', 'reader', 'publisher'];
+const immutable = stat => (stat.mode & 0o222) === 0;
+
+async function digest(path) {
+  const result = createHash('sha256');
+  for await (const data of createReadStream(path)) result.update(data);
+  return result.digest('hex');
+}
+
+async function openApproved(path) {
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = await file.stat();
+    if (!stat.isFile() || !immutable(stat)) throw new Error();
+    return { file, stat };
+  } catch (error) {
+    await file.close();
+    throw error;
+  }
+}
+
+// The operator supplies an approved, immutable artifact set for the deployed ABI.
+// This runs before signing configuration is used or any room can acquire authority.
+export async function loadPackagedRtcRuntime(env, {
+  platform = process.platform, arch = process.arch, loadClock = path => require(path), spawnPublisher = spawn,
+} = {}) {
+  if (env.BILI_RTC_RUNTIME === undefined) return;
+  if (env.BILI_RTC_RUNTIME !== 'owned' || !hash.test(env.BILI_RTC_RUNTIME_SHA256 ?? '')) {
+    throw new Error('An owned RTC runtime requires a pinned runtime manifest');
+  }
+  const directory = env.BILI_RTC_BUNDLE_DIR ?? bundleDirectory;
+  let snapshot, closing;
+  function close() {
+    return closing ??= (async () => {
+      if (!snapshot) return;
+      await chmod(snapshot, 0o700);
+      await rm(snapshot, { recursive: true, force: true });
+      snapshot = undefined;
+    })();
+  }
+  try {
+    if (!isAbsolute(directory)) throw new Error();
+    const root = await lstat(directory);
+    if (!root.isDirectory() || !immutable(root)) throw new Error();
+    const manifest = await openApproved(join(directory, manifestName));
+    let bytes;
+    try {
+      const buffer = Buffer.alloc(16_385);
+      const { bytesRead } = await manifest.file.read(buffer);
+      if (bytesRead > 16_384 || bytesRead !== manifest.stat.size) throw new Error();
+      bytes = buffer.subarray(0, bytesRead);
+    } finally {
+      await manifest.file.close();
+    }
+    if (createHash('sha256').update(bytes).digest('hex') !== env.BILI_RTC_RUNTIME_SHA256) throw new Error();
+    const { version, target, files, profile } = JSON.parse(bytes);
+    if (version !== 1 || platform !== 'linux' || target?.platform !== platform || target.arch !== arch ||
+        typeof target.abi !== 'string' || !/^[\w.-]{1,120}$/.test(target.abi) ||
+        !files || Array.isArray(files) ||
+        !required.every(name => Object.hasOwn(files, name)) ||
+        !profile || typeof profile.name !== 'string' || !/^[\w.-]{1,80}$/.test(profile.name) ||
+        profile.videoCodec !== 'h264' || profile.audioSampleRate !== 48_000 ||
+        ![profile.width, profile.height, profile.maxDurationMs].every(n => Number.isSafeInteger(n) && n > 0) ||
+        profile.maxDurationMs > credentialLifetimeMs - openingWindowMs - 1000) throw new Error();
+    const initialRecordCount = profile.initialRecordCount === undefined ? defaultOpeningRecords : profile.initialRecordCount;
+    if (!validOpeningRecordCount(initialRecordCount)) throw new Error();
+    const extendedOpening = initialRecordCount !== defaultOpeningRecords;
+    const rawFixture = profile.name === 'raw-opening-arm64-trial';
+    const decodedInput = profile.publisherInput === 'decoded-fd';
+    if (profile.publisherInput !== undefined && !decodedInput ||
+        rawFixture && (decodedInput || env.BILI_RAW_OPENING_TRIAL !== '1') ||
+        profile.roomPlaybackControls !== undefined && (!decodedInput || profile.roomPlaybackControls !== true)) throw new Error();
+    const rawOpening = decodedInput || rawFixture;
+    if (rawOpening && !extendedOpening) throw new Error();
+    const entries = await readdir(directory);
+    const names = Object.keys(files);
+    if (entries.length !== names.length + 1 || entries.some(name => name !== manifestName && !Object.hasOwn(files, name))) {
+      throw new Error();
+    }
+    // Hash the copies we will actually load, including dependencies. A host-side
+    // directory rotation can affect a future boot, never the current instance.
+    snapshot = await mkdtemp(join(tmpdir(), 'bili-rtc-runtime-'));
+    const artifacts = Object.create(null);
+    for (const [name, expected] of Object.entries(files)) {
+      if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,159}$/.test(name) || name === manifestName || !hash.test(expected)) {
+        throw new Error();
+      }
+      const path = join(snapshot, name);
+      const { file, stat } = await openApproved(join(directory, name));
+      try {
+        await pipeline(file.createReadStream({ autoClose: false }), createWriteStream(path, { flags: 'wx', mode: 0o600 }));
+      } finally {
+        await file.close();
+      }
+      if (await digest(path) !== expected) throw new Error();
+      await chmod(path, stat.mode & 0o500);
+      artifacts[name] = path;
+    }
+    await access(artifacts.reader, constants.X_OK);
+    await access(artifacts.publisher, constants.X_OK);
+    await chmod(snapshot, 0o500);
+    Object.freeze(artifacts);
+    Object.freeze(profile);
+    Object.freeze(target);
+    const { sample, clockNow, domain } = verifiedOpeningClock(loadClock(artifacts['clock-binding.node']).sample);
+    const { verifyRuntime, prepareProfile, rawDisplayAspect } = await import(pathToFileURL(artifacts['profile.mjs']).href);
+    if (typeof prepareProfile !== 'function' || typeof verifyRuntime !== 'function' ||
+        rawOpening && typeof rawDisplayAspect !== 'function' ||
+        await verifyRuntime({ artifacts, profile, target }) !== true) throw new Error();
+
+    return {
+      clockNow, close,
+      acquirePublisher({ scope, duration, generation, isCurrent }) {
+        if (closing) throw new Error('Owned RTC runtime is closing');
+        if (!Number.isFinite(duration) || duration <= 0 || Math.ceil(duration * 1000) > profile.maxDurationMs) {
+          throw new Error('Source is outside the approved RTC duration');
+        }
+        let prepared, profileJob, attachedAspect;
+        return {
+          sample, initialRecordCount, rawOpening,
+          publisherVideo: { width: profile.width, height: profile.height }, readerExecutable: artifacts.reader,
+          readerLibraryDirectory: snapshot,
+          async prepareProfile(input, records) {
+            if (closing || profileJob || input.roomId !== scope.roomId || input.attempt !== scope.attempt ||
+                !isCurrent()) {
+              throw new Error('RTC profile authority expired');
+            }
+            if (extendedOpening && records.length !== initialRecordCount) {
+              throw new Error('Prepared RTC records do not match the approved profile');
+            }
+            profileJob = startRtcProfile({ input, records, artifacts, profile, duration });
+            const id = await profileJob.result;
+            if (typeof id !== 'string' || !hash.test(id) || !isCurrent()) throw new Error('Unsupported RTC source profile');
+            const displayAspect = rawOpening ? rawDisplayAspect(id, artifacts, profile, input.sourceIdentity) : null;
+            if (displayAspect === undefined) throw new Error('Missing verified raw display geometry');
+            prepared = { id, inputDir: input.inputDir, mediaPath: input.mediaPath,
+              sourceIdentity: input.sourceIdentity, records, displayAspect };
+            return id;
+          },
+          displayAspect: () => attachedAspect,
+          closeProfile: () => profileJob?.close() ?? true,
+          launchPublisher(request, cursor, { fd }, sourceFd) {
+            const exact = prepared;
+            prepared = undefined;
+            if (closing || !exact || !isCurrent() ||
+                rawOpening && (!Number.isInteger(sourceFd) ||
+                  openingDescriptorIdentity(sourceFd) !== exact.sourceIdentity ||
+                  openingSourceIdentity(exact.mediaPath) !== exact.sourceIdentity) ||
+                extendedOpening && (cursor?.records !== exact.records || cursor.records.length !== initialRecordCount) || request.roomId !== scope.roomId || request.attempt !== scope.attempt ||
+                request.generation !== generation || request.inputDir !== exact.inputDir ||
+                request.mediaPath !== exact.mediaPath || request.startup?.generation !== generation ||
+                request.startup?.profile?.id !== exact.id || request.startup.profile.startupId !== request.startup.id ||
+                request.startup.domain !== domain) {
+              throw new Error('No exact prepared RTC publisher profile');
+            }
+            attachedAspect = exact.displayAspect;
+            return spawnPublisher(artifacts.publisher, [String(generation), '--linux-boottime', '--native-local', '--control-fd6'], {
+              cwd: snapshot,
+              env: { LD_LIBRARY_PATH: snapshot, BILI_NATIVE_STARTUP: JSON.stringify(request.startup), BILI_SAME_TRACK_NEUTRAL: '1' },
+              stdio: ['pipe', 'ignore', 'ignore', 'pipe', 'pipe', 'pipe', 'pipe', fd, 'pipe',
+                ...(rawOpening ? [sourceFd] : [])],
+            });
+          },
+        };
+      },
+    };
+  } catch {
+    await close().catch(() => {});
+    // Private deployment paths and native diagnostics stay off the public service output.
+    throw new Error('Owned RTC runtime is unavailable or does not match the approved bundle');
+  }
+}

@@ -293,6 +293,12 @@ export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media }) {
     },
     get,
     getPaired: id => get(id, paired),
+    pairedSource(id, attempt) {
+      const room = paired.find.get(id);
+      if (room?.status === 'ready' && room.attempt === attempt) {
+        return { path: paired.mediaPath(id), duration: room.duration };
+      }
+    },
     refreshMedia,
     mediaPath: legacy.mediaPath,
     submitLegacy({ bvid, part }) {

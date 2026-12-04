@@ -4,7 +4,7 @@ import { access, mkdtemp, readFile, rm, truncate, writeFile } from 'node:fs/prom
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { setTimeout } from 'node:timers/promises';
+import { setImmediate, setTimeout } from 'node:timers/promises';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { createImporter, ImportError } from '../src/importer.js';
@@ -157,6 +157,211 @@ async function setup(t, importVideo, { prepareData, ...options } = {}) {
       await start(startBackend);
     },
   };
+}
+
+function openingMedia() {
+  const publications = [];
+  return {
+    publications,
+    prepare(request) {
+      const id = randomUUID();
+      const prepared = Promise.withResolvers();
+      const releaseEntered = Promise.withResolvers();
+      const dispatchAllowed = Promise.withResolvers();
+      const receipt = Promise.withResolvers();
+      const credentials = new Map();
+      const publication = {
+        id, request, prepared, releaseEntered, dispatchAllowed, receipt, releases: 0, retirements: 0,
+        bind(role) {
+          assert.equal(request.isCurrent(), true);
+          const binding = { scope: { generation: id }, proof: randomUUID(), rtc: { token: randomUUID() } };
+          credentials.set(role, binding);
+          return binding;
+        },
+        verify(role, binding, proof) {
+          return request.isCurrent() && credentials.get(role) === binding && binding.proof === proof;
+        },
+        async release(current, dispatch) {
+          releaseEntered.resolve();
+          await dispatchAllowed.promise;
+          if (!current() || !dispatch()) return false;
+          publication.releases++;
+          return receipt.promise;
+        },
+        async retire() {
+          publication.retirements++;
+          dispatchAllowed.resolve();
+          receipt.resolve(false);
+          return true;
+        },
+        resourcesClosed: () => publication.retirements > 0,
+      };
+      publications.push(publication);
+      return { ...publication, prepared: prepared.promise };
+    },
+  };
+}
+
+async function setupOpening(t) {
+  let time = 1000;
+  const importing = Promise.withResolvers();
+  const finishImport = Promise.withResolvers();
+  const rtcMedia = openingMedia();
+  const app = await setup(t, async ({ output, update, signal }) => {
+    update({ title: 'Synthetic opening' });
+    importing.resolve();
+    await Promise.race([finishImport.promise, setTimeout(30_000, undefined, { signal, ref: false })]);
+    await writeFile(output, 'private synthetic source');
+    return 30;
+  }, { rtcMedia, now: () => time });
+  const host = await app.login();
+  const guest = await approvePairing(app, host);
+  const [, room] = await app.create(host);
+  const url = '/api/rooms/' + room.id;
+  await importing.promise;
+  const current = {};
+  const cookies = { host, guest };
+  const open = async role => {
+    const response = await post(app, url + '/open', cookies[role], {
+      tabId: randomUUID(), pageId: randomUUID(), generation: 1,
+    });
+    assert.equal(response.status, 200);
+    return current[role] = await response.json();
+  };
+  const observe = async role => {
+    const response = await post(app, url + '/presence', cookies[role], { binding: current[role].binding });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const command = (role, action, fields = {}) => post(app, url + '/playback', cookies[role], {
+    action, revision: current[role].playback.revision, binding: current[role].binding, ...fields,
+  });
+  const report = (receiver, action) => ({ action, publication: receiver.scope.generation, proof: receiver.proof });
+  async function importSource() {
+    finishImport.resolve();
+    await app.status(host, room.id, 'ready');
+  }
+  async function prepare() {
+    await observe('host');
+    const pub = rtcMedia.publications.at(-1);
+    assert.ok(pub);
+    pub.prepared.resolve();
+    const hostView = await observe('host');
+    const guestView = await observe('guest');
+    assert.equal(hostView.playback.phase, 'receiving');
+    return [pub, hostView.playback.receiver, guestView.playback.receiver];
+  }
+  await open('host');
+  await open('guest');
+  return {
+    app, host, guest, room, url, rtcMedia, open, observe, command, report, importSource, prepare,
+    advance: ms => { time += ms; }, current,
+  };
+}
+
+for (const first of ['host', 'guest']) {
+  test('RTC opening records ' + first + ' intent during import and waits for both current receivers', async t => {
+    const r = await setupOpening(t);
+    const other = first === 'host' ? 'guest' : 'host';
+    assert.equal((await r.command(first, 'confirm')).status, 200);
+    assert.deepEqual((await r.observe(other)).playback.seats, { [first]: 'confirmed', [other]: 'idle' });
+    assert.equal((await r.command(other, 'confirm')).status, 200);
+    assert.equal(r.rtcMedia.publications.length, 0);
+
+    await r.importSource();
+    const [pub, hostReceiver, guestReceiver] = await r.prepare();
+    assert.notEqual(hostReceiver.rtc.token, guestReceiver.rtc.token);
+    const path = '/media/' + r.room.id + '.mp4';
+    assert.equal((await r.app.request(path, { cookie: r.host })).status, 404);
+    assert.equal((await r.app.request(path, { cookie: r.guest })).status, 404);
+    assert.equal((await post(r.app, r.url + '/presence', null, { binding: r.current.guest.binding })).status, 401);
+    const read = await r.app.request(r.url, { cookie: r.guest }).then(res => res.json());
+    assert.equal(read.mediaUrl, null);
+    assert.equal(read.playback.receiver, undefined);
+
+    assert.equal((await r.command('guest', 'cancel')).status, 403);
+    assert.equal((await r.command('guest', 'ready', r.report(hostReceiver, 'ready'))).status, 409);
+    // A blocked browser withholds its Ready until the local gesture succeeds.
+    const held = await r.command('host', 'ready', r.report(hostReceiver, 'ready')).then(res => res.json());
+    assert.equal(held.playback.phase, 'receiving');
+    assert.equal(held.playback.seats.host, 'ready');
+    assert.equal(held.playback.seats.guest, 'confirmed');
+    assert.equal(pub.releases, 0);
+
+    assert.equal((await r.command('guest', 'ready', r.report(guestReceiver, 'ready'))).status, 200);
+    await pub.releaseEntered.promise;
+    pub.dispatchAllowed.resolve();
+    await setImmediate();
+    assert.equal(pub.releases, 1);
+    assert.equal((await r.command('host', 'cancel')).status, 409);
+    assert.equal((await r.observe('host')).playback.phase, 'releasing');
+    pub.receipt.resolve(true);
+    assert.equal((await r.observe('host')).playback.phase, 'playing');
+    assert.equal((await r.observe('guest')).playback.receiving, true);
+    assert.equal((await r.command('guest', 'ready', r.report(guestReceiver, 'ready'))).status, 409);
+    assert.equal(pub.releases, 1);
+    assert.equal((await post(r.app, pairingPath, r.host, { action: 'revoke' })).status, 200);
+    assert.equal((await post(r.app, r.url + '/presence', r.guest, { binding: r.current.guest.binding })).status, 401);
+    assert.equal(pub.retirements, 1);
+  });
+}
+
+test('RTC host cancellation fences a queued Release and rejects late Ready for that publication', async t => {
+  const r = await setupOpening(t);
+  await r.command('guest', 'confirm');
+  await r.command('host', 'confirm');
+  await r.importSource();
+  const [pub, hostReceiver, guestReceiver] = await r.prepare();
+  await r.command('host', 'ready', r.report(hostReceiver, 'ready'));
+  await r.command('guest', 'ready', r.report(guestReceiver, 'ready'));
+  await pub.releaseEntered.promise;
+  const cancelled = await r.command('host', 'cancel').then(res => res.json());
+  assert.equal(cancelled.playback.failure, 'cancelled');
+  assert.equal((await r.command('guest', 'ready', r.report(guestReceiver, 'ready'))).status, 409);
+  assert.equal(pub.releases, 0);
+  assert.equal(pub.retirements, 1);
+  assert.equal((await r.observe('guest')).playback.receiver, undefined);
+  for (const role of ['host', 'guest']) {
+    r.current[role].playback = (await r.observe(role)).playback;
+    assert.equal((await r.command(role, 'confirm')).status, 200);
+  }
+  const [successor, newHost, newGuest] = await r.prepare();
+  assert.notEqual(successor.id, pub.id);
+  assert.equal((await r.command('guest', 'ready', r.report(guestReceiver, 'ready'))).status, 409);
+  await r.command('host', 'ready', r.report(newHost, 'ready'));
+  assert.equal((await r.observe('guest')).playback.phase, 'receiving');
+  await r.command('guest', 'ready', r.report(newGuest, 'ready'));
+  await successor.releaseEntered.promise;
+  successor.dispatchAllowed.resolve();
+  successor.receipt.resolve(true);
+  assert.equal((await r.observe('guest')).playback.phase, 'playing');
+  assert.equal(successor.releases, 1);
+});
+
+for (const trigger of ['takeover', 'lease expiry']) {
+  test('RTC ' + trigger + ' invalidates opening readiness before native Release', async t => {
+    const r = await setupOpening(t);
+    await r.command('host', 'confirm');
+    await r.command('guest', 'confirm');
+    await r.importSource();
+    const [pub, hostReceiver, guestReceiver] = await r.prepare();
+    await r.command('guest', 'ready', r.report(guestReceiver, 'ready'));
+    const previous = r.current.guest;
+    if (trigger === 'takeover') {
+      const replacement = await r.open('guest');
+      assert.notEqual(replacement.binding, previous.binding);
+      assert.equal(replacement.playback.receiver, undefined);
+    } else {
+      r.advance(8001);
+    }
+    assert.equal((await r.command('guest', 'ready', {
+      ...r.report(guestReceiver, 'ready'), binding: previous.binding, revision: previous.playback.revision,
+    })).status, 409);
+    assert.equal((await r.command('host', 'ready', r.report(hostReceiver, 'ready'))).status, 409);
+    assert.equal(pub.releases, 0);
+    assert.equal(pub.retirements, 1);
+    assert.equal((await r.observe('host')).playback.receiver, undefined);
+  });
 }
 
 test('anonymous requests cannot create, inspect, retry, or read media from a room', async t => {

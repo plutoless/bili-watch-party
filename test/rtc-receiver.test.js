@@ -1,0 +1,141 @@
+import assert from 'node:assert/strict';
+import { setImmediate, setTimeout } from 'node:timers/promises';
+import test from 'node:test';
+import { createRtcReceiver } from '../public/rtc-receiver.js';
+
+const scope = { roomId: 'room', attempt: 1, epoch: 1, version: 1, generation: 'g1' };
+const binding = { scope, proof: 'selected-receiver', rtc: { app: 'app', channel: 'channel', token: 'token', uid: 21, publisher: 20 } };
+
+async function selectedReceiver(t) {
+  const handler = new Map();
+  const calls = [];
+  const pending = new Map();
+  const join = Promise.withResolvers();
+  const start = Promise.withResolvers();
+  const sdk = {
+    connectionState: 'CONNECTING',
+    remoteUsers: [],
+    on: (event, fn) => handler.set(event, fn),
+    off: event => handler.delete(event),
+    setClientRole: async () => {},
+    join() { start.resolve(); return join.promise; },
+    subscribe(user, lane) {
+      calls.push([user.uid, lane]);
+      const settle = Promise.withResolvers();
+      pending.set(lane, () => {
+        user[lane + 'Track'] = { getMediaStreamTrack: () => Object.assign(new EventTarget(), {
+          readyState: 'live', muted: false,
+        }), stop() {} };
+        settle.resolve();
+      });
+      return settle.promise;
+    },
+    async leave() { closes++; },
+  };
+  let closes = 0, losses = 0;
+  const makeElement = () => ({
+    srcObject: null, paused: true, readyState: 2, frames: 0,
+    getVideoPlaybackQuality() { return { totalVideoFrames: this.frames, droppedVideoFrames: 0 }; },
+    async play() { this.paused = false; this.frames++; },
+    pause() { this.paused = true; },
+  });
+  const audio = makeElement(), video = makeElement();
+  const receiver = createRtcReceiver({ loadSdk: () => ({ disableLogUpload() {}, createClient: () => sdk }),
+    mediaStream: track => ({ track }), audio });
+  const oldDocument = globalThis.document;
+  globalThis.document = { hidden: false };
+  const attachment = receiver.attach({ binding, scope, video, onLoss() { losses++; } });
+  t.after(async () => {
+    attachment.detach();
+    join.resolve(binding.rtc.uid);
+    for (const settle of pending.values()) settle();
+    await setImmediate();
+    globalThis.document = oldDocument;
+  });
+  await start.promise;
+  return {
+    sdk, calls, audio, video, pending, attachment, losses: () => losses, closes: () => closes,
+    finishJoin(uid = binding.rtc.uid) { sdk.connectionState = 'CONNECTED'; join.resolve(uid); },
+    emit(event, user, lane) { void handler.get(event)?.(user, lane); },
+  };
+}
+
+test('selected cached tracks can become Ready without publication events', async t => {
+  const r = await selectedReceiver(t);
+  const publisher = { uid: 20, hasAudio: true, hasVideo: false };
+  r.sdk.remoteUsers = [{ uid: '20', hasAudio: true, hasVideo: true }, publisher];
+  await setImmediate();
+  assert.deepEqual(r.calls, []);
+  r.finishJoin();
+  await setImmediate();
+  assert.deepEqual(r.calls, [[20, 'audio']]);
+  r.pending.get('audio')();
+  publisher.hasVideo = true;
+  for (let attempt = 0; attempt < 12 && !r.pending.has('video'); attempt++) await setTimeout(20);
+  assert.deepEqual(r.calls, [[20, 'audio'], [20, 'video']]);
+  assert.equal(r.video.paused, true);
+  assert.equal(r.audio.paused, true);
+  r.pending.get('video')();
+  assert.equal(await r.attachment.authorize({ gesture: false }), binding.proof);
+});
+
+test('existing publication events wait for exact join and deduplicate with cache and repeats', async t => {
+  const r = await selectedReceiver(t);
+  const publisher = { uid: 20, hasAudio: true, hasVideo: true };
+  r.sdk.remoteUsers = [publisher];
+  r.emit('user-published', publisher, 'video');
+  r.emit('user-published', { uid: '20' }, 'audio');
+  assert.deepEqual(r.calls, []);
+  r.finishJoin();
+  await setImmediate();
+  r.emit('user-published', publisher, 'video');
+  r.emit('user-published', publisher, 'audio');
+  assert.deepEqual(r.calls, [[20, 'video'], [20, 'audio']]);
+  r.pending.get('video')();
+  r.pending.get('audio')();
+  await setImmediate();
+  r.emit('user-published', publisher, 'audio');
+  assert.equal(r.calls.length, 2);
+  const play = r.audio.play;
+  r.audio.play = async () => { throw new DOMException('Gesture required', 'NotAllowedError'); };
+  await assert.rejects(r.attachment.authorize({ gesture: false }), { name: 'NotAllowedError' });
+  r.audio.play = play;
+  assert.equal(await r.attachment.authorize({ gesture: true }), binding.proof);
+});
+
+test('cache requires published exact lanes and retirement fences pending and future tracks', async t => {
+  const r = await selectedReceiver(t);
+  const publisher = { uid: 20, hasAudio: false, hasVideo: undefined };
+  r.sdk.remoteUsers = [{ uid: '20', hasAudio: true, hasVideo: true }, { uid: 22, hasAudio: true }, publisher];
+  r.finishJoin();
+  await setImmediate();
+  assert.deepEqual(r.calls, []);
+  publisher.hasAudio = true;
+  for (let attempt = 0; attempt < 12 && !r.pending.has('audio'); attempt++) await setTimeout(20);
+  assert.deepEqual(r.calls, [[20,'audio']]);
+  publisher.hasAudio = false;
+  r.emit('user-unpublished', publisher, 'audio');
+  publisher.hasVideo = true;
+  r.pending.get('audio')();
+  r.emit('user-published', publisher, 'video');
+  await setImmediate();
+  assert.deepEqual(r.calls, [[20,'audio']]);
+  assert.equal(r.audio.srcObject, null);
+  assert.equal(r.video.srcObject, null);
+  assert.equal(r.losses(), 1);
+  assert.equal(r.closes(), 1);
+});
+
+test('wrong join UID and aborted join cannot subscribe cached or queued publications', async t => {
+  for (const aborted of [false, true]) await t.test(aborted ? 'aborted join' : 'wrong UID', async inner => {
+    const r = await selectedReceiver(inner);
+    const publisher = { uid: 20, hasAudio: true, hasVideo: true };
+    r.sdk.remoteUsers = [publisher];
+    r.emit('user-published', publisher, 'audio');
+    if (aborted) r.attachment.detach();
+    r.finishJoin(aborted ? binding.rtc.uid : String(binding.rtc.uid));
+    await setImmediate();
+    assert.deepEqual(r.calls, []);
+    assert.equal(r.closes(), 1);
+  });
+});

@@ -74,8 +74,14 @@
         <p id="source-detail" class="hint" hidden></p>
       </div>
       <div id="room-preview" hidden>
+        <video id="rtc-video" playsinline disablepictureinpicture disableremoteplayback aria-label="房间视频" hidden></video>
         <p id="presence-status" role="status"></p>
         <span id="room-duration" hidden></span>
+      </div>
+      <div id="room-opening-actions" class="actions" hidden>
+        <button id="confirm-opening" type="button" hidden></button>
+        <button id="allow-opening" type="button" hidden>允许播放</button>
+        <button id="cancel-opening" type="button" class="secondary" hidden>取消开播</button>
       </div>
       <p id="room-error" class="error" role="alert"></p>
       <button id="retry" type="button" hidden>重试导入</button>

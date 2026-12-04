@@ -92,9 +92,9 @@ fi
 printf '%s\n' 'SSH 检查通过'
 
 git archive --format=tar --output="$work/backend.tar" "$RELEASE_SHA" \
-  Dockerfile .dockerignore compose.yaml compose.release.yaml Caddyfile package.json package-lock.json src public scripts/deploy-backend.sh
+  Dockerfile .dockerignore compose.yaml compose.release.yaml Caddyfile package.json package-lock.json src public native scripts/deploy-backend.sh
 mkdir -p "$work/web/.vercel"
-git archive "$RELEASE_SHA" vercel.json package.json package-lock.json public scripts/build-web.js |
+git archive "$RELEASE_SHA" vercel.json package.json package-lock.json public scripts/build-web.js src/rtc-web.js |
   tar -x -C "$work/web"
 printf '{"orgId":"%s","projectId":"%s","settings":{"framework":null,"nodeVersion":"24.x","installCommand":"npm ci --omit=dev --no-audit --no-fund"}}\n' \
   "$VERCEL_ORG_ID" "$VERCEL_PROJECT_ID" >"$work/web/.vercel/project.json"
