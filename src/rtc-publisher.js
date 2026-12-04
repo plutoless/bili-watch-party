@@ -6,6 +6,7 @@ import { openingAcceptedPair, openingRefusedBeforeTransfer } from './detached-op
 import { createNativeOpening, launchOpeningReader, openingSourceIdentity, openOpeningSource } from './opening-native.js';
 import { connectOpeningMedia } from './opening-transport.js';
 import { openingWindowMs } from './rtc-opening.js';
+import { extendedOpeningRecords } from './opening-reader-frame.js';
 
 export function createRtcPublisher({ root, acquire, materializeSource }) {
   let generation = 0;
@@ -36,13 +37,18 @@ export function createRtcPublisher({ root, acquire, materializeSource }) {
           const mediaPath = snapshot?.path ?? source;
           if (!isCurrent()) throw new Error('Retired RTC preparation');
           transport = acquire({ scope, target, generation: nativeGeneration, duration, isCurrent });
+          if (transport.initialRecordCount === extendedOpeningRecords && typeof transport.prepareProfile !== 'function') {
+            throw new Error('Extended RTC opening requires an exact prepared profile');
+          }
           const launchReader = transport.readerExecutable === undefined ? transport.launchReader :
             input => launchOpeningReader(input, transport.readerExecutable, transport.readerLibraryDirectory);
           native = createNativeOpening({
             sample: transport.sample, launchReader, controlReplyFd: 6,
+            initialRecordCount: transport.initialRecordCount,
             nativeStartup: true, preReadyNeutral: true,
+            requireCleanSpentExit: transport.rawOpening === true,
             inspectPrepared: transport.prepareProfile && (async (input, records) => {
-              const { roomId, attempt, mediaPath, sourceIdentity, inputDir, target } = input;
+              const { roomId, attempt, mediaPath, sourceIdentity, inputDir } = input;
               const profileSignal = AbortSignal.any([signal, AbortSignal.timeout(openingWindowMs)]);
               const interrupted = Promise.withResolvers();
               const listener = addAbortListener(profileSignal, () => interrupted.reject(profileSignal.reason));
@@ -62,8 +68,8 @@ export function createRtcPublisher({ root, acquire, materializeSource }) {
               }
             }),
             spawnPublisher(request, cursor) {
-              const child = transport.launchPublisher(request, cursor);
-              connectOpeningMedia(child, cursor, request.authorized, onLoss);
+              const child = transport.launchPublisher(request, cursor, descriptor.fd);
+              connectOpeningMedia(child, cursor, request.authorized, onLoss, transport.initialRecordCount);
               return child;
             },
           });
@@ -71,7 +77,10 @@ export function createRtcPublisher({ root, acquire, materializeSource }) {
           signal.throwIfAborted();
           preparedOrigin = await native.openingPreparation.prepare({
             roomId: scope.roomId, attempt: scope.attempt, mediaPath,
-            sourceIdentity: snapshot?.identity ?? identity, sourceFd: descriptor.fd, inputDir, signal, target,
+            // Raw Recovery keeps the approved zero-origin relay for custody. The native
+            // publisher prepares the presentation target independently on FD 9.
+            sourceIdentity: snapshot?.identity ?? identity, sourceFd: descriptor.fd, inputDir, signal,
+            target: transport.rawRecovery ? undefined : target,
             ownCursor(stop) { readerStop = stop; },
           });
           if (!isCurrent()) throw new Error('Retired RTC preparation');
@@ -91,6 +100,11 @@ export function createRtcPublisher({ root, acquire, materializeSource }) {
             throw error;
           }
           owner.onLoss(onLoss);
+          if (transport.rawRecovery) {
+            await owner.awaitReady(signal);
+            if (!isCurrent()) throw new Error('Retired RTC preparation');
+            preparedOrigin = target;
+          }
         })();
         void prepared.catch(() => { if (!signal.aborted) onLoss(); });
 
@@ -140,7 +154,8 @@ export function createRtcPublisher({ root, acquire, materializeSource }) {
           bind(role) {
             const proof = randomUUID();
             const rtc = transport.audience(role);
-            const binding = { proof, rtc, scope, receiverId: randomUUID() };
+            const displayAspect = transport.displayAspect?.();
+            const binding = { proof, rtc, scope, receiverId: randomUUID(), ...(displayAspect && { displayAspect }) };
             bindingRoles.set(binding, role);
             return binding;
           },

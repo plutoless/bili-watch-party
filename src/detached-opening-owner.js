@@ -1,5 +1,6 @@
 import { createInterface } from 'node:readline';
 import { createHash } from 'node:crypto';
+import { addAbortListener } from 'node:events';
 import { verifiedOpeningClock } from './opening-clock.js';
 
 const preTransferRefusals = new WeakMap();
@@ -242,6 +243,16 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
 
   return {
     transportLive,
+    async awaitReady(signal) {
+      signal.throwIfAborted();
+      const interrupted = Promise.withResolvers();
+      const listener = addAbortListener(signal, () => interrupted.reject(signal.reason));
+      try {
+        const reply = await Promise.race([handshake, interrupted.promise]);
+        signal.throwIfAborted();
+        if (reply.event !== 'hello' || !transportLive()) throw new Error('Native RTC preparation did not settle');
+      } finally { listener[Symbol.dispose](); }
+    },
     spent: () => spent,
     onLoss(listener) {
       if (!transportLive()) listener();
@@ -284,7 +295,7 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
 // Own one detached generation at a time. A closed child without a matching
 // retirement cannot free the slot for another opening.
 export function createDetachedOpeningOwner({ sample, spawnChild, sourceGuard, controlReplyFd = 1, waitMs,
-  nativeStartup = false, preReadyNeutral = false }) {
+  nativeStartup = false, preReadyNeutral = false, requireCleanSpentExit = false }) {
   if (preReadyNeutral && !nativeStartup) throw new TypeError('Neutral preparation requires native startup ownership');
   if (nativeStartup && controlReplyFd !== 6) throw new TypeError('Native startup requires FD 6');
   if (controlReplyFd !== 1 && controlReplyFd !== 6) throw new TypeError('Invalid opening publisher reply descriptor');
@@ -356,6 +367,7 @@ export function createDetachedOpeningOwner({ sample, spawnChild, sourceGuard, co
       }
       const acquired = Promise.withResolvers();
       let reaped = false;
+      let cleanExit, cleanClose;
       let stopping;
       const scope = {
         stop() {
@@ -394,7 +406,9 @@ export function createDetachedOpeningOwner({ sample, spawnChild, sourceGuard, co
         active = undefined;
         throw error;
       }
-      const closed = new Promise(resolve => child.once('close', () => {
+      child.once('exit', (code, signal) => { cleanExit = code === 0 && signal === null; });
+      const closed = new Promise(resolve => child.once('close', (code, signal) => {
+        cleanClose = code === 0 && signal === null;
         reaped = true;
         removeSourceWatch?.();
         resolve(true);
@@ -432,6 +446,7 @@ export function createDetachedOpeningOwner({ sample, spawnChild, sourceGuard, co
       }
       const generationOwner = {
         transportLive: owner.transportLive,
+        awaitReady: owner.awaitReady,
         spent: owner.spent,
         onLoss: owner.onLoss,
         canRecoverTimedOutRelease(expiresAt) {
@@ -453,7 +468,8 @@ export function createDetachedOpeningOwner({ sample, spawnChild, sourceGuard, co
             });
           }
           if (result.event === 'retired' || result.event === 'canceled') {
-            if (!await reap(scope, () => owner.confirmsRetirement(result))) {
+            if (!await reap(scope, () => owner.confirmsRetirement(result) &&
+                (!requireCleanSpentExit || !result.sent || cleanExit && cleanClose))) {
               return { event: 'unknown', sent: 'unknown', generation, ...(startup && { nativeCleanup: 'unconfirmed' }) };
             }
             const nativeCleanup = owner.startupCleanup();

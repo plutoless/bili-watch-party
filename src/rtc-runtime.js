@@ -10,7 +10,9 @@ import { pathToFileURL } from 'node:url';
 import { credentialLifetimeMs } from './agora-rtc.js';
 import { verifiedOpeningClock } from './opening-clock.js';
 import { openingWindowMs } from './rtc-opening.js';
+import { defaultOpeningRecords, openingTarget, validOpeningRecordCount } from './opening-reader-frame.js';
 import { startRtcProfile } from './rtc-profile.js';
+import { openingDescriptorIdentity, openingSourceIdentity } from './opening-native.js';
 
 const require = createRequire(import.meta.url);
 const hash = /^[0-9a-f]{64}$/;
@@ -80,6 +82,15 @@ export async function loadPackagedRtcRuntime(env, {
         profile.videoCodec !== 'h264' || profile.audioSampleRate !== 48_000 ||
         ![profile.width, profile.height, profile.maxDurationMs].every(n => Number.isSafeInteger(n) && n > 0) ||
         profile.maxDurationMs > credentialLifetimeMs - openingWindowMs - 1000) throw new Error();
+    const initialRecordCount = profile.initialRecordCount === undefined ? defaultOpeningRecords : profile.initialRecordCount;
+    if (!validOpeningRecordCount(initialRecordCount)) throw new Error();
+    const extendedOpening = initialRecordCount !== defaultOpeningRecords;
+    const rawFixture = profile.name === 'raw-opening-arm64-trial';
+    const decodedInput = profile.publisherInput === 'decoded-fd';
+    if (profile.publisherInput !== undefined && !decodedInput ||
+        rawFixture && (decodedInput || env.BILI_RAW_OPENING_TRIAL !== '1')) throw new Error();
+    const rawOpening = decodedInput || rawFixture;
+    if (rawOpening && !extendedOpening) throw new Error();
     const entries = await readdir(directory);
     const names = Object.keys(files);
     if (entries.length !== names.length + 1 || entries.some(name => name !== manifestName && !Object.hasOwn(files, name))) {
@@ -111,8 +122,9 @@ export async function loadPackagedRtcRuntime(env, {
     Object.freeze(profile);
     Object.freeze(target);
     const { sample, clockNow, domain } = verifiedOpeningClock(loadClock(artifacts['clock-binding.node']).sample);
-    const { verifyRuntime, prepareProfile } = await import(pathToFileURL(artifacts['profile.mjs']).href);
+    const { verifyRuntime, prepareProfile, rawDisplayAspect } = await import(pathToFileURL(artifacts['profile.mjs']).href);
     if (typeof prepareProfile !== 'function' || typeof verifyRuntime !== 'function' ||
+        rawOpening && typeof rawDisplayAspect !== 'function' ||
         await verifyRuntime({ artifacts, profile, target }) !== true) throw new Error();
 
     return {
@@ -120,38 +132,58 @@ export async function loadPackagedRtcRuntime(env, {
       acquirePublisher({ scope, duration, target: recovery, generation, isCurrent }) {
         if (closing) throw new Error('Owned RTC runtime is closing');
         if (!Number.isFinite(duration) || duration <= 0 || Math.ceil(duration * 1000) > profile.maxDurationMs ||
-            recovery && recovery.pts >= duration * 1_000_000) {
+            recovery && (extendedOpening && !rawOpening || recovery.pts >= duration * 1_000_000)) {
           throw new Error('Source is outside the approved RTC duration');
         }
-        let prepared, profileJob;
+        if (recovery !== undefined) openingTarget(recovery);
+        const rawRecovery = Boolean(rawOpening && recovery);
+        let prepared, profileJob, attachedAspect;
         return {
-          sample, publisherVideo: { width: profile.width, height: profile.height }, readerExecutable: artifacts.reader,
+          sample, initialRecordCount, rawRecovery, rawOpening,
+          publisherVideo: { width: profile.width, height: profile.height }, readerExecutable: artifacts.reader,
           readerLibraryDirectory: snapshot,
           async prepareProfile(input, records) {
-            if (closing || profileJob || input.roomId !== scope.roomId || input.attempt !== scope.attempt || !isCurrent()) {
+            if (closing || profileJob || input.roomId !== scope.roomId || input.attempt !== scope.attempt ||
+                input.target !== recovery || !isCurrent()) {
               throw new Error('RTC profile authority expired');
+            }
+            if (extendedOpening && records.length !== initialRecordCount) {
+              throw new Error('Prepared RTC records do not match the approved profile');
             }
             profileJob = startRtcProfile({ input, records, artifacts, profile, duration });
             const id = await profileJob.result;
             if (typeof id !== 'string' || !hash.test(id) || !isCurrent()) throw new Error('Unsupported RTC source profile');
-            prepared = { id, inputDir: input.inputDir, mediaPath: input.mediaPath };
+            const displayAspect = rawOpening ? rawDisplayAspect(id, artifacts, profile, input.sourceIdentity, recovery) : null;
+            if (displayAspect === undefined) throw new Error('Missing verified raw display geometry');
+            prepared = { id, inputDir: input.inputDir, mediaPath: input.mediaPath,
+              sourceIdentity: input.sourceIdentity, records, displayAspect };
             return id;
           },
+          displayAspect: () => attachedAspect,
           closeProfile: () => profileJob?.close() ?? true,
-          launchPublisher(request, _cursor, { fd }) {
+          launchPublisher(request, cursor, { fd }, sourceFd) {
             const exact = prepared;
             prepared = undefined;
-            if (closing || !exact || !isCurrent() || request.roomId !== scope.roomId || request.attempt !== scope.attempt ||
+            if (closing || !exact || !isCurrent() ||
+                rawOpening && (!Number.isInteger(sourceFd) ||
+                  openingDescriptorIdentity(sourceFd) !== exact.sourceIdentity ||
+                  openingSourceIdentity(exact.mediaPath) !== exact.sourceIdentity) ||
+                extendedOpening && (cursor?.records !== exact.records || cursor.records.length !== initialRecordCount) || request.roomId !== scope.roomId || request.attempt !== scope.attempt ||
                 request.generation !== generation || request.inputDir !== exact.inputDir ||
                 request.mediaPath !== exact.mediaPath || request.startup?.generation !== generation ||
                 request.startup?.profile?.id !== exact.id || request.startup.profile.startupId !== request.startup.id ||
-                request.startup.domain !== domain) {
+                request.startup.domain !== domain || rawRecovery &&
+                ![scope.roomId, scope.attempt, scope.epoch, scope.version].every((value, index) =>
+                  value === request.startup.profile.binding?.[index])) {
               throw new Error('No exact prepared RTC publisher profile');
             }
+            attachedAspect = exact.displayAspect;
             return spawnPublisher(artifacts.publisher, [String(generation), '--linux-boottime', '--native-local', '--control-fd6'], {
               cwd: snapshot,
-              env: { LD_LIBRARY_PATH: snapshot, BILI_NATIVE_STARTUP: JSON.stringify(request.startup), BILI_SAME_TRACK_NEUTRAL: '1' },
-              stdio: ['pipe', 'ignore', 'ignore', 'pipe', 'pipe', 'pipe', 'pipe', fd, 'pipe'],
+              env: { LD_LIBRARY_PATH: snapshot, BILI_NATIVE_STARTUP: JSON.stringify(request.startup), BILI_SAME_TRACK_NEUTRAL: '1',
+                ...(rawRecovery && { BILI_RAW_RECOVERY: JSON.stringify(recovery) }) },
+              stdio: ['pipe', 'ignore', 'ignore', 'pipe', 'pipe', 'pipe', 'pipe', fd, 'pipe',
+                ...(rawOpening ? [sourceFd] : [])],
             });
           },
         };

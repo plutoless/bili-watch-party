@@ -28,6 +28,7 @@ async function bundle(t, changes = {}) {
       export function verifyRuntime({ artifacts, target }) {
         return artifacts.publisher.endsWith('/publisher') && target.abi === 'test-abi';
       }
+      export function rawDisplayAspect() { return null; }
       export async function prepareProfile({ records, input }) {
         if (readFileSync(input.sourceFd, 'utf8') !== 'synthetic source' || !records[0]?.key) throw new Error('foreign profile');
         if (records[0]?.hold) {
@@ -56,6 +57,37 @@ async function bundle(t, changes = {}) {
   await chmod(directory, 0o555);
   return { ...signing, BILI_RTC_RUNTIME: 'owned', BILI_RTC_BUNDLE_DIR: directory, BILI_RTC_RUNTIME_SHA256: digest(bytes) };
 }
+
+test('owned manifests select decoded input independently of the private fixture switch', async t => {
+  const profile = { name: 'decoded-source', videoCodec: 'h264', audioSampleRate: 48_000,
+    width: 852, height: 480, maxDurationMs: 15_000 };
+  const options = { platform: 'linux', loadClock: () => ({ sample: () => ({ domain, ns: 0n }) }) };
+  const prepare = { duration: 15, target: { pts: 1_000_000, sample: 48_000 } };
+  const encoded = await loadPackagedRtcRuntime(await bundle(t, { profile }), options);
+  t.after(() => encoded.close());
+  assert.equal(encoded.acquirePublisher(prepare).rawOpening, false);
+
+  const decoded = { ...profile, publisherInput: 'decoded-fd', initialRecordCount: 6 };
+  const runtime = await loadPackagedRtcRuntime(await bundle(t, { profile: decoded }), options);
+  t.after(() => runtime.close());
+  const transport = runtime.acquirePublisher(prepare);
+  assert.equal(transport.rawOpening, true);
+  assert.equal(transport.rawRecovery, true);
+  assert.equal(transport.initialRecordCount, 6);
+
+  const fixture = { ...profile, name: 'raw-opening-arm64-trial', initialRecordCount: 6 };
+  const fixtureEnv = await bundle(t, { profile: fixture });
+  const privateRuntime = await loadPackagedRtcRuntime({ ...fixtureEnv, BILI_RAW_OPENING_TRIAL: '1' }, options);
+  t.after(() => privateRuntime.close());
+  assert.equal(privateRuntime.acquirePublisher(prepare).rawOpening, true);
+  await assert.rejects(loadPackagedRtcRuntime(fixtureEnv, options), /does not match the approved bundle/);
+
+  for (const invalid of [{ ...decoded, initialRecordCount: 4 }, { ...decoded, publisherInput: 'unknown' },
+    { ...fixture, publisherInput: 'decoded-fd' }]) {
+    await assert.rejects(loadPackagedRtcRuntime(await bundle(t, { profile: invalid }), options),
+      /does not match the approved bundle/);
+  }
+});
 
 test('the CLI keeps the incumbent default and fails owned mode before boot without a bundle', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'bili-rtc-cli-'));

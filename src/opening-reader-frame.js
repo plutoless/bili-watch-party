@@ -1,6 +1,9 @@
 import { once } from 'node:events';
 
 const maxPayloadBytes = 128 * 1024;
+export const defaultOpeningRecords = 4;
+export const extendedOpeningRecords = 6;
+export const validOpeningRecordCount = count => count === defaultOpeningRecords || count === extendedOpeningRecords;
 
 async function readExact(stream, size, signal, allowEnd = false) {
   const output = Buffer.allocUnsafe(size);

@@ -1,3 +1,5 @@
+import { defaultOpeningRecords, validOpeningRecordCount } from './opening-reader-frame.js';
+
 const maxPayload = 128 * 1024;
 const write = (stream, bytes) => new Promise((resolve, reject) => {
   stream.write(bytes, error => error ? reject(error) : resolve());
@@ -16,8 +18,8 @@ function header(record) {
   return bytes;
 }
 
-// The owned native process requests four prepared records, then one record per credit.
-export function connectOpeningMedia(child, cursor, authorized, lost) {
+// One credit transfers the profile-bound prepared batch. Continuation stays one record per credit.
+export function connectOpeningMedia(child, cursor, authorized, lost, initialRecordCount = defaultOpeningRecords) {
   const controller = new AbortController();
   child.once('close', () => controller.abort());
   const media = child.stdio?.[3];
@@ -42,7 +44,9 @@ export function connectOpeningMedia(child, cursor, authorized, lost) {
   }
 
   async function relay() {
-    if (!media || !demand || cursor.records.length !== 4) throw new Error('Incomplete opening media transport');
+    if (!media || !demand || !validOpeningRecordCount(initialRecordCount) || cursor.records.length !== initialRecordCount) {
+      throw new Error('Incomplete opening media transport');
+    }
     let primed = false;
     for await (const credit of demand.iterator({ destroyOnReturn: false })) {
       if (!current()) return;

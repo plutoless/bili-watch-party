@@ -97,7 +97,7 @@ export function configuredAgoraRtc(env, runtime, { wallNow = Date.now } = {}) {
           const uid = seats[role];
           return { app, channel, publisher, uid, token: issue(uid) };
         },
-        launchPublisher(request, cursor) {
+        launchPublisher(request, cursor, sourceFd) {
           if (publisherTaken || request.generation !== generation || request.startup?.generation !== generation ||
               request.roomId !== scope.roomId || request.attempt !== scope.attempt) {
             throw new Error('Invalid owned RTC publisher launch');
@@ -106,7 +106,7 @@ export function configuredAgoraRtc(env, runtime, { wallNow = Date.now } = {}) {
           publisherTaken = true;
           const bytes = Buffer.from(JSON.stringify({ appId: app, channel, uid: String(publisher), token, width, height }));
           return withPublisherInput(join(request.inputDir, 'publisher.input'), bytes, fd =>
-            transport.launchPublisher(request, cursor, { fd, env: withoutAgoraCredentials() }));
+            transport.launchPublisher(request, cursor, { fd, env: withoutAgoraCredentials() }, sourceFd));
         },
       };
     },

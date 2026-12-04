@@ -6,7 +6,7 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { withoutAgoraCredentials } from './agora-rtc.js';
 import { createDetachedOpeningOwner } from './detached-opening-owner.js';
-import { openingTarget, readOpeningRecord, readTargetOpening, requireOpeningReaderEnd } from './opening-reader-frame.js';
+import { defaultOpeningRecords, openingTarget, readOpeningRecord, readTargetOpening, requireOpeningReaderEnd, validOpeningRecordCount } from './opening-reader-frame.js';
 
 const nativeDirectory = '/usr/local/lib/bili-opening';
 const require = createRequire(import.meta.url);
@@ -23,6 +23,10 @@ function regularFileIdentity(stat) {
   return stat.isFile() ? identityFields.map(key => stat[key]).join(':') : undefined;
 }
 
+export function openingDescriptorIdentity(fd) {
+  return regularFileIdentity(fstatSync(fd, { bigint: true }));
+}
+
 export function openingSourceIdentity(path) {
   try { return regularFileIdentity(lstatSync(path, { bigint: true })); }
   catch { return undefined; }
@@ -31,7 +35,7 @@ export function openingSourceIdentity(path) {
 export function openOpeningSource(path, expected) {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
-    const identity = regularFileIdentity(fstatSync(fd, { bigint: true }));
+    const identity = openingDescriptorIdentity(fd);
     if (!identity || identity !== expected || openingSourceIdentity(path) !== expected) {
       throw new Error('The admitted opening source has changed');
     }
@@ -172,7 +176,9 @@ function ownReaderStream(reader, lifetime) {
 // Explicit startServer opt-in. The trusted publisher must enforce the existing
 // Release protocol before emitting any of the prepared records.
 export function createNativeOpening({ spawnPublisher, sample, controlReplyFd, launchReader = launchOpeningReader,
-  publishOpening = grant => grant.dispatchOwner(), inspectPrepared, nativeStartup, preReadyNeutral } = {}) {
+  publishOpening = grant => grant.dispatchOwner(), inspectPrepared, nativeStartup, preReadyNeutral,
+  initialRecordCount = defaultOpeningRecords, requireCleanSpentExit = false } = {}) {
+  if (!validOpeningRecordCount(initialRecordCount)) throw new Error('Invalid initial RTC record count');
   if (typeof spawnPublisher !== 'function') throw new TypeError('An opening publisher launcher is required');
   const staged = new Map();
   const findPrepared = scope => {
@@ -189,7 +195,8 @@ export function createNativeOpening({ spawnPublisher, sample, controlReplyFd, la
     return spawnPublisher(scope, { reader: input.reader, records: input.records, pull: input.readerStream.pull });
   };
   const openingOwner = sample
-    ? createDetachedOpeningOwner({ sample, spawnChild: spawnPrepared, sourceGuard, controlReplyFd, nativeStartup, preReadyNeutral })
+    ? createDetachedOpeningOwner({ sample, spawnChild: spawnPrepared, sourceGuard, controlReplyFd, nativeStartup, preReadyNeutral,
+      requireCleanSpentExit })
     : createPackagedOpeningOwner({ spawnPublisher: spawnPrepared, sourceGuard, controlReplyFd, nativeStartup, preReadyNeutral });
   return {
     openingOwner,
@@ -197,6 +204,9 @@ export function createNativeOpening({ spawnPublisher, sample, controlReplyFd, la
     openingPreparation: {
       async prepare(input) {
         const { inputDir, mediaPath, roomId, attempt, signal } = input;
+        if (input.target && initialRecordCount !== defaultOpeningRecords) {
+          throw new Error('Extended RTC opening profile cannot prepare Recovery');
+        }
         let stop;
         const reader = launchReader({
           ...input,
@@ -215,7 +225,7 @@ export function createNativeOpening({ spawnPublisher, sample, controlReplyFd, la
         const readerStream = ownReaderStream(reader, signal);
         let records = [], origin;
         if (input.target) ({ records, origin } = await readTargetOpening(reader, signal, openingTarget(input.target)));
-        for (let i = records.length; i < 4; i++) {
+        for (let i = records.length; i < initialRecordCount; i++) {
           signal.throwIfAborted();
           reader.stdin.write('N');
           const record = await readOpeningRecord(reader.stdout, signal);
@@ -224,6 +234,10 @@ export function createNativeOpening({ spawnPublisher, sample, controlReplyFd, la
         }
         if (!records.find(record => record.kind === 'V')?.key || !records.some(record => record.kind === 'A')) {
           throw new Error('Opening reader needs a key frame and audio before handoff');
+        }
+        if (initialRecordCount !== defaultOpeningRecords &&
+            records.filter(record => record.kind === 'A').reduce((bytes, record) => bytes + record.payload.length, 0) < 960) {
+          throw new Error('Opening reader needs a full PCM block before handoff');
         }
         if (inspectPrepared) {
           await inspectPrepared(input, records);
