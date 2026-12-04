@@ -413,16 +413,20 @@ sourceForm.addEventListener('submit', async event => {
   input.readOnly = true;
   byId('source-error').textContent = '';
   const url = input.value.trim();
-  if (viewingDraft?.url !== url) saveDraft({ url, requestId: crypto.randomUUID() });
+  if (viewingDraft?.url !== url || typeof viewingDraft.requestId !== 'string' || !uuidPattern.test(viewingDraft.requestId)) {
+    saveDraft({ url, requestId: crypto.randomUUID() });
+  }
   try {
-    const created = await request('/api/rooms', viewingDraft);
+    const created = await request('/api/paired-rooms', viewingDraft);
     saveDraft(null);
     input.value = '';
     location.assign('/rooms/' + created.id);
   } catch (error) {
     if ([400, 409].includes(error.status)) saveDraft(null);
     if (error.status === 401) show('signin');
-    else byId('source-error').textContent = error.message;
+    else if ([404, 405].includes(error.status)) {
+      setText(byId('source-error'), '当前服务器版本不支持搭档观影。链接已保留，请在服务恢复后重试。');
+    } else byId('source-error').textContent = error.message;
   } finally {
     input.readOnly = false;
     button.disabled = false;
@@ -644,7 +648,10 @@ if (visitor) {
     if (event.persisted && !byId('room').hidden) refreshRoom(!roomMode || (roomMode === 'paired' && !binding));
   });
 } else {
-  viewingDraft = readTabState(draftKey);
-  if (viewingDraft) byId('source').value = viewingDraft.url;
+  const draft = readTabState(draftKey);
+  if (typeof draft?.url === 'string') {
+    viewingDraft = draft;
+    byId('source').value = draft.url;
+  }
   connect();
 }

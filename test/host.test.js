@@ -135,7 +135,7 @@ async function setup(t, importVideo, { prepareData, ...options } = {}) {
     return [response.status, await response.json()];
   }
   async function create(cookie, url = source, requestId = randomUUID()) {
-    const response = await request('/api/rooms', { cookie, method: 'POST', body: { url, requestId } });
+    const response = await request('/api/paired-rooms', { cookie, method: 'POST', body: { url, requestId } });
     return [response.status, await response.json()];
   }
   async function status(cookie, id, expected) {
@@ -298,7 +298,9 @@ test('Pairing authorizes one browser, persists across restart, and revokes every
   const [, earlierUnassigned] = await app.create(host);
   const [, room] = await app.create(host);
   const roomPath = '/api/rooms/' + room.id;
-  assert.equal((await post(app, '/api/rooms', host, { url: source, requestId: null })).status, 400);
+  for (const body of [{ url: source }, { url: source, requestId: null }, { url: source, requestId: 'invalid' }]) {
+    assert.equal((await post(app, '/api/paired-rooms', host, body)).status, 400);
+  }
   assert.equal((await post(app, pairingPath, null, { action: 'invite' })).status, 401);
   const redeem = { token: await issuePairing(app, host), attemptId: randomUUID() };
   const pending = await post(app, guestEntry, null, redeem);
@@ -446,7 +448,7 @@ test('Watch Room mixed revisions preserve URL-only creation and legacy invitatio
   assert.equal((await join.json()).state, 'pending');
 });
 
-test('Watch Room rollback preserves paired sources without exposing their queue to the previous binary', {
+test('Watch Room rollback rejects paired creation on the previous binary and preserves private sources', {
   skip: !process.env.WATCH_PREVIOUS_SERVER && 'Set WATCH_PREVIOUS_SERVER to the previous server.js',
   timeout: 15_000,
 }, async t => {
@@ -473,7 +475,10 @@ test('Watch Room rollback preserves paired sources without exposing their queue 
   });
   let host = await app.login();
   const guest = await approvePairing(app, host);
-  const [, legacy] = await app.submit(host, source + '?p=10');
+  // The old web's URL-only request reaches the candidate and still publishes via legacy R2.
+  const [legacyCreated, legacy] = await app.submit(host, source + '?p=10');
+  assert.equal(legacyCreated, 201);
+  assert.ok(legacy.invitation.token);
   const legacyReady = await app.status(host, legacy.id, 'ready');
   const [, ready] = await app.create(host);
   await app.status(host, ready.id, 'ready');
@@ -494,7 +499,12 @@ test('Watch Room rollback preserves paired sources without exposing their queue 
     assert.equal((await app.request('/api/rooms/' + id, { cookie: host })).status, 404);
     assert.equal((await app.request('/media/' + id + '.mp4', { cookie: host })).status, 404);
   }
-  const [, legacyAfter] = await app.submit(host, source + '?p=11');
+  const rollbackSource = source + '?p=11';
+  assert.equal((await app.create(host, rollbackSource))[0], 404);
+  assert.deepEqual(imports, [10, 1, 2]);
+  // A deliberate legacy request for the same source still has to create a room.
+  const [firstLegacyCreate, legacyAfter] = await app.submit(host, rollbackSource);
+  assert.equal(firstLegacyCreate, 201);
   await app.status(host, legacyAfter.id, 'ready');
   assert.deepEqual(imports, [10, 1, 2, 11]);
   assert.deepEqual(publications, ['Synthetic part 10', 'Synthetic part 11']);

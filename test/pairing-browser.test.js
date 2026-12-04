@@ -66,16 +66,36 @@ test('host, paired guest and unpaired desktop WebKit sessions exercise the impor
   assert.equal(await link.inputValue(), guestEntry);
   await host.getByRole('button', { name: '关闭搭档管理' }).click();
 
-  const createRoute = origin + '/api/rooms';
-  let firstRoom;
+  await host.evaluate(url => {
+    sessionStorage.setItem('watch-party-create', JSON.stringify({ url, requestId: 'invalid' }));
+  }, source);
+  await host.reload();
+  const createRoute = origin + '/api/paired-rooms';
+  let rollbackDraft;
   await host.route(createRoute, async route => {
+    rollbackDraft = route.request().postDataJSON();
+    await route.fulfill({ status: 404, json: { error: { message: '找不到这个页面。' } } });
+  }, { times: 1 });
+  await host.locator('#source-form button').click();
+  await visibleText(host, 'source-error', '请在服务恢复后重试');
+  assert.equal(host.url(), origin + '/');
+  assert.equal(imports, 0);
+  assert.equal(rollbackDraft.url, source);
+  assert.match(rollbackDraft.requestId, /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/);
+  await host.reload();
+  assert.equal(await host.locator('#source').inputValue(), source);
+
+  let firstRoom;
+  let submittedDraft;
+  await host.route(createRoute, async route => {
+    submittedDraft = route.request().postDataJSON();
     const response = await route.fetch();
     firstRoom = await response.json();
     await route.abort('failed');
   }, { times: 1 });
-  await host.locator('#source').fill(source);
   await host.locator('#source-form button').click();
   await visibleText(host, 'source-error', '暂时无法连接服务');
+  assert.deepEqual(submittedDraft, rollbackDraft);
   await host.reload();
   assert.equal(await host.locator('#source').inputValue(), source);
   await host.locator('#source-form button').click();

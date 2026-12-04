@@ -455,13 +455,14 @@ export async function startServer({
       if (path === '/api/rooms' && method === 'POST') {
         const body = await readJson(req);
         requireHost(req);
-        const source = parseSource(body?.url);
-        if (body.requestId === undefined) {
-          const { created, room } = rooms.submitLegacy(source);
-          return send(res, created ? 201 : 200, { ...room, ...admission.hostView(room.id) });
-        }
+        const { created, room } = rooms.submitLegacy(parseSource(body?.url));
+        return send(res, created ? 201 : 200, { ...room, ...admission.hostView(room.id) });
+      }
+      if (path === '/api/paired-rooms' && method === 'POST') {
+        const body = await readJson(req);
+        requireHost(req);
         if (!isUuid(body?.requestId)) throw new HttpError(400, '缺少新建观影请求标识。');
-        const result = rooms.submit(source, body.requestId);
+        const result = rooms.submit(parseSource(body.url), body.requestId);
         if (!result) throw new HttpError(409, '此请求已用于其他影片。请重新提交。');
         return send(res, result.created ? 201 : 200, result.room);
       }
