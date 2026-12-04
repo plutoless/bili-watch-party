@@ -6,7 +6,7 @@ import { createRtcReceiver } from '../public/rtc-receiver.js';
 const scope = { roomId: 'room', attempt: 1, epoch: 1, version: 1, generation: 'g1' };
 const binding = { scope, proof: 'selected-receiver', rtc: { app: 'app', channel: 'channel', token: 'token', uid: 21, publisher: 20 } };
 
-async function selectedReceiver(t) {
+async function selectedReceiver(t, opening) {
   const handler = new Map();
   const calls = [];
   const pending = new Map();
@@ -33,7 +33,7 @@ async function selectedReceiver(t) {
     async leave() { closes++; },
   };
   let closes = 0, losses = 0;
-  const makeElement = () => ({
+  const makeElement = () => Object.assign(new EventTarget(), {
     srcObject: null, paused: true, readyState: 2, frames: 0,
     getVideoPlaybackQuality() { return { totalVideoFrames: this.frames, droppedVideoFrames: 0 }; },
     async play() { this.paused = false; this.frames++; },
@@ -44,7 +44,7 @@ async function selectedReceiver(t) {
     mediaStream: track => ({ track }), audio });
   const oldDocument = globalThis.document;
   globalThis.document = { hidden: false };
-  const attachment = receiver.attach({ binding, scope, video, onLoss() { losses++; } });
+  const attachment = receiver.attach({ binding, scope, video, opening, onLoss() { losses++; } });
   t.after(async () => {
     attachment.detach();
     join.resolve(binding.rtc.uid);
@@ -59,6 +59,55 @@ async function selectedReceiver(t) {
     emit(event, user, lane) { void handler.get(event)?.(user, lane); },
   };
 }
+
+async function attachPublishedPair(r) {
+  const publisher = { uid: binding.rtc.publisher, hasAudio: true, hasVideo: true };
+  r.sdk.remoteUsers = [publisher];
+  r.finishJoin();
+  await setImmediate();
+  for (const type of ['audio', 'video']) r.pending.get(type)();
+  await r.attachment.tracksReady;
+  return publisher;
+}
+
+test('permission-pending receiver reports selected track mute before Ready', async t => {
+  const r = await selectedReceiver(t);
+  await attachPublishedPair(r);
+  r.audio.play = async () => { throw new DOMException('Gesture required', 'NotAllowedError'); };
+  await assert.rejects(r.attachment.authorize({ gesture: false }), { name: 'NotAllowedError' });
+  assert.equal(r.attachment.tracksPresent(), true);
+  assert.equal(r.audio.paused, true);
+  r.audio.dispatchEvent(new Event('pause'));
+  assert.equal(r.losses(), 0);
+
+  const track = r.audio.srcObject.track;
+  track.muted = true;
+  track.dispatchEvent(new Event('mute'));
+  assert.equal(r.losses(), 1);
+  assert.equal(r.attachment.tracksPresent(), false);
+  await setImmediate();
+  assert.equal(r.closes(), 1);
+});
+
+test('released receiver keeps SDK withdrawal semantics through local mute and pause', async t => {
+  let opening = true;
+  const r = await selectedReceiver(t, () => opening);
+  const publisher = await attachPublishedPair(r);
+  assert.equal(await r.attachment.authorize({ gesture: false }), binding.proof);
+  opening = false;
+
+  const track = r.audio.srcObject.track;
+  track.muted = true;
+  track.dispatchEvent(new Event('mute'));
+  r.audio.pause();
+  r.audio.dispatchEvent(new Event('pause'));
+  assert.equal(r.losses(), 0);
+  assert.equal(r.attachment.tracksPresent(), true);
+  r.emit('user-unpublished', publisher, 'audio');
+  assert.equal(r.losses(), 1);
+  await setImmediate();
+  assert.equal(r.closes(), 1);
+});
 
 test('selected cached tracks can become Ready without publication events', async t => {
   const r = await selectedReceiver(t);

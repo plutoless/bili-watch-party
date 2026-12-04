@@ -14,7 +14,7 @@ async function joinAudience({ sdk, binding, video, audio, mediaStream, signal, c
   const tracks = new Map();
   const pending = new Set();
   const earlyPublications = new Map();
-  let closing, joining, joined = false, connected = false, qualified = false;
+  let closing, joining, joined = false, connected = false, tracksObserved = false, qualified = false;
 
   function cease() {
     if (closing) return;
@@ -46,7 +46,8 @@ async function joinAudience({ sdk, binding, video, audio, mediaStream, signal, c
       const stream = mediaStream(native);
       // A running room can intentionally stop source frames on Pause or Seek
       // while leaving both tracks published. Use the SDK loss events there.
-      const muted = () => { if (qualified && opening() && native.muted) cease(); };
+      const muted = () => { if (tracksObserved && opening() && native.muted) cease(); };
+      // Browser policy can leave the element paused while both tracks are live.
       const paused = () => { if (qualified && opening() && element.paused) cease(); };
       tracks.set(type, { track, native, element, stream, muted, paused });
       native.addEventListener('ended', cease, { once: true });
@@ -106,7 +107,7 @@ async function joinAudience({ sdk, binding, video, audio, mediaStream, signal, c
     if (!connected || closing || client.connectionState !== 'CONNECTED' || tracks.size !== 2) return false;
     const selected = [...tracks.values()].every(({ native, element, stream }) =>
       native.readyState === 'live' && (!opening() || !native.muted) && element.srcObject === stream);
-    if (!selected && qualified) cease();
+    if (!selected && (qualified || tracksObserved && opening())) cease();
     return selected;
   }
 
@@ -124,7 +125,11 @@ async function joinAudience({ sdk, binding, video, audio, mediaStream, signal, c
       if (user[publicationFlags[type]] !== false) void published(user, type);
     }
     earlyPublications.clear();
-    return { live, reconcile, qualify() { return qualified = live(); }, close };
+    return {
+      live, reconcile, close,
+      observeTracks() { return tracksObserved = live(); },
+      qualify() { return qualified = live(); },
+    };
   } catch (error) {
     await close();
     throw error;
@@ -172,7 +177,7 @@ export function createRtcReceiver({
           selection.reconcile();
           await delay();
         }
-        if (!same() || !selection.live()) throw new Error('No current selected tracks');
+        if (!same() || !selection.observeTracks()) throw new Error('No current selected tracks');
         remote = selection;
       });
       void tracks.catch(lost);

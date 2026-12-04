@@ -56,9 +56,13 @@ export function createRoomOpening(id, { media, room, source, seatCurrent, guestE
       return;
     }
     const expired = reason === 'window' || reason?.code === 'rtc-neutral-window-expired';
-    const permissionWait = roles.some(role => opening.receivers[role]?.permissionPending);
-    retireOpening(expired && phase === 'receiving' && !opening.dispatched && bothCurrent() && permissionWait
-      ? 'window' : 'unavailable');
+    const canRearm = expired && phase === 'receiving' && !opening.dispatched &&
+      bothCurrent() && roles.some(role => opening.receivers[role]?.permissionPending) &&
+      roles.every(role => {
+        const receiver = opening.receivers[role];
+        return receiver?.binding && receiver.seat === seats[role] && (receiver.ready || receiver.permissionPending);
+      });
+    retireOpening(canRearm ? 'window' : 'unavailable');
   }
 
   function refresh() {

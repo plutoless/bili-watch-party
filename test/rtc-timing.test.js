@@ -178,7 +178,7 @@ async function receivingRoom(t) {
   };
 }
 
-test('RTC signer cutoff rearms a proven permission wait after exact retirement', async t => {
+test('RTC signer cutoff stays typed when a permission wait has no peer track evidence', async t => {
   const r = await receivingRoom(t);
   const host = r.observe('host');
   assert.equal(r.report('host', host, 'permission-pending'), true);
@@ -191,7 +191,7 @@ test('RTC signer cutoff rearms a proven permission wait after exact retirement',
   assert.equal(initial.bindStarted, initial.cutoff - 1);
   assert.equal(initial.lastRefusal.code, 'rtc-neutral-window-expired');
   assert.equal(expired.receiver, undefined);
-  assert.equal(expired.failure, 'window');
+  assert.equal(expired.failure, 'unavailable');
   assert.equal(expired.retiring, true);
   assert.equal(expired.revision, host.revision);
   assert.deepEqual(expired.seats, { host: 'confirmed', guest: 'confirmed' });
@@ -204,7 +204,9 @@ test('RTC signer cutoff rearms a proven permission wait after exact retirement',
   initial.exact = true;
   r.observe('guest');
   await turn();
-  r.observe('guest');
+  assert.equal(r.observe('guest').failure, 'unavailable');
+  assert.equal(r.publications.length, 1);
+  assert.equal(r.room.command('guest', 'guest-seat', { action: 'confirm', revision: host.revision }), true);
   await turn();
   const replacement = r.observe('guest');
   assert.equal(initial.retired, 1);
@@ -240,20 +242,25 @@ for (const cause of ['credentials', 'source', 'provider']) {
   });
 }
 
-for (const cause of ['missing tracks', 'late track loss', 'native transport loss']) {
+for (const cause of ['missing peer tracks', 'pre-cutoff track loss', 'late track loss', 'native transport loss']) {
   test('RTC ' + cause + ' requires an explicit retry after the cutoff', async t => {
     const r = await receivingRoom(t);
     const guest = r.observe('guest');
     assert.ok(guest.receiver);
     const [first] = r.publications;
-    if (cause !== 'missing tracks') assert.equal(r.report('guest', guest, 'permission-pending'), true);
-    r.advanceTo(first.cutoff);
+    assert.equal(r.report('guest', guest, 'permission-pending'), true);
+    const host = r.observe('host');
+    assert.ok(host.receiver);
+    if (cause !== 'missing peer tracks') assert.equal(r.report('host', host, 'ready'), true);
+    r.advanceTo(cause === 'pre-cutoff track loss' ? first.cutoff - 1 : first.cutoff);
     if (cause === 'late track loss') {
       const wrongProof = { ...guest, receiver: { ...guest.receiver, proof: 'other-proof' } };
       assert.equal(r.report('guest', wrongProof, 'lost'), false);
       assert.equal(r.report('guest', guest, 'lost'), true);
-    } else if (cause === 'native transport loss') first.loseTransport();
+    } else if (cause === 'pre-cutoff track loss') assert.equal(r.report('guest', guest, 'lost'), true);
+    else if (cause === 'native transport loss') first.loseTransport();
     else r.fireDeadline();
+    if (cause === 'pre-cutoff track loss') r.advanceTo(first.cutoff);
     await turn();
     for (let i = 0; i < 3; i++) assert.equal(r.observe('guest').failure, 'unavailable');
     assert.deepEqual(r.observe('host').seats, { host: 'confirmed', guest: 'confirmed' });
@@ -318,16 +325,19 @@ test('RTC signer distinguishes a stale seat, an expired dispatched opening, and 
   assert.equal(healthy.bind('guest', () => true).scope.generation, healthy.id);
 });
 
-test('RTC timer rollover requires permission evidence from the current publication', async t => {
+test('RTC timer rollover requires track evidence from both current receivers', async t => {
   const r = await receivingRoom(t);
   const guest = r.observe('guest');
   assert.equal(r.report('guest', guest, 'permission-pending'), true);
+  assert.equal(r.report('host', r.observe('host'), 'ready'), true);
   r.advanceTo(r.publications[0].cutoff);
   r.fireDeadline();
   await turn();
   assert.equal(r.observe('guest').phase, 'preparing');
   await turn();
-  assert.equal(r.observe('guest').phase, 'receiving');
+  const replacement = r.observe('guest');
+  assert.equal(replacement.phase, 'receiving');
+  assert.equal(r.report('guest', replacement, 'permission-pending'), true);
   r.advanceTo(r.publications[1].cutoff);
   r.fireDeadline();
   await turn();
