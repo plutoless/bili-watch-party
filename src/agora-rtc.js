@@ -44,7 +44,7 @@ export function configuredAgoraRtc(env, runtime, { wallNow = Date.now } = {}) {
   const { AccessToken2, ServiceRtc } = require('agora-token/src/AccessToken2');
   const clockNow = () => runtime.clockNow();
   return {
-    clockNow,
+    clockNow, supportsDuration: runtime.supportsDuration,
     acquirePublisher({ scope, generation, duration, isCurrent }) {
       const transport = runtime.acquirePublisher({ scope, generation, duration, isCurrent });
       const { width, height } = transport?.publisherVideo ?? {};

@@ -85,7 +85,12 @@ export function startRtcProfile({ input, records, artifacts, profile, duration }
   const result = leader.then(async reason => {
     // The supervisor ends the group even after a successful profile. A result
     // cannot release source custody until the kernel reports the group absent.
-    if (await confirmClosure() && !error && reason === 'SIGKILL' && id && !signal.aborted && !stopped) return id;
+    if (await confirmClosure() && !error && reason === 'SIGKILL' && id && !signal.aborted && !stopped) {
+      if (id === 'unsupported-source') {
+        throw Object.assign(new Error('Source is outside the approved RTC profile'), { code: id });
+      }
+      return id;
+    }
     throw new Error('Unsupported or stopped RTC source profile');
   });
   return {

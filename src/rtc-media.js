@@ -10,6 +10,7 @@ export function createRtcMedia(agora) {
   const publisher = createRtcPublisher({ root: tmpdir(), acquire: agora.acquirePublisher });
 
   return {
+    supportsDuration: agora.supportsDuration,
     prepare({ roomId, attempt, revision, source, isCurrent, onLoss }) {
       const generation = randomUUID();
       const scope = Object.freeze({ roomId, attempt, generation, epoch: revision, version: 0 });
@@ -17,21 +18,36 @@ export function createRtcMedia(agora) {
       if (!identity) throw new Error('The private RTC source is unavailable');
 
       const stop = new AbortController();
-      const expiresAt = clock() + openingWindowMs;
+      let expiresAt = clock() + openingWindowMs;
       let released = false;
+      let timer;
       const current = () => !stop.signal.aborted && isCurrent() &&
         (released || clock() < expiresAt && openingSourceIdentity(source.path) === identity);
+      const lost = error => {
+        if (!stop.signal.aborted) onLoss(!released && clock() >= expiresAt && !error ? 'window' : error);
+      };
+      const armWindow = () => {
+        clearTimeout(timer);
+        timer = setTimeout(() => { if (!stop.signal.aborted) onLoss('window'); }, openingWindowMs);
+        timer.unref();
+      };
       const native = publisher.prepare(scope, stop.signal, {
-        source: source.path, identity, duration: source.duration, expiresAt, isCurrent: current, onLoss,
+        source: source.path, identity, duration: source.duration, isCurrent: current, onLoss: lost,
+        startupWindow() {
+          // Profile preparation and native startup have separate bounded work.
+          if (!current()) throw new Error('Retired RTC preparation');
+          expiresAt = clock() + openingWindowMs;
+          armWindow();
+          return expiresAt;
+        },
       });
-      const timer = setTimeout(onLoss, openingWindowMs);
-      timer.unref();
+      armWindow();
       const authorized = () => current() && native.credentialsCurrent();
       return {
         id: generation,
         prepared: native.prepared,
-        bind(role) {
-          if (!authorized()) throw new Error('The RTC publication is no longer current');
+        bind(role, seatCurrent) {
+          if (!authorized() || !seatCurrent()) throw new Error('The RTC publication is no longer current');
           return native.bind(role === 'guest' ? 'visitor' : role);
         },
         verify: (role, binding, proof) => authorized() &&
@@ -41,7 +57,7 @@ export function createRtcMedia(agora) {
           const receipt = await native.release({
             scope, source: source.path, expiresAt, isCurrent: eligible, dispatch,
           });
-          if (receipt?.scope !== scope || !eligible()) return false;
+          if (receipt?.scope !== scope || !eligible()) return clock() >= expiresAt ? 'window' : false;
           released = true;
           clearTimeout(timer);
           return true;

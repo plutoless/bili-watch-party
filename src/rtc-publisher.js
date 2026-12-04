@@ -13,7 +13,7 @@ export function createRtcPublisher({ root, acquire }) {
   return {
     prepare(scope, signal, authority) {
       const nativeGeneration = ++generation;
-      const { source, identity, duration, expiresAt, isCurrent, onLoss } = authority;
+      const { source, identity, duration, startupWindow, isCurrent, onLoss } = authority;
       const descriptor = openOpeningSource(source, identity);
       const bindingRoles = new WeakMap();
       let inputDir, native, transport, readerStop, owner, permit;
@@ -73,7 +73,7 @@ export function createRtcPublisher({ root, acquire }) {
         const request = {
           roomId: scope.roomId, attempt: scope.attempt, mediaPath, inputDir,
           generation: nativeGeneration, startup: {
-            epoch: scope.epoch, version: scope.version, expiresAt, ...(profileId && { profileId }),
+            epoch: scope.epoch, version: scope.version, expiresAt: startupWindow(), ...(profileId && { profileId }),
           },
           sourceAuthorized: () => !signal.aborted && isCurrent() && owner?.transportLive() === true &&
             (accepted || permit?.isCurrent() === true),
@@ -87,7 +87,7 @@ export function createRtcPublisher({ root, acquire }) {
         }
         owner.onLoss(onLoss);
       })();
-      void prepared.catch(() => { if (!signal.aborted) onLoss(); });
+      void prepared.catch(error => { if (!signal.aborted) onLoss(error); });
 
       function closeOwnedResources() {
         if (closed) return Promise.resolve(true);

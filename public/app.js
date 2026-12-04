@@ -30,6 +30,7 @@ let viewingDraft;
 let rtcReceiver;
 let rtcState;
 let rtcSelection;
+let rtcNeedsGesture = false;
 let rtcReport;
 const draftKey = 'watch-party-create';
 const uuidPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
@@ -180,6 +181,7 @@ function render(room) {
 
 function pairedTerminal(state) {
   rtcState = undefined;
+  rtcNeedsGesture = false;
   showTerminal(state);
   byId('room-opening-actions').hidden = true;
   byId('room-preview').hidden = true;
@@ -226,6 +228,12 @@ function detachRtc() {
   preview.classList.remove('has-video');
 }
 
+function renderRtcPermission() {
+  const allow = byId('allow-opening');
+  allow.hidden = !rtcNeedsGesture || !rtcState || rtcState.phase === 'playing';
+  allow.disabled = !rtcSelection?.tracksReady || rtcSelection.lost || rtcSelection.authorizing;
+}
+
 function queueRtcReport(selected, action) {
   if (rtcSelection !== selected || rtcState?.phase === 'playing') return;
   const { scope, proof } = selected.receiver;
@@ -239,7 +247,7 @@ function rtcLost(selected) {
   selected.connection?.detach();
   byId('rtc-video').hidden = true;
   byId('room-preview').classList.remove('has-video');
-  byId('allow-opening').hidden = true;
+  renderRtcPermission();
   setText(byId('presence-status'), '本端播放器连接已中断。');
   queueRtcReport(selected, 'lost');
 }
@@ -251,25 +259,26 @@ async function authorizeRtc(selected, gesture) {
   try {
     await selected.connection.authorize({ gesture });
     if (rtcSelection !== selected || selected.lost) return;
-    selected.blocked = false;
+    rtcNeedsGesture = false;
     selected.ready = true;
     byId('allow-opening').hidden = true;
     queueRtcReport(selected, 'ready');
   } catch (error) {
     if (rtcSelection !== selected || selected.lost) return;
     if (error.name === 'NotAllowedError') {
-      selected.blocked = true;
-      byId('allow-opening').hidden = false;
+      rtcNeedsGesture = true;
     } else rtcLost(selected);
   } finally {
     selected.authorizing = false;
-    if (rtcSelection === selected) byId('allow-opening').disabled = false;
+    if (rtcSelection === selected) renderRtcPermission();
   }
 }
 
 function renderRtc(room, otherRole, other) {
   const state = room.playback;
-  if (state?.revision !== rtcState?.revision || !state) detachRtc();
+  if (!state || state.seats[room.role] === 'idle' || state.unsupportedSource) rtcNeedsGesture = false;
+  if (!state || state.revision !== rtcState?.revision || state.publication !== rtcState?.publication ||
+      state.phase === 'playing' && !state.receiving) detachRtc();
   rtcState = state;
   const actions = byId('room-opening-actions');
   actions.hidden = !state;
@@ -282,17 +291,26 @@ function renderRtc(room, otherRole, other) {
   const peer = seats[otherRole];
   const video = byId('rtc-video');
   const preview = byId('room-preview');
-  if (receiver && !rtcSelection) {
+  const scope = receiver?.scope;
+  if (phase === 'receiving' && !rtcSelection && scope && scope.roomId === room.id && scope.attempt === room.attempt &&
+      scope?.epoch === state.revision && scope?.generation === state.publication) {
     const selected = rtcSelection = { receiver };
     rtcReceiver ??= createRtcReceiver();
     try {
       selected.connection = rtcReceiver.attach({
-        binding: receiver, scope: receiver.scope, video,
+        binding: receiver, scope: {
+          roomId: room.id, attempt: room.attempt, epoch: state.revision, version: 0, generation: state.publication,
+        }, video,
         onLoss: () => rtcLost(selected), opening: () => rtcState?.phase !== 'playing',
       });
       video.hidden = false;
       preview.classList.add('has-video');
-      void authorizeRtc(selected, false);
+      void selected.connection.tracksReady.then(() => {
+        if (rtcSelection !== selected || selected.lost) return;
+        selected.tracksReady = true;
+        renderRtcPermission();
+        if (!rtcNeedsGesture) void authorizeRtc(selected, false);
+      }, () => rtcLost(selected));
     } catch {
       rtcLost(selected);
     }
@@ -303,14 +321,15 @@ function renderRtc(room, otherRole, other) {
   }
   const message = playing ? (!state.receiving || !rtcSelection || rtcSelection.lost
       ? '本端播放器未连接。' : room.presence[otherRole] ? '' : other + '连接中断。')
+    : state.unsupportedSource ? '此视频不符合当前 RTC 播放配置。导入已保留，请用其他视频新建观影。'
     : retiring ? (failure === 'cleanup' ? '无法确认播放器已关闭。' : '正在关闭播放器…')
     : failure === 'cancelled' ? '已取消开播。'
-    : failure === 'seat-changed' ? '席位已更换，请重新确认。'
+    : failure === 'seat-changed' && local === 'idle' ? '席位已更换，请确认本端已准备好。'
     : failure === 'revoked' ? '配对已撤销。'
-    : failure === 'unavailable' ? '播放器准备失败，请重新确认。'
+    : failure === 'unavailable' ? '播放器暂时无法准备，请重试。'
     : room.status === 'failed' ? '等待房主重试导入。'
     : phase === 'releasing' ? '两端已就绪，正在开播…'
-    : rtcSelection?.blocked ? '浏览器需要你允许播放。'
+    : rtcNeedsGesture ? '浏览器需要你允许播放。'
     : local === 'idle' ? (host ? '两端都准备好后，从片头一起播放。' : '点加入观看，等房主准备好后一起开播。')
     : !room.presence[otherRole] ? '等待' + other + '进入。'
     : peer === 'idle' ? '等待' + other + (host ? '加入观看。' : '开始一起看。')
@@ -318,10 +337,11 @@ function renderRtc(room, otherRole, other) {
     : local === 'ready' ? '等待' + other + '的播放器就绪。' : '正在准备本端播放器…';
   setText(byId('presence-status'), message);
   const confirm = byId('confirm-opening');
-  setText(confirm, host ? '开始一起看' : '加入观看');
-  confirm.hidden = playing || retiring || local !== 'idle' || room.status === 'failed';
+  const retryPlayer = failure === 'unavailable';
+  setText(confirm, retryPlayer ? '重试播放器' : host ? '开始一起看' : '加入观看');
+  confirm.hidden = playing || retiring || state.unsupportedSource || !retryPlayer && local !== 'idle' || room.status === 'failed';
   byId('cancel-opening').hidden = !host || !state.canCancel;
-  byId('allow-opening').hidden = playing || !rtcSelection?.blocked || rtcSelection.lost;
+  renderRtcPermission();
 }
 
 function renderHostTools({ invitation, occupied, requests, id }) {
@@ -569,7 +589,7 @@ for (const [id, action] of [['confirm-opening', 'confirm'], ['cancel-opening', '
     void hostAction('playback', { action, revision: rtcState.revision }, event.currentTarget, roomError);
   });
 }
-byId('allow-opening').addEventListener('click', () => void authorizeRtc(rtcSelection, true));
+byId('allow-opening').addEventListener('click', () => { if (rtcSelection?.tracksReady) void authorizeRtc(rtcSelection, true); });
 for (const [id, action] of [
   ['generate-invite', 'generate'], ['replace-invite', 'generate'], ['revoke-invite', 'revoke'],
 ]) {

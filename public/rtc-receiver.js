@@ -192,6 +192,7 @@ export function createRtcReceiver({
       }
 
       return {
+        tracksReady: tracks,
         authorize({ gesture }) {
           // A retry calls both native play methods within the actual user action.
           return gesture && remote ? authorize() : tracks.then(authorize);

@@ -7,23 +7,31 @@ const roles = ['host', 'guest'];
 export function createRoomOpening(id, { media, room, source, seatCurrent, guestEligible }) {
   let revision = randomUUID();
   let attempt;
+  let unsupportedAttempt;
   let seats = {};
   let phase = 'waiting';
   let failure;
   let active;
   let retiring;
 
-  function reset(reason) {
+  function retireOpening(reason) {
     const old = active;
     active = undefined;
-    seats = {};
     phase = 'waiting';
-    revision = randomUUID();
     failure = reason;
-    if (!old?.publication) return;
+    if (!old?.publication) {
+      if (retiring) retiring.reason = reason;
+      return;
+    }
     retiring = old;
     old.reason = reason;
     settleRetirement(old, () => old.publication.retire());
+  }
+
+  function reset(reason) {
+    seats = {};
+    revision = randomUUID();
+    retireOpening(reason);
   }
 
   function settleRetirement(opening, check) {
@@ -37,7 +45,7 @@ export function createRoomOpening(id, { media, room, source, seatCurrent, guestE
   }
 
   function bothCurrent() {
-    return guestEligible() && roles.every(role => seats[role] && seatCurrent(role, seats[role].seat));
+    return guestEligible() && roles.every(role => seats[role] && seatCurrent(role, seats[role]));
   }
 
   function refresh() {
@@ -47,41 +55,54 @@ export function createRoomOpening(id, { media, room, source, seatCurrent, guestE
       if (!guestEligible()) reset('revoked');
       return;
     }
-    if (current?.attempt !== attempt) {
-      reset();
+    if (current?.status === 'ready' && media.supportsDuration?.(current.duration) === false) {
+      unsupportedAttempt = current.attempt;
+    }
+    const obsolete = roles.filter(role => seats[role] && !seatCurrent(role, seats[role]));
+    if (current?.attempt !== attempt || obsolete.length) {
+      for (const role of obsolete) delete seats[role];
+      revision = randomUUID();
       attempt = current?.attempt;
-    } else if (roles.some(role => seats[role] && !seatCurrent(role, seats[role].seat))) {
-      reset('seat-changed');
+      retireOpening(obsolete.length ? 'seat-changed' : undefined);
     } else if (phase !== 'waiting' && current?.status !== 'ready') {
-      reset();
+      retireOpening();
     }
     const old = retiring;
     if (old && !old.cleanup) settleRetirement(old, () => old.publication.reconcileClose());
   }
 
   function prepare() {
-    if (phase !== 'waiting' || retiring || !bothCurrent()) return;
+    if (phase !== 'waiting' || retiring || unsupportedAttempt === attempt || failure === 'unavailable' ||
+        !bothCurrent()) return;
     const admitted = source(attempt);
     if (!admitted) return;
     phase = 'preparing';
-    const opening = active = {};
+    failure = undefined;
+    const opening = active = { receivers: {} };
     const current = () => {
       if (active !== opening) return false;
       if (phase === 'playing') return true;
       const currentRoom = room();
       return currentRoom?.attempt === attempt && currentRoom.status === 'ready' && bothCurrent();
     };
-    const lost = () => { if (active === opening) reset('unavailable'); };
+    const lost = reason => {
+      if (active !== opening) return;
+      const rearm = reason === 'window' && phase !== 'preparing' && !opening.dispatched;
+      if (reason?.code === 'unsupported-source') {
+        unsupportedAttempt = attempt;
+        retireOpening();
+      } else retireOpening(rearm ? 'window' : 'unavailable');
+    };
     try {
       opening.publication = media.prepare({ roomId: id, attempt, revision, source: admitted, isCurrent: current,
-        onLoss: () => queueMicrotask(lost) });
+        onLoss: reason => queueMicrotask(() => lost(reason)) });
       void opening.publication.prepared.then(() => {
         if (active !== opening) return;
         if (current()) phase = 'receiving';
-        else reset('seat-changed');
+        else refresh();
       }, lost);
-    } catch {
-      lost();
+    } catch (error) {
+      lost(error);
     }
   }
 
@@ -100,63 +121,86 @@ export function createRoomOpening(id, { media, room, source, seatCurrent, guestE
     void Promise.resolve().then(() => current() && opening.publication.release(current, dispatch)).then(receipt => {
       if (active !== opening) return;
       if (receipt === true && current()) phase = 'playing';
-      else reset('unavailable');
-    }, () => { if (active === opening) reset('unavailable'); });
+      else retireOpening(receipt === 'window' && !opening.dispatched ? 'window' : 'unavailable');
+    }, () => { if (active === opening) retireOpening('unavailable'); });
   }
 
-  function project(role, binding) {
-    const seat = seats[role];
-    const owns = Boolean(binding && seat?.seat === binding);
-    if (owns && phase === 'receiving' && bothCurrent() && !seat.receiver) {
-      try {
-        seat.receiver = active.publication.bind(role);
-      } catch {
-        reset('unavailable');
-      }
+  function receiverFor(role, seat) {
+    const opening = active;
+    if (opening.receivers[role]?.seat === seat) return opening.receivers[role];
+    const slot = opening.receivers[role] = { seat };
+    const current = () => active === opening && opening.receivers[role] === slot &&
+      seatCurrent(role, seat) && (phase === 'playing' || bothCurrent());
+    function commit(binding) {
+      if (current()) slot.binding = binding;
     }
+    function refused() {
+      if (!current()) return;
+      if (phase === 'playing') delete opening.receivers[role];
+      else retireOpening('unavailable');
+    }
+    try {
+      const binding = opening.publication.bind(role, current);
+      if (binding?.then) void binding.then(commit, refused);
+      else commit(binding);
+    } catch {
+      refused();
+    }
+    return slot;
+  }
+
+  function project(role, binding, includeReceiver) {
+    const owns = binding && seatCurrent(role, binding);
+    const canAttach = owns && (phase === 'playing' ||
+      phase === 'receiving' && seats[role] === binding && bothCurrent());
+    const slot = canAttach && includeReceiver ? receiverFor(role, binding) : active?.receivers[role];
+    const receiver = active && canAttach && includeReceiver && slot?.seat === binding ? slot.binding : undefined;
     return {
-      revision, phase, failure, retiring: Boolean(retiring),
-      canCancel: role === 'host' && !retiring && phase !== 'playing' && !active?.dispatched &&
+      revision, phase, failure, unsupportedSource: attempt !== undefined && unsupportedAttempt === attempt, retiring: Boolean(retiring),
+      publication: active?.publication.id,
+      canCancel: role === 'host' && phase !== 'playing' && !active?.dispatched && !retiring?.dispatched &&
         roles.some(role => seats[role]),
-      seats: Object.fromEntries(roles.map(role => [role, seats[role]?.status ?? 'idle'])),
-      ...(owns && phase === 'receiving' && bothCurrent() && { receiver: seat.receiver }),
-      ...(owns && phase === 'playing' && { receiving: true }),
+      seats: Object.fromEntries(roles.map(role => [role,
+        active?.receivers[role]?.ready ? 'ready' : seats[role] ? 'confirmed' : 'idle'])),
+      ...(receiver && { receiver }),
+      ...(owns && phase === 'playing' && slot?.seat === binding && slot.binding && { receiving: true }),
     };
   }
 
   return {
     refresh,
-    observe(role, binding) {
+    observe(role, binding, includeReceiver = true) {
       refresh();
       if (binding) prepare();
-      return project(role, binding);
+      return project(role, binding, includeReceiver);
     },
     command(role, binding, { action, revision: expected, publication, proof }) {
       refresh();
-      if (expected !== revision || retiring || phase === 'playing') return false;
+      if (expected !== revision || phase === 'playing' || !seatCurrent(role, binding)) return false;
       if (action === 'cancel') {
-        if (role !== 'host' || active?.dispatched) return false;
+        if (role !== 'host' || active?.dispatched || retiring?.dispatched) return false;
         reset('cancelled');
         return true;
       }
+      if (retiring) return false;
       if (action === 'confirm') {
-        if (room()?.status === 'failed') return false;
-        seats[role] ??= { seat: binding, status: 'confirmed' };
+        if (room()?.status === 'failed' || unsupportedAttempt === attempt) return false;
+        seats[role] ??= binding;
         failure = undefined;
         prepare();
         return true;
       }
-      const seat = seats[role];
-      if (!['receiving', 'releasing'].includes(phase) || !seat?.receiver ||
-          active.publication.id !== publication || !active.publication.verify(role, seat.receiver, proof)) return false;
+      const receiver = active?.receivers[role];
+      if (!['receiving', 'releasing'].includes(phase) || !receiver || seats[role] !== binding ||
+          active.publication.id !== publication || !active.publication.verify(role, receiver.binding, proof)) return false;
       if (action === 'lost') {
-        reset('unavailable');
+        retireOpening(active.dispatched ? 'unavailable' : 'window');
         return true;
       }
-      if (phase === 'releasing') return action === 'ready' && seat.status === 'ready';
+      if (phase === 'releasing') return action === 'ready' && receiver.ready;
       if (action !== 'ready') return false;
-      seat.status = 'ready';
-      if (bothCurrent() && roles.every(role => seats[role].status === 'ready')) release(active);
+      receiver.ready = true;
+      if (bothCurrent() && roles.every(role => active.receivers[role]?.ready)) release(active);
       return true;
     },
     async close() {

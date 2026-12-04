@@ -74,7 +74,7 @@ function visitorPage(transport, {
   };
 }
 
-test('paired opening asks for playback permission only on the locally blocked page', async () => {
+test('paired opening keeps the local permission action through a replacement publication', async () => {
   function page(role, blocked) {
     const gestures = [];
     const client = visitorPage(undefined, {
@@ -82,6 +82,7 @@ test('paired opening asks for playback permission only on the locally blocked pa
       createRtcReceiver: () => ({
         attach() {
           return {
+            tracksReady: Promise.resolve(),
             async authorize({ gesture }) {
               gestures.push(gesture);
               if (blocked && !gesture) throw new DOMException('Playback gesture required', 'NotAllowedError');
@@ -91,27 +92,46 @@ test('paired opening asks for playback permission only on the locally blocked pa
         },
       }),
     });
-    const receiver = { scope: { generation: randomUUID() }, proof: randomUUID() };
-    return { client, gestures, room: {
-      role, status: 'ready', presence: { host: true, guest: true }, binding: randomUUID(),
-      playback: { revision: randomUUID(), phase: 'receiving', seats: { host: 'confirmed', guest: 'confirmed' }, receiver },
-    } };
+    const room = { id: randomUUID(), role, attempt: 1, status: 'ready',
+      presence: { host: true, guest: true }, binding: randomUUID() };
+    const revision = randomUUID();
+    const seats = { host: 'confirmed', guest: 'confirmed' };
+    function receiving() {
+      const publication = randomUUID();
+      const scope = { roomId: room.id, attempt: room.attempt, epoch: revision, version: 0, generation: publication };
+      return { ...room, playback: { revision, phase: 'receiving', publication, seats,
+        receiver: { scope, proof: randomUUID() } } };
+    }
+    return { client, gestures, room, revision, seats, receiving };
   }
   const host = page('host', false);
   const guest = page('guest', true);
-  for (const { client, room } of [host, guest]) await client.reply(0, room);
+  await host.client.reply(0, host.receiving());
+  const first = guest.receiving();
+  await guest.client.reply(0, first);
   assert.equal(host.client.element('allow-opening').hidden, true);
   assert.equal(guest.client.element('allow-opening').hidden, false);
   await host.client.tick();
   assert.equal(JSON.parse(host.client.requests[1].options.body).action, 'ready');
   await guest.client.tick();
-  assert.match(guest.client.requests[1].path, /\/presence$/);
+  await guest.client.reply(1, { ...guest.room, playback: {
+    revision: guest.revision, phase: 'waiting', failure: 'window', retiring: true, seats: guest.seats,
+  } });
+  assert.equal(guest.client.element('allow-opening').hidden, false);
+  assert.equal(guest.client.element('allow-opening').disabled, true);
+  await guest.client.tick();
+  const replacement = guest.receiving();
+  await guest.client.reply(2, replacement);
+  assert.equal(guest.client.element('confirm-opening').hidden, true);
+  assert.equal(guest.client.element('allow-opening').disabled, false);
   guest.client.element('allow-opening').dispatchEvent(new Event('click'));
   await turn();
   await guest.client.tick();
   assert.deepEqual(guest.gestures, [false, true]);
   assert.equal(guest.client.element('allow-opening').hidden, true);
-  assert.equal(JSON.parse(guest.client.requests[2].options.body).action, 'ready');
+  const report = JSON.parse(guest.client.requests[3].options.body);
+  assert.equal(report.action, 'ready');
+  assert.equal(report.publication, replacement.playback.publication);
 });
 
 test('a stalled old join cannot delay the new invitation or render on late success', async () => {

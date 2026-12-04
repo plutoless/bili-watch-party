@@ -175,11 +175,14 @@ function openingMedia(retireExactly) {
       const credentials = new Map();
       const publication = {
         id, request, prepared, releaseEntered, dispatchAllowed, receipt, releases: 0, retirements: 0,
-        bind(role) {
+        bind(role, current) {
           assert.equal(request.isCurrent(), true);
+          assert.equal(current(), true);
           const binding = { scope: { generation: id }, proof: randomUUID(), rtc: { token: randomUUID() } };
           credentials.set(role, binding);
-          return binding;
+          const deferred = publication.nextBinding;
+          publication.nextBinding = undefined;
+          return deferred ? deferred.promise.then(() => binding) : binding;
         },
         verify(role, binding, proof) {
           return request.isCurrent() && credentials.get(role) === binding && binding.proof === proof;
@@ -206,11 +209,11 @@ function openingMedia(retireExactly) {
   };
 }
 
-async function setupOpening(t, { retireExactly } = {}) {
+async function setupOpening(t, { retireExactly, supportsDuration } = {}) {
   let time = 1000;
   const importing = Promise.withResolvers();
   const finishImport = Promise.withResolvers();
-  const rtcMedia = openingMedia(retireExactly);
+  const rtcMedia = { ...openingMedia(retireExactly), supportsDuration };
   const app = await setup(t, async ({ output, update, signal }) => {
     update({ title: 'Synthetic opening' });
     importing.resolve();
@@ -392,6 +395,81 @@ test('RTC spent retirement requires the exact reply even after process close', a
   }
 });
 
+test('RTC replacement fences in-flight credentials and gets its own binding to the released publication', async t => {
+  const r = await setupOpening(t);
+  await r.command('host', 'confirm');
+  await r.command('guest', 'confirm');
+  await r.importSource();
+  const [pub, hostReceiver, guestReceiver] = await r.prepare();
+  await r.command('host', 'ready', r.report(hostReceiver, 'ready'));
+  await r.command('guest', 'ready', r.report(guestReceiver, 'ready'));
+  await pub.releaseEntered.promise;
+  pub.dispatchAllowed.resolve();
+  pub.receipt.resolve(true);
+  assert.equal((await r.observe('guest')).playback.phase, 'playing');
+  const pending = pub.nextBinding = Promise.withResolvers();
+  const intervening = await r.open('guest');
+  assert.equal(intervening.playback.receiver, undefined);
+  const current = await r.open('guest');
+  assert.equal(current.playback.publication, pub.id);
+  assert.notEqual(current.playback.receiver.rtc.token, guestReceiver.rtc.token);
+  pending.resolve();
+  const stale = await post(r.app, r.url + '/presence', r.guest, { binding: intervening.binding });
+  assert.equal(stale.status, 409);
+  assert.equal((await stale.json()).playback.receiver, undefined);
+  assert.equal((await r.observe('guest')).playback.receiver.rtc.token, current.playback.receiver.rtc.token);
+  assert.equal((await r.app.request(r.url)).status, 401);
+  assert.equal(pub.retirements, 0);
+});
+
+test('RTC neutral window expires without discarding either current seat’s intent', async t => {
+  const r = await setupOpening(t);
+  await r.command('host', 'confirm');
+  await r.command('guest', 'confirm');
+  await r.importSource();
+  const [expired, oldHost, oldGuest] = await r.prepare();
+  await r.command('host', 'ready', r.report(oldHost, 'ready'));
+  expired.request.onLoss('window');
+  await setImmediate();
+  const [, hostReceiver, guestReceiver] = await r.prepare();
+  assert.equal(expired.retirements, 1);
+  assert.deepEqual((await r.observe('host')).playback.seats, { host: 'confirmed', guest: 'confirmed' });
+  assert.equal((await r.command('guest', 'ready', r.report(oldGuest, 'ready'))).status, 409);
+  assert.equal((await r.command('host', 'ready', r.report(hostReceiver, 'ready'))).status, 200);
+  assert.equal((await r.observe('host')).playback.phase, 'receiving');
+  assert.equal((await r.command('guest', 'ready', r.report(guestReceiver, 'ready'))).status, 200);
+});
+
+test('RTC duration incompatibility is visible as soon as the private import is ready', async t => {
+  const r = await setupOpening(t, { supportsDuration: duration => duration < 30 });
+  await r.importSource();
+  const view = await r.observe('host');
+  assert.equal(view.status, 'ready');
+  assert.equal(view.duration, 30);
+  assert.equal(view.playback.unsupportedSource, true);
+  assert.equal((await r.command('host', 'confirm')).status, 409);
+  assert.equal(r.rtcMedia.publications.length, 0);
+});
+
+for (const permanent of [true, false]) {
+  test('RTC source rejection preserves import and distinguishes permanent=' + permanent, async t => {
+    const r = await setupOpening(t);
+    await r.command('host', 'confirm');
+    await r.command('guest', 'confirm');
+    await r.importSource();
+    await r.observe('host');
+    const [pub] = r.rtcMedia.publications;
+    pub.prepared.reject(Object.assign(new Error('Synthetic preparation failure'),
+      permanent ? { code: 'unsupported-source' } : {}));
+    await setImmediate();
+    const view = await r.observe('host');
+    assert.equal(view.status, 'ready');
+    assert.equal(view.mediaUrl, null);
+    assert.equal(view.playback.unsupportedSource, permanent);
+    assert.equal((await r.command('host', 'confirm')).status, permanent ? 409 : 200);
+  });
+}
+
 test('RTC retirement fence clears only for late exact evidence for the retired publication', async t => {
   const r = await setupOpening(t, { retireExactly: false });
   await r.command('host', 'confirm');
@@ -437,6 +515,11 @@ for (const trigger of ['takeover', 'lease expiry']) {
       const replacement = await r.open('guest');
       assert.notEqual(replacement.binding, previous.binding);
       assert.equal(replacement.playback.receiver, undefined);
+      assert.equal(replacement.playback.seats.host, 'confirmed');
+      assert.equal(replacement.playback.seats.guest, 'idle');
+      const stale = await post(r.app, r.url + '/presence', r.guest, { binding: previous.binding });
+      assert.equal(stale.status, 409);
+      assert.equal((await stale.json()).playback.receiver, undefined);
     } else {
       r.advance(8001);
     }

@@ -128,12 +128,14 @@ export async function loadPackagedRtcRuntime(env, {
         rawOpening && typeof rawDisplayAspect !== 'function' ||
         await verifyRuntime({ artifacts, profile, target }) !== true) throw new Error();
 
+    const supportsDuration = seconds => Number.isFinite(seconds) && seconds > 0 &&
+      Math.ceil(seconds * 1000) <= profile.maxDurationMs;
     return {
-      clockNow, close,
+      clockNow, close, supportsDuration,
       acquirePublisher({ scope, duration, generation, isCurrent }) {
         if (closing) throw new Error('Owned RTC runtime is closing');
-        if (!Number.isFinite(duration) || duration <= 0 || Math.ceil(duration * 1000) > profile.maxDurationMs) {
-          throw new Error('Source is outside the approved RTC duration');
+        if (!supportsDuration(duration)) {
+          throw Object.assign(new Error('Source is outside the approved RTC duration'), { code: 'unsupported-source' });
         }
         let prepared, profileJob, attachedAspect;
         return {

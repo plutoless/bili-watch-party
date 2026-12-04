@@ -264,9 +264,9 @@ export async function startServer({
       throw new HttpError(404, '此房间不支持该操作。');
     }
     const guestEligible = () => rooms.guestEligible(id, pairing.active());
-    const view = (room, binding) => ({
+    const view = (room, binding, includeReceiver = true) => ({
       ...room, role, presence: presence.view(id, guestEligible()),
-      ...(openings.has(id) && { playback: openings.get(id).observe(role, binding) }),
+      ...(openings.has(id) && { playback: openings.get(id).observe(role, binding, includeReceiver) }),
     });
     let room = rooms.getPaired(id);
     if (!room) return send(res, 200, { id, role, status: 'ended' });
@@ -310,7 +310,7 @@ export async function startServer({
       }
       if (body.action === 'cancel' && role !== 'host') throw new HttpError(403, '只有房主可以取消开播。');
       if (!opening().command(role, body.binding, body)) {
-        return send(res, 409, { ...view(room), playbackConflict: true });
+        return send(res, 409, { ...view(room, body.binding, false), playbackConflict: true });
       }
     }
     if (action === 'retry') room = rooms.retryPaired(id, body.attempt);
