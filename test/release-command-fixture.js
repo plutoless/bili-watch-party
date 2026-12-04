@@ -90,9 +90,15 @@ switch (command) {
       if (result.status !== 0) fail();
       mkdirSync(output, { recursive: true });
       copyFileSync(join(cwd, 'dist/index.html'), join(output, 'index.html'));
-      if (state.failure === 'missing-media-csp') {
+      if (['missing-media-csp', 'rtc-media-csp', 'inexact-rtc-media-csp'].includes(state.failure)) {
         const file = join(output, 'index.html');
-        writeFileSync(file, readFileSync(file, 'utf8').replace(' ' + process.env.MEDIA_ORIGIN, ''));
+        const origin = process.env.MEDIA_ORIGIN;
+        const replacement = {
+          'missing-media-csp': '',
+          'rtc-media-csp': ` ${origin} blob:; worker-src 'self' blob:`,
+          'inexact-rtc-media-csp': ` ${origin}.invalid blob:; worker-src 'self' blob: ${origin}`,
+        }[state.failure];
+        writeFileSync(file, readFileSync(file, 'utf8').replace(' ' + origin, replacement));
       }
       if (state.failure !== 'missing-player-build') copyFileSync(join(cwd, 'dist/xgplayer.js'), join(output, 'xgplayer.js'));
     } else if (has('deploy')) {

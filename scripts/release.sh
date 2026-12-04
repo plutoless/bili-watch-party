@@ -92,7 +92,7 @@ fi
 printf '%s\n' 'SSH 检查通过'
 
 git archive --format=tar --output="$work/backend.tar" "$RELEASE_SHA" \
-  Dockerfile .dockerignore compose.yaml compose.release.yaml Caddyfile package.json package-lock.json src public native scripts/deploy-backend.sh
+  Dockerfile .dockerignore compose.yaml compose.release.yaml Caddyfile package.json package-lock.json src public native/opening/startup-profile.mjs scripts/deploy-backend.sh
 mkdir -p "$work/web/.vercel"
 git archive "$RELEASE_SHA" vercel.json package.json package-lock.json public scripts/build-web.js src/rtc-web.js |
   tar -x -C "$work/web"
@@ -109,8 +109,23 @@ grep -Fq "name=\"watch-release\" content=\"$RELEASE_SHA\"" "$index" 2>/dev/null 
 [[ -s $player_asset ]] || fail 'Vercel 产物缺少播放器脚本。'
 
 media_origin_allowed() {
-  grep -F '<meta http-equiv="Content-Security-Policy" content="' "$1" |
-    grep -F "media-src $API_ORIGIN $MEDIA_ORIGIN\">" >/dev/null
+  awk -v origin="$MEDIA_ORIGIN" '
+    /<meta http-equiv="Content-Security-Policy" content="/ {
+      policy = $0
+      sub(/^.*<meta http-equiv="Content-Security-Policy" content="/, "", policy)
+      sub(/".*$/, "", policy)
+      count = split(policy, directives, ";")
+      for (i = 1; i <= count; i++) {
+        sub(/^[[:space:]]+/, "", directives[i])
+        fields = split(directives[i], tokens, /[[:space:]]+/)
+        if (tokens[1] == "media-src") {
+          for (j = 2; j <= fields; j++) if (tokens[j] == origin) allowed = 1
+          exit
+        }
+      }
+    }
+    END { exit !allowed }
+  ' "$1"
 }
 if [[ -n ${MEDIA_ORIGIN:-} ]]; then
   media_origin_allowed "$index" || fail 'Vercel 产物未允许配置的 R2 媒体源。'

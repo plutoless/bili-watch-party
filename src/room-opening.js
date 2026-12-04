@@ -22,11 +22,18 @@ export function createRoomOpening(id, { media, room, source, seatCurrent, guestE
     failure = reason;
     if (!old?.publication) return;
     retiring = old;
-    const unconfirmed = () => { if (retiring === old) failure = 'cleanup'; };
-    old.cleanup = Promise.resolve().then(() => old.publication.retire()).then(exact => {
-      if (exact !== true) unconfirmed();
-      else if (retiring === old) retiring = undefined;
-    }, unconfirmed);
+    old.reason = reason;
+    settleRetirement(old, () => old.publication.retire());
+  }
+
+  function settleRetirement(opening, check) {
+    opening.cleanup = Promise.resolve().then(check).catch(() => false).then(exact => {
+      if (retiring !== opening) return;
+      if (exact === true) {
+        retiring = undefined;
+        failure = opening.reason;
+      } else failure = 'cleanup';
+    }).finally(() => { opening.cleanup = undefined; });
   }
 
   function bothCurrent() {
@@ -48,6 +55,8 @@ export function createRoomOpening(id, { media, room, source, seatCurrent, guestE
     } else if (phase !== 'waiting' && current?.status !== 'ready') {
       reset();
     }
+    const old = retiring;
+    if (old && !old.cleanup) settleRetirement(old, () => old.publication.reconcileClose());
   }
 
   function prepare() {

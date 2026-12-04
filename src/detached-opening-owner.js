@@ -47,6 +47,8 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
   let acceptedRelease;
   let released;
   let cleanup;
+  let retirementRequest;
+  let retirementReply;
   let spent = false;
   const pending = new Map();
   const lossListeners = new Set();
@@ -95,10 +97,14 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
     if (reply.id === releaseId && reply.generation === generation && reply.incarnation === incarnation &&
         reply.domain === domain && reply.permitId === permit?.permitId &&
         (accepted(reply) || (unknownDelivery(reply) && reply.spent === true))) spent = true;
-    const waiter = pending.get(reply.id);
+    const waiter = pending.get(reply.id) ??
+      (retirementRequest?.item.id === reply.id ? retirementRequest : undefined);
     if (!waiter?.written || reply.generation !== waiter.item.generation) return;
     if (incarnation && (reply.incarnation !== incarnation || reply.domain !== domain)) return;
     if (!waiter.accepts(reply)) return;
+    if (waiter === retirementRequest) {
+      retirementReply ??= { ...reply, sent: ['sent', 'partial'].includes(reply.outcome) };
+    }
     waiter.receive(reply);
   });
 
@@ -149,6 +155,7 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
           request.written = true;
           if (item.op === 'issue') issueWriteAttempted = true;
           if (item.op === 'release') releaseId = item.id;
+          if (item.op === 'retire') retirementRequest = request;
           // A buffered write and its callback only establish local transport progress.
           child.stdin.write(bytes, error => {
             if (error) finish(unknown('write-error'));
@@ -228,7 +235,7 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
   async function retire() {
     // Revocation is already set. Without an attempted issue there can be no
     // release. The supervisor still has to confirm the exact child exit.
-    if (!issueWriteAttempted) return { event: 'retired', sent: false, generation };
+    if (!issueWriteAttempted) return retirementReply = { event: 'retired', sent: false, generation };
     const permit = await permitRequest;
     if (permit?.event !== 'permit') return unknown('permit-unresolved');
     const reply = await exchange({ op: 'retire', generation, permitId: permit.permitId }, response =>
@@ -284,18 +291,15 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
     },
     confirmsRelease(result) { return acceptedRelease?.result === result && acceptedRelease.canSettle(); },
     confirmsRetirement(reply) { return reply.sent || !spent; },
+    retirementReceipt: () => retirementReply,
     request(item) {
       if (item.generation !== generation) return Promise.resolve(unknown('wrong-generation'));
       if (item.op === 'release') return released ??= release(item);
       if (['pause', 'resume', 'seek'].includes(item.op)) return control(item);
       if (item.op === 'retire' || item.op === 'cancel') {
         revoked = true;
-        // Retry an unacknowledged retirement with the original permit. A valid
-        // retirement is kept in its native shape for separate cancel/retire callers.
-        cleanup ??= retire().then(reply => {
-          if (reply.event !== 'retired') cleanup = undefined;
-          return reply;
-        });
+        // Keep one written retirement. Its matched reply can arrive after the wait.
+        cleanup ??= retire();
         return cleanup.then(reply => item.op === 'cancel' && reply.event === 'retired'
           ? { ...reply, event: 'canceled', outcome: reply.sent ? reply.outcome : 'canceled-silent', teardown: 'requested' }
           : reply);
@@ -462,6 +466,12 @@ export function createDetachedOpeningOwner({ sample, spawnChild, sourceGuard, co
         awaitReady: owner.awaitReady,
         spent: owner.spent,
         onLoss: owner.onLoss,
+        async reconcileRetirement() {
+          const result = owner.retirementReceipt();
+          if (!result || !await reap(scope, () => owner.confirmsRetirement(result) &&
+              (!requireCleanSpentExit || !result.sent || cleanExit && cleanClose))) return false;
+          return owner.startupCleanup() !== 'unconfirmed';
+        },
         canRecoverTimedOutRelease(expiresAt) {
           return active === scope && !closing && !reaped && owner.canRecoverTimedOutRelease(expiresAt);
         },

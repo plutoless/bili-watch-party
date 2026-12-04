@@ -10,7 +10,7 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund
 COPY src ./src
 COPY public ./public
-COPY native ./native
+COPY native/opening/startup-profile.mjs ./native/opening/startup-profile.mjs
 USER node
 ENV DATA_DIR=/data
 ARG RELEASE_SHA

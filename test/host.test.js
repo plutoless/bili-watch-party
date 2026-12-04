@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { access, mkdtemp, readFile, rm, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { PassThrough, Writable } from 'node:stream';
 import { setImmediate, setTimeout } from 'node:timers/promises';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
+import { createDetachedOpeningOwner } from '../src/detached-opening-owner.js';
 import { createImporter, ImportError } from '../src/importer.js';
 import { createR2Media } from '../src/r2-media.js';
 import { startServer } from '../src/server.js';
@@ -159,7 +162,7 @@ async function setup(t, importVideo, { prepareData, ...options } = {}) {
   };
 }
 
-function openingMedia() {
+function openingMedia(retireExactly) {
   const publications = [];
   return {
     publications,
@@ -192,8 +195,9 @@ function openingMedia() {
           publication.retirements++;
           dispatchAllowed.resolve();
           receipt.resolve(false);
-          return true;
+          return retireExactly ?? true;
         },
+        reconcileClose: async () => publication.exactEvidence === true,
         resourcesClosed: () => publication.retirements > 0,
       };
       publications.push(publication);
@@ -202,11 +206,11 @@ function openingMedia() {
   };
 }
 
-async function setupOpening(t) {
+async function setupOpening(t, { retireExactly } = {}) {
   let time = 1000;
   const importing = Promise.withResolvers();
   const finishImport = Promise.withResolvers();
-  const rtcMedia = openingMedia();
+  const rtcMedia = openingMedia(retireExactly);
   const app = await setup(t, async ({ output, update, signal }) => {
     update({ title: 'Synthetic opening' });
     importing.resolve();
@@ -336,6 +340,88 @@ test('RTC host cancellation fences a queued Release and rejects late Ready for t
   successor.receipt.resolve(true);
   assert.equal((await r.observe('guest')).playback.phase, 'playing');
   assert.equal(successor.releases, 1);
+});
+
+test('RTC spent retirement requires the exact reply even after process close', async () => {
+  for (const matched of [true, false]) {
+    const domain = 'linux-boottime:abcd:time:[1]';
+    const stdout = new PassThrough();
+    const retirement = Promise.withResolvers();
+    let retireWrites = 0;
+    const send = (request, fields) => stdout.write(JSON.stringify({
+      id: request.id, generation: request.generation, incarnation: 'publisher', domain, ...fields,
+    }) + '\n');
+    const child = Object.assign(new EventEmitter(), {
+      stdout,
+      stdin: new Writable({
+        write(bytes, _encoding, done) {
+          const request = JSON.parse(bytes);
+          if (request.op === 'hello') send(request, { event: 'hello', permitId: '' });
+          if (request.op === 'issue') send(request, { event: 'permit', permitId: 'permit', expiryNs: request.expiryNs });
+          if (request.op === 'release') send(request, {
+            event: 'sent', outcome: 'sent', permitId: 'permit', sent: true, spent: true,
+          });
+          if (request.op === 'retire') {
+            retireWrites++;
+            retirement.resolve(request);
+          }
+          done();
+        },
+      }),
+    });
+    const supervisor = createDetachedOpeningOwner({ sample: () => ({ domain, ns: 1n }), spawnChild: () => child });
+    const generation = 1;
+    const owner = supervisor.openGeneration({ generation });
+    await owner.request({ op: 'release', generation, expiresAt: 1000, canRelease: () => true });
+    assert.equal(owner.spent(), true);
+    const request = owner.request({ op: 'retire', generation });
+    const written = await retirement.promise;
+    child.stdin.emit('error', new Error('synthetic control interruption'));
+    assert.equal((await request).event, 'unknown');
+    send(written, {
+      id: matched ? written.id : written.id + 1, event: 'retired', outcome: 'sent',
+      permitId: 'permit', spent: true, teardowns: 1,
+    });
+    stdout.end();
+    child.emit('exit', 0, null);
+    child.emit('close', 0, null);
+    assert.equal(await owner.reconcileRetirement(), matched);
+    assert.equal(await owner.reconcileRetirement(), matched);
+    assert.equal(retireWrites, 1);
+    await supervisor.close();
+  }
+});
+
+test('RTC retirement fence clears only for late exact evidence for the retired publication', async t => {
+  const r = await setupOpening(t, { retireExactly: false });
+  await r.command('host', 'confirm');
+  await r.command('guest', 'confirm');
+  await r.importSource();
+  const [previous] = await r.prepare();
+  await r.command('host', 'cancel');
+
+  async function stillFenced(publication) {
+    const state = (await r.observe('host')).playback;
+    assert.equal(state.retiring, true);
+    assert.equal(state.failure, 'cleanup');
+    assert.equal((await r.command('host', 'confirm', { revision: state.revision })).status, 409);
+    assert.equal(publication.retirements, 1);
+  }
+
+  await stillFenced(previous); // Resources are closed, but acknowledgement is unconfirmed.
+  previous.exactEvidence = true;
+  await r.observe('host');
+  const recovered = (await r.observe('host')).playback;
+  assert.equal(recovered.retiring, false);
+  assert.equal(recovered.failure, 'cancelled');
+  for (const role of ['host', 'guest']) {
+    r.current[role].playback = recovered;
+    assert.equal((await r.command(role, 'confirm')).status, 200);
+  }
+  const [successor] = await r.prepare();
+  assert.notEqual(successor.id, previous.id);
+  await r.command('host', 'cancel');
+  await stillFenced(successor); // The predecessor still has exact evidence.
 });
 
 for (const trigger of ['takeover', 'lease expiry']) {

@@ -20,7 +20,6 @@ export function createRtcPublisher({ root, acquire }) {
       let accepted = false;
       let profileId;
       let mayOwnChild = false;
-      let cleanup;
       let retirement, reconciling, descriptorClose;
       let closed = false;
       const prepared = (async () => {
@@ -117,13 +116,8 @@ export function createRtcPublisher({ root, acquire }) {
           try {
             result = await owner?.request({ op: 'retire', generation: nativeGeneration });
           } catch { /* Still verify process and reader close. */ }
-          if (!await closeOwnedResources()) {
-            cleanup = 'unconfirmed';
-            return false;
-          }
-          cleanup = !mayOwnChild ? 'no-publisher'
-            : result?.event === 'retired' && result.nativeCleanup !== 'unconfirmed' ? 'exact-retire' : 'process-close-only';
-          return cleanup === 'exact-retire' || cleanup === 'no-publisher';
+          return await closeOwnedResources() && (!mayOwnChild ||
+            result?.event === 'retired' && result.nativeCleanup !== 'unconfirmed');
         })();
       }
 
@@ -153,7 +147,12 @@ export function createRtcPublisher({ root, acquire }) {
         },
         retire: exact => exact === scope ? retire() : false,
         resourcesClosed: () => closed,
-        reconcileClose: exact => exact === scope && retirement ? retirement.then(closeOwnedResources) : false,
+        async reconcileClose(exact) {
+          if (exact !== scope || !retirement) return false;
+          if (await retirement) return true;
+          if (!await closeOwnedResources()) return false;
+          return !mayOwnChild || await owner?.reconcileRetirement() === true;
+        },
       };
     },
   };

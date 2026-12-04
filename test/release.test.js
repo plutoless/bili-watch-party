@@ -196,6 +196,11 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   assert.equal(state.r2EnvFile, null);
   assert.match(state.pages[state.liveId], /media-src https:\/\/api\.fixture\.test https:\/\/media\.fixture\.test/);
 
+  assert.equal(release(third, 'inexact-rtc-media-csp', /Vercel 产物未允许/, { MEDIA_ORIGIN: mediaOrigin }).backend, third);
+  state = release(third, 'rtc-media-csp', undefined, { MEDIA_ORIGIN: mediaOrigin });
+  assert.equal(state.liveId, 'dpl_' + third);
+  assert.match(state.pages[state.liveId], /media\.fixture\.test blob:; worker-src/);
+
   const beforeActivation = state;
   const fourth = advance();
   // The backend may have published with its new configuration before HTTPS failed.
