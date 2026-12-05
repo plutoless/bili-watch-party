@@ -200,7 +200,7 @@ function fd6Transport({ replyToRelease = true } = {}) {
   const acceptedPair = () => row(release, { event: 'sent', outcome: 'sent', reason: 'pair-accepted', sent: true,
     spent: true, videoAccepted: true, audioAccepted: true });
   const child = Object.assign(new EventEmitter(), {
-    stdio: [null, null, null, new PassThrough(), demand, null, replies, stop],
+    stdio: [null, null, null, new PassThrough(), demand, null, replies, null, stop],
     stdin: new Writable({
       write(bytes, _encoding, done) {
         const command = JSON.parse(bytes);
