@@ -84,7 +84,10 @@ switch (command) {
       assert.equal(process.env.VERCEL_TOKEN, undefined);
       if (stage('web-build')) fail();
       const { settings } = JSON.parse(readFileSync(join(cwd, '.vercel/project.json'), 'utf8'));
-      assert.match(settings.installCommand, /^npm ci --omit=dev\b/);
+      assert.equal(settings.installCommand, 'npm ci --include=dev --no-audit --no-fund');
+      for (const path of ['web/vite.config.js', 'web/src/entry.ts', 'package-lock.json']) {
+        assert.ok(readFileSync(join(cwd, path)).length, `Missing web build input: ${path}`);
+      }
       symlinkSync(process.env.FIXTURE_NODE_MODULES, join(cwd, 'node_modules'));
       const result = spawnSync(process.execPath, ['scripts/build-web.js'], { cwd, stdio: 'inherit' });
       if (result.status !== 0) fail();

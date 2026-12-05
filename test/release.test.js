@@ -88,7 +88,7 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   chmodSync(fixture, 0o700);
   for (const command of ['ssh', 'flock', 'sleep', 'docker', 'vercel', 'curl']) symlinkSync(fixture, join(bin, command));
   for (const file of ['compose.yaml', 'compose.release.yaml', 'Dockerfile', 'Caddyfile', '.dockerignore',
-    'package.json', 'package-lock.json', 'vercel.json', 'public', 'src', 'native', 'scripts']) {
+    'package.json', 'package-lock.json', 'vercel.json', 'public', 'src', 'native', 'scripts', 'web']) {
     cpSync(file, join(repo, file), { recursive: true });
   }
   writeFileSync(join(conf, 'compose-project'), 'existing-project\n');
