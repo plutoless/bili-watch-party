@@ -23,7 +23,8 @@ export async function readLoopbackTls(directory) {
 export async function startSplitFixture(directory, { mediaOrigin = '', tls, hostReleaseSha } = {}) {
   const webOutput = join(directory, 'web');
   await mkdir(webOutput);
-  const webSource = process.env.BROWSER_WEB_SOURCE ?? fileURLToPath(new URL('../', import.meta.url));
+  const checkout = fileURLToPath(new URL('../', import.meta.url));
+  const webSource = hostReleaseSha ? checkout : process.env.BROWSER_WEB_SOURCE ?? checkout;
   await cp(join(webSource, 'public'), join(webOutput, 'public'), { recursive: true });
   await cp(join(webSource, 'scripts/build-web.js'), join(webOutput, 'scripts/build-web.js'), { recursive: true });
   await cp(join(webSource, 'src/rtc-web.js'), join(webOutput, 'src/rtc-web.js'), { recursive: true })

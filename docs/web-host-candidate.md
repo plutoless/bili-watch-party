@@ -22,3 +22,5 @@ npm run test:browser:host
 ```
 
 The browser check uses desktop WebKit at 1280 × 800, a temporary backend data directory, a synthetic host password, and two dynamically allocated loopback HTTPS origins. It tests the built static files against the real backend with a synthetic importer. It covers the release marker and security policy, sign-in feedback, cookie flags and credentialed refresh, rejection of a foreign Origin, host layout parity, keyboard access to Pairing, expired-session draft retry, and the Room URL returned by creation. It cleans up its data and local TLS material. It requires Node.js 24, OpenSSL and an available Playwright WebKit installation. This check uses neither Docker nor an RTC provider.
+
+The host check builds from the checkout that supplies its release marker. Run `BROWSER_WEB_SOURCE=/dev/null npm run test:browser:host` to exercise it with an unusable legacy source override. The mixed-engine fixture retains its existing source override behavior.

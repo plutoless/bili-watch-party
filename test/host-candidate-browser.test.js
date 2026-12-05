@@ -11,7 +11,9 @@ import { startSplitFixture } from './split-browser-fixture.js';
 
 const password = 'synthetic-host-test-password';
 const source = 'https://www.bilibili.com/video/BV1TDyazeEuY?p=2';
-const releaseSha = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+const releaseSha = execFileSync('git', ['rev-parse', 'HEAD'], {
+  cwd: new URL('../', import.meta.url), encoding: 'utf8',
+}).trim();
 
 const session = (page, api, method) => page.waitForResponse(response =>
   response.url() === api + '/api/session' && response.request().method() === method);
@@ -54,6 +56,8 @@ test('host candidate keeps the split HTTPS sign-in, homepage and Room handoff in
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
 
+    const previousPage = webOrigin + '/pair';
+    await page.goto(previousPage);
     const homeResponse = await page.goto(webOrigin);
     assert.equal(homeResponse.headers()['content-security-policy'], "frame-ancestors 'none'");
     assert.equal(await page.locator('meta[name="watch-release"]').getAttribute('content'), releaseSha);
@@ -106,18 +110,41 @@ test('host candidate keeps the split HTTPS sign-in, homepage and Room handoff in
     const sourceInput = page.getByLabel('粘贴 B 站视频链接');
     const create = page.getByRole('button', { name: '新建观影' });
     const pairingButton = page.getByRole('button', { name: '房主 · 搭档管理' });
-    await sourceInput.fill(source);
-    await pairingButton.press('Enter');
     const pairing = page.getByRole('dialog', { name: '搭档管理' });
-    await pairing.getByText('还没有配对的搭档。').waitFor();
-    await page.keyboard.press('Escape');
-    await page.waitForURL(webOrigin + '/');
+    const historyLength = () => page.evaluate(() => history.length);
+    const homeHistoryLength = await historyLength();
+    async function openPairing() {
+      await pairingButton.press('Enter');
+      await pairing.getByText('还没有配对的搭档。').waitFor();
+      assert.equal(await historyLength(), homeHistoryLength);
+    }
+    await sourceInput.fill(source);
+    for (const close of [
+      () => page.keyboard.press('Escape'),
+      () => pairing.getByRole('button', { name: '关闭搭档管理' }).click(),
+    ]) {
+      await openPairing();
+      await close();
+      await page.waitForURL(webOrigin + '/');
+      await sourceInput.waitFor();
+      assert.equal(await historyLength(), homeHistoryLength);
+      assert.equal(await sourceInput.inputValue(), source);
+      assert.equal(await pairingButton.evaluate(button => button === document.activeElement), true);
+    }
+    await page.goBack();
+    assert.equal(page.url(), previousPage);
+    await page.goForward();
+    await sourceInput.fill(source);
+    await openPairing();
+    await page.goBack();
+    assert.equal(page.url(), previousPage);
+    await page.goto(webOrigin);
     await sourceInput.waitFor();
     assert.equal(await sourceInput.inputValue(), source);
-    assert.equal(await pairingButton.evaluate(button => button === document.activeElement), true);
 
+    const creationUrl = apiOrigin + '/api/paired-rooms';
     const creationResponse = () => page.waitForResponse(response =>
-      response.url() === apiOrigin + '/api/paired-rooms' && response.request().method() === 'POST');
+      response.url() === creationUrl && response.request().method() === 'POST');
     await page.context().clearCookies();
     const [expired] = await Promise.all([creationResponse(), create.click()]);
     assert.equal(expired.status(), 401);
@@ -125,9 +152,29 @@ test('host candidate keeps the split HTTPS sign-in, homepage and Room handoff in
     await page.getByRole('button', { name: '登录' }).click();
     await sourceInput.waitFor();
     assert.equal(await sourceInput.inputValue(), source);
-    const [creation] = await Promise.all([
-      creationResponse(), create.click(),
-    ]);
+    const committed = Promise.withResolvers();
+    const deliver = Promise.withResolvers();
+    await page.route(creationUrl, async route => {
+      if (route.request().method() !== 'POST') return route.continue();
+      const headers = await route.request().allHeaders();
+      const response = await route.fetch({ headers }).catch(error => {
+        committed.reject(error);
+        throw error;
+      });
+      committed.resolve(response.status());
+      await deliver.promise;
+      await route.fulfill({ response });
+    });
+    const [creation] = await Promise.all([creationResponse(), create.click(), (async () => {
+      try {
+        assert.equal(await committed.promise, 201);
+        await pairingButton.press('Enter');
+        assert.equal(await pairingButton.isDisabled(), true);
+        assert.equal(page.url(), webOrigin + '/');
+      } finally {
+        deliver.resolve();
+      }
+    })()]);
     assert.equal(creation.status(), 201);
     const draft = creation.request().postDataJSON();
     assert.equal(draft.url, source);
@@ -138,6 +185,12 @@ test('host candidate keeps the split HTTPS sign-in, homepage and Room handoff in
     await page.locator('#room').waitFor();
     assert.equal(await page.locator('meta[name="watch-release"]').getAttribute('content'), releaseSha);
     assert.equal(await page.evaluate(() => sessionStorage.getItem('watch-party-create')), null);
+    await page.unroute(creationUrl);
+    await page.goBack();
+    assert.equal(page.url(), webOrigin + '/');
+    await pairingButton.waitFor();
+    await page.waitForFunction(() => !document.getElementById('open-pairing')?.disabled);
+    assert.equal(await sourceInput.inputValue(), '');
     assert.deepEqual(errors, []);
     t.diagnostic('Desktop WebKit ' + browser.version() + ', 1280×800, two loopback HTTPS origins');
   });

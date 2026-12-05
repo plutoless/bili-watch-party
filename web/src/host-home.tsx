@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useNavigate } from '@tanstack/react-router';
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Button } from './components/ui/button';
 import { Input } from './components/ui/input';
@@ -89,6 +89,8 @@ function ViewingHome({ hidden, pairingReturn, onUnauthorized }:
   const [source, setSource] = useState(pairingReturn?.source ?? draft?.url ?? '');
   const [error, setError] = useState(pairingReturn?.error ?? '');
   const creation = useMutation({ mutationFn: createRoom, networkMode: 'always' });
+  const handingOffRoom = useRef(false);
+  const creationLocked = creation.isPending || creation.isSuccess;
 
   function saveDraft(next: ViewingRequest | null) {
     setDraft(next);
@@ -102,16 +104,19 @@ function ViewingHome({ hidden, pairingReturn, onUnauthorized }:
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (creation.isPending) return;
+    if (handingOffRoom.current) return;
     setError('');
     const url = source.trim();
     const next = draft?.url === url && uuidPattern.test(draft.requestId)
       ? draft : { url, requestId: crypto.randomUUID() };
+    // Keep the homepage in place from submission through successful document navigation.
+    handingOffRoom.current = true;
     saveDraft(next);
     let roomId: string;
     try {
       roomId = await creation.mutateAsync(next);
     } catch (error) {
+      handingOffRoom.current = false;
       const status = statusOf(error);
       if (status === 400 || status === 409) saveDraft(null);
       if (status === 401) onUnauthorized();
@@ -122,6 +127,13 @@ function ViewingHome({ hidden, pairingReturn, onUnauthorized }:
     }
     saveDraft(null);
     setSource('');
+    function restoreForm(event: PageTransitionEvent) {
+      if (!event.persisted) return;
+      window.removeEventListener('pageshow', restoreForm);
+      handingOffRoom.current = false;
+      creation.reset();
+    }
+    window.addEventListener('pageshow', restoreForm);
     void navigate({ href: '/rooms/' + roomId, reloadDocument: true });
   }
 
@@ -129,10 +141,13 @@ function ViewingHome({ hidden, pairingReturn, onUnauthorized }:
     <section className="panel form-panel viewing-home">
       <div className="viewing-banner">
         <span>一起看</span>
-        <Button id="open-pairing" variant="text" autoFocus={!hidden && pairingReturn !== null}
+        <Button id="open-pairing" variant="text" disabled={creationLocked}
+          autoFocus={!hidden && pairingReturn !== null}
           onClick={() => {
+            if (handingOffRoom.current) return;
             savePairingReturn({ source, error });
-            void navigate({ href: legacyPairingPage, reloadDocument: true });
+            // Opening and closing the dialog both replace the same homepage history entry.
+            void navigate({ href: legacyPairingPage, reloadDocument: true, replace: true });
           }}>
           房主 · 搭档管理
         </Button>
@@ -141,13 +156,13 @@ function ViewingHome({ hidden, pairingReturn, onUnauthorized }:
       <form id="source-form" onSubmit={submit}>
         <label htmlFor="source">粘贴 B 站视频链接</label>
         <Input id="source" type="url" inputMode="url" autoCapitalize="off" spellCheck={false}
-          required maxLength={2048} placeholder="https://www.bilibili.com/video/…" readOnly={creation.isPending}
+          required maxLength={2048} placeholder="https://www.bilibili.com/video/…" readOnly={creationLocked}
           value={source} onChange={event => {
             setSource(event.target.value);
             if (draft && event.target.value.trim() !== draft.url) saveDraft(null);
           }} />
         <p id="source-error" className="error" role="alert">{error}</p>
-        <Button type="submit" disabled={creation.isPending}>新建观影</Button>
+        <Button type="submit" disabled={creationLocked}>新建观影</Button>
       </form>
     </section>
   </section>;
