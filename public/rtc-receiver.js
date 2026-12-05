@@ -186,6 +186,7 @@ export function createRtcReceiver({
         if (!same() || !remote.live()) throw new Error('Selected tracks no longer available');
         const before = frameCount(video);
         await Promise.all([video.play(), audio.play()]);
+        if (!opening() && same() && remote.qualify()) return;
         const until = performance.now() + 1600;
         while (same() && performance.now() < until) {
           // Selected local neutral frame activity is readiness only. It has no source PTS.

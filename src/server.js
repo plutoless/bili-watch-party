@@ -11,7 +11,7 @@ import { createPlayback } from './playback.js';
 import { configuredR2Media } from './r2-media.js';
 import { openRooms } from './rooms.js';
 import { configuredAgoraRtc, withoutAgoraCredentials } from './agora-rtc.js';
-import { createRoomOpening } from './room-opening.js';
+import { createRoomOpening, hostPlaybackActions } from './room-opening.js';
 import { createRtcMedia } from './rtc-media.js';
 import { loadPackagedRtcRuntime } from './rtc-runtime.js';
 import { readRtcSdk, rtcConnect, rtcSdkAsset, withRtcSdk } from './rtc-web.js';
@@ -264,13 +264,13 @@ export async function startServer({
       throw new HttpError(404, '此房间不支持该操作。');
     }
     const guestEligible = () => rooms.guestEligible(id, pairing.active());
-    const view = (room, binding, includeReceiver = true) => ({
-      ...room, role, presence: presence.view(id, guestEligible()),
+    const view = (binding, includeReceiver = true) => ({
+      ...rooms.getPaired(id), role, presence: presence.view(id, guestEligible()),
       ...(openings.has(id) && { playback: openings.get(id).observe(role, binding, includeReceiver) }),
     });
-    let room = rooms.getPaired(id);
+    const room = rooms.getPaired(id);
     if (!room) return send(res, 200, { id, role, status: 'ended' });
-    if (!action) return send(res, 200, view(room));
+    if (!action) return send(res, 200, view());
 
     function opening() {
       if (rtcMedia && !openings.has(id)) {
@@ -278,6 +278,7 @@ export async function startServer({
           media: rtcMedia, room: () => rooms.getPaired(id), source: attempt => rooms.pairedSource(id, attempt),
           seatCurrent: (role, binding) => (role !== 'guest' || guestEligible()) && presence.current(id, role, binding),
           guestEligible,
+          saveTerminal: outcome => rooms.savePairedTerminal(id, outcome),
         }));
       }
       return openings.get(id);
@@ -290,9 +291,9 @@ export async function startServer({
       }
       openings.get(id)?.refresh();
       const binding = presence.open(id, role, body);
-      if (!binding) return send(res, 409, view(room));
+      if (!binding) return send(res, 409, view());
       opening();
-      return send(res, 200, { ...view(room, binding), binding });
+      return send(res, 200, { ...view(binding), binding });
     }
 
     if (action === 'retry' && role !== 'host') throw new HttpError(403, '只有房主可以重试导入。');
@@ -300,22 +301,33 @@ export async function startServer({
     if (action === 'retry' && (!Number.isSafeInteger(body.attempt) || body.attempt < 1)) {
       throw new HttpError(400, '缺少导入次数。请刷新房间后重试。');
     }
-    if (!presence.owns(id, role, body.binding)) return send(res, 409, view(room));
+    if (!presence.owns(id, role, body.binding)) return send(res, 409, view());
     opening()?.refresh();
     presence.renew(id, role, body.binding);
     if (action === 'playback') {
       const receiverActions = ['ready', 'lost', 'permission-pending'];
+      if (hostPlaybackActions.includes(body.action)) {
+        if (role !== 'host') throw new HttpError(403, '只有房主可以操作共享播放。');
+        if (![body.commandId, body.publication, body.controlRevision].every(isUuid) ||
+            (body.action === 'seek' ? !Number.isFinite(body.position) : body.position !== undefined)) {
+          throw new HttpError(400, '观影操作无效。');
+        }
+        if (!opening().control(role, body.binding, body)) {
+          return send(res, 409, { ...view(body.binding, false), playbackConflict: true });
+        }
+        return send(res, 200, view(body.binding));
+      }
       if (!isUuid(body.revision) || !['confirm', 'cancel', ...receiverActions].includes(body.action) ||
           (receiverActions.includes(body.action) && (!isUuid(body.publication) || !isUuid(body.proof)))) {
         throw new HttpError(400, '观影操作无效。');
       }
       if (body.action === 'cancel' && role !== 'host') throw new HttpError(403, '只有房主可以取消开播。');
       if (!opening().command(role, body.binding, body)) {
-        return send(res, 409, { ...view(room, body.binding, false), playbackConflict: true });
+        return send(res, 409, { ...view(body.binding, false), playbackConflict: true });
       }
     }
-    if (action === 'retry') room = rooms.retryPaired(id, body.attempt);
-    return send(res, 200, view(room, body.binding));
+    if (action === 'retry' && !room.playbackTerminal) rooms.retryPaired(id, body.attempt);
+    return send(res, 200, view(body.binding));
   }
 
   async function roomPlayback(req, res, id) {

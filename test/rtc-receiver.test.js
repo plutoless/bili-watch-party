@@ -109,6 +109,18 @@ test('released receiver keeps SDK withdrawal semantics through local mute and pa
   assert.equal(r.closes(), 1);
 });
 
+test('released receiver can authorize paused media without any fresh frames', async t => {
+  const r = await selectedReceiver(t, () => false);
+  await attachPublishedPair(r);
+  r.video.play = async () => { r.video.paused = false; };
+  r.audio.play = async () => { throw new DOMException('Gesture required', 'NotAllowedError'); };
+  await assert.rejects(r.attachment.authorize({ gesture: false }), { name: 'NotAllowedError' });
+  r.audio.play = async () => { r.audio.paused = false; };
+  await r.attachment.authorize({ gesture: true });
+  assert.equal(r.video.frames, 0);
+  assert.equal(r.attachment.tracksPresent(), true);
+});
+
 test('selected cached tracks can become Ready without publication events', async t => {
   const r = await selectedReceiver(t);
   const publisher = { uid: 20, hasAudio: true, hasVideo: false };

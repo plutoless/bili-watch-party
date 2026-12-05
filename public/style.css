@@ -181,6 +181,11 @@ html.room-fullscreen { overflow: hidden; }
 #room-preview.has-video > p, #room-duration { position: relative; }
 #room-opening-actions { margin-top: .75rem; }
 #room-opening-actions button { flex: 1; }
+#rtc-controls { align-items: center; }
+#rtc-seek-form { align-items: center; margin: 0; }
+#rtc-seek-form label { margin: 0; }
+#rtc-seek { width: 6rem; }
+#rtc-seek-button { width: auto; margin: 0; }
 #presence-status { margin: 0; }
 #room-duration { padding: .125rem .4rem; border-radius: .25rem; background: #0e1923; font-variant-numeric: tabular-nums; }
 .paired-room #retry { width: 100%; }
