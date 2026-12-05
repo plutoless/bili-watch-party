@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -14,12 +15,80 @@ import { openingWindowMs } from '../src/opening-clock.js';
 import { createRoomOpening } from '../src/room-opening.js';
 import { createRtcMedia } from '../src/rtc-media.js';
 import { createRtcPublisher } from '../src/rtc-publisher.js';
+import { loadPackagedRtcRuntime } from '../src/rtc-runtime.js';
+
+const playbackManifest = 'c3b5eaac194d59927799a6a71d871d47d1b57fdd90d0be577560cb01ea4f28c2';
 
 async function temporaryDirectory(t) {
   const dir = await mkdtemp(join(tmpdir(), 'bili-rtc-timing-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   return dir;
 }
+
+test('RTC runtime gate keeps other verified decoded manifests opening-only', async t => {
+  const digest = value => createHash('sha256').update(value).digest('hex');
+  for (const roomPlaybackControls of [undefined, true]) {
+    const directory = await temporaryDirectory(t);
+    const contents = {
+      'profile.mjs': 'export const verifyRuntime = () => true; export function prepareProfile() {} export function rawDisplayAspect() {}',
+      'clock-binding.node': 'inert clock input',
+      reader: 'inert reader',
+      publisher: 'inert publisher',
+    };
+    const files = Object.fromEntries(Object.entries(contents).map(([name, bytes]) => [name, digest(bytes)]));
+    const manifest = JSON.stringify({
+      version: 1, target: { platform: 'linux', arch: 'arm64', abi: 'synthetic' }, files,
+      profile: { name: 'decoded-fixture', width: 852, height: 480, maxDurationMs: 30_000, initialRecordCount: 6,
+        publisherInput: 'decoded-fd', videoCodec: 'h264', audioSampleRate: 48_000, roomPlaybackControls },
+    });
+    for (const [name, bytes] of Object.entries({ ...contents, 'runtime.json': manifest })) {
+      await writeFile(join(directory, name), bytes, { mode: 0o500 });
+    }
+    await chmod(directory, 0o500);
+    try {
+      const env = { BILI_RTC_RUNTIME: 'owned', BILI_RTC_BUNDLE_DIR: directory, BILI_RTC_RUNTIME_SHA256: digest(manifest) };
+      const options = { platform: 'linux', arch: 'arm64',
+        loadClock: () => ({ sample: () => ({ domain: 'linux-boottime:abcd:time:[1]', ns: 1n }) }),
+        spawnPublisher: () => assert.fail('Runtime verification must not launch a publisher'),
+      };
+      const runtime = await loadPackagedRtcRuntime(env, options);
+      try {
+        assert.equal(runtime.acquirePublisher({ duration: 30 }).playbackReceipts, false);
+      } finally {
+        await runtime.close();
+      }
+      let loadedClock = false;
+      const mustRefuse = { ...options, loadClock() { loadedClock = true; return options.loadClock(); } };
+      await assert.rejects(loadPackagedRtcRuntime({ ...env, BILI_RTC_RUNTIME_SHA256: playbackManifest }, mustRefuse),
+        /does not match the approved bundle/);
+      const publisher = join(directory, 'publisher');
+      await chmod(directory, 0o700);
+      await chmod(publisher, 0o700);
+      await writeFile(publisher, 'changed publisher');
+      await chmod(publisher, 0o500);
+      await chmod(directory, 0o500);
+      await assert.rejects(loadPackagedRtcRuntime(env, mustRefuse), /does not match the approved bundle/);
+      assert.equal(loadedClock, false, 'Unverified bytes must not reach the clock loader');
+    } finally {
+      await chmod(directory, 0o700);
+    }
+  }
+});
+
+test('RTC runtime gate exposes playback receipts for the qualified manifest', {
+  skip: !process.env.BILI_TEST_RTC_CONTROLS_BUNDLE && 'Mount the qualified runtime on its pinned Linux ARM64 verifier ABI',
+}, async () => {
+  const runtime = await loadPackagedRtcRuntime({
+    BILI_RTC_RUNTIME: 'owned',
+    BILI_RTC_BUNDLE_DIR: process.env.BILI_TEST_RTC_CONTROLS_BUNDLE,
+    BILI_RTC_RUNTIME_SHA256: playbackManifest,
+  }, { spawnPublisher: () => assert.fail('Runtime verification must not launch a publisher') });
+  try {
+    assert.equal(runtime.acquirePublisher({ duration: 30 }).playbackReceipts, true);
+  } finally {
+    await runtime.close();
+  }
+});
 
 test('RTC credentials reserve the full admitted duration after profile preparation', async t => {
   const inputDir = await temporaryDirectory(t);

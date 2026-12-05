@@ -18,6 +18,8 @@ const require = createRequire(import.meta.url);
 const hash = /^[0-9a-f]{64}$/;
 const bundleDirectory = '/opt/bili-rtc';
 const manifestName = 'runtime.json';
+// This manifest pins the publisher qualified for the FD6 control and terminal receipts.
+const playbackReceiptManifest = 'c3b5eaac194d59927799a6a71d871d47d1b57fdd90d0be577560cb01ea4f28c2';
 const required = ['profile.mjs', 'clock-binding.node', 'reader', 'publisher'];
 const immutable = stat => (stat.mode & 0o222) === 0;
 
@@ -72,7 +74,8 @@ export async function loadPackagedRtcRuntime(env, {
     } finally {
       await manifest.file.close();
     }
-    if (createHash('sha256').update(bytes).digest('hex') !== env.BILI_RTC_RUNTIME_SHA256) throw new Error();
+    const manifestDigest = createHash('sha256').update(bytes).digest('hex');
+    if (manifestDigest !== env.BILI_RTC_RUNTIME_SHA256) throw new Error();
     const { version, target, files, profile } = JSON.parse(bytes);
     if (version !== 1 || platform !== 'linux' || target?.platform !== platform || target.arch !== arch ||
         typeof target.abi !== 'string' || !/^[\w.-]{1,120}$/.test(target.abi) ||
@@ -128,6 +131,7 @@ export async function loadPackagedRtcRuntime(env, {
         rawOpening && typeof rawDisplayAspect !== 'function' ||
         await verifyRuntime({ artifacts, profile, target }) !== true) throw new Error();
 
+    const playbackReceipts = manifestDigest === playbackReceiptManifest;
     const supportsDuration = seconds => Number.isFinite(seconds) && seconds > 0 &&
       Math.ceil(seconds * 1000) <= profile.maxDurationMs;
     return {
@@ -139,7 +143,7 @@ export async function loadPackagedRtcRuntime(env, {
         }
         let prepared, profileJob, attachedAspect;
         return {
-          sample, initialRecordCount, rawOpening,
+          sample, initialRecordCount, rawOpening, playbackReceipts,
           publisherVideo: { width: profile.width, height: profile.height }, readerExecutable: artifacts.reader,
           readerLibraryDirectory: snapshot,
           async prepareProfile(input, records) {
