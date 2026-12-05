@@ -22,6 +22,10 @@ const home = process.env.FIXTURE_REMOTE_HOME;
 const r2Keys = ['R2_ACCOUNT_ID', 'R2_BUCKET', 'R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY'];
 assert.ok(r2Keys.every(key => process.env[key] === undefined), 'Unexpected R2 child environment');
 assert.ok(args.every(arg => !arg.includes('synthetic-r2-')), 'Unexpected R2 command argument');
+const signer = [process.env.AGORA_APP_ID, process.env.AGORA_APP_CERTIFICATE];
+const probeSigner = ['0'.repeat(32), '0'.repeat(32)];
+const rollbackImage = 'sha256:' + '3'.repeat(64);
+const candidateImage = 'sha256:' + '4'.repeat(64);
 
 switch (command) {
   case 'ssh': {
@@ -51,7 +55,32 @@ switch (command) {
   case 'sleep':
     break;
   case 'docker': {
+    if (!has('compose')) {
+      assert.deepEqual(signer, [undefined, undefined]);
+      if (has('version')) {
+        console.log(state.failure === 'rtc-abi' ? 'linux/amd64' : 'linux/arm64');
+      } else if (has('image')) {
+        console.log(value('--format') === '{{.Id}}' ? rollbackImage : 'linux/arm64 ' + rollbackImage);
+      } else if (has('inspect')) {
+        const format = value('--format');
+        if (format.startsWith('{{.Image}}')) {
+          console.log((state.failure === 'rtc-rollback' ? candidateImage : rollbackImage) + ' ' + state.backendDir);
+        } else {
+          console.log(args.at(-1) === '1'.repeat(64) ? 'fixture-rooms' : 'fixture-tls');
+        }
+      } else {
+        assert.ok(has('run') && has('none') && has('--read-only') && has(rollbackImage));
+        assert.ok(value('--mount').endsWith(',dst=/opt/bili-rtc,readonly'));
+        assert.equal(value('--tmpfs'), '/tmp:rw,exec,nosuid,nodev,size=192m,mode=1777');
+        assert.ok(args.some(arg => arg.includes('--check-rtc-runtime --require-playback-receipts')));
+        if (stage('rtc-runtime')) fail();
+      }
+      break;
+    }
     assert.equal(value('--project-name'), 'existing-project');
+    const owned = has('compose.rtc.yaml');
+    assert.deepEqual(signer, owned ? (has('up') ? ['a'.repeat(32), 'b'.repeat(32)] : probeSigner) :
+      [undefined, undefined]);
     const envFiles = args.flatMap((arg, index) => arg === '--env-file' ? [args[index + 1]] : []);
     assert.equal(envFiles[0], join(home, '.config/bili-watch-party/compose.env'));
     assert.ok(envFiles.length <= 2);
@@ -60,10 +89,15 @@ switch (command) {
       const currentRelease = join(home, '.local/share/bili-watch-party-deploy/r2-config', basename(process.cwd()) + '.env');
       assert.equal(envFiles[1], state.rollbackEnvFile ?? currentRelease);
     }
-    assert.ok(has('compose.yaml') && has('compose.release.yaml'));
+    assert.ok(args.some(arg => arg.endsWith('compose.yaml')) && args.some(arg => arg.endsWith('compose.release.yaml')));
+    if (has('ps')) {
+      console.log((has('app') ? '1' : '2').repeat(64));
+      break;
+    }
     if (has('config')) {
       const environment = { PUBLIC_ORIGIN: process.env.API_ORIGIN, WEB_ORIGIN: process.env.WEB_ORIGIN };
-      console.log(JSON.stringify({ services: { app: { environment }, caddy: { environment } } }));
+      console.log(JSON.stringify({ services: { app: { environment }, caddy: { environment } },
+        volumes: { rooms: { name: 'fixture-rooms' }, tls: { name: 'fixture-tls' } } }));
     } else if (has('build')) {
       if (stage('backend-build')) fail();
     } else if (has('pull')) {
@@ -134,6 +168,8 @@ switch (command) {
       } else if (url.pathname === '/v13/deployments/staged-fixture.vercel.app') {
         const projectId = stage('candidate-project') ? 'prj_other' : project;
         body = JSON.stringify({ id: candidateId, projectId, readyState: 'READY', target: 'production' });
+      } else if (url.pathname === '/v13/deployments/' + state.liveId) {
+        body = JSON.stringify({ id: state.liveId, projectId: project, readyState: 'READY', target: 'production' });
       } else if (url.pathname.startsWith(promotePath)) {
         assert.equal(value('--data'), '{}');
         const target = url.pathname.slice(promotePath.length);

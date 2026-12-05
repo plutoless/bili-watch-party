@@ -84,3 +84,16 @@ CI 的 R2 配置保存在 Vultr 的私有 `r2-config` 目录。发布根目录�
 实际生产首发由维护者另行启用。核对域名、凭据和既有卷后，运行当前 `main` 的 **Release production**。通过两个正式 HTTPS 域检查网页和后台的 SHA，再用公开片源在独立验收房间测试登录、审批、播放和跳转。记录 Actions 运行链接、日期、两端 SHA、HTTPS 和浏览器验收结果及是否复用原卷。配置、Cookie、邀请、媒体地址、影片及原始日志留在私有位置。
 
 For CI-built releases, compare the live web page's `watch-release` meta value and the live API's `/api/release` JSON `sha` to the expected release commit. Both should match it. If R2 is enabled, check the live page's CSP `media-src` for the configured media origin. These revision markers are release-build specific. For an older or manually built entry without them, confirm its revision from deployment records before reusing it.
+
+## Owned RTC release gate
+
+Leave the production variable `BILI_RTC_RELEASE_APPROVAL_SHA256` empty for ordinary releases. A nonempty value selects the exact release approved in the private server file `~/.config/bili-watch-party/rtc-release.json`. The release uses the file's SHA-256 and requires ownership by the deployment account, a mode-0700 configuration directory and a mode-0600 approval file. The approval contains:
+
+- `release`, `project`, `bundleDir` and `manifestSha256`, binding the exact candidate release, Compose project, canonical absolute private bundle directory and reviewed manifest.
+- `rollback` with `release`, `directory`, `image`, `composeEnvSha256`, `r2EnvSha256`, `roomsVolume`, `tlsVolume` and `webDeployment`. Record the actual current RTC-off release directory, full App image ID, current configuration digests, mounted volume names, and active READY Vercel deployment ID. Set `r2EnvSha256` to null when using the host configuration alone. Keep the R2 configuration identical during RTC activation.
+
+The enabled release passes the production `AGORA_APP_ID` and `AGORA_APP_CERTIFICATE` through the existing pinned SSH transport and supplies them to App during recreation. The candidate check uses synthetic values in a disposable network-disabled container. It checks the App loader bytes and the boot-time manifest, native dependencies and ABI under the App UID. The RTC overlay mounts the approved bundle read-only and gives App a private 192 MiB scratch tmpfs. Use the existing rollback command with the recorded RTC-off release and its exact configuration. A same-SHA activation reuses the retained image so its rollback tag survives.
+
+Establish placement through a separately authorized metadata-only readback or an equivalent operator receipt. Reuse the deploy identity and strict host key pin used by `scripts/release.sh`. Record the Docker host OS and architecture, selected App image ID and architecture, glibc, Node modules and N-API versions, FFmpeg/FFprobe and required libav SONAMEs. Record the exact rollback identities and whether the canonical private bundle and approved manifest are ready. Record the approved signing project's readiness as a status. Keep credential values and private configuration out of the receipt. End this readback before the archive upload, build, Compose recreation and Vercel promotion stages. The current Actions release dispatch performs a full deployment.
+
+The ordinary public BV/P support requirement remains a separate activation gate. [Issue #44](https://github.com/plutoless/bili-watch-party/issues/44) · [PRD #36](https://github.com/plutoless/bili-watch-party/issues/36)

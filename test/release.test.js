@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, statSync } from 'node:fs';
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -75,7 +76,7 @@ test('release comparison trusts the landed merge and rejects uncertain or non-do
 });
 
 test('production release on isolated Git, SSH, Compose and Vercel command boundaries', t => {
-  const dir = mkdtempSync(join(tmpdir(), 'watch-release-test-'));
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'watch-release-test-')));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const repo = join(dir, 'repo');
   const home = join(dir, 'remote');
@@ -84,10 +85,11 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   const stateFile = join(dir, 'state');
   const fixture = join(dir, 'release-command-fixture.js');
   for (const folder of [repo, conf, bin]) mkdirSync(folder, { recursive: true });
+  chmodSync(conf, 0o700);
   copyFileSync('test/release-command-fixture.js', fixture);
   chmodSync(fixture, 0o700);
   for (const command of ['ssh', 'flock', 'sleep', 'docker', 'vercel', 'curl']) symlinkSync(fixture, join(bin, command));
-  for (const file of ['compose.yaml', 'compose.release.yaml', 'Dockerfile', 'Caddyfile', '.dockerignore',
+  for (const file of ['compose.yaml', 'compose.release.yaml', 'compose.rtc.yaml', 'Dockerfile', 'Caddyfile', '.dockerignore',
     'package.json', 'package-lock.json', 'vercel.json', 'public', 'src', 'native', 'scripts', 'web']) {
     cpSync(file, join(repo, file), { recursive: true });
   }
@@ -132,7 +134,7 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
       cwd: repo, env: { ...env, RELEASE_SHA: sha, ...variables }, encoding: 'utf8',
     });
     const output = result.stdout + result.stderr;
-    assert.equal(/synthetic-ssh-key|synthetic-vercel-token|synthetic-password|synthetic-r2-/.test(output), false,
+    assert.equal(/synthetic-ssh-key|synthetic-vercel-token|synthetic-password|synthetic-r2-|a{32}|b{32}/.test(output), false,
       'Release output must exclude credential values');
     assert.equal(result.status, expected ? 1 : 0, output);
     if (expected) assert.match(output, expected);
@@ -157,7 +159,7 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   assert.equal(release(first, 'candidate-project', /候选网页不属于配置的项目/).backend, undefined);
   assert.equal(release(first, 'backend-build', /镜像构建或拉取失败/).backend, undefined);
   assert.equal(release(first, 'compose-up', /Compose 启动或健康检查失败/).liveId, undefined);
-  let state = release(first);
+  let state = release(first, '', undefined, { AGORA_APP_ID: 'a'.repeat(32), AGORA_APP_CERTIFICATE: 'b'.repeat(32) });
   assert.equal(state.liveId, 'dpl_' + first);
   assert.equal(state.backend, first);
   assert.equal(state.r2EnvFile, null);
@@ -180,6 +182,45 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   assert.equal(state.liveId, 'dpl_' + first);
   assert.equal(state.backend, second);
   assert.equal(release(second, '', undefined, custom).liveId, 'dpl_' + second);
+  const rtc = { BILI_RTC_RELEASE_APPROVAL_SHA256: '1'.repeat(64),
+    AGORA_APP_ID: 'a'.repeat(32), AGORA_APP_CERTIFICATE: 'b'.repeat(32) };
+  assert.deepEqual(release(second, '', /RTC signing configuration/, { ...rtc, AGORA_APP_CERTIFICATE: '' }).stages, []);
+  state = release(second, '', /RTC release approval/, rtc);
+  assert.equal(state.backend, second);
+  assert.ok(!state.stages.includes('compose-up'));
+  const approvalPath = join(conf, 'rtc-release.json');
+  const bundleDir = join(dir, 'synthetic-rtc-bundle');
+  mkdirSync(bundleDir);
+  const digest = content => createHash('sha256').update(content).digest('hex');
+  const rtcApproval = {
+    release: second, project: 'existing-project', bundleDir,
+    manifestSha256: 'cc20551bb9ae38de6b446fe6a44ff875f447cb0031c653c468e9e6bdb25c434a',
+    rollback: { release: second, directory: state.backendDir, image: 'sha256:' + '3'.repeat(64),
+      webDeployment: state.liveId, composeEnvSha256: digest(hostSettings), r2EnvSha256: null,
+      roomsVolume: 'fixture-rooms', tlsVolume: 'fixture-tls' },
+  };
+  function approveRtc(approval) {
+    const bytes = JSON.stringify(approval);
+    writeFileSync(approvalPath, bytes, { mode: 0o600 });
+    return { ...rtc, BILI_RTC_RELEASE_APPROVAL_SHA256: digest(bytes) };
+  }
+  state = release(second, '', /does not match this release or rollback/,
+    approveRtc({ ...rtcApproval, manifestSha256: '0'.repeat(64) }));
+  assert.ok(!state.stages.includes('compose-up'));
+  const approvedRtc = approveRtc(rtcApproval);
+  for (const [failure, expected] of [
+    ['rtc-abi', /requires a Linux ARM64 deployment host/],
+    ['rtc-rollback', /rollback image or live volume identity/],
+    ['rtc-runtime', /bundle, App loader or ABI verification failed/],
+  ]) {
+    state = release(second, failure, expected, approvedRtc);
+    assert.equal(state.backendDir, rtcApproval.rollback.directory);
+    assert.ok(!state.stages.includes('compose-up'));
+  }
+  state = release(second, '', undefined, approvedRtc);
+  assert.ok(state.stages.includes('rtc-runtime') && state.stages.includes('compose-up'));
+  assert.ok(state.stages.indexOf('rtc-runtime') < state.stages.indexOf('compose-up'));
+  assert.ok(!state.stages.includes('backend-build'), 'Same-SHA activation preserves the rollback image tag');
 
   const third = advance();
   const mediaOrigin = 'https://media.fixture.test';
