@@ -778,14 +778,14 @@ test('RTC decoded AAC overlap reaches both Room seats through profile custody', 
         const args = process.argv.slice(2);
         assert.equal(args[args.indexOf('-i') + 1], '/proc/self/fd/3');
         const filter = args[args.indexOf('-af') + 1];
-        assert.match(filter, /^aresample=48000:osf=s16:ochl=mono,asetnsamples=n=480:p=0,asettb=1\/48000,.*ashowinfo$/);
+        assert.match(filter, /^aresample=48000:osf=s16:ochl=mono,asetnsamples=n=480:p=0,asettb=1\\/48000,.*ashowinfo$/);
         const muxLimit = Number(args[args.indexOf('-frames:a') + 1]);
         assert.equal(muxLimit, 8);
         const mode = ${JSON.stringify(mode)};
         if (mode === 'timeout') {
           setTimeout(() => {}, 10000);
         } else {
-          const trim = /,atrim=end_sample=(\d+),ashowinfo$/.exec(filter);
+          const trim = /,atrim=end_sample=(\\d+),ashowinfo$/.exec(filter);
           const incoming = mode === 'overlap with buffered tail' ? 9 : 8;
           const accounted = trim ? Math.min(incoming, Number(trim[1]) / 480) : incoming;
           for (let index = 0; index < accounted; index++) {
