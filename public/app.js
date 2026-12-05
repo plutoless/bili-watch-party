@@ -18,7 +18,7 @@ const canShare = typeof navigator.share === 'function';
 let pollVersion = 0;
 let visitorJoin;
 let visitorPost;
-let actionPending = false;
+let pendingHostAction;
 let displayedRequests = '';
 let pollTimer;
 let failedAttempt;
@@ -32,6 +32,10 @@ let rtcState;
 let rtcSelection;
 let rtcNeedsGesture = false;
 let rtcReport;
+let roomPresentation;
+let pairedRoom;
+let terminalRoom;
+let roomViewError;
 const draftKey = 'watch-party-create';
 const uuidPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 
@@ -41,6 +45,10 @@ const statusLabels = {
   preparing: '正在准备视频',
   publishing: '正在发布视频',
   ready: '视频已就绪',
+  playing: '正在播放',
+  paused: '已暂停',
+  parking: '正在停播…',
+  parked: '已停播',
   'media-expired': '公开视频已过期',
   failed: '导入失败',
   pending: '等待房主批准',
@@ -59,6 +67,7 @@ const statusLabels = {
 };
 
 function show(section) {
+  if (section === 'signin') roomPresentation?.hide();
   byId('startup').hidden = true;
   for (const name of ['signin', 'home', 'room', 'pair']) byId(name).hidden = name !== section;
   byId('site-header').hidden = section === 'home' || section === 'pair' || (section === 'room' && roomMode === 'paired');
@@ -184,9 +193,18 @@ function render(room) {
   if (!visitor) renderHostTools(room);
 }
 
-function pairedTerminal(state) {
+function pairedTerminal(state, room) {
   rtcState = undefined;
   rtcNeedsGesture = false;
+  if (roomPresentation) {
+    stopPlayer();
+    const role = room?.role ?? pairedRoom?.role ?? terminalRoom?.role;
+    pairedRoom = undefined;
+    terminalRoom = { phase: 'terminal', status: state, label: statusLabels[state], role,
+      title: room && state !== 'ended' ? room.title || room.bvid + ' · P' + room.part : '观影房间' };
+    roomPresentation.show(terminalRoom);
+    return;
+  }
   showTerminal(state);
   byId('room-opening-actions').hidden = true;
   byId('rtc-controls').hidden = true;
@@ -201,6 +219,19 @@ function formatRoomTime(seconds) {
 
 function renderPairedRoom(room) {
   roomMode = 'paired';
+  if (roomPresentation) {
+    if (room.status === 'ended') return pairedTerminal('ended', room);
+    if (room.playback?.phase === 'expired') return pairedTerminal('room-expired', room);
+    if (room.playbackTerminal) {
+      return pairedTerminal(room.playbackTerminal === 'failed' ? 'playback-failed' : room.playbackTerminal, room);
+    }
+    terminalRoom = roomViewError = undefined;
+    pairedRoom = room;
+    failedAttempt = room.error?.retryable ? room.attempt : undefined;
+    renderRtc(room);
+    publishPairedRoom();
+    return;
+  }
   byId('site-header').hidden = true;
   byId('room').classList.add('paired-room');
   byId('room-banner').hidden = false;
@@ -234,13 +265,14 @@ function renderPairedRoom(room) {
   const duration = byId('room-duration');
   duration.hidden = !Number.isFinite(room.duration);
   if (!duration.hidden) setText(duration, formatRoomTime(room.duration));
-  renderRtc(room, otherRole, other);
+  renderRtc(room);
 }
 
 function detachRtc() {
   if (!rtcSelection) return;
   rtcSelection.connection?.detach();
   rtcSelection = rtcReport = undefined;
+  if (roomPresentation) return;
   const preview = byId('room-preview');
   byId('rtc-video').hidden = true;
   preview.classList.remove('has-video');
@@ -251,6 +283,7 @@ function rtcActive(state = rtcState) {
 }
 
 function renderRtcPermission() {
+  if (roomPresentation) return publishPairedRoom();
   const allow = byId('allow-opening');
   allow.hidden = !rtcNeedsGesture || !rtcState;
   allow.disabled = !(rtcSelection?.tracksReady && !rtcSelection.lost && !rtcSelection.authorizing);
@@ -260,30 +293,33 @@ function queueRtcReport(selected, action) {
   if (rtcSelection !== selected || (rtcActive() && action !== 'lost')) return;
   const { scope, proof } = selected.receiver;
   rtcReport = { action, revision: rtcState.revision, publication: scope.generation, proof };
-  if (!actionPending) scheduleRoomPoll();
+  if (!pendingHostAction) scheduleRoomPoll();
 }
 
 function rtcLost(selected) {
   if (rtcSelection !== selected || selected.lost) return;
   selected.lost = true;
   selected.connection?.detach();
-  byId('rtc-video').hidden = true;
-  byId('room-preview').classList.remove('has-video');
+  if (!roomPresentation) {
+    byId('rtc-video').hidden = true;
+    byId('room-preview').classList.remove('has-video');
+    setText(byId('presence-status'), '本端播放器连接已中断。');
+  }
   renderRtcPermission();
-  setText(byId('presence-status'), '本端播放器连接已中断。');
   queueRtcReport(selected, 'lost');
 }
 
 async function authorizeRtc(selected, gesture) {
   if (!selected?.connection || selected.authorizing || selected.lost) return;
   selected.authorizing = true;
-  byId('allow-opening').disabled = true;
+  if (roomPresentation) publishPairedRoom();
+  else byId('allow-opening').disabled = true;
   try {
     await selected.connection.authorize({ gesture });
     if (rtcSelection !== selected || selected.lost) return;
     rtcNeedsGesture = false;
     selected.authorized = true;
-    byId('allow-opening').hidden = true;
+    if (!roomPresentation) byId('allow-opening').hidden = true;
     queueRtcReport(selected, 'ready');
   } catch (error) {
     if (rtcSelection !== selected || selected.lost) return;
@@ -297,25 +333,22 @@ async function authorizeRtc(selected, gesture) {
   }
 }
 
-function renderRtc(room, otherRole, other) {
+function renderRtc(room) {
   const state = room.playback;
   const live = rtcActive(state);
   if (!state || state.seats[room.role] === 'idle' || state.unsupportedSource) rtcNeedsGesture = false;
   if (!state || state.revision !== rtcState?.revision || state.publication !== rtcState?.publication ||
       live && (!state.receiving || state.receiver && rtcSelection?.receiver.proof !== state.receiver.proof)) detachRtc();
   rtcState = state;
-  const actions = byId('room-opening-actions');
-  actions.hidden = !state;
-  const control = state?.control;
-  byId('rtc-controls').hidden = room.role !== 'host' || !control;
+  if (!roomPresentation) {
+    byId('room-opening-actions').hidden = !state;
+    byId('rtc-controls').hidden = room.role !== 'host' || !state?.control;
+  }
   if (!state) return;
 
-  const { phase, seats, receiver, failure, retiring } = state;
+  const { phase, receiver, control } = state;
   const host = room.role === 'host';
-  const local = seats[room.role];
-  const peer = seats[otherRole];
-  const video = byId('rtc-video');
-  const preview = byId('room-preview');
+  const video = roomPresentation?.video ?? byId('rtc-video');
   const scope = receiver?.scope;
   if ((phase === 'receiving' || live) && !rtcSelection && scope && scope.roomId === room.id && scope.attempt === room.attempt &&
       scope?.epoch === state.revision && scope?.generation === state.publication) {
@@ -330,10 +363,12 @@ function renderRtc(room, otherRole, other) {
         binding: receiver, scope: {
           roomId: room.id, attempt: room.attempt, epoch: state.revision, version: 0, generation: state.publication,
         }, video,
-        onLoss: () => rtcLost(selected), opening: () => !rtcActive(),
+        onLoss: () => rtcLost(selected), opening: () => !rtcActive(), loadSdk: roomPresentation?.loadSdk,
       });
-      video.hidden = false;
-      preview.classList.add('has-video');
+      if (!roomPresentation) {
+        video.hidden = false;
+        byId('room-preview').classList.add('has-video');
+      }
       void selected.connection.tracksReady.then(() => {
         if (rtcSelection !== selected || selected.lost) return;
         selected.tracksReady = true;
@@ -346,9 +381,10 @@ function renderRtc(room, otherRole, other) {
       rtcLost(selected);
     }
   }
+  if (roomPresentation) return;
   if (live) {
-    byId('title').closest('.room-heading').before(preview);
-    setText(byId('status'), phase === 'paused' ? '已暂停' : '正在播放');
+    byId('title').closest('.room-heading').before(byId('room-preview'));
+    setText(byId('status'), statusLabels[phase]);
   }
   if (control && host) {
     setText(byId('rtc-toggle'), phase === 'paused' ? '播放' : '暂停');
@@ -358,17 +394,53 @@ function renderRtc(room, otherRole, other) {
     byId('rtc-seek').max = room.duration;
     byId('rtc-seek').placeholder = String(control.position);
   }
-  const saved = Number.isFinite(state.savedPosition) ? formatRoomTime(state.savedPosition) : undefined;
-  const parked = phase === 'parked';
-  if (parked) setText(byId('status'), '已停播');
-  const message = live ? (rtcNeedsGesture ? '浏览器需要你允许播放。'
-    : !rtcSelection?.tracksReady || rtcSelection.lost ? '正在重新连接…'
+  if (phase === 'parked') setText(byId('status'), statusLabels.parked);
+  setText(byId('presence-status'), roomFeedback(room));
+  const confirm = byId('confirm-opening');
+  setText(confirm, openingLabel(room));
+  confirm.hidden = !canResume(room) && !canConfirm(room);
+  byId('cancel-opening').hidden = !host || !state.canCancel;
+  renderRtcPermission();
+}
+
+function openingLabel(room) {
+  if (room.playback.phase === 'parked') return '从 ' + formatRoomTime(room.playback.savedPosition) + ' 继续';
+  return room.playback.failure === 'unavailable' ? '重试播放器' : room.role === 'host' ? '开始一起看' : '加入观看';
+}
+
+function canResume(room) {
+  return room.role === 'host' && room.playback?.phase === 'parked' && room.playback.canResume === true;
+}
+
+function canConfirm(room) {
+  const state = room.playback;
+  return state && !rtcActive(state) && state.phase !== 'parking' && state.phase !== 'parked' &&
+    !state.retiring && !state.unsupportedSource &&
+    (state.failure === 'unavailable' || state.seats[room.role] === 'idle') && room.status !== 'failed';
+}
+
+function roomFeedback(room) {
+  const host = room.role === 'host';
+  const otherRole = host ? 'guest' : 'host';
+  const other = host ? '访客' : '房主';
+  const state = room.playback;
+  if (!state) return room.presence[otherRole] ? other + '在线' : '等待' + other + '进入';
+  const { phase, seats, failure, retiring, control } = state;
+  if (phase === 'parked') {
+    const saved = '已保存进度 ' + formatRoomTime(state.savedPosition);
+    return host ? saved + '。' : saved + '，等待房主继续。';
+  }
+  const local = seats[room.role];
+  const peer = seats[otherRole];
+  const reconnecting = !rtcSelection?.tracksReady || rtcSelection.lost;
+  const needsGesture = rtcNeedsGesture && (!roomPresentation || !reconnecting);
+  return rtcActive(state) ? (needsGesture ? '浏览器需要你允许播放。'
+    : reconnecting ? '正在重新连接…'
     : phase === 'playing' && !rtcSelection.authorized ? '正在尝试本机播放…'
     : control?.pending ? '正在应用播放操作…'
     : control?.failure === 'unconfirmed' ? '无法确认播放操作结果。'
     : host && control?.failure ? '播放操作未执行。'
     : room.presence[otherRole] ? '' : other + '连接中断。')
-    : parked ? (host ? '已保存进度 ' + saved + '。' : '已保存进度 ' + saved + '，等待房主继续。')
     : state.unsupportedSource ? '此视频不符合当前 RTC 播放配置。导入已保留，请用其他视频新建观影。'
     : retiring ? (failure === 'cleanup' ? '无法确认播放器已关闭。' : '正在关闭播放器…')
     : failure === 'cancelled' ? '已取消开播。'
@@ -383,14 +455,51 @@ function renderRtc(room, otherRole, other) {
     : peer === 'idle' ? '等待' + other + (host ? '加入观看。' : '开始一起看。')
     : room.status !== 'ready' ? '等待视频导入完成。'
     : local === 'ready' ? '等待' + other + '的播放器就绪。' : '正在准备本端播放器…';
-  setText(byId('presence-status'), message);
-  const confirm = byId('confirm-opening');
-  const retryPlayer = failure === 'unavailable';
-  setText(confirm, parked ? '从 ' + saved + ' 继续'
-    : retryPlayer ? '重试播放器' : host ? '开始一起看' : '加入观看');
-  confirm.hidden = parked ? !state.canResume : live || retiring || state.unsupportedSource || !retryPlayer && local !== 'idle' || room.status === 'failed';
-  byId('cancel-opening').hidden = !host || !state.canCancel;
-  renderRtcPermission();
+}
+
+function roomActions(room) {
+  const state = room.playback;
+  const availability = (blocked = false) => pendingHostAction || blocked ? 'disabled' : 'enabled';
+  const actions = {};
+  if (canConfirm(room)) actions.confirm = availability();
+  if (canResume(room)) actions.resume = availability();
+  if (rtcNeedsGesture && state) {
+    actions.allow = rtcSelection?.tracksReady && !rtcSelection.lost && !rtcSelection.authorizing
+      ? 'enabled' : 'disabled';
+  }
+  if (room.role === 'host') {
+    if (failedAttempt) actions.retry = availability();
+    if (state?.canCancel) actions.cancel = availability();
+    if (state?.control) {
+      const blocked = Boolean(state.control.pending) || state.control.failure === 'unconfirmed';
+      actions[state.phase === 'paused' ? 'play' : 'pause'] = availability(blocked);
+      actions.seek = availability(blocked);
+      actions.end = availability();
+    }
+  }
+  return actions;
+}
+
+function publishPairedRoom(error) {
+  if (!roomPresentation || !pairedRoom) return;
+  if (error !== undefined) roomViewError = error;
+  const room = pairedRoom;
+  const state = room.playback;
+  const viewing = rtcActive(state);
+  const parkingPhase = state?.phase === 'parking' || state?.phase === 'parked' ? state.phase : undefined;
+  const status = viewing ? state.phase : parkingPhase ?? room.status;
+  const actions = roomActions(room);
+  roomPresentation.show({
+    phase: viewing ? 'viewing' : parkingPhase ?? 'opening',
+    role: room.role, title: room.title || room.bvid + ' · P' + room.part,
+    detail: room.partTitle, status, label: statusLabels[status],
+    feedback: !viewing && rtcSelection?.lost ? '本端播放器连接已中断。' : roomFeedback(room),
+    error: roomViewError || room.error?.message || '',
+    duration: Number.isFinite(room.duration) ? room.duration : undefined,
+    position: state?.control?.position, actions,
+    openingLabel: actions.confirm || actions.resume ? openingLabel(room) : undefined,
+    hasVideo: Boolean(rtcSelection?.connection && !rtcSelection.lost),
+  });
 }
 
 function renderHostTools({ invitation, occupied, requests, id }) {
@@ -532,6 +641,7 @@ async function refreshRoom(claim = false) {
       renderPairedRoom(room);
     } else {
       roomMode = 'legacy';
+      roomPresentation?.hide();
       render(room);
     }
     if (roomKeepsPolling(room)) scheduleRoomPoll();
@@ -539,29 +649,43 @@ async function refreshRoom(claim = false) {
     if (version !== pollVersion) return;
     if (error.status === 401) return pairedTerminal('unauthorized');
     if (error.status === 409) return pairedTerminal('superseded');
-    if (error.status === 404) return showTerminal('missing');
-    roomError.textContent = error.message;
+    if (error.status === 404) {
+      return roomPresentation ? pairedTerminal('missing') : showTerminal('missing');
+    }
+    if (roomPresentation && roomMode !== 'legacy') {
+      if (pairedRoom) publishPairedRoom(error.message);
+      else roomPresentation.show(terminalRoom
+        ? { ...terminalRoom, error: error.message }
+        : { phase: 'loading', error: error.message });
+    } else roomError.textContent = error.message;
     pollTimer = setTimeout(() => refreshRoom(claim), 2000);
   }
 }
 
 async function hostAction(action, body, button, message = actionMessage) {
-  if (actionPending || button.disabled) return;
-  actionPending = true;
+  if (pendingHostAction || button?.disabled) return;
+  const projected = !button;
+  const pending = pendingHostAction = { button };
   pollVersion++;
   clearTimeout(pollTimer);
-  button.disabled = true;
-  message.textContent = '';
+  if (projected) publishPairedRoom('');
+  else {
+    button.disabled = true;
+    message.textContent = '';
+  }
   let resume = true;
+  let feedback;
   try {
     const room = await request(roomPath + '/' + action, roomMode === 'paired' ? { ...body, binding } : body);
-    button.disabled = false;
+    if (pendingHostAction !== pending) return;
+    if (button) button.disabled = false;
     if (roomMode === 'paired') renderPairedRoom(room);
     else render(room);
-    if (room.playbackConflict) message.textContent = '播放状态已更新，请重试。';
+    if (room.playbackConflict) feedback = '播放状态已更新，请重试。';
     resume = roomKeepsPolling(room);
   } catch (error) {
-    button.disabled = false;
+    if (pendingHostAction !== pending) return;
+    if (button) button.disabled = false;
     if (roomMode === 'paired' && [401, 409].includes(error.status)) {
       resume = false;
       pairedTerminal(error.status === 401 ? 'unauthorized' : 'superseded');
@@ -569,17 +693,24 @@ async function hostAction(action, body, button, message = actionMessage) {
       resume = false;
       show('signin');
     } else {
-      message.textContent = error.message;
+      feedback = error.message;
     }
   } finally {
-    actionPending = false;
-    if (resume) scheduleRoomPoll();
+    if (pendingHostAction === pending) {
+      pendingHostAction = undefined;
+      if (projected) publishPairedRoom(feedback);
+      else if (feedback) message.textContent = feedback;
+      if (resume) scheduleRoomPoll();
+    }
   }
 }
 
 function openHostPage() {
   show(roomPath ? 'room' : 'home');
-  if (roomPath) refreshRoom(true);
+  if (roomPath) {
+    roomPresentation?.show({ phase: 'loading' });
+    refreshRoom(true);
+  }
 }
 
 byId('room-signin').addEventListener('click', () => show('signin'));
@@ -634,15 +765,20 @@ sourceForm.addEventListener('submit', async event => {
 });
 
 retry.addEventListener('click', () => hostAction('retry', { attempt: failedAttempt }, retry, roomError));
-for (const [id, openingAction] of [['confirm-opening', 'confirm'], ['cancel-opening', 'cancel']]) {
+function sendRtcOpening(action, button) {
+  if (!rtcState || pendingHostAction) return;
+  if (action === 'resume' && (rtcState.phase !== 'parked' || !rtcState.canResume)) return;
+  if (action === 'confirm' || action === 'resume') {
+    rtcReceiver ??= createRtcReceiver();
+    void rtcReceiver.prime(roomPresentation?.video ?? byId('rtc-video')).catch(() => {});
+  }
+  void hostAction('playback', { action, revision: rtcState.revision }, button, roomError);
+}
+
+for (const [id, action] of [['confirm-opening', 'confirm'], ['cancel-opening', 'cancel']]) {
   byId(id).addEventListener('click', event => {
-    if (!rtcState || actionPending) return;
-    const action = openingAction === 'confirm' && rtcState.phase === 'parked' ? 'resume' : openingAction;
-    if (action === 'confirm' || action === 'resume') {
-      rtcReceiver ??= createRtcReceiver();
-      void rtcReceiver.prime(byId('rtc-video')).catch(() => {});
-    }
-    void hostAction('playback', { action, revision: rtcState.revision }, event.currentTarget, roomError);
+    const command = action === 'confirm' && rtcState?.phase === 'parked' ? 'resume' : action;
+    sendRtcOpening(command, event.currentTarget);
   });
 }
 byId('allow-opening').addEventListener('click', () => { if (rtcSelection?.tracksReady) void authorizeRtc(rtcSelection, true); });
@@ -857,41 +993,108 @@ async function connect() {
   }
 }
 
-if (visitor) {
-  byId('back').hidden = true;
-  show('room');
-  window.addEventListener('hashchange', startVisitorJoin);
-  startVisitorJoin();
-} else if (path === '/pair') {
-  show('pair');
-  window.addEventListener('hashchange', enterPairing);
-  enterPairing();
-} else if (roomPath) {
-  show('room');
-  refreshRoom(true);
-  window.addEventListener('pagehide', () => {
-    if (rtcSelection && !rtcActive()) {
-      rtcLost(rtcSelection);
-      if (rtcReport) void fetch(apiOrigin + roomPath + '/playback', {
-        method: 'POST', credentials: 'include', keepalive: true,
-        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...rtcReport, binding }),
-      }).catch(() => {});
-    }
-    detachRtc();
-    pollVersion++;
-    clearTimeout(pollTimer);
-  });
-  window.addEventListener('pageshow', event => {
-    if (event.persisted && !byId('room').hidden) refreshRoom(!roomMode || (roomMode === 'paired' && !binding));
-  });
-  document.addEventListener?.('visibilitychange', () => {
-    if (document.hidden && rtcSelection?.authorized && !rtcActive()) rtcLost(rtcSelection);
-  });
-} else {
-  const draft = readTabState(draftKey);
-  if (typeof draft?.url === 'string') {
-    viewingDraft = draft;
-    byId('source').value = draft.url;
+function onRoomPageHide() {
+  if (rtcSelection && !rtcActive()) {
+    rtcLost(rtcSelection);
+    if (rtcReport) void fetch(apiOrigin + roomPath + '/playback', {
+      method: 'POST', credentials: 'include', keepalive: true,
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...rtcReport, binding }),
+    }).catch(() => {});
   }
-  connect();
+  detachRtc();
+  if (roomPresentation) {
+    if (pendingHostAction?.button) pendingHostAction.button.disabled = false;
+    pendingHostAction = undefined;
+  }
+  pollVersion++;
+  clearTimeout(pollTimer);
 }
+
+function onRoomPageShow(event) {
+  const showingRoom = roomPresentation ? byId('signin').hidden : !byId('room').hidden;
+  if (!event.persisted || !showingRoom) return;
+  if (rtcActive()) publishPairedRoom();
+  refreshRoom(!roomMode || (roomMode === 'paired' && !binding));
+}
+
+function onRoomVisibility() {
+  if (document.hidden && rtcSelection?.authorized && !rtcActive()) rtcLost(rtcSelection);
+}
+
+function startRoom(presentation) {
+  roomPresentation = presentation;
+  openHostPage();
+  window.addEventListener('pagehide', onRoomPageHide);
+  window.addEventListener('pageshow', onRoomPageShow);
+  document.addEventListener?.('visibilitychange', onRoomVisibility);
+  let stopped = false;
+  return () => {
+    if (stopped) return;
+    stopped = true;
+    onRoomPageHide();
+    window.removeEventListener('pagehide', onRoomPageHide);
+    window.removeEventListener('pageshow', onRoomPageShow);
+    document.removeEventListener('visibilitychange', onRoomVisibility);
+    if (roomPresentation) {
+      stopPlayer();
+      roomPresentation = pairedRoom = terminalRoom = roomViewError = rtcState = roomMode = binding = undefined;
+      rtcNeedsGesture = false;
+    }
+  };
+}
+
+function performRoomAction(action, position) {
+  if (action === 'sign-in' && terminalRoom?.status === 'unauthorized') {
+    show('signin');
+    return;
+  }
+  if (!pairedRoom || roomActions(pairedRoom)[action] !== 'enabled') return;
+  switch (action) {
+    case 'allow':
+      void authorizeRtc(rtcSelection, true);
+      break;
+    case 'confirm':
+    case 'resume':
+    case 'cancel':
+      sendRtcOpening(action);
+      break;
+    case 'retry':
+      void hostAction('retry', { attempt: failedAttempt });
+      break;
+    case 'play':
+    case 'pause':
+    case 'end':
+      sendRtcControl(action);
+      break;
+    case 'seek':
+      if (Number.isFinite(position)) sendRtcControl('seek', undefined, { position });
+      break;
+  }
+}
+
+function startLegacyApp() {
+  if (visitor) {
+    byId('back').hidden = true;
+    show('room');
+    window.addEventListener('hashchange', startVisitorJoin);
+    startVisitorJoin();
+  } else if (path === '/pair') {
+    show('pair');
+    window.addEventListener('hashchange', enterPairing);
+    enterPairing();
+  } else if (roomPath) {
+    startRoom();
+  } else {
+    const draft = readTabState(draftKey);
+    if (typeof draft?.url === 'string') {
+      viewingDraft = draft;
+      byId('source').value = draft.url;
+    }
+    connect();
+  }
+}
+
+// The static candidate supplies the Room view and SDK explicitly.
+if (!document.querySelector('meta[name="watch-web-candidate"]')) startLegacyApp();
+
+export { startRoom, performRoomAction, startLegacyApp };

@@ -64,6 +64,7 @@ function roomFixture({ publicMedia = false, duration = 120 } = {}) {
 
   function open(role) {
     const video = new EventTarget();
+    const detached = new Set();
     const elements = new Map([['video', video]]);
     let position = 0;
     let updatedAt = now;
@@ -96,7 +97,9 @@ function roomFixture({ publicMedia = false, duration = 120 } = {}) {
       return elements.get(id);
     };
     const context = {
-      document: Object.assign(new EventTarget(), { getElementById: element, hidden: false }),
+      document: Object.assign(new EventTarget(), {
+        getElementById: id => detached.has(id) ? null : element(id), hidden: false,
+      }),
       window: new EventTarget(),
       crypto: { randomUUID },
       sessionStorage: { getItem: key => saved[role].get(key) ?? null,
@@ -178,7 +181,7 @@ function roomFixture({ publicMedia = false, duration = 120 } = {}) {
       apiOrigin: '', roomPath: '/rooms/synthetic', role,
     });
     player.load(publicMedia ? 'https://media.fixture.test/synthetic.mp4' : '/media/synthetic.mp4', publicMedia);
-    return { player, video, element, seeks };
+    return { player, video, element, seeks, detached };
   }
 
   let host = open('host');
@@ -242,6 +245,31 @@ test('the host can still end the room when a naturally ended public video expire
   assert.equal(video.crossOrigin, 'anonymous');
   assert.equal(element('end-after-playback').hidden, true, 'reimport must not reveal the previous playback end control');
   assert.equal(element('end-room').hidden, false);
+});
+
+test('queued legacy media events keep their own End control during a candidate remount', async () => {
+  const app = roomFixture({ publicMedia: true, duration: 6 });
+  const { player, element, video, detached } = app.host;
+  await app.start();
+  let emptied;
+  video.load = () => { emptied = () => video.dispatchEvent(new Event('emptied')); };
+  player.stop();
+  const ownedEnd = element('end-room');
+  assert.equal(ownedEnd.hidden, false);
+
+  // The candidate keeps #player while its unresolved Room lookup holds the host tools off-document.
+  detached.add('end-room');
+  emptied();
+  await turn();
+  assert.equal(element('player').hidden, true);
+  await app.advance(1000);
+
+  detached.delete('end-room');
+  player.load('https://media.fixture.test/reimported.mp4', true);
+  await app.advance(250);
+  assert.equal(element('player').hidden, false);
+  assert.notEqual(element('playback-status').textContent, '正在连接播放状态…');
+  assert.equal(ownedEnd.hidden, false);
 });
 
 test('a naturally ended public video can still replay from zero', async () => {

@@ -13,6 +13,8 @@ async function candidateRouter(openPairing: boolean) {
   const pairingReturn = location.pathname === '/' ? takePairingReturn() : null;
   const invitation = location.pathname.startsWith('/invite/')
     ? await mountInvitation(location.pathname.replace('/invite/', '/api/rooms/')) : null;
+  const roomModule = location.pathname.startsWith('/rooms/') ? await import('./room-page') : null;
+  const room = await roomModule?.prepareRoomPage();
   const homeRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: '/',
@@ -31,8 +33,13 @@ async function candidateRouter(openPairing: boolean) {
       return invitation && <GuestInvitationPage roomId={roomId} playback={invitation.playback} />;
     },
   });
-  const router = createRouter({ routeTree: rootRoute.addChildren([homeRoute, pairingRoute, invitationRoute]) });
-  return { router, mount: invitation?.mount ?? document.querySelector('main') };
+  const roomRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: '/rooms/$roomId',
+    component: () => roomModule && room && <roomModule.RoomPage {...room} />,
+  });
+  const router = createRouter({ routeTree: rootRoute.addChildren([homeRoute, pairingRoute, invitationRoute, roomRoute]) });
+  return { router, mount: room?.mount ?? invitation?.mount ?? document.querySelector('main') };
 }
 
 declare module '@tanstack/react-router' {

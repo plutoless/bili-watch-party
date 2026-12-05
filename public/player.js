@@ -79,6 +79,8 @@ export function createPlayer({ apiOrigin, roomPath, role }) {
   const prepare = byId('prepare');
   const play = byId('play');
   const seek = byId('seek');
+  // The Room can temporarily detach the host tools while this player is retained.
+  const endRoom = byId('end-room');
   const host = role === 'host';
   const rateDriftLimit = host ? 0.075 : 0.42;
   const rateDriftSettled = host ? 0.04 : 0.12;
@@ -193,7 +195,7 @@ export function createPlayer({ apiOrigin, roomPath, role }) {
     play.hidden = !host;
     setText('play', state?.wantsPlay ? '暂停' : state?.ended ? '重播' : '播放');
     byId('end-after-playback').hidden = !host || !state?.ended;
-    byId('end-room').hidden = Boolean(state?.ended);
+    endRoom.hidden = Boolean(state?.ended);
     const canPauseSeek = state?.wantsPlay && queuedCommand?.action === 'seek';
     play.disabled = !canToggle || Boolean(queuedCommand && !canPauseSeek);
     byId('seek-controls').hidden = !host || Boolean(state?.ended);
@@ -775,7 +777,7 @@ export function createPlayer({ apiOrigin, roomPath, role }) {
     video.removeAttribute('src');
     video.load();
     byId('player').hidden = true;
-    if (host) byId('end-room').hidden = false;
+    if (host) endRoom.hidden = false;
   }
 
   return {

@@ -21,11 +21,13 @@ const output = new URL('../dist/', import.meta.url);
 const source = new URL('../public/', import.meta.url);
 const hostCandidate = process.argv.includes('--host-candidate');
 const html = await readFile(new URL('index.html', source), 'utf8');
-const rtcSdk = process.env.RTC_WEB_SDK_FILE === undefined ? undefined : await readRtcSdk(process.env.RTC_WEB_SDK_FILE);
+const rtcSdk = !hostCandidate && process.env.RTC_WEB_SDK_FILE !== undefined
+  ? await readRtcSdk(process.env.RTC_WEB_SDK_FILE) : undefined;
+const rtcEnabled = hostCandidate || Boolean(rtcSdk);
 const policy = "default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; " +
-  'connect-src ' + origin.origin + (rtcSdk ? ' ' + rtcConnect : '') +
+  'connect-src ' + origin.origin + (rtcEnabled ? ' ' + rtcConnect : '') +
   '; media-src ' + origin.origin + (mediaOrigin ? ' ' + mediaOrigin : '') +
-  (rtcSdk ? " blob:; worker-src 'self' blob:" : '');
+  (rtcEnabled ? " blob:; worker-src 'self' blob:" : '');
 const page = html.replace('<meta charset="utf-8">', `<meta charset="utf-8">
   <meta http-equiv="Content-Security-Policy" content="${policy}">
   <meta name="watch-api-origin" content="${origin.origin}">` +
@@ -46,7 +48,8 @@ if (hostCandidate) {
   });
   const manifest = new URL('.vite/manifest.json', output);
   const { file } = JSON.parse(await readFile(manifest, 'utf8'))['src/entry.ts'];
-  entry = entry.replace(legacyEntry, `<script type="module" src="/${file}"></script>`);
+  entry = entry.replace(legacyEntry, `<meta name="watch-web-candidate" content="react">
+  <script type="module" src="/${file}"></script>`);
   await rm(new URL('.vite/', output), { recursive: true, force: true });
 }
 await writeFile(new URL('index.html', output), entry);

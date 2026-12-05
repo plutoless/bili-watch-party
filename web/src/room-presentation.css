@@ -1,0 +1,13 @@
+.room-presentation #room-preview.has-video {
+  margin-bottom: .75rem;
+}
+
+.room-presentation #room-duration {
+  flex-shrink: 0;
+  margin-inline-start: auto;
+}
+
+.room-presentation #rtc-toggle[aria-disabled="true"] {
+  opacity: .62;
+  cursor: wait;
+}
