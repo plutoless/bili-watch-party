@@ -192,7 +192,8 @@ test('host candidate keeps the split HTTPS sign-in, homepage and Room handoff in
     assert.equal(draft.requestId, expired.request().postDataJSON().requestId);
     const { id } = await creation.json();
     await page.waitForURL(webOrigin + '/rooms/' + id);
-    await page.locator('#room').waitFor();
+    await page.locator('.room-presentation #room-role').filter({ hasText: '房主' }).waitFor();
+    await page.locator('.room-presentation #status[data-status="failed"]').waitFor();
     assert.equal(await page.locator('meta[name="watch-release"]').getAttribute('content'), releaseSha);
     assert.equal(await page.evaluate(() => sessionStorage.getItem('watch-party-create')), null);
     await page.unroute(creationUrl);

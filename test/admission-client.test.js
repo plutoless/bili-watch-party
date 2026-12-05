@@ -10,13 +10,13 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { startServer } from '../src/server.js';
 
-const source = (await readFile(new URL('../public/app.js', import.meta.url), 'utf8')).replace(/^import .*\n/gm, '');
+const source = (await readFile(new URL('../public/app.js', import.meta.url), 'utf8')).replace(/^(?:import|export) .*\n/gm, '');
 const pending = requestId => ({ state: 'pending', requestId });
 const importing = { state: 'approved', room: { status: 'preparing', attempt: 1, mediaUrl: null } };
 const ready = { state: 'approved', room: { status: 'ready', mediaUrl: '/media/synthetic.mp4' } };
 
 function visitorPage(transport, {
-  path = '/invite/synthetic', hash = 'initial', transportClock = AbortSignal, createRtcReceiver,
+  path = '/invite/synthetic', hash = 'initial', transportClock = AbortSignal, createRtcReceiver, presentation,
 } = {}) {
   const elements = new Map();
   const timers = new Map();
@@ -32,8 +32,12 @@ function visitorPage(transport, {
     }));
     return elements.get(id);
   };
-  runInNewContext(source, {
-    window, location, navigator: {}, document: { getElementById: element, querySelector() {} },
+  const document = Object.assign(new EventTarget(), {
+    getElementById: element,
+    querySelector(selector) { return presentation && selector === 'meta[name="watch-web-candidate"]' ? {} : null; },
+  });
+  const act = runInNewContext(source + (presentation ? '\nstartRoom(presentation); performRoomAction;' : ''), {
+    window, location, navigator: {}, document, presentation,
     history: { replaceState() { historyWrites++; location.hash = ''; } },
     performance: { now: () => now }, AbortController, AbortSignal: transportClock,
     crypto: { randomUUID }, createRtcReceiver,
@@ -52,7 +56,7 @@ function visitorPage(transport, {
     },
   });
   return {
-    element, requests, loads, location,
+    element, requests, loads, location, act,
     get historyWrites() { return historyWrites; },
     get delays() { return [...timers.values()].map(timer => timer.at - now); },
     async reply(index, body) {
@@ -73,6 +77,128 @@ function visitorPage(transport, {
     },
   };
 }
+
+test('the candidate Room projects role actions and fences stale Ready after host cancellation', async () => {
+  const scope = { roomId: randomUUID(), attempt: 1, epoch: randomUUID(), version: 0, generation: randomUUID() };
+  const room = { id: scope.roomId, attempt: 1, status: 'ready', title: 'Synthetic feature',
+    partTitle: 'First part', duration: 30, presence: { host: true, guest: true } };
+  function opening(role, phase, fields) {
+    return { ...room, role, playback: { revision: scope.epoch, phase, ...fields } };
+  }
+  function page(role, blocked) {
+    const views = [];
+    const authorization = Promise.withResolvers();
+    const proof = randomUUID();
+    const binding = randomUUID();
+    const video = {};
+    const loadSdk = () => {};
+    let detaches = 0;
+    const client = visitorPage(undefined, {
+      path: '/rooms/' + room.id,
+      presentation: { show: view => views.push(view), hide() {}, video, loadSdk },
+      createRtcReceiver(options) {
+        assert.equal(options.loadSdk, loadSdk);
+        return {
+          canAttach: () => true,
+          attach(selected) {
+            assert.equal(selected.video, video);
+            assert.equal(selected.binding.proof, proof);
+            assert.equal(selected.scope.generation, scope.generation);
+            return {
+              tracksReady: Promise.resolve(),
+              tracksPresent: () => true,
+              authorize({ gesture }) {
+                if (blocked && !gesture) throw new DOMException('Gesture required', 'NotAllowedError');
+                return authorization.promise;
+              },
+              detach() { detaches++; },
+            };
+          },
+        };
+      },
+    });
+    return { client, authorization, binding, proof, role, get view() { return views.at(-1); },
+      get detaches() { return detaches; } };
+  }
+  const host = page('host', false);
+  const guest = page('guest', true);
+  for (const page of [host, guest]) {
+    const receiving = opening(page.role, 'receiving', {
+      seats: { host: 'confirmed', guest: 'confirmed' }, canCancel: true,
+      publication: scope.generation, receiver: { scope, proof: page.proof },
+    });
+    await page.client.reply(0, { ...receiving, binding: page.binding });
+    assert.equal(page.view.role, page.role);
+    assert.equal(page.view.detail, 'First part');
+    assert.equal(page.view.hasVideo, true);
+    assert.equal(page.view.actions.cancel, page.role === 'host' ? 'enabled' : undefined);
+    assert.equal(page.view.actions.allow, page.role === 'guest' ? 'enabled' : undefined);
+  }
+  guest.client.act('cancel');
+  assert.equal(guest.client.requests.length, 1);
+  await guest.client.tick();
+  assert.deepEqual(JSON.parse(guest.client.requests[1].options.body), {
+    action: 'permission-pending', revision: scope.epoch, publication: scope.generation,
+    proof: guest.proof, binding: guest.binding,
+  });
+
+  host.client.act('cancel');
+  assert.equal(host.view.actions.cancel, 'disabled');
+  assert.deepEqual(JSON.parse(host.client.requests[1].options.body), {
+    action: 'cancel', revision: scope.epoch, binding: host.binding,
+  });
+  await host.client.reply(1, opening('host', 'waiting', {
+    revision: randomUUID(), seats: { host: 'idle', guest: 'idle' }, failure: 'cancelled',
+  }));
+  host.authorization.resolve();
+  await turn();
+  assert.equal(host.detaches, 1);
+  assert.equal(host.view.hasVideo, false);
+  assert.equal(host.view.feedback, '已取消开播。');
+  await host.client.tick();
+  assert.equal(host.client.requests[2].path, '/api/rooms/' + room.id + '/presence');
+  await host.client.reply(2, opening('host', 'waiting', {
+    seats: { host: 'idle', guest: 'idle' }, unsupportedSource: true,
+  }));
+  assert.equal(host.view.status, 'ready');
+  assert.match(host.view.feedback, /不符合当前 RTC 播放配置/);
+  assert.equal(host.view.actions.confirm, undefined);
+  assert.equal(host.view.actions.retry, undefined);
+});
+
+test('candidate host controls use the latest publication and current control revision', async () => {
+  const views = [];
+  const client = visitorPage(undefined, {
+    path: '/rooms/synthetic',
+    presentation: { show: view => views.push(view), hide() {} },
+  });
+  const binding = randomUUID();
+  const room = { id: randomUUID(), role: 'host', status: 'ready', duration: 30,
+    presence: { host: true, guest: false }, binding };
+  const revision = randomUUID();
+  const publication = randomUUID();
+  const playback = { revision, publication, phase: 'paused', seats: { host: 'ready', guest: 'idle' },
+    control: { revision: randomUUID(), position: 12 } };
+  await client.reply(0, { ...room, playback });
+  assert.equal(views.at(-1).phase, 'viewing');
+  assert.equal(views.at(-1).label, '已暂停');
+  assert.equal(views.at(-1).position, 12);
+  assert.equal(views.at(-1).actions.play, 'enabled');
+
+  client.act('seek', 8.5);
+  const { commandId, ...seek } = JSON.parse(client.requests[1].options.body);
+  assert.match(commandId, /^[a-f0-9-]{36}$/);
+  assert.deepEqual(seek, { action: 'seek', position: 8.5, publication, controlRevision: playback.control.revision, binding });
+  assert.equal(views.at(-1).actions.seek, 'disabled');
+  const control = { revision: randomUUID(), position: 8.5 };
+  await client.reply(1, { ...room, playback: { ...playback, control } });
+  assert.equal(views.at(-1).position, 8.5);
+  client.act('play');
+  const play = JSON.parse(client.requests[2].options.body);
+  assert.equal(play.action, 'play');
+  assert.equal(play.controlRevision, control.revision);
+  assert.notEqual(play.commandId, commandId);
+});
 
 test('paired opening keeps the local permission action through a replacement publication', async () => {
   function page(role, blocked) {

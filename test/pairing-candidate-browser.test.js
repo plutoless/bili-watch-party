@@ -49,8 +49,8 @@ test('the split HTTPS candidate preserves Pairing and legacy invitations in inde
     browser = await webkit.launch();
     const options = { ignoreHTTPSErrors: true, viewport: { width: 1280, height: 800 } };
     const [host, guest] = await Promise.all([browser.newPage(options), browser.newPage(options)]);
-    let pageErrors = 0;
-    for (const page of [host, guest]) page.on('pageerror', () => { pageErrors++; });
+    const pageErrors = [];
+    for (const page of [host, guest]) page.on('pageerror', error => pageErrors.push({ path: new URL(page.url()).pathname.replace(/(?<=\/rooms\/)[^/]+/, ':id'), message: error.message }));
     const expectText = (page, selector, text) => page.locator(selector).filter({ hasText: text }).waitFor();
     const stableEntry = webOrigin + '/pair';
     const apiPost = (page, path, data) =>
@@ -118,6 +118,7 @@ test('the split HTTPS candidate preserves Pairing and legacy invitations in inde
       await host.getByLabel('粘贴 B 站视频链接').fill(source);
       await host.getByRole('button', { name: '新建观影' }).click();
       await host.waitForURL(/\/rooms\/[a-f0-9-]+$/);
+      await expectText(host, '.room-presentation #room-role', '房主');
       return host.url();
     }
     const firstRoom = await createViewing();
@@ -126,8 +127,9 @@ test('the split HTTPS candidate preserves Pairing and legacy invitations in inde
     await guest.goto(stableEntry);
     await guest.waitForURL(latestRoom);
     await expectText(guest, '#title', 'Synthetic film');
+    await expectText(guest, '.room-presentation #room-role', '访客');
     await guest.reload();
-    await expectText(guest, '#room-role', '访客');
+    await expectText(guest, '.room-presentation #room-role', '访客');
 
     await host.goto(webOrigin);
     await openPairing();
@@ -200,7 +202,7 @@ test('the split HTTPS candidate preserves Pairing and legacy invitations in inde
     await host.getByRole('button', { name: '登录' }).click();
     await openPairing();
     await expectText(host, '#pairing-status', '还没有配对的搭档');
-    assert.equal(pageErrors, 0);
+    assert.deepEqual(pageErrors, []);
     t.diagnostic('Desktop WebKit ' + browser.version() + ', 1280 × 800, two independent contexts and loopback HTTPS origins');
   });
 
@@ -331,7 +333,7 @@ test('React invitation rotation orders redemption cookies before public media ha
     assert.equal(mediaPublic, true);
     assert.equal(new URL(mediaUrl).origin, mediaOrigin);
     const policy = await guest.locator('meta[http-equiv="Content-Security-Policy"]').getAttribute('content');
-    assert.ok(policy.split('; ').includes('media-src ' + apiOrigin + ' ' + mediaOrigin));
+    assert.ok(policy.split('; ').includes('media-src ' + apiOrigin + ' ' + mediaOrigin + ' blob:'));
     await guest.waitForFunction(url => {
       const video = document.querySelector('#video');
       return video.currentSrc === url && video.crossOrigin === 'anonymous' &&
