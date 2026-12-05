@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { access, mkdtemp, readFile, rm, truncate, writeFile } from 'node:fs/promises';
@@ -772,6 +773,7 @@ test('RTC decoded AAC overlap reaches both Room seats through profile custody', 
       const unsupported = mode === 'overlap' || mode === 'overlap with buffered tail';
       const decoder = join(directory, 'decode-' + mode);
       await writeFile(decoder, `#!${process.execPath}
+        if (process.argv[2] === '--fixture-warmup') process.exit(0);
         const assert = require('node:assert/strict');
         const { readFileSync } = require('node:fs');
         assert.equal(readFileSync(3, 'utf8'), 'private synthetic source');
@@ -807,6 +809,15 @@ test('RTC decoded AAC overlap reaches both Room seats through profile custody', 
           process.stdout.write(Buffer.alloc(mode === 'short read' ? bytes - 1 : bytes));
         }
       `, { mode: 0o700 });
+      // First execution of a generated script on macOS can spend the audio
+      // deadline before Node enters the fixture. Prime the exact executable
+      // outside preparation without running its simulated decoder.
+      const warmup = spawnSync(decoder, ['--fixture-warmup'], {
+        stdio: 'ignore', env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' },
+        timeout: 5_000, killSignal: 'SIGKILL',
+      });
+      assert.ifError(warmup.error);
+      assert.equal(warmup.status, 0);
       const native = openingMedia();
       let job, preparations = 0;
       let closureVisible = false;
