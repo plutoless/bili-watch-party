@@ -28,7 +28,7 @@ function visitorPage(transport, {
   let historyWrites = 0;
   const element = id => {
     if (!elements.has(id)) elements.set(id, Object.assign(new EventTarget(), {
-      dataset: {}, classList: { add() {}, remove() {} },
+      dataset: {}, classList: { add() {}, remove() {} }, closest: () => ({ before() {} }),
     }));
     return elements.get(id);
   };
@@ -80,6 +80,7 @@ test('paired opening keeps the local permission action through a replacement pub
     const client = visitorPage(undefined, {
       path: '/rooms/synthetic',
       createRtcReceiver: () => ({
+        canAttach: () => true,
         attach() {
           return {
             tracksReady: Promise.resolve(),
@@ -140,6 +141,78 @@ test('paired opening keeps the local permission action through a replacement pub
   const report = JSON.parse(guest.client.requests[4].options.body);
   assert.equal(report.action, 'ready');
   assert.equal(report.publication, replacement.playback.publication);
+});
+
+test('paused RTC rejoin authorizes locally and keeps the receiver through Play', async () => {
+  const attached = [];
+  const gestures = [];
+  const autoplay = Promise.withResolvers();
+  const tracksReady = Promise.withResolvers();
+  const client = visitorPage(undefined, {
+    path: '/rooms/synthetic',
+    createRtcReceiver: () => ({
+      canAttach: () => true,
+      attach({ opening }) {
+        assert.equal(opening(), false);
+        attached.push(opening);
+        return {
+          tracksReady: tracksReady.promise,
+          tracksPresent: () => true,
+          async authorize({ gesture }) {
+            gestures.push(gesture);
+            if (!gesture) await autoplay.promise;
+          },
+          detach() { attached.pop(); },
+        };
+      },
+    }),
+  });
+  const room = { id: randomUUID(), role: 'guest', attempt: 1, status: 'ready',
+    presence: { host: true, guest: true }, binding: randomUUID() };
+  const revision = randomUUID();
+  const publication = randomUUID();
+  const scope = { roomId: room.id, attempt: room.attempt, epoch: revision, version: 0, generation: publication };
+  const playback = { revision, phase: 'paused', publication, seats: { host: 'ready', guest: 'ready' },
+    receiving: true, receiver: { scope, proof: randomUUID() }, control: { revision: randomUUID(), position: 12 } };
+  await client.reply(0, { ...room, playback });
+  assert.equal(client.element('status').textContent, '已暂停');
+  assert.equal(client.element('rtc-controls').hidden, true);
+  assert.equal(attached.length, 1);
+  assert.equal(client.element('allow-opening').hidden, true);
+  assert.equal(client.element('presence-status').textContent, '正在重新连接…');
+  tracksReady.resolve();
+  await turn();
+  await client.tick();
+  assert.match(client.requests[1].path, /\/presence$/);
+  await client.reply(1, { ...room, playback });
+  assert.equal(client.element('status').textContent, '已暂停');
+  assert.equal(client.element('presence-status').textContent, '');
+  assert.equal(attached.length, 1);
+  autoplay.reject(new DOMException('Playback gesture required', 'NotAllowedError'));
+  await turn();
+  assert.equal(client.element('allow-opening').hidden, false);
+  client.element('allow-opening').dispatchEvent(new Event('click'));
+  await turn();
+  assert.equal(client.element('allow-opening').hidden, true);
+  await client.tick();
+  assert.match(client.requests[2].path, /\/presence$/);
+  await client.reply(2, { ...room, playback: { ...playback, phase: 'playing',
+    control: { ...playback.control, revision: randomUUID() } } });
+  assert.equal(attached.length, 1);
+  assert.deepEqual(gestures, [false, true]);
+});
+
+test('RTC closing view polls for confirmation and stops polling when closure is unconfirmed', async () => {
+  const client = visitorPage(undefined, { path: '/rooms/synthetic' });
+  const room = { id: randomUUID(), title: 'Synthetic', role: 'guest', status: 'ready', binding: randomUUID() };
+  await client.reply(0, { ...room, playbackTerminal: 'ending' });
+  assert.equal(client.element('status').textContent, '正在结束房间…');
+  assert.equal(client.element('rtc-controls').hidden, true);
+  await client.tick();
+  assert.match(client.requests[1].path, /\/presence$/);
+  await client.reply(1, { ...room, playbackTerminal: 'end-unconfirmed' });
+  assert.equal(client.element('status').textContent, '房间已关闭访问，尚无法确认播放器已停止。');
+  assert.deepEqual(client.delays, []);
 });
 
 test('a stalled old join cannot delay the new invitation or render on late success', async () => {

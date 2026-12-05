@@ -29,8 +29,19 @@ function refuseBeforeTransfer(request, reason) {
   throw refusal;
 }
 
-// The adapter supervises one opening generation on a caller-owned child. It never restarts it.
-function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive, controlReplyFd, waitMs = 1_000, startup, startupReady, preReadyNeutral }) {
+function clockReceipt(value) {
+  if (typeof value === 'string' && /^(0|[1-9][0-9]{0,19})$/.test(value)) return BigInt(value);
+}
+
+function cleanDrain(reply) {
+  return reply.reason === 'clean-eof' &&
+    [reply.videoFrames, reply.audioBlocks, reply.audioSamples].every(value => Number.isSafeInteger(value) && value > 0) &&
+    reply.audioSamples === reply.audioBlocks * 480;
+}
+
+// The adapter supervises one opening generation on a caller-owned child.
+function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive, controlReplyFd, waitMs = 1_000,
+  startup, startupReady, preReadyNeutral, playbackReceipts }) {
   const replies = controlReplyFd === 6 ? child.stdio?.[6] : child.stdout;
   if (!replies) throw new Error('Opening publisher reply stream unavailable');
   let incarnation;
@@ -50,6 +61,10 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
   let retirementRequest;
   let retirementReply;
   let spent = false;
+  let pairReceived = false;
+  let cursor;
+  let terminal;
+  const completion = playbackReceipts ? Promise.withResolvers() : undefined;
   const pending = new Map();
   const lossListeners = new Set();
   const transportLive = () => !exited && child.exitCode == null && child.signalCode == null &&
@@ -60,11 +75,40 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
     reply.outcome === reply.event && reply.sent === true && reply.spent === true;
   const unknownDelivery = reply => reply.event === 'unknown' && reply.sent === 'unknown';
 
+  function publishTerminal() {
+    if (!revoked && acceptedRelease && terminal && cursor.committed) completion.resolve(terminal);
+  }
+
+  function receiptTimeIsCurrent(at) {
+    try {
+      return at <= sample().ns;
+    } catch {
+      connectionLost();
+      return false;
+    }
+  }
+
+  function receiveTerminal(reply) {
+    if (!playbackReceipts || revoked || exited || terminal || !pairReceived || reply.id !== releaseId ||
+        reply.generation !== generation || reply.incarnation !== incarnation || reply.domain !== domain ||
+        reply.permitId !== permit?.permitId || reply.cursorId !== cursor.id ||
+        !Number.isSafeInteger(reply.pts) || reply.pts < 0) return;
+    const at = clockReceipt(reply.atNs);
+    if (reply.outcome === 'finished') {
+      if (!cleanDrain(reply) || at === undefined || at < cursor.at || !receiptTimeIsCurrent(at)) return;
+    } else if (reply.outcome !== 'failed' || !['decoder', 'pacer-or-sender', 'seek'].includes(reply.reason)) return;
+    terminal = reply;
+    publishTerminal();
+  }
+
   function connectionLost() {
     if (exited) return;
     exited = true;
     for (const request of pending.values()) request.finish(unknown('process-loss'));
-    for (const listener of lossListeners) listener();
+    if (!acceptedRelease || !terminal) {
+      completion?.resolve();
+      for (const listener of lossListeners) listener();
+    }
     lossListeners.clear();
   }
 
@@ -93,6 +137,7 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
       return;
     }
     if (!reply || !Number.isSafeInteger(reply.id)) return;
+    if (reply.event === 'playback-terminal') return receiveTerminal(reply);
     // A spent permit vetoes silence even if delivery remains unknown and the wait has expired.
     if (reply.id === releaseId && reply.generation === generation && reply.incarnation === incarnation &&
         reply.domain === domain && reply.permitId === permit?.permitId &&
@@ -101,22 +146,29 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
       (retirementRequest?.item.id === reply.id ? retirementRequest : undefined);
     if (!waiter?.written || reply.generation !== waiter.item.generation) return;
     if (incarnation && (reply.incarnation !== incarnation || reply.domain !== domain)) return;
-    if (!waiter.accepts(reply)) return;
-    if (waiter === retirementRequest) {
-      retirementReply ??= { ...reply, sent: ['sent', 'partial'].includes(reply.outcome) };
-    }
     waiter.receive(reply);
   });
 
-  function exchange(item, accepts, beforeWrite = () => true, timeout = waitMs, qualifyReply) {
+  function exchange(item, accepts, beforeWrite = () => true, timeout = waitMs, qualifyReply, commitReply) {
     item = { id: nextId++, incarnation, domain, ...item };
     return new Promise(resolve => {
-      const request = { item, accepts, written: false, finish, receive };
+      const request = { item, written: false, finish, receive };
       const deadline = performance.now() + timeout;
       const timeoutReply = () => unknown('reply-timeout');
       const timer = setTimeout(() => finish(timeoutReply()), timeout);
       let replied = false;
       function receive(reply) {
+        const receivedAt = commitReply && performance.now();
+        if (!accepts(reply)) return;
+        if (request === retirementRequest) {
+          retirementReply ??= { ...reply, sent: ['sent', 'partial'].includes(reply.outcome) };
+        }
+        if (commitReply) {
+          // The timer might still be queued while FD6 delivers a line. Check
+          // reception before publishing any new cursor to following lines.
+          if (receivedAt >= deadline) return finish(timeoutReply());
+          commitReply(reply);
+        }
         if (!qualifyReply) return finish(reply);
         if (replied) return;
         replied = true;
@@ -209,6 +261,10 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
           reply.videoAccepted !== true || reply.audioAccepted !== true) return reply;
       const denied = () => unknown('release-settlement');
       if (!hasAuthority()) return denied();
+      if (playbackReceipts) {
+        pairReceived = true;
+        cursor = { id: releaseId, at: 0n, committed: true };
+      }
       const status = sourceStatus();
       const settle = eligible => eligible && canSettle() ? reply : denied();
       return status instanceof Promise ? status.then(settle) : settle(status);
@@ -228,7 +284,10 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
     // exchange only accepts a response to the exact written Release.
     // Preserve that grant rather than borrowing authority from a later request.
     const result = { ...releaseResult, event: 'result' };
-    if (canSettle()) acceptedRelease = { result, canSettle };
+    if (canSettle()) {
+      acceptedRelease = { result, canSettle };
+      publishTerminal();
+    }
     return result;
   }
 
@@ -248,16 +307,35 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
     return { ...reply, sent: ['sent', 'partial'].includes(reply.outcome) };
   }
 
-  function control({ op, target, canControl }) {
-    const current = () => !revoked && acceptedRelease !== undefined && transportLive() && canControl?.() === true;
+  function control({ op, target, expectedPlaying, canControl }) {
+    const current = () => !revoked && !terminal && acceptedRelease !== undefined && transportLive() && canControl?.() === true;
     if (!current() || !permit) return unknown('inactive-publisher');
-    const cutoff = sample().ns + 3_000_000_000n;
+    const started = sample().ns;
+    const cutoff = started + 3_000_000_000n;
+    const accepts = response => {
+      if (response.permitId !== permit.permitId || response.op !== op) return false;
+      if (response.event === 'control-refused') return true;
+      if (response.event === 'control-failed') return playbackReceipts;
+      if (response.event !== 'controlled' || !Number.isSafeInteger(response.pts) ||
+          response.pts < 0 || typeof response.playing !== 'boolean') return false;
+      if (!playbackReceipts) return true;
+      const at = clockReceipt(response.atNs);
+      if (!current() || response.playing !== expectedPlaying || at === undefined ||
+          at < started || at < cursor.at || at >= cutoff || !receiptTimeIsCurrent(at)) return false;
+      if (op === 'seek') {
+        return response.cursorId === response.id && response.pts === target?.pts && response.sample === target.sample;
+      }
+      return response.cursorId === cursor.id;
+    };
+    const commit = response => {
+      if (!playbackReceipts || response.event !== 'controlled') return;
+      const at = clockReceipt(response.atNs);
+      if (op === 'seek') cursor = { id: response.id, at, committed: false };
+      else cursor.at = at;
+    };
     return exchange({
       op, generation, permitId: permit.permitId, expiryNs: String(cutoff), ...target,
-    }, response => response.permitId === permit.permitId && response.op === op &&
-      (response.event === 'control-refused' || response.event === 'controlled' &&
-        Number.isSafeInteger(response.pts) && response.pts >= 0 && typeof response.playing === 'boolean'),
-    () => current() && sample().ns < cutoff, 3_000);
+    }, accepts, () => current() && sample().ns < cutoff, 3_000, undefined, commit);
   }
 
   return {
@@ -292,12 +370,21 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
     confirmsRelease(result) { return acceptedRelease?.result === result && acceptedRelease.canSettle(); },
     confirmsRetirement(reply) { return reply.sent || !spent; },
     retirementReceipt: () => retirementReply,
+    ...(playbackReceipts && { playback: {
+      completion: completion.promise,
+      acknowledgeSeek(id) {
+        if (revoked || cursor?.id !== id) return;
+        cursor.committed = true;
+        publishTerminal();
+      },
+    } }),
     request(item) {
       if (item.generation !== generation) return Promise.resolve(unknown('wrong-generation'));
       if (item.op === 'release') return released ??= release(item);
       if (['pause', 'resume', 'seek'].includes(item.op)) return control(item);
       if (item.op === 'retire' || item.op === 'cancel') {
         revoked = true;
+        completion?.resolve();
         // Keep one written retirement. Its matched reply can arrive after the wait.
         cleanup ??= retire();
         return cleanup.then(reply => item.op === 'cancel' && reply.event === 'retired'
@@ -312,7 +399,8 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
 // Own one detached generation at a time. A closed child without a matching
 // retirement cannot free the slot for another opening.
 export function createDetachedOpeningOwner({ sample, spawnChild, sourceGuard, controlReplyFd = 1, waitMs,
-  nativeStartup = false, preReadyNeutral = false, requireCleanSpentExit = false }) {
+  nativeStartup = false, preReadyNeutral = false, requireCleanSpentExit = false, playbackReceipts = false }) {
+  if (playbackReceipts && !preReadyNeutral) throw new TypeError('Playback receipts require native Release ownership');
   if (preReadyNeutral && !nativeStartup) throw new TypeError('Neutral preparation requires native startup ownership');
   if (nativeStartup && controlReplyFd !== 6) throw new TypeError('Native startup requires FD 6');
   if (controlReplyFd !== 1 && controlReplyFd !== 6) throw new TypeError('Invalid opening publisher reply descriptor');
@@ -442,7 +530,7 @@ export function createDetachedOpeningOwner({ sample, spawnChild, sourceGuard, co
           removeSourceWatch = sourceIsLive?.onLoss?.(() => stopStartup(child));
         }
         owner = createOpeningAdapter(child, { generation, sample: verifiedSample, domain, sourceIsLive,
-          controlReplyFd, waitMs, startup, preReadyNeutral,
+          controlReplyFd, waitMs, startup, preReadyNeutral, playbackReceipts,
           startupReady: () => { if (!preReadyNeutral) removeSourceWatch?.(); } });
       } catch (error) {
         // Terminate once under the existing bounds. Exact close can arrive
@@ -462,6 +550,7 @@ export function createDetachedOpeningOwner({ sample, spawnChild, sourceGuard, co
         throw failure;
       }
       const generationOwner = {
+        ...(owner.playback && { playback: owner.playback }),
         transportLive: owner.transportLive,
         awaitReady: owner.awaitReady,
         spent: owner.spent,

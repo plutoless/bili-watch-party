@@ -1,21 +1,94 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough, Writable } from 'node:stream';
 import { setImmediate as turn } from 'node:timers/promises';
 import test from 'node:test';
 import { configuredAgoraRtc, credentialLifetimeMs } from '../src/agora-rtc.js';
+import { createDetachedOpeningOwner, openingAcceptedPair } from '../src/detached-opening-owner.js';
 import { openingWindowMs } from '../src/opening-clock.js';
 import { createRoomOpening } from '../src/room-opening.js';
 import { createRtcMedia } from '../src/rtc-media.js';
+import { createRtcPublisher } from '../src/rtc-publisher.js';
+import { loadPackagedRtcRuntime } from '../src/rtc-runtime.js';
+
+const playbackManifest = 'c3b5eaac194d59927799a6a71d871d47d1b57fdd90d0be577560cb01ea4f28c2';
 
 async function temporaryDirectory(t) {
   const dir = await mkdtemp(join(tmpdir(), 'bili-rtc-timing-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   return dir;
 }
+
+test('RTC runtime gate keeps other verified decoded manifests opening-only', async t => {
+  const digest = value => createHash('sha256').update(value).digest('hex');
+  for (const roomPlaybackControls of [undefined, true]) {
+    const directory = await temporaryDirectory(t);
+    const contents = {
+      'profile.mjs': 'export const verifyRuntime = () => true; export function prepareProfile() {} export function rawDisplayAspect() {}',
+      'clock-binding.node': 'inert clock input',
+      reader: 'inert reader',
+      publisher: 'inert publisher',
+    };
+    const files = Object.fromEntries(Object.entries(contents).map(([name, bytes]) => [name, digest(bytes)]));
+    const manifest = JSON.stringify({
+      version: 1, target: { platform: 'linux', arch: 'arm64', abi: 'synthetic' }, files,
+      profile: { name: 'decoded-fixture', width: 852, height: 480, maxDurationMs: 30_000, initialRecordCount: 6,
+        publisherInput: 'decoded-fd', videoCodec: 'h264', audioSampleRate: 48_000, roomPlaybackControls },
+    });
+    for (const [name, bytes] of Object.entries({ ...contents, 'runtime.json': manifest })) {
+      await writeFile(join(directory, name), bytes, { mode: 0o500 });
+    }
+    await chmod(directory, 0o500);
+    try {
+      const env = { BILI_RTC_RUNTIME: 'owned', BILI_RTC_BUNDLE_DIR: directory, BILI_RTC_RUNTIME_SHA256: digest(manifest) };
+      const options = { platform: 'linux', arch: 'arm64',
+        loadClock: () => ({ sample: () => ({ domain: 'linux-boottime:abcd:time:[1]', ns: 1n }) }),
+        spawnPublisher: () => assert.fail('Runtime verification must not launch a publisher'),
+      };
+      const runtime = await loadPackagedRtcRuntime(env, options);
+      try {
+        assert.equal(runtime.acquirePublisher({ duration: 30 }).playbackReceipts, false);
+      } finally {
+        await runtime.close();
+      }
+      let loadedClock = false;
+      const mustRefuse = { ...options, loadClock() { loadedClock = true; return options.loadClock(); } };
+      await assert.rejects(loadPackagedRtcRuntime({ ...env, BILI_RTC_RUNTIME_SHA256: playbackManifest }, mustRefuse),
+        /does not match the approved bundle/);
+      const publisher = join(directory, 'publisher');
+      await chmod(directory, 0o700);
+      await chmod(publisher, 0o700);
+      await writeFile(publisher, 'changed publisher');
+      await chmod(publisher, 0o500);
+      await chmod(directory, 0o500);
+      await assert.rejects(loadPackagedRtcRuntime(env, mustRefuse), /does not match the approved bundle/);
+      assert.equal(loadedClock, false, 'Unverified bytes must not reach the clock loader');
+    } finally {
+      await chmod(directory, 0o700);
+    }
+  }
+});
+
+test('RTC runtime gate exposes playback receipts for the qualified manifest', {
+  skip: !process.env.BILI_TEST_RTC_CONTROLS_BUNDLE && 'Mount the qualified runtime on its pinned Linux ARM64 verifier ABI',
+}, async () => {
+  const runtime = await loadPackagedRtcRuntime({
+    BILI_RTC_RUNTIME: 'owned',
+    BILI_RTC_BUNDLE_DIR: process.env.BILI_TEST_RTC_CONTROLS_BUNDLE,
+    BILI_RTC_RUNTIME_SHA256: playbackManifest,
+  }, { spawnPublisher: () => assert.fail('Runtime verification must not launch a publisher') });
+  try {
+    assert.equal(runtime.acquirePublisher({ duration: 30 }).playbackReceipts, true);
+  } finally {
+    await runtime.close();
+  }
+});
 
 test('RTC credentials reserve the full admitted duration after profile preparation', async t => {
   const inputDir = await temporaryDirectory(t);
@@ -177,6 +250,316 @@ async function receivingRoom(t) {
     },
   };
 }
+
+function fd6Transport({ replyToRelease = true } = {}) {
+  const ns = 10_000_000_000n;
+  const domain = 'linux-boottime:abcd:time:[1]';
+  const incarnation = 'publisher';
+  const permitId = 'permit';
+  const replies = new PassThrough();
+  const demand = new PassThrough();
+  const stop = new PassThrough();
+  const wire = [];
+  const releaseWritten = Promise.withResolvers();
+  let release;
+  function row(command, fields) {
+    return { id: command.id, generation: command.generation, incarnation, domain, permitId, ...fields };
+  }
+  const send = (...rows) => replies.write(rows.map(item => JSON.stringify(item) + '\n').join(''));
+  const acceptedPair = () => row(release, { event: 'sent', outcome: 'sent', reason: 'pair-accepted', sent: true,
+    spent: true, videoAccepted: true, audioAccepted: true });
+  const child = Object.assign(new EventEmitter(), {
+    stdio: [null, null, null, new PassThrough(), demand, null, replies, null, stop],
+    stdin: new Writable({
+      write(bytes, _encoding, done) {
+        const command = JSON.parse(bytes);
+        wire.push(command);
+        if (command.op === 'hello') send(row(command, { event: 'hello', permitId: '' }));
+        if (command.op === 'issue') send(row(command, { event: 'permit', expiryNs: command.expiryNs }));
+        if (command.op === 'release') {
+          release = command;
+          releaseWritten.resolve(release);
+          if (replyToRelease) send(acceptedPair());
+        }
+        if (command.op === 'retire') {
+          send(row(command, { event: 'retired', outcome: 'sent', spent: true, teardowns: 1 }));
+          void turn().then(() => {
+            child.emit('exit', 0, null);
+            child.emit('close', 0, null);
+            replies.end();
+            demand.end();
+          });
+        }
+        done();
+      },
+    }),
+  });
+  return {
+    ns, domain, child, wire, row, send, acceptedPair, releaseWritten,
+    controlled(command, fields) {
+      return row(command, { event: 'controlled', op: command.op, atNs: String(ns), ...fields });
+    },
+    finish(cursorId, fields) {
+      return row(release, { event: 'playback-terminal', cursorId, outcome: 'finished', reason: 'clean-eof',
+        pts: 30_000_000, atNs: String(ns), videoFrames: 3, audioBlocks: 3, audioSamples: 1440, ...fields });
+    },
+  };
+}
+
+async function fd6Room(t, { playbackReceipts = true, closeProfile = () => true } = {}) {
+  const root = await temporaryDirectory(t);
+  const path = join(root, 'source');
+  await writeFile(path, 'synthetic private source');
+  const transport = fd6Transport();
+  const { ns, domain, child } = transport;
+  const terminalStates = [];
+  const acknowledged = [];
+  const launched = Promise.withResolvers();
+  let publication;
+  const publisher = createRtcPublisher({
+    root, cleanupWaitMs: 60,
+    acquire: () => ({
+      sample: () => ({ domain, ns }), playbackReceipts, closeProfile,
+      credentialsCurrent: () => true,
+      audience: role => ({ uid: role }),
+      launchReader({ ownCursor }) {
+        const stdout = new PassThrough();
+        const frame = Buffer.alloc(25);
+        frame[1] = 1;
+        frame.writeUInt32LE(1, 4);
+        for (const kind of 'VAVA') {
+          frame[0] = kind.charCodeAt(0);
+          stdout.write(Buffer.from(frame));
+        }
+        ownCursor(() => { stdout.end(); return true; });
+        return Object.assign(new EventEmitter(), { pid: 123, stdout, stdin: new PassThrough() });
+      },
+      launchPublisher() { launched.resolve(); return child; },
+    }),
+  });
+  const media = createRtcMedia({ clockNow: () => Number(ns / 1_000_000n) }, { publisher });
+  const seats = { host: 'host-seat', guest: 'guest-seat' };
+  const room = createRoomOpening('room', {
+    media: { prepare(input) {
+      publication = media.prepare(input);
+      return publication;
+    } },
+    room: () => ({ attempt: 1, status: 'ready', duration: 30 }),
+    source: () => ({ path, duration: 30 }),
+    seatCurrent: (role, binding) => seats[role] === binding,
+    guestEligible: () => true,
+    saveTerminal: outcome => terminalStates.push(outcome),
+  });
+  t.after(() => room.close());
+  const observe = (role = 'host') => room.observe(role, seats[role]);
+  const initial = observe();
+  for (const role of ['host', 'guest']) {
+    assert.equal(room.command(role, seats[role], { action: 'confirm', revision: initial.revision }), true);
+  }
+  await launched.promise;
+  await turn();
+  const controls = publication.controls;
+  if (controls) {
+    const acknowledge = controls.acknowledgeSeek;
+    controls.acknowledgeSeek = operation => {
+      acknowledged.push(observe().control.position);
+      acknowledge(operation);
+    };
+  }
+  for (const role of ['host', 'guest']) {
+    const state = observe(role);
+    assert.equal(room.command(role, seats[role], { action: 'ready', revision: state.revision,
+      publication: state.publication, proof: state.receiver.proof }), true);
+  }
+  await turn();
+  assert.equal(observe().phase, 'playing');
+  let commandNumber = 0;
+  const control = (action, position) => {
+    const state = observe();
+    return room.control('host', seats.host, { action, position, publication: state.publication,
+      controlRevision: state.control?.revision, commandId: String(++commandNumber) });
+  };
+  return {
+    ...transport, release: await transport.releaseWritten.promise, publication, terminalStates, acknowledged, observe, control,
+  };
+}
+
+test('FD6 acknowledges exact Seek before same-chunk clean Finish', { timeout: 5000 }, async t => {
+  const r = await fd6Room(t);
+  assert.equal(r.control('pause'), true);
+  await turn();
+  const pause = r.wire.at(-1);
+  r.send(r.controlled(pause, { op: 'resume', playing: false, pts: 1000, cursorId: r.release.id }),
+    r.row(pause, { event: 'control-refused', op: 'pause' }));
+  await turn();
+  assert.equal(r.observe().phase, 'playing');
+  assert.equal(r.observe().control.failure, 'refused');
+
+  assert.equal(r.control('seek', 0.8000001), true);
+  await turn();
+  const seek = r.wire.at(-1);
+  assert.equal(seek.sample, 38_400);
+  assert.equal(seek.pts, 800_000);
+  const applied = { playing: true, pts: seek.pts, sample: seek.sample, cursorId: seek.id };
+  r.send(r.controlled(seek, { ...applied, permitId: 'foreign' }),
+    r.controlled(seek, { ...applied, sample: 1 }),
+    r.finish(seek.id));
+  await turn();
+  assert.equal(r.observe().control.pending, 'seek');
+  assert.deepEqual(r.terminalStates, []);
+  r.send(r.controlled(seek, applied), r.finish(r.release.id), r.finish(seek.id, { domain: 'foreign' }),
+    r.finish(seek.id), r.finish(seek.id));
+  await turn();
+  assert.deepEqual(r.acknowledged, [0.8]);
+  assert.deepEqual(r.terminalStates, ['finished']);
+  assert.equal(r.observe().phase, 'finished');
+});
+
+test('FD6 local receive deadline wins for applied, refused and failed replies', { timeout: 5000 }, async t => {
+  let localTime = 20_000;
+  t.mock.method(performance, 'now', () => localTime);
+  for (const outcome of ['controlled', 'control-refused', 'control-failed']) {
+    const r = await fd6Room(t);
+    assert.equal(r.control('seek', 0.8), true);
+    await turn();
+    const seek = r.wire.at(-1);
+    assert.equal(seek.op, 'seek');
+    localTime += outcome === 'controlled' ? 3_000 : 3_001;
+    const reply = outcome === 'controlled'
+      ? r.controlled(seek, { playing: true, pts: seek.pts, sample: seek.sample, cursorId: seek.id })
+      : r.row(seek, { event: outcome, op: 'seek' });
+    // The local deadline passed without advancing real timers or the fake
+    // publisher clock. In the applied case, the native emission was on time.
+    r.send(reply, r.finish(seek.id));
+    await turn();
+    const state = r.observe();
+    assert.equal(state.control.pending, undefined);
+    assert.equal(state.control.failure, 'unconfirmed');
+    assert.equal(state.control.position, 0);
+    assert.deepEqual(r.acknowledged, []);
+    assert.deepEqual(r.terminalStates, []);
+    // A real failure on the opening cursor must still be recognizable. A
+    // late Seek matcher that changed the cursor would discard this receipt.
+    r.send(r.finish(r.release.id, { outcome: 'failed', reason: 'decoder' }));
+    await turn();
+    assert.deepEqual(r.terminalStates, ['failed']);
+  }
+});
+
+test('FD6 clean Finish rejects either missing lane and incoherent PCM samples', { timeout: 5000 }, async t => {
+  const r = await fd6Room(t);
+  r.send(r.finish(r.release.id, { videoFrames: 0 }),
+    r.finish(r.release.id, { audioBlocks: 0, audioSamples: 0 }),
+    r.finish(r.release.id, { audioSamples: 1439 }));
+  await turn();
+  assert.equal(r.observe().phase, 'playing');
+  assert.deepEqual(r.terminalStates, []);
+  r.send(r.finish(r.release.id));
+  await turn();
+  assert.deepEqual(r.terminalStates, ['finished']);
+});
+
+test('FD6 buffers one clean terminal until the Release pair qualifies', { timeout: 5000 }, async t => {
+  const wire = fd6Transport({ replyToRelease: false });
+  const qualification = Promise.withResolvers();
+  let qualified = false;
+  const source = () => true;
+  source.settlement = () => qualified || qualification.promise;
+  const supervisor = createDetachedOpeningOwner({
+    sample: () => ({ domain: wire.domain, ns: wire.ns }), spawnChild: () => wire.child, sourceGuard: () => source,
+    controlReplyFd: 6, nativeStartup: true, preReadyNeutral: true, playbackReceipts: true,
+  });
+  const generation = 1;
+  const expiresAt = Number(wire.ns / 1_000_000n) + 500;
+  const owner = supervisor.openGeneration({ roomId: 'room', attempt: 1, generation,
+    startup: { epoch: 'revision', version: 0, expiresAt } });
+  t.after(async () => {
+    qualification.resolve(false);
+    await owner.request({ op: 'retire', generation });
+    await supervisor.close();
+  });
+  const delivered = [];
+  void owner.playback.completion.then(receipt => delivered.push(receipt));
+  const pending = owner.request({ op: 'release', generation, expiresAt, canRelease: () => true });
+  const command = await wire.releaseWritten.promise;
+  wire.send(wire.finish(command.id, { pts: 10 }), wire.acceptedPair(),
+    wire.finish(command.id), wire.finish(command.id, { pts: 20 }));
+  await turn();
+  assert.deepEqual(delivered, []);
+  qualified = true;
+  qualification.resolve(true);
+  assert.equal(openingAcceptedPair(owner, await pending), true);
+  await turn();
+  assert.deepEqual(delivered.map(receipt => [receipt.id, receipt.cursorId, receipt.pts]), [[command.id, command.id, 30_000_000]]);
+});
+
+test('FD6 distinguishes correlated failure from unconfirmed delivery', { timeout: 6000 }, async t => {
+  for (const matched of [true, false]) {
+    const r = await fd6Room(t);
+    assert.equal(r.control('seek', 5), true);
+    await turn();
+    const seek = r.wire.at(-1);
+    r.send(r.row(seek, { event: 'control-failed', op: 'seek', incarnation: matched ? 'publisher' : 'foreign' }));
+    if (!matched) {
+      // The mismatched reply cannot settle the 3-second command waiter.
+      await new Promise(resolve => setTimeout(resolve, 3100));
+      const state = r.observe();
+      assert.equal(state.control.failure, 'unconfirmed');
+      assert.equal(state.control.position, 0);
+      r.send(r.controlled(seek, { playing: true, pts: seek.pts, sample: seek.sample, cursorId: seek.id }), r.finish(seek.id));
+      await turn();
+      assert.deepEqual(r.terminalStates, []);
+    } else {
+      await turn();
+      assert.deepEqual(r.terminalStates, ['failed']);
+    }
+  }
+});
+
+test('FD6 End fences buffered receipts for an accepted pending operation', { timeout: 5000 }, async t => {
+  const r = await fd6Room(t);
+  assert.equal(r.control('seek', 1), true);
+  await turn();
+  const seek = r.wire.at(-1);
+  assert.equal(r.control('end'), true);
+  r.send(r.controlled(seek, { playing: true, pts: seek.pts, sample: seek.sample, cursorId: seek.id }), r.finish(seek.id));
+  await turn();
+  assert.deepEqual(r.acknowledged, []);
+  assert.equal(r.observe().receiver, undefined);
+  assert.equal(await r.publication.reconcileClose(), true);
+  await turn();
+  assert.deepEqual(r.terminalStates, ['ending', 'ended']);
+});
+
+for (const previouslyUnconfirmed of [false, true]) {
+  test('FD6 cleanup retains custody across timeout after unconfirmed result ' + previouslyUnconfirmed, { timeout: 5000 }, async t => {
+    const cleanup = Promise.withResolvers();
+    let closes = 0;
+    const r = await fd6Room(t, { closeProfile() {
+      closes++;
+      return closes === 1 && previouslyUnconfirmed ? false : cleanup.promise;
+    } });
+    try {
+      assert.equal(r.control('end'), true);
+      assert.equal(await r.publication.retire(), false);
+      assert.deepEqual(await Promise.all([r.publication.reconcileClose(), r.publication.reconcileClose()]), [false, false]);
+      assert.equal(r.publication.resourcesClosed(), false);
+      assert.equal(closes, previouslyUnconfirmed ? 2 : 1);
+      assert.equal(r.wire.filter(command => command.op === 'retire').length, 1);
+    } finally {
+      cleanup.resolve(true);
+    }
+    assert.equal(await r.publication.reconcileClose(), true);
+    assert.equal(r.publication.resourcesClosed(), true);
+  });
+}
+
+test('an opening-only transport never exposes FD6 playback controls', { timeout: 5000 }, async t => {
+  const r = await fd6Room(t, { playbackReceipts: false });
+  assert.equal(r.observe().control, undefined);
+  assert.equal(r.control('pause'), false);
+  assert.equal(r.wire.filter(command => command.op === 'pause').length, 0);
+});
 
 test('RTC signer cutoff stays typed when a permission wait has no peer track evidence', async t => {
   const r = await receivingRoom(t);

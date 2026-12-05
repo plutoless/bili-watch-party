@@ -109,6 +109,44 @@ test('released receiver keeps SDK withdrawal semantics through local mute and pa
   assert.equal(r.closes(), 1);
 });
 
+test('released receiver can authorize paused media without any fresh frames', async t => {
+  const r = await selectedReceiver(t, () => false);
+  await attachPublishedPair(r);
+  r.video.play = async () => { r.video.paused = false; };
+  r.audio.play = async () => { throw new DOMException('Gesture required', 'NotAllowedError'); };
+  await assert.rejects(r.attachment.authorize({ gesture: false }), { name: 'NotAllowedError' });
+  r.audio.play = async () => { r.audio.paused = false; };
+  await r.attachment.authorize({ gesture: true });
+  assert.equal(r.video.frames, 0);
+  assert.equal(r.attachment.tracksPresent(), true);
+});
+
+test('paused tracks stay attached through pending autoplay and fence a late play after detach', async t => {
+  const r = await selectedReceiver(t, () => false);
+  await attachPublishedPair(r);
+  const play = Promise.withResolvers();
+  r.video.play = () => play.promise;
+  r.audio.play = async () => { throw new DOMException('Gesture required', 'NotAllowedError'); };
+  await assert.rejects(r.attachment.authorize({ gesture: false }), { name: 'NotAllowedError' });
+  assert.equal(r.attachment.tracksPresent(), true);
+
+  r.audio.play = async () => {};
+  const authorize = r.attachment.authorize({ gesture: true });
+  let settled = false;
+  void authorize.then(() => { settled = true; }, () => { settled = true; });
+  await setImmediate();
+  assert.equal(settled, false);
+  assert.equal(r.attachment.tracksPresent(), true);
+  assert.equal(r.video.frames, 0);
+  r.attachment.detach();
+  await setImmediate();
+  play.resolve();
+  await assert.rejects(authorize, { name: 'AbortError' });
+  assert.equal(r.video.srcObject, null);
+  assert.equal(r.audio.srcObject, null);
+  assert.equal(r.losses(), 0);
+});
+
 test('selected cached tracks can become Ready without publication events', async t => {
   const r = await selectedReceiver(t);
   const publisher = { uid: 20, hasAudio: true, hasVideo: false };

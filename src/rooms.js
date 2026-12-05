@@ -72,6 +72,10 @@ export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media }) {
       PRAGMA secure_delete = ON;
       CREATE TABLE IF NOT EXISTS rooms (${roomColumnsSchema}, UNIQUE (bvid, part));
       CREATE TABLE IF NOT EXISTS paired_rooms (${roomColumnsSchema}, pairingId TEXT);
+      CREATE TABLE IF NOT EXISTS paired_room_terminals (
+        roomId TEXT PRIMARY KEY REFERENCES paired_rooms(id) ON DELETE CASCADE,
+        outcome TEXT NOT NULL CHECK(outcome IN ('ending', 'end-unconfirmed', 'ended', 'finished', 'failed'))
+      );
       CREATE TABLE IF NOT EXISTS room_creations (
         requestId TEXT PRIMARY KEY,
         roomId TEXT NOT NULL UNIQUE,
@@ -85,6 +89,8 @@ export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media }) {
         duration REAL NOT NULL
       );
     `);
+    // An interrupted process cannot recover an exact retirement receipt.
+    db.exec("UPDATE paired_room_terminals SET outcome = 'end-unconfirmed' WHERE outcome = 'ending'");
     admission = openAdmission(db, now);
     pairing = openPairing(db, now);
     legacy = openImportQueue(db, 'rooms', join(dataDir, 'work'), join(dataDir, 'media'));
@@ -113,6 +119,13 @@ export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media }) {
     SELECT id FROM paired_rooms WHERE pairingId = ? ORDER BY rowid DESC LIMIT 1
   `);
   const ownsGuestSeat = db.prepare('SELECT 1 FROM paired_rooms WHERE id = ? AND pairingId = ?');
+  const pairedTerminal = db.prepare('SELECT outcome FROM paired_room_terminals WHERE roomId = ?');
+  const savePairedTerminal = db.prepare(`
+    INSERT INTO paired_room_terminals VALUES (?, ?)
+    ON CONFLICT(roomId) DO UPDATE SET outcome = excluded.outcome
+    WHERE paired_room_terminals.outcome IN ('ending', 'end-unconfirmed')
+      AND excluded.outcome IN ('ended', 'end-unconfirmed')
+  `);
   // Approval may admit a guest to the viewing the host just created while unpaired.
   const assignLatestUnpairedRoom = db.prepare(`
     UPDATE paired_rooms SET pairingId = ?
@@ -146,6 +159,7 @@ export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media }) {
     const room = queue.find.get(id);
     if (!room) return null;
     const published = queue === legacy && publication.get(id);
+    const playbackTerminal = queue === paired ? pairedTerminal.get(id)?.outcome : undefined;
     let mediaUrl = null;
     if (room.status === 'ready' && queue === legacy) {
       mediaUrl = published ? r2Media?.url(published.objectKey) ?? null : '/media/' + id + '.mp4';
@@ -154,6 +168,7 @@ export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media }) {
       ...room,
       error: room.error ? new ImportError(room.error).toJSON() : null,
       mediaUrl,
+      ...(playbackTerminal && { playbackTerminal }),
       ...(mediaUrl && published && { mediaPublic: true }),
     };
   }
@@ -293,9 +308,10 @@ export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media }) {
     },
     get,
     getPaired: id => get(id, paired),
+    savePairedTerminal: (id, outcome) => savePairedTerminal.run(id, outcome),
     pairedSource(id, attempt) {
       const room = paired.find.get(id);
-      if (room?.status === 'ready' && room.attempt === attempt) {
+      if (room?.status === 'ready' && room.attempt === attempt && !pairedTerminal.get(id)) {
         return { path: paired.mediaPath(id), duration: room.duration };
       }
     },

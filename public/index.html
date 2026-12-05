@@ -83,6 +83,15 @@
         <button id="allow-opening" type="button" hidden>允许播放</button>
         <button id="cancel-opening" type="button" class="secondary" hidden>取消开播</button>
       </div>
+      <div id="rtc-controls" class="actions" hidden>
+        <button id="rtc-toggle" type="button"></button>
+        <form id="rtc-seek-form" class="actions">
+          <label for="rtc-seek">跳转至（秒）</label>
+          <input id="rtc-seek" type="number" min="0" step="any" required>
+          <button id="rtc-seek-button" type="submit">跳转</button>
+        </form>
+        <button id="rtc-end" type="button" class="secondary">结束房间</button>
+      </div>
       <p id="room-error" class="error" role="alert"></p>
       <button id="retry" type="button" hidden>重试导入</button>
       <button id="room-signin" type="button" class="secondary" hidden>房主登录</button>
