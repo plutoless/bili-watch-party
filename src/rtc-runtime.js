@@ -143,7 +143,7 @@ export async function loadPackagedRtcRuntime(env, {
         }
         let prepared, profileJob, attachedAspect;
         return {
-          sample, initialRecordCount, rawOpening, playbackReceipts,
+          sample, initialRecordCount, rawOpening, playbackReceipts, positionedOpening: playbackReceipts && decodedInput,
           publisherVideo: { width: profile.width, height: profile.height }, readerExecutable: artifacts.reader,
           readerLibraryDirectory: snapshot,
           async prepareProfile(input, records) {
@@ -157,10 +157,10 @@ export async function loadPackagedRtcRuntime(env, {
             profileJob = startRtcProfile({ input, records, artifacts, profile, duration });
             const id = await profileJob.result;
             if (typeof id !== 'string' || !hash.test(id) || !isCurrent()) throw new Error('Unsupported RTC source profile');
-            const displayAspect = rawOpening ? rawDisplayAspect(id, artifacts, profile, input.sourceIdentity) : null;
+            const displayAspect = rawOpening ? rawDisplayAspect(id, artifacts, profile, input.sourceIdentity, input.target) : null;
             if (displayAspect === undefined) throw new Error('Missing verified raw display geometry');
             prepared = { id, inputDir: input.inputDir, mediaPath: input.mediaPath,
-              sourceIdentity: input.sourceIdentity, records, displayAspect };
+              sourceIdentity: input.sourceIdentity, records, displayAspect, target: input.target };
             return id;
           },
           displayAspect: () => attachedAspect,
@@ -182,7 +182,10 @@ export async function loadPackagedRtcRuntime(env, {
             attachedAspect = exact.displayAspect;
             return spawnPublisher(artifacts.publisher, [String(generation), '--linux-boottime', '--native-local', '--control-fd6'], {
               cwd: snapshot,
-              env: { LD_LIBRARY_PATH: snapshot, BILI_NATIVE_STARTUP: JSON.stringify(request.startup), BILI_SAME_TRACK_NEUTRAL: '1' },
+              env: {
+                LD_LIBRARY_PATH: snapshot, BILI_NATIVE_STARTUP: JSON.stringify(request.startup), BILI_SAME_TRACK_NEUTRAL: '1',
+                ...(exact.target && { BILI_RAW_RECOVERY: JSON.stringify(exact.target) }),
+              },
               stdio: ['pipe', 'ignore', 'ignore', 'pipe', 'pipe', 'pipe', 'pipe', fd, 'pipe',
                 ...(rawOpening ? [sourceFd] : [])],
             });

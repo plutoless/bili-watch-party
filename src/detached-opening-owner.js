@@ -49,6 +49,7 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
   let nextId = 1;
   let exited = false;
   let revoked = false;
+  let preserveFinish = false;
   let issueWriteAttempted = false;
   let permitRequest;
   let permit;
@@ -76,7 +77,7 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
   const unknownDelivery = reply => reply.event === 'unknown' && reply.sent === 'unknown';
 
   function publishTerminal() {
-    if (!revoked && acceptedRelease && terminal && cursor.committed) completion.resolve(terminal);
+    if ((!revoked || preserveFinish) && acceptedRelease && terminal && cursor.committed) completion.resolve(terminal);
   }
 
   function receiptTimeIsCurrent(at) {
@@ -89,7 +90,8 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
   }
 
   function receiveTerminal(reply) {
-    if (!playbackReceipts || revoked || exited || terminal || !pairReceived || reply.id !== releaseId ||
+    const retiringFinish = preserveFinish && !retirementReply && reply.outcome === 'finished';
+    if (!playbackReceipts || (revoked && !retiringFinish) || exited || terminal || !pairReceived || reply.id !== releaseId ||
         reply.generation !== generation || reply.incarnation !== incarnation || reply.domain !== domain ||
         reply.permitId !== permit?.permitId || reply.cursorId !== cursor.id ||
         !Number.isSafeInteger(reply.pts) || reply.pts < 0) return;
@@ -383,8 +385,9 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
       if (item.op === 'release') return released ??= release(item);
       if (['pause', 'resume', 'seek'].includes(item.op)) return control(item);
       if (item.op === 'retire' || item.op === 'cancel') {
+        if (!revoked) preserveFinish = item.preserveFinish === true;
         revoked = true;
-        completion?.resolve();
+        if (!preserveFinish) completion?.resolve();
         // Keep one written retirement. Its matched reply can arrive after the wait.
         cleanup ??= retire();
         return cleanup.then(reply => item.op === 'cancel' && reply.event === 'retired'

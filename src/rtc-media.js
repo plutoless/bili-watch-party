@@ -19,7 +19,7 @@ export function createRtcMedia(agora, {
 
   return {
     supportsDuration: agora.supportsDuration,
-    prepare({ roomId, attempt, revision, source, isCurrent, onLoss }) {
+    prepare({ roomId, attempt, revision, source, startPosition = 0, isCurrent, onLoss }) {
       const generation = randomUUID();
       const scope = Object.freeze({ roomId, attempt, generation, epoch: revision, version: 0 });
       const identity = openingSourceIdentity(source.path);
@@ -56,7 +56,7 @@ export function createRtcMedia(agora, {
         }, Math.max(0, expiresAt - clock()));
       };
       const native = publisher.prepare(scope, stop.signal, {
-        source: source.path, identity, duration: source.duration, isCurrent: current, onLoss: lost,
+        source: source.path, identity, duration: source.duration, startPosition, isCurrent: current, onLoss: lost,
         audienceReason(seatCurrent, sample) {
           if (typeof seatCurrent !== 'function') return 'rtc-stale-authority';
           return authorityReason(seatCurrent, sample);
@@ -93,12 +93,16 @@ export function createRtcMedia(agora, {
           cancelDeadline();
           return true;
         },
-        retire() {
+        async retire(savePosition) {
           cancelDeadline();
-          stop.abort();
-          return native.retire(scope);
+          if (!savePosition) stop.abort();
+          try {
+            return await native.retire(scope, savePosition);
+          } finally {
+            stop.abort();
+          }
         },
-        reconcileClose: () => native.reconcileClose(scope),
+        reconcileClose: savePosition => native.reconcileClose(scope, savePosition),
         resourcesClosed: native.resourcesClosed,
       };
     },

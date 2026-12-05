@@ -196,11 +196,11 @@ function openingMedia(retireExactly, controls) {
           publication.releases++;
           return receipt.promise;
         },
-        async retire() {
+        async retire(stop) {
           publication.retirements++;
           dispatchAllowed.resolve();
           receipt.resolve(false);
-          return typeof retireExactly === 'function' ? retireExactly() : retireExactly ?? true;
+          return typeof retireExactly === 'function' ? retireExactly(stop, publication) : retireExactly ?? true;
         },
         reconcileClose: async () => publication.reconcile ? publication.reconcile() : publication.exactEvidence === true,
         resourcesClosed: () => publication.closed ?? publication.retirements > 0,
@@ -216,6 +216,19 @@ async function setupOpening(t, {
   retireExactly, supportsDuration, controls, media = openingMedia(retireExactly, controls),
 } = {}) {
   let time = 1000;
+  const deadlines = new Map();
+  const scheduleRoomDeadline = (callback, delay) => {
+    deadlines.set(callback, time + delay);
+    return () => deadlines.delete(callback);
+  };
+  function advance(ms) {
+    time += ms;
+    for (const [callback, deadline] of deadlines) {
+      if (deadline > time) continue;
+      deadlines.delete(callback);
+      callback();
+    }
+  }
   const importing = Promise.withResolvers();
   const finishImport = Promise.withResolvers();
   const rtcMedia = { ...media, supportsDuration };
@@ -225,7 +238,7 @@ async function setupOpening(t, {
     await Promise.race([finishImport.promise, setTimeout(30_000, undefined, { signal, ref: false })]);
     await writeFile(output, 'private synthetic source');
     return 30;
-  }, { rtcMedia, now: () => time });
+  }, { rtcMedia, now: () => time, scheduleRoomDeadline });
   const host = await app.login();
   const guest = await approvePairing(app, host);
   const [, room] = await app.create(host);
@@ -233,8 +246,9 @@ async function setupOpening(t, {
   await importing.promise;
   const current = {};
   const cookies = { host, guest };
-  const open = async role => {
-    const response = await post(app, url + '/open', cookies[role], {
+  const open = async (role, cookie = cookies[role]) => {
+    cookies[role] = cookie;
+    const response = await post(app, url + '/open', cookie, {
       tabId: randomUUID(), pageId: randomUUID(), generation: 1,
     });
     assert.equal(response.status, 200);
@@ -267,7 +281,7 @@ async function setupOpening(t, {
   await open('guest');
   return {
     app, host, guest, room, url, rtcMedia, open, observe, command, report, importSource, prepare,
-    advance: ms => { time += ms; }, current,
+    advance, current,
   };
 }
 
@@ -455,6 +469,97 @@ async function releaseControlledRoom(t, { enabled = true, retireExactly } = {}) 
   });
   return { ...r, pub, playing, fields, operations, completion };
 }
+
+test('an empty RTC Room retires after uninterrupted absence and resumes at its saved position', async t => {
+  const stop = Promise.withResolvers();
+  const r = await releaseControlledRoom(t, {
+    retireExactly: (savePosition, publication) => savePosition ? stop.promise.then(() => ({
+      publication: publication.id, position: 16.25,
+    })) : true,
+  });
+  const staleHost = r.current.host.binding;
+  await r.open('host');
+  r.advance(8_000 + 59_000);
+  assert.equal((await r.command('host', 'confirm', { binding: staleHost })).status, 409);
+  assert.equal((await r.command('host', 'ready', { revision: randomUUID(), publication: r.pub.id, proof: randomUUID() })).status, 409);
+  assert.equal((await r.observe('guest')).playback.publication, r.pub.id);
+  r.advance(8_000 + 59_999);
+  await setImmediate();
+  assert.equal(r.pub.retirements, 0);
+  r.advance(1);
+  await setImmediate();
+  assert.equal(r.pub.retirements, 1);
+
+  assert.equal((await r.open('guest')).playback.phase, 'parking');
+  stop.resolve();
+  const guest = await r.observe('guest');
+  assert.equal(guest.playback.phase, 'parked');
+  assert.equal(guest.playback.savedPosition, 16.25);
+  assert.equal(guest.playback.canResume, false);
+  const host = await r.open('host');
+  assert.equal(host.id, r.room.id);
+  assert.equal(host.playback.savedPosition, 16.25);
+  assert.equal(host.playback.canResume, true);
+  assert.equal((await r.command('guest', 'resume', { revision: guest.playback.revision })).status, 403);
+  assert.equal((await r.command('host', 'resume')).status, 200);
+  assert.equal((await r.observe('guest')).playback.phase, 'waiting');
+  assert.equal((await r.command('host', 'resume')).status, 409);
+  await r.command('guest', 'confirm', { revision: (await r.observe('guest')).playback.revision });
+  const [successor, hostReceiver, guestReceiver] = await r.prepare();
+  assert.notEqual(successor.id, r.pub.id);
+  assert.equal(successor.request.startPosition, 16.25);
+  const revision = (await r.observe('guest')).playback.revision;
+  await r.command('host', 'ready', { revision, ...r.report(hostReceiver, 'ready') });
+  await r.command('guest', 'ready', { revision, ...r.report(guestReceiver, 'ready') });
+  await successor.releaseEntered.promise;
+  successor.dispatchAllowed.resolve();
+  successor.receipt.resolve(true);
+  assert.equal((await r.observe('host')).playback.control.position, 16.25);
+  assert.equal(r.pub.retirements, 1);
+});
+
+test('stale RTC activity cannot renew the last lease or postpone empty retirement', async t => {
+  const r = await releaseControlledRoom(t, { retireExactly: () => true });
+  const oldGuest = r.current.guest.binding;
+  const guest = await r.open('guest');
+  r.advance(67_000);
+  assert.equal((await r.command('guest', 'confirm', { binding: oldGuest })).status, 409);
+  assert.equal((await r.command('guest', 'ready', {
+    binding: guest.binding, publication: r.pub.id, proof: randomUUID(),
+  })).status, 409);
+  assert.equal((await post(r.app, r.url + '/presence', null, { binding: guest.binding })).status, 401);
+  r.advance(1_000);
+  await setImmediate();
+  assert.equal(r.pub.retirements, 1);
+  assert.equal((await r.open('host')).playback.phase, 'failed');
+});
+
+test('an RTC Parked Room survives restart and expires at the original stop deadline', async t => {
+  const r = await releaseControlledRoom(t, {
+    retireExactly: (savePosition, publication) => savePosition ? { publication: publication.id, position: 7 } : true,
+  });
+  r.advance(68_000);
+  await setImmediate();
+  const parked = await r.open('host');
+  assert.equal(parked.playback.phase, 'parked');
+  await r.app.restart();
+  r.advance(24 * 60 * 60_000 - 1);
+  const host = await r.open('host', await r.app.login());
+  assert.equal(host.id, r.room.id);
+  assert.equal(host.playback.savedPosition, 7);
+  assert.equal(host.playback.canResume, true);
+  assert.equal((await r.command('host', 'resume', { binding: parked.binding })).status, 409);
+  assert.equal((await post(r.app, r.url + '/playback', null, {
+    action: 'resume', binding: host.binding, revision: host.playback.revision,
+  })).status, 401);
+  r.advance(1);
+  assert.equal((await r.command('host', 'resume')).status, 409);
+  const guest = await r.open('guest');
+  assert.equal(guest.playback.phase, 'expired');
+  assert.equal(guest.playback.savedPosition, undefined);
+  assert.equal((await r.observe('host')).playback.phase, 'expired');
+  assert.equal(r.rtcMedia.publications.length, 1);
+});
 
 test('RTC controls acknowledge one current host command across refresh and rebind a paused guest', async t => {
   const r = await releaseControlledRoom(t);

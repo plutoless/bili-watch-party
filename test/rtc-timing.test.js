@@ -53,7 +53,9 @@ test('RTC runtime gate keeps other verified decoded manifests opening-only', asy
       };
       const runtime = await loadPackagedRtcRuntime(env, options);
       try {
-        assert.equal(runtime.acquirePublisher({ duration: 30 }).playbackReceipts, false);
+        const publisher = runtime.acquirePublisher({ duration: 30 });
+        assert.equal(publisher.playbackReceipts, false);
+        assert.equal(publisher.positionedOpening, false);
       } finally {
         await runtime.close();
       }
@@ -84,7 +86,9 @@ test('RTC runtime gate exposes playback receipts for the qualified manifest', {
     BILI_RTC_RUNTIME_SHA256: playbackManifest,
   }, { spawnPublisher: () => assert.fail('Runtime verification must not launch a publisher') });
   try {
-    assert.equal(runtime.acquirePublisher({ duration: 30 }).playbackReceipts, true);
+    const publisher = runtime.acquirePublisher({ duration: 30 });
+    assert.equal(publisher.playbackReceipts, true);
+    assert.equal(publisher.positionedOpening, true);
   } finally {
     await runtime.close();
   }
@@ -251,7 +255,7 @@ async function receivingRoom(t) {
   };
 }
 
-function fd6Transport({ replyToRelease = true } = {}) {
+function fd6Transport({ replyToRelease = true, onRetire } = {}) {
   const ns = 10_000_000_000n;
   const domain = 'linux-boottime:abcd:time:[1]';
   const incarnation = 'publisher';
@@ -282,6 +286,7 @@ function fd6Transport({ replyToRelease = true } = {}) {
           if (replyToRelease) send(acceptedPair());
         }
         if (command.op === 'retire') {
+          onRetire?.(release, send, row);
           send(row(command, { event: 'retired', outcome: 'sent', spent: true, teardowns: 1 }));
           void turn().then(() => {
             child.emit('exit', 0, null);
@@ -306,20 +311,27 @@ function fd6Transport({ replyToRelease = true } = {}) {
   };
 }
 
-async function fd6Room(t, { playbackReceipts = true, closeProfile = () => true } = {}) {
+async function fd6Room(t, { playbackReceipts = true, closeProfile = () => true, onRetire, savedPosition } = {}) {
   const root = await temporaryDirectory(t);
   const path = join(root, 'source');
   await writeFile(path, 'synthetic private source');
-  const transport = fd6Transport();
+  const transport = fd6Transport({ onRetire });
   const { ns, domain, child } = transport;
   const terminalStates = [];
+  let time = 0, deadline;
   const acknowledged = [];
+  const targets = [];
   const launched = Promise.withResolvers();
   let publication;
   const publisher = createRtcPublisher({
     root, cleanupWaitMs: 60,
     acquire: () => ({
-      sample: () => ({ domain, ns }), playbackReceipts, closeProfile,
+      sample: () => ({ domain, ns }), playbackReceipts, closeProfile, positionedOpening: true,
+      prepareProfile(input, records) {
+        assert.equal(records[0].pts, 0);
+        targets.push(input.target);
+        return 'a'.repeat(64);
+      },
       credentialsCurrent: () => true,
       audience: role => ({ uid: role }),
       launchReader({ ownCursor }) {
@@ -349,13 +361,24 @@ async function fd6Room(t, { playbackReceipts = true, closeProfile = () => true }
     seatCurrent: (role, binding) => seats[role] === binding,
     guestEligible: () => true,
     saveTerminal: outcome => terminalStates.push(outcome),
+    saveParked() {},
+    clearParked() {},
+    ...(savedPosition !== undefined && { parkedRoom: { position: savedPosition, stoppedAt: Date.now() } }),
+    emptySince: () => 8_000,
+    monotonic: () => time,
+    schedule(callback) {
+      deadline = callback;
+      return () => { deadline = undefined; };
+    },
   });
   t.after(() => room.close());
   const observe = (role = 'host') => room.observe(role, seats[role]);
-  const initial = observe();
-  for (const role of ['host', 'guest']) {
-    assert.equal(room.command(role, seats[role], { action: 'confirm', revision: initial.revision }), true);
+  if (savedPosition !== undefined) {
+    assert.equal(room.command('host', seats.host, { action: 'resume', revision: observe().revision }), true);
+  } else {
+    assert.equal(room.command('host', seats.host, { action: 'confirm', revision: observe().revision }), true);
   }
+  assert.equal(room.command('guest', seats.guest, { action: 'confirm', revision: observe().revision }), true);
   await launched.promise;
   await turn();
   const controls = publication.controls;
@@ -380,7 +403,11 @@ async function fd6Room(t, { playbackReceipts = true, closeProfile = () => true }
       controlRevision: state.control?.revision, commandId: String(++commandNumber) });
   };
   return {
-    ...transport, release: await transport.releaseWritten.promise, publication, terminalStates, acknowledged, observe, control,
+    ...transport, release: await transport.releaseWritten.promise, publication, terminalStates, acknowledged, observe, control, targets,
+    emptyRoom() {
+      time = 68_000;
+      deadline();
+    },
   };
 }
 
@@ -514,6 +541,53 @@ test('FD6 distinguishes correlated failure from unconfirmed delivery', { timeout
       assert.deepEqual(r.terminalStates, ['failed']);
     }
   }
+});
+
+test('FD6 empty stop saves only an exact Pause position after exact Retire', async t => {
+  const r = await fd6Room(t);
+  r.emptyRoom();
+  await turn();
+  const pause = r.wire.at(-1);
+  assert.equal(pause.op, 'pause');
+  r.send(r.controlled(pause, { playing: false, pts: 2_000_000, cursorId: r.release.id + 1 }));
+  await turn();
+  assert.equal(r.observe().phase, 'parking');
+  assert.equal(r.wire.filter(command => command.op === 'retire').length, 0);
+  r.send(r.controlled(pause, { playing: false, pts: 3_250_000, cursorId: r.release.id }));
+  await turn();
+  await r.publication.reconcileClose(true);
+  await turn();
+  assert.equal(r.observe().phase, 'parked');
+  assert.equal(r.observe().savedPosition, 3.25);
+  assert.equal(r.wire.filter(command => command.op === 'retire').length, 1);
+});
+
+test('FD6 positioned opening binds the saved source sample to the successor profile', async t => {
+  const r = await fd6Room(t, { savedPosition: 3.25 });
+  assert.deepEqual(r.targets, [{ sample: 156_000, pts: 3_250_000 }]);
+  assert.equal(r.observe().control.position, 3.25);
+  assert.equal(r.observe().savedPosition, undefined);
+});
+
+test('FD6 clean Finish preceding exact Retire wins an empty stop race', async t => {
+  const r = await fd6Room(t, {
+    onRetire(release, send, row) {
+      send(row(release, { event: 'playback-terminal', outcome: 'finished', reason: 'clean-eof',
+        cursorId: release.id, pts: 30_000_000, atNs: '10000000000',
+        videoFrames: 3, audioBlocks: 3, audioSamples: 1440 }));
+    },
+  });
+  r.emptyRoom();
+  await turn();
+  const pause = r.wire.at(-1);
+  assert.equal(pause.op, 'pause');
+  r.send(r.row(pause, { event: 'control-refused', op: 'pause' }));
+  await turn();
+  await r.publication.reconcileClose(true);
+  await turn();
+  assert.deepEqual(r.terminalStates, ['finished']);
+  assert.equal(r.observe().savedPosition, undefined);
+  assert.equal(r.wire.filter(command => command.op === 'retire').length, 1);
 });
 
 test('FD6 End fences buffered receipts for an accepted pending operation', { timeout: 5000 }, async t => {

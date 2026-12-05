@@ -51,6 +51,7 @@ const statusLabels = {
   ending: '正在结束房间…',
   'end-unconfirmed': '房间已关闭访问，尚无法确认播放器已停止。',
   finished: '已播完。',
+  'room-expired': '此房间的续播期限已过。',
   'playback-failed': '本场播放中断。',
   missing: '找不到房间。',
   unauthorized: '请使用已配对的浏览器，或以房主身份登录。',
@@ -193,6 +194,11 @@ function pairedTerminal(state) {
   byId('room-signin').hidden = state !== 'unauthorized';
 }
 
+function formatRoomTime(seconds) {
+  const whole = Math.floor(seconds);
+  return Math.floor(whole / 60) + ':' + String(whole % 60).padStart(2, '0');
+}
+
 function renderPairedRoom(room) {
   roomMode = 'paired';
   byId('site-header').hidden = true;
@@ -203,6 +209,11 @@ function renderPairedRoom(room) {
   byId('back').hidden = room.role === 'guest';
   byId('room-signin').hidden = true;
   if (room.status === 'ended') return pairedTerminal('ended');
+  if (room.playback?.phase === 'expired') {
+    pairedTerminal('room-expired');
+    setText(byId('title'), room.title || room.bvid + ' · P' + room.part);
+    return;
+  }
   if (room.playbackTerminal) {
     pairedTerminal(room.playbackTerminal === 'failed' ? 'playback-failed' : room.playbackTerminal);
     setText(byId('title'), room.title || room.bvid + ' · P' + room.part);
@@ -222,10 +233,7 @@ function renderPairedRoom(room) {
   byId('room-preview').hidden = false;
   const duration = byId('room-duration');
   duration.hidden = !Number.isFinite(room.duration);
-  if (!duration.hidden) {
-    const seconds = Math.floor(room.duration);
-    setText(duration, Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0'));
-  }
+  if (!duration.hidden) setText(duration, formatRoomTime(room.duration));
   renderRtc(room, otherRole, other);
 }
 
@@ -350,6 +358,9 @@ function renderRtc(room, otherRole, other) {
     byId('rtc-seek').max = room.duration;
     byId('rtc-seek').placeholder = String(control.position);
   }
+  const saved = Number.isFinite(state.savedPosition) ? formatRoomTime(state.savedPosition) : undefined;
+  const parked = phase === 'parked';
+  if (parked) setText(byId('status'), '已停播');
   const message = live ? (rtcNeedsGesture ? '浏览器需要你允许播放。'
     : !rtcSelection?.tracksReady || rtcSelection.lost ? '正在重新连接…'
     : phase === 'playing' && !rtcSelection.authorized ? '正在尝试本机播放…'
@@ -357,6 +368,7 @@ function renderRtc(room, otherRole, other) {
     : control?.failure === 'unconfirmed' ? '无法确认播放操作结果。'
     : host && control?.failure ? '播放操作未执行。'
     : room.presence[otherRole] ? '' : other + '连接中断。')
+    : parked ? (host ? '已保存进度 ' + saved + '。' : '已保存进度 ' + saved + '，等待房主继续。')
     : state.unsupportedSource ? '此视频不符合当前 RTC 播放配置。导入已保留，请用其他视频新建观影。'
     : retiring ? (failure === 'cleanup' ? '无法确认播放器已关闭。' : '正在关闭播放器…')
     : failure === 'cancelled' ? '已取消开播。'
@@ -374,8 +386,9 @@ function renderRtc(room, otherRole, other) {
   setText(byId('presence-status'), message);
   const confirm = byId('confirm-opening');
   const retryPlayer = failure === 'unavailable';
-  setText(confirm, retryPlayer ? '重试播放器' : host ? '开始一起看' : '加入观看');
-  confirm.hidden = live || retiring || state.unsupportedSource || !retryPlayer && local !== 'idle' || room.status === 'failed';
+  setText(confirm, parked ? '从 ' + saved + ' 继续'
+    : retryPlayer ? '重试播放器' : host ? '开始一起看' : '加入观看');
+  confirm.hidden = parked ? !state.canResume : live || retiring || state.unsupportedSource || !retryPlayer && local !== 'idle' || room.status === 'failed';
   byId('cancel-opening').hidden = !host || !state.canCancel;
   renderRtcPermission();
 }
@@ -447,7 +460,7 @@ function scheduleRoomPoll() {
 }
 
 function roomKeepsPolling(room) {
-  return room.status !== 'ended' && (!room.playbackTerminal || room.playbackTerminal === 'ending');
+  return room.status !== 'ended' && room.playback?.phase !== 'expired' && (!room.playbackTerminal || room.playbackTerminal === 'ending');
 }
 
 function retireStaleVisitorJoin(join) {
@@ -621,10 +634,11 @@ sourceForm.addEventListener('submit', async event => {
 });
 
 retry.addEventListener('click', () => hostAction('retry', { attempt: failedAttempt }, retry, roomError));
-for (const [id, action] of [['confirm-opening', 'confirm'], ['cancel-opening', 'cancel']]) {
+for (const [id, openingAction] of [['confirm-opening', 'confirm'], ['cancel-opening', 'cancel']]) {
   byId(id).addEventListener('click', event => {
     if (!rtcState || actionPending) return;
-    if (action === 'confirm') {
+    const action = openingAction === 'confirm' && rtcState.phase === 'parked' ? 'resume' : openingAction;
+    if (action === 'confirm' || action === 'resume') {
       rtcReceiver ??= createRtcReceiver();
       void rtcReceiver.prime(byId('rtc-video')).catch(() => {});
     }
