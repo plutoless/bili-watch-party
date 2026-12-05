@@ -88,7 +88,7 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   chmodSync(conf, 0o700);
   copyFileSync('test/release-command-fixture.js', fixture);
   chmodSync(fixture, 0o700);
-  for (const command of ['ssh', 'flock', 'sleep', 'docker', 'vercel', 'curl']) symlinkSync(fixture, join(bin, command));
+  for (const command of ['ssh', 'flock', 'sleep', 'docker', 'vercel', 'curl', 'sha256sum']) symlinkSync(fixture, join(bin, command));
   for (const file of ['compose.yaml', 'compose.release.yaml', 'compose.rtc.yaml', 'Dockerfile', 'Caddyfile', '.dockerignore',
     'package.json', 'package-lock.json', 'vercel.json', 'public', 'src', 'native', 'scripts', 'web']) {
     cpSync(file, join(repo, file), { recursive: true });
@@ -134,10 +134,11 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
       cwd: repo, env: { ...env, RELEASE_SHA: sha, ...variables }, encoding: 'utf8',
     });
     const output = result.stdout + result.stderr;
-    assert.equal(/synthetic-ssh-key|synthetic-vercel-token|synthetic-password|synthetic-r2-|a{32}|b{32}/.test(output), false,
+    assert.equal(/synthetic-ssh-key|synthetic-vercel-token|synthetic-password|synthetic-r2-|synthetic-rtc-|a{32}|b{32}/.test(output), false,
       'Release output must exclude credential values');
     assert.equal(result.status, expected ? 1 : 0, output);
     if (expected) assert.match(output, expected);
+    if (!expected) assert.equal(output.includes('Owned RTC verified'), Boolean(variables.BILI_RTC_RELEASE_APPROVAL_SHA256));
     assert.equal(readFileSync(composeEnv, 'utf8'), hostSettings);
     return readState();
   }
@@ -200,25 +201,35 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
       roomsVolume: 'fixture-rooms', tlsVolume: 'fixture-tls' },
   };
   function approveRtc(approval) {
-    const bytes = JSON.stringify(approval);
+    const bytes = JSON.stringify(approval) + '\n\n';
     writeFileSync(approvalPath, bytes, { mode: 0o600 });
     return { ...rtc, BILI_RTC_RELEASE_APPROVAL_SHA256: digest(bytes) };
   }
   state = release(second, '', /does not match this release or rollback/,
     approveRtc({ ...rtcApproval, manifestSha256: '0'.repeat(64) }));
   assert.ok(!state.stages.includes('compose-up'));
+  const dormantState = state;
   const approvedRtc = approveRtc(rtcApproval);
+  state = release(second, '', /Missing or invalid RTC release approval/, rtc);
+  assert.ok(!state.stages.includes('backend-build') && !state.stages.includes('compose-up'));
   for (const [failure, expected] of [
     ['rtc-abi', /requires a Linux ARM64 deployment host/],
     ['rtc-rollback', /rollback image or live volume identity/],
-    ['rtc-runtime', /bundle, App loader or ABI verification failed/],
+    ['rtc-runtime', /candidate release, entrypoint, loader, bundle or ABI verification failed/],
+    ['rtc-image-release', /candidate release, entrypoint, loader, bundle or ABI verification failed/],
+    ['rtc-entrypoint', /candidate release, entrypoint, loader, bundle or ABI verification failed/],
   ]) {
     state = release(second, failure, expected, approvedRtc);
     assert.equal(state.backendDir, rtcApproval.rollback.directory);
     assert.ok(!state.stages.includes('compose-up'));
   }
-  state = release(second, '', undefined, approvedRtc);
+  state = release(second, 'rtc-running-dormant', /Running App does not match the verified owned RTC release/, approvedRtc);
+  assert.ok(state.stages.includes('rtc-running') && !state.stages.includes('backend-https'));
+  writeFileSync(stateFile, JSON.stringify(dormantState));
+  state = release(second, 'rtc-approval-rotate', undefined, approvedRtc);
+  assert.equal(state.stages.filter(stage => stage === 'rtc-approval-digest').length, 1);
   assert.ok(state.stages.includes('rtc-runtime') && state.stages.includes('compose-up'));
+  assert.ok(state.stages.includes('rtc-running'), 'Same-SHA activation requires a private enabled-state readback');
   assert.ok(state.stages.indexOf('rtc-runtime') < state.stages.indexOf('compose-up'));
   assert.ok(!state.stages.includes('backend-build'), 'Same-SHA activation preserves the rollback image tag');
 
@@ -347,4 +358,30 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   git('push', '-q', 'origin', 'main');
   git('checkout', '-q', '--detach', queued);
   assert.deepEqual(release(queued).stages, [], 'A later runtime change still supersedes this release after its revert');
+
+  git('checkout', '-q', 'main');
+  const rtcRollback = advance();
+  release(rtcRollback, '', undefined, { MEDIA_ORIGIN: mediaOrigin });
+  const r2Rollback = release(rtcRollback, '', undefined, r2);
+  const rtcNext = advance();
+  const ciRtc = approveRtc({ ...rtcApproval, release: rtcNext,
+    rollback: { ...rtcApproval.rollback, release: rtcRollback, directory: r2Rollback.backendDir,
+      webDeployment: r2Rollback.liveId, r2EnvSha256: digest(readFileSync(r2Rollback.r2EnvFile)) },
+  });
+  const enabled = { ...r2, ...ciRtc };
+  state = release(rtcNext, '', /RTC rollback requires the retained compatible R2 configuration/,
+    { ...enabled, R2_BUCKET: 'fixture-different-media' });
+  assert.ok(!state.stages.includes('backend-build'));
+  state = release(rtcNext, 'rtc-compose-image', /RTC Compose image, entrypoint, bundle/, enabled);
+  assert.ok(state.stages.includes('rtc-runtime') && !state.stages.includes('compose-up'));
+  state = release(rtcNext, 'rtc-running-image', /Running App does not match the verified owned RTC release/, enabled);
+  assert.ok(state.stages.includes('rtc-running') && !state.stages.includes('promote'));
+  writeFileSync(stateFile, JSON.stringify(r2Rollback));
+  state = release(rtcNext, '', undefined, enabled);
+  assert.ok(state.stages.indexOf('backend-build') < state.stages.indexOf('rtc-runtime'));
+  assert.ok(state.stages.indexOf('rtc-runtime') < state.stages.indexOf('compose-up'));
+  assert.ok(state.stages.indexOf('rtc-running') < state.stages.indexOf('backend-https'));
+  assert.equal(state.probedImage, state.runningImage);
+  assert.equal(state.liveId, 'dpl_' + rtcNext);
+  assert.equal(readFileSync(r2Rollback.r2EnvFile, 'utf8'), overlayContents);
 });

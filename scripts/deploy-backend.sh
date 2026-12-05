@@ -11,7 +11,7 @@ config="$HOME/.config/bili-watch-party"
 rtc_approval=${6:-}
 rtc_reuse_image=
 r2_file=${5:-}
-unset rtc_app rtc_certificate AGORA_APP_ID AGORA_APP_CERTIFICATE
+unset rtc_app rtc_certificate AGORA_APP_ID AGORA_APP_CERTIFICATE BILI_RTC_APP_IMAGE
 
 fail() { printf '%s\n' "$1"; exit 1; }
 private_mode() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1" 2>/dev/null; }
@@ -46,7 +46,7 @@ if [[ -n $rtc_approval ]]; then
 fi
 
 compose_without_signer() {
-  if [[ -n $rtc_approval ]]; then
+  if [[ -n ${BILI_RTC_APP_IMAGE:-} ]]; then
     AGORA_APP_ID=$rtc_probe_key AGORA_APP_CERTIFICATE=$rtc_probe_key "${compose[@]}" "$@"
   else
     "${compose[@]}" "$@"
@@ -73,6 +73,7 @@ update=(up -d --no-build --pull never --force-recreate --wait --wait-timeout 60)
 if [[ -n $rtc_approval ]]; then
   AGORA_APP_ID=$rtc_app AGORA_APP_CERTIFICATE=$rtc_certificate "${compose[@]}" "${update[@]}" >/dev/null 2>&1 ||
     fail 'Compose 启动或健康检查失败，请在后台主机检查服务。'
+  verify_running_rtc_release
 elif ! "${compose[@]}" "${update[@]}" >/dev/null 2>&1; then
   fail 'Compose 启动或健康检查失败，请在后台主机检查服务。'
 fi
