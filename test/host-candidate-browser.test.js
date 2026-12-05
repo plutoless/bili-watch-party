@@ -57,7 +57,9 @@ test('host candidate keeps the split HTTPS sign-in, homepage and Room handoff in
     page.on('pageerror', error => errors.push(error.message));
 
     const previousPage = webOrigin + '/pair';
+    const guestEntry = page.getByRole("heading", { name: "搭档入口" });
     await page.goto(previousPage);
+    await guestEntry.waitFor();
     const homeResponse = await page.goto(webOrigin);
     assert.equal(homeResponse.headers()['content-security-policy'], "frame-ancestors 'none'");
     assert.equal(await page.locator('meta[name="watch-release"]').getAttribute('content'), releaseSha);
@@ -133,11 +135,13 @@ test('host candidate keeps the split HTTPS sign-in, homepage and Room handoff in
     }
     await page.goBack();
     assert.equal(page.url(), previousPage);
+    await guestEntry.waitFor();
     await page.goForward();
     await sourceInput.fill(source);
     await openPairing();
     await page.goBack();
     assert.equal(page.url(), previousPage);
+    await guestEntry.waitFor();
     await page.goto(webOrigin);
     await sourceInput.waitFor();
     assert.equal(await sourceInput.inputValue(), source);
