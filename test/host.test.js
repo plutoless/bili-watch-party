@@ -201,7 +201,7 @@ function openingMedia(retireExactly, controls) {
           return typeof retireExactly === 'function' ? retireExactly() : retireExactly ?? true;
         },
         reconcileClose: async () => publication.reconcile ? publication.reconcile() : publication.exactEvidence === true,
-        resourcesClosed: () => publication.retirements > 0,
+        resourcesClosed: () => publication.closed ?? publication.retirements > 0,
       };
       if (controls) publication.controls = controls(publication);
       publications.push(publication);
@@ -599,6 +599,32 @@ for (const exact of [true, false]) {
     assert.equal((await r.open('guest')).playbackTerminal, exact ? 'ended' : 'end-unconfirmed');
   });
 }
+
+test('RTC End shutdown rejects open resources until exact closure is confirmed', { timeout: 5000 }, async t => {
+  const r = await releaseControlledRoom(t, { retireExactly: false });
+  r.pub.closed = false;
+  let reconciliations = 0;
+  r.pub.reconcile = () => {
+    reconciliations++;
+    if (r.pub.exactEvidence) r.pub.closed = true;
+    return r.pub.exactEvidence === true;
+  };
+  try {
+    assert.equal((await r.command('host', 'end', r.fields(r.playing))).status, 200);
+    await assert.rejects(r.app.restart(), { message: 'RTC reader or publisher cleanup remains unconfirmed' });
+    assert.equal(r.pub.retirements, 1);
+    assert.equal(reconciliations, 4, 'three autonomous attempts and one shutdown reconciliation');
+    assert.equal(r.pub.closed, false);
+  } finally {
+    r.pub.exactEvidence = true;
+  }
+  await r.app.restart();
+  assert.equal(reconciliations, 5);
+  assert.equal(r.pub.closed, true);
+  const ended = await r.open('guest');
+  assert.equal(ended.playbackTerminal, 'ended');
+  assert.equal(ended.playback.receiver, undefined);
+});
 
 for (const outcome of ['finished', 'failed']) {
   test('RTC completion projects ' + outcome + ' and never reissues media', async t => {
