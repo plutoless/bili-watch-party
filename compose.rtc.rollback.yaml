@@ -1,0 +1,5 @@
+services:
+  app:
+    image: ${BILI_RTC_ROLLBACK_APP_IMAGE:?Set the approved RTC rollback App image ID}
+  caddy:
+    image: ${BILI_RTC_ROLLBACK_CADDY_IMAGE:?Set the approved RTC rollback Caddy image ID}

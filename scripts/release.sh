@@ -1,9 +1,16 @@
 #!/usr/bin/env bash
-# R2 credentials arrive in the workflow environment. Keep them in this shell.
+# Keep workflow credentials in the shell until the authenticated SSH transfer.
 set +x
 set -euo pipefail
 r2_values=("${R2_ACCOUNT_ID:-}" "${R2_BUCKET:-}" "${R2_ACCESS_KEY_ID:-}" "${R2_SECRET_ACCESS_KEY:-}")
 unset R2_ACCOUNT_ID R2_BUCKET R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY
+unset rtc_app rtc_certificate
+rtc_approval=${BILI_RTC_RELEASE_APPROVAL_SHA256:-}
+if [[ -n $rtc_approval ]]; then
+  rtc_app=${AGORA_APP_ID:-}
+  rtc_certificate=${AGORA_APP_CERTIFICATE:-}
+fi
+unset AGORA_APP_ID AGORA_APP_CERTIFICATE
 umask 077
 export LC_ALL=C
 
@@ -29,6 +36,11 @@ current_main() {
 }
 current_main
 printf '生产发布目标 %s\n' "$RELEASE_SHA"
+if [[ -n $rtc_approval ]]; then
+  [[ $rtc_approval =~ ^[0-9a-f]{64}$ ]] || fail 'Invalid RTC release approval digest.'
+  [[ $rtc_app =~ ^[0-9a-fA-F]{32}$ && $rtc_certificate =~ ^[0-9a-fA-F]{32}$ ]] ||
+    fail 'Missing or invalid RTC signing configuration.'
+fi
 
 for name in DEPLOY_SSH_HOST DEPLOY_SSH_USER DEPLOY_SSH_KEY DEPLOY_SSH_KNOWN_HOSTS \
     API_ORIGIN WEB_ORIGIN VERCEL_ORG_ID VERCEL_PROJECT_ID VERCEL_TOKEN; do
@@ -92,7 +104,8 @@ fi
 printf '%s\n' 'SSH 检查通过'
 
 git archive --format=tar --output="$work/backend.tar" "$RELEASE_SHA" \
-  Dockerfile .dockerignore compose.yaml compose.release.yaml Caddyfile package.json package-lock.json src public native/opening/startup-profile.mjs scripts/deploy-backend.sh
+  Dockerfile .dockerignore compose.yaml compose.release.yaml compose.rtc.yaml compose.rtc.release.yaml compose.rtc.rollback.yaml \
+  Caddyfile package.json package-lock.json src public native/opening/startup-profile.mjs scripts/deploy-backend.sh scripts/deploy-rtc-gate.sh
 mkdir -p "$work/web/.vercel"
 git archive "$RELEASE_SHA" vercel.json package.json package-lock.json public scripts/build-web.js src/rtc-web.js web |
   tar -x -C "$work/web"
@@ -208,6 +221,14 @@ current_main
 if [[ $ci_r2 == 1 && $(active_web) != "$prior" ]]; then
   fail '正式网页部署已变化，未启用 CI 的 R2 配置。'
 fi
+if [[ -n $rtc_approval ]]; then
+  [[ $prior =~ ^dpl_[A-Za-z0-9]+$ && $(active_web) == "$prior" ]] ||
+    fail 'RTC release requires a stable web rollback deployment.'
+  [[ $(vercel_api "/v13/deployments/$prior") == 200 ]] &&
+    jq -e --arg id "$prior" --arg project "$VERCEL_PROJECT_ID" \
+      '.id == $id and .projectId == $project and .target == "production" and .readyState == "READY"' \
+      "$work/vercel-response" >/dev/null 2>&1 || fail 'RTC web rollback deployment is unavailable.'
+fi
 remote_command='set +x
   set -eu
   umask 077
@@ -229,7 +250,14 @@ remote_command='set +x
       ;;
     *) exit 1 ;;
   esac
-  if [[ $ci_r2 == 1 ]]; then
+  IFS= read -r rtc_approval
+  if [[ -n $rtc_approval ]]; then
+    unset rtc_app rtc_certificate
+    IFS= read -r rtc_prior
+    IFS= read -r rtc_app
+    IFS= read -r rtc_certificate
+  fi
+  if [[ $ci_r2 == 1 || -n $rtc_approval ]]; then
     mkdir -p "$root"
     private_dir "$root" || { echo "后台发布根目录须由部署账号拥有且权限为 0700。"; exit 1; }
     mkdir -p "$root/releases" "$root/r2-config"
@@ -253,11 +281,20 @@ remote_command='set +x
     : >"$dir/.ci-r2"
     unset r2_media_origin r2_account r2_bucket r2_access r2_secret
   fi
-  bash "$dir/scripts/deploy-backend.sh" "$dir" "$@" "$r2_file"'
+  if [[ -n $rtc_approval ]]; then
+    bash "$dir/scripts/deploy-backend.sh" "$dir" "$@" "$r2_file" "$rtc_approval" "$rtc_prior" \
+      8< <(printf "%s\n" "$rtc_app" "$rtc_certificate")
+  else
+    bash "$dir/scripts/deploy-backend.sh" "$dir" "$@" "$r2_file"
+  fi'
 {
   printf '%s\n' "$ci_r2"
   if [[ $ci_r2 == 1 ]]; then
     printf '%s\n' "$MEDIA_ORIGIN" "${r2_values[@]}"
+  fi
+  printf '%s\n' "$rtc_approval"
+  if [[ -n $rtc_approval ]]; then
+    printf '%s\n' "$prior" "$rtc_app" "$rtc_certificate"
   fi
   cat "$work/backend.tar"
 } | "${ssh_command[@]}" "bash -c '$remote_command' bash $RELEASE_SHA $API_ORIGIN $WEB_ORIGIN" \

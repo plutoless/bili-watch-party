@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { cpSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 
@@ -20,8 +21,25 @@ const home = process.env.FIXTURE_REMOTE_HOME;
 
 // R2 input is available to the release shell, then only to the authenticated SSH stream.
 const r2Keys = ['R2_ACCOUNT_ID', 'R2_BUCKET', 'R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY'];
+const mediaKeys = ['MEDIA_ORIGIN', ...r2Keys];
+function mediaSettings(envFiles) {
+  const environment = Object.fromEntries(envFiles.flatMap(file =>
+    readFileSync(file, 'utf8').trimEnd().split('\n').map(entry => {
+      const split = entry.indexOf('=');
+      return [entry.slice(0, split), entry.slice(split + 1)];
+    })));
+  return Object.fromEntries(mediaKeys.map(key => [key, environment[key] ?? '']));
+}
 assert.ok(r2Keys.every(key => process.env[key] === undefined), 'Unexpected R2 child environment');
 assert.ok(args.every(arg => !arg.includes('synthetic-r2-')), 'Unexpected R2 command argument');
+const signer = [process.env.AGORA_APP_ID, process.env.AGORA_APP_CERTIFICATE];
+const probeSigner = ['0'.repeat(32), '0'.repeat(32)];
+const rollbackImage = 'sha256:' + '3'.repeat(64);
+const candidateImage = 'sha256:' + '4'.repeat(64);
+const caddyImage = 'sha256:' + '5'.repeat(64);
+const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+const signingValues = /a{32}|b{32}/;
+assert.ok(args.every(arg => !signingValues.test(arg)), 'Unexpected RTC signing value in command argument');
 
 switch (command) {
   case 'ssh': {
@@ -50,20 +68,134 @@ switch (command) {
   case 'flock':
   case 'sleep':
     break;
+  case 'sha256sum': {
+    const bytes = readFileSync(0);
+    const approval = join(home, '.config/bili-watch-party/rtc-release.json');
+    if (state.failure === 'rtc-approval-rotate' && bytes.equals(readFileSync(approval))) {
+      stage('rtc-approval-digest');
+      writeFileSync(approval, JSON.stringify({ private: 'synthetic-rtc-private' }));
+    }
+    console.log(digest(bytes) + '  -');
+    break;
+  }
   case 'docker': {
+    if (!has('compose')) {
+      assert.deepEqual(signer, [undefined, undefined]);
+      if (has('version')) {
+        console.log(state.failure === 'rtc-abi' ? 'linux/amd64' : 'linux/arm64');
+      } else if (has('image')) {
+        const candidate = state.backend === process.env.RELEASE_SHA ? rollbackImage : candidateImage;
+        if (value('--format') === '{{.Id}}') {
+          const ref = args.at(-1);
+          assert.ok([rollbackImage, caddyImage].includes(ref), 'Rollback must inspect the exact image ID');
+          if (state.failure === 'rtc-rollback-missing' && ref === caddyImage) fail();
+          console.log(ref);
+        } else {
+          console.log('linux/arm64 ' + candidate);
+        }
+      } else if (has('inspect')) {
+        const format = value('--format');
+        if (format.includes('.Path')) {
+          assert.equal(args.at(-1), '1'.repeat(64));
+          stage('rtc-running');
+          const running = state.failure === 'rtc-running-image' ? rollbackImage : state.runningImage;
+          console.log(running + ' true healthy node ["/app/src/server.js"]');
+          if (state.failure !== 'rtc-running-dormant') {
+            console.log('owned\nBILI_RTC_RUNTIME_SHA256=' + process.env.BILI_RTC_RUNTIME_SHA256);
+            console.log('bind false ' + process.env.BILI_RTC_BUNDLE_HOST_DIR);
+          }
+        } else if (format.includes('MEDIA_ORIGIN')) {
+          assert.equal(args.at(-1), '1'.repeat(64));
+          const media = { ...state.runningMedia };
+          if (state.failure === 'rtc-media') media.R2_SECRET_ACCESS_KEY = 'synthetic-r2-running-drift';
+          for (const [key, val] of Object.entries(media)) console.log(JSON.stringify(key + '=' + val));
+        } else if (format.startsWith('{{.Image}}')) {
+          const app = args.at(-1) === '1'.repeat(64);
+          const drift = state.failure === (app ? 'rtc-rollback' : 'rtc-caddy-drift');
+          const identity = drift ? candidateImage : app ? rollbackImage : caddyImage;
+          const health = app ? (state.failure === 'rtc-rollback-unhealthy' ? ' unhealthy' : ' healthy') : '';
+          const status = app && state.failure === 'rtc-rollback-paused' ? ' paused' : ' running';
+          console.log(identity + status + health + ' ' + state.backendDir);
+        } else {
+          console.log(args.at(-1) === '1'.repeat(64) ? 'fixture-rooms' : 'fixture-tls');
+        }
+      } else {
+        const image = state.backend === process.env.RELEASE_SHA ? rollbackImage : candidateImage;
+        assert.ok(has('run') && has('none') && has('--read-only') && has(image));
+        assert.equal(value('--entrypoint'), '/bin/sh');
+        assert.ok(value('--mount').endsWith(',dst=/opt/bili-rtc,readonly'));
+        assert.equal(value('--tmpfs'), '/tmp:rw,exec,nosuid,nodev,size=192m,mode=1777');
+        const probe = value('-ec');
+        const execute = 'exec node /app/src/server.js --check-rtc-runtime --require-playback-receipts';
+        assert.ok(probe.includes(execute));
+        const [, sha, entrypoint, loader] = args.slice(-4);
+        assert.equal(sha, process.env.RELEASE_SHA);
+        assert.equal(entrypoint, digest(readFileSync('src/server.js')));
+        assert.equal(loader, digest(readFileSync('src/rtc-runtime.js')));
+        // Exercise the shipped shell guard using archived bytes without launching Node or RTC.
+        const mismatched = join(home, 'mismatched-entrypoint.js');
+        writeFileSync(mismatched, 'Different entrypoint');
+        const result = spawnSync('/bin/sh', ['-ec', probe.replace(execute, 'exit 0')
+          .replace('/app/src/server.js', state.failure === 'rtc-entrypoint' ? mismatched : join(process.cwd(), 'src/server.js'))
+          .replace('/app/src/rtc-runtime.js', join(process.cwd(), 'src/rtc-runtime.js')),
+        'sh', sha, entrypoint, loader], { env: {
+          ...process.env, PATH: process.env.PATH.split(':').slice(1).join(':'),
+          RELEASE_SHA: state.failure === 'rtc-image-release' ? '0'.repeat(40) : sha,
+        } });
+        if (result.status !== 0) fail();
+        state.probedImage = image;
+        if (stage('rtc-runtime')) fail();
+      }
+      break;
+    }
     assert.equal(value('--project-name'), 'existing-project');
+    const owned = has('compose.rtc.yaml');
+    const rollback = args.some(arg => basename(arg) === 'compose.rtc.rollback.yaml');
+    if (rollback) {
+      assert.ok(!owned);
+      assert.equal(process.env.BILI_RTC_ROLLBACK_APP_IMAGE, rollbackImage);
+      assert.equal(process.env.BILI_RTC_ROLLBACK_CADDY_IMAGE, caddyImage);
+      assert.ok(readFileSync(args.find(arg => basename(arg) === 'compose.rtc.rollback.yaml'), 'utf8').length);
+    }
+    assert.equal(has('compose.rtc.release.yaml'), owned, 'Only guarded production uses the release pin overlay');
+    if (owned) {
+      assert.ok(args.indexOf('compose.rtc.yaml') < args.indexOf('compose.rtc.release.yaml'));
+      assert.equal(process.env.BILI_RTC_APP_IMAGE, state.probedImage);
+      assert.match(readFileSync('compose.rtc.release.yaml', 'utf8'), /BILI_RTC_APP_IMAGE:\?/);
+    }
+    assert.deepEqual(signer, owned ? (has('up') ? ['a'.repeat(32), 'b'.repeat(32)] : probeSigner) :
+      [undefined, undefined]);
     const envFiles = args.flatMap((arg, index) => arg === '--env-file' ? [args[index + 1]] : []);
     assert.equal(envFiles[0], join(home, '.config/bili-watch-party/compose.env'));
     assert.ok(envFiles.length <= 2);
     if (envFiles[1]) {
       assert.equal(process.env.MEDIA_ORIGIN, undefined);
       const currentRelease = join(home, '.local/share/bili-watch-party-deploy/r2-config', basename(process.cwd()) + '.env');
-      assert.equal(envFiles[1], state.rollbackEnvFile ?? currentRelease);
+      const rollbackRelease = args.some(arg => arg === join(state.backendDir ?? '', 'compose.yaml'));
+      assert.equal(envFiles[1], rollbackRelease ? state.r2EnvFile : state.rollbackEnvFile ?? currentRelease);
     }
-    assert.ok(has('compose.yaml') && has('compose.release.yaml'));
+    assert.ok(args.some(arg => arg.endsWith('compose.yaml')) && args.some(arg => arg.endsWith('compose.release.yaml')));
+    if (has('ps')) {
+      console.log((has('app') ? '1' : '2').repeat(64));
+      break;
+    }
     if (has('config')) {
       const environment = { PUBLIC_ORIGIN: process.env.API_ORIGIN, WEB_ORIGIN: process.env.WEB_ORIGIN };
-      console.log(JSON.stringify({ services: { app: { environment }, caddy: { environment } } }));
+      const app = { environment: { ...environment, ...mediaSettings(envFiles) } };
+      const caddy = { environment };
+      if (rollback) {
+        app.image = process.env.BILI_RTC_ROLLBACK_APP_IMAGE;
+        caddy.image = process.env.BILI_RTC_ROLLBACK_CADDY_IMAGE;
+      }
+      if (owned) {
+        app.image = state.failure === 'rtc-compose-image' ? rollbackImage : process.env.BILI_RTC_APP_IMAGE;
+        app.entrypoint = ['node', '/app/src/server.js'];
+        app.environment.BILI_RTC_RUNTIME = 'owned';
+        app.environment.BILI_RTC_RUNTIME_SHA256 = process.env.BILI_RTC_RUNTIME_SHA256;
+        app.volumes = [{ type: 'bind', source: process.env.BILI_RTC_BUNDLE_HOST_DIR, target: '/opt/bili-rtc', read_only: true }];
+      }
+      console.log(JSON.stringify({ services: { app, caddy },
+        volumes: { rooms: { name: 'fixture-rooms' }, tls: { name: 'fixture-tls' } } }));
     } else if (has('build')) {
       if (stage('backend-build')) fail();
     } else if (has('pull')) {
@@ -73,6 +205,8 @@ switch (command) {
       state.backend = process.env.RELEASE_SHA;
       state.backendDir = process.cwd();
       state.r2EnvFile = envFiles[1] ?? null;
+      state.runningMedia = mediaSettings(envFiles);
+      state.runningImage = owned ? process.env.BILI_RTC_APP_IMAGE : rollbackImage;
       if (stage('compose-up')) fail();
     }
     break;
@@ -134,6 +268,8 @@ switch (command) {
       } else if (url.pathname === '/v13/deployments/staged-fixture.vercel.app') {
         const projectId = stage('candidate-project') ? 'prj_other' : project;
         body = JSON.stringify({ id: candidateId, projectId, readyState: 'READY', target: 'production' });
+      } else if (url.pathname === '/v13/deployments/' + state.liveId) {
+        body = JSON.stringify({ id: state.liveId, projectId: project, readyState: 'READY', target: 'production' });
       } else if (url.pathname.startsWith(promotePath)) {
         assert.equal(value('--data'), '{}');
         const target = url.pathname.slice(promotePath.length);

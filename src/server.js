@@ -631,6 +631,12 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
   const runtime = await loadPackagedRtcRuntime(process.env);
   try {
     if (!configuredAgoraRtc(process.env, runtime)) throw new Error('Owned RTC is not configured');
+    if (process.argv[3] === '--require-playback-receipts') {
+      const publisher = runtime.acquirePublisher({ duration: 1 });
+      if (!publisher.playbackReceipts || !publisher.positionedOpening) {
+        throw new Error('Owned RTC runtime lacks approved playback receipts');
+      }
+    }
     if (process.env.RTC_WEB_SDK_FILE !== undefined) await readRtcSdk(process.env.RTC_WEB_SDK_FILE);
   } finally {
     await runtime?.close();

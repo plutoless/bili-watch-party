@@ -1,6 +1,8 @@
 services:
   app:
     init: true
+    tmpfs:
+      - /tmp:rw,exec,nosuid,nodev,size=192m,mode=1777
     environment:
       AGORA_APP_ID: ${AGORA_APP_ID:?Set the owned RTC project ID}
       AGORA_APP_CERTIFICATE: ${AGORA_APP_CERTIFICATE:?Set the owned RTC signing certificate}

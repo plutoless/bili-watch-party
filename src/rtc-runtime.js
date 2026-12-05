@@ -18,8 +18,11 @@ const require = createRequire(import.meta.url);
 const hash = /^[0-9a-f]{64}$/;
 const bundleDirectory = '/opt/bili-rtc';
 const manifestName = 'runtime.json';
-// This manifest pins the publisher qualified for the FD6 control and terminal receipts.
-const playbackReceiptManifest = 'c3b5eaac194d59927799a6a71d871d47d1b57fdd90d0be577560cb01ea4f28c2';
+// These exact manifests pin publishers qualified for FD6 control and terminal receipts.
+const playbackReceiptManifests = new Set([
+  'c3b5eaac194d59927799a6a71d871d47d1b57fdd90d0be577560cb01ea4f28c2',
+  'cc20551bb9ae38de6b446fe6a44ff875f447cb0031c653c468e9e6bdb25c434a',
+]);
 const required = ['profile.mjs', 'clock-binding.node', 'reader', 'publisher'];
 const immutable = stat => (stat.mode & 0o222) === 0;
 
@@ -131,7 +134,7 @@ export async function loadPackagedRtcRuntime(env, {
         rawOpening && typeof rawDisplayAspect !== 'function' ||
         await verifyRuntime({ artifacts, profile, target }) !== true) throw new Error();
 
-    const playbackReceipts = manifestDigest === playbackReceiptManifest;
+    const playbackReceipts = playbackReceiptManifests.has(manifestDigest);
     const supportsDuration = seconds => Number.isFinite(seconds) && seconds > 0 &&
       Math.ceil(seconds * 1000) <= profile.maxDurationMs;
     return {

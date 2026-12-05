@@ -84,3 +84,51 @@ CI 的 R2 配置保存在 Vultr 的私有 `r2-config` 目录。发布根目录�
 实际生产首发由维护者另行启用。核对域名、凭据和既有卷后，运行当前 `main` 的 **Release production**。通过两个正式 HTTPS 域检查网页和后台的 SHA，再用公开片源在独立验收房间测试登录、审批、播放和跳转。记录 Actions 运行链接、日期、两端 SHA、HTTPS 和浏览器验收结果及是否复用原卷。配置、Cookie、邀请、媒体地址、影片及原始日志留在私有位置。
 
 For CI-built releases, compare the live web page's `watch-release` meta value and the live API's `/api/release` JSON `sha` to the expected release commit. Both should match it. If R2 is enabled, check the live page's CSP `media-src` for the configured media origin. These revision markers are release-build specific. For an older or manually built entry without them, confirm its revision from deployment records before reusing it.
+
+## Owned RTC release gate
+
+Leave the production variable `BILI_RTC_RELEASE_APPROVAL_SHA256` empty for ordinary releases. A nonempty value selects the exact release approved in the private server file `~/.config/bili-watch-party/rtc-release.json`. The release uses the file's SHA-256 and requires ownership by the deployment account, a mode-0700 configuration directory and a mode-0600 approval file. The approval contains:
+
+- `release`, `project`, `bundleDir` and `manifestSha256`, binding the exact candidate release, Compose project, canonical absolute private bundle directory and reviewed manifest.
+- `rollback` with `release`, `directory`, `image`, `caddyImage`, `composeEnvSha256`, `r2EnvSha256`, `roomsVolume`, `tlsVolume` and `webDeployment`. Record the actual current RTC-off release directory, full App and Caddy image IDs, current configuration digests, mounted volume names, and active READY Vercel deployment ID. Set `r2EnvSha256` to null when using the host configuration alone. Keep the R2 configuration identical during RTC activation.
+
+The enabled release checks the approval digest and reads all bindings from that same snapshot. It checks that the approved App and Caddy image IDs exist locally and match the live services, and that the healthy RTC-off App's effective media settings match the retained Compose configuration. It passes the production `AGORA_APP_ID` and `AGORA_APP_CERTIFICATE` through the existing pinned SSH transport and supplies them to App during recreation. The candidate check uses synthetic values in a disposable network-disabled container. It compares the image's release SHA and both the entrypoint and loader bytes to the release, then checks the manifest, native ABI and receipt capabilities under the App UID. Compose recreates App by the verified image ID, mounts the approved bundle read-only and gives App a private 192 MiB scratch tmpfs. A same-SHA activation reuses the retained image so its rollback tag survives.
+
+Record the deployment's `Owned RTC verified` line together with the successful backend HTTPS check. The line records the exact running App image and manifest after Compose reports healthy and the private readback confirms the owned runtime settings and bind mount. A matching public release SHA alone is only revision health, including during same-SHA activation.
+
+Establish placement through a separately authorized metadata-only readback or an equivalent operator receipt. Reuse the deploy identity and strict host key pin used by `scripts/release.sh`. Record the Docker host OS and architecture, selected App image ID and architecture, glibc, Node modules and N-API versions, FFmpeg/FFprobe and required libav SONAMEs. Record the exact rollback identities and whether the canonical private bundle and approved manifest are ready. Record the approved signing project's readiness as a status. Keep credential values and private configuration out of the receipt. End this readback before the archive upload, build, Compose recreation and Vercel promotion stages. The current Actions release dispatch performs a full deployment.
+
+The ordinary public BV/P support requirement remains a separate activation gate. [Issue #44](https://github.com/plutoless/bili-watch-party/issues/44) · [PRD #36](https://github.com/plutoless/bili-watch-party/issues/36)
+
+### Recover the approved RTC-off backend
+
+Pause releases and use the verified private approval record. Enter its `rollback.directory` and run the earlier recovery setup through the construction of `env_files`, using `rollback.release` as `RELEASE_SHA` and the retained host or CI R2 configuration in the record. Verify the configuration digests and volume names against the approval before running Compose. Use the command below in place of the final Compose invocation.
+
+Set `BILI_RTC_ROLLBACK_APP_IMAGE` and `BILI_RTC_ROLLBACK_CADDY_IMAGE` from the record's `image` and `caddyImage` fields. Set `RTC_ROLLBACK_OVERLAY` to the absolute path of `compose.rtc.rollback.yaml` from the release archive prepared for RTC activation. Preserve both exact local images for recovery.
+
+```bash
+(
+  set +x
+  set -euo pipefail
+  export BILI_RTC_ROLLBACK_APP_IMAGE BILI_RTC_ROLLBACK_CADDY_IMAGE
+  [[ ${RTC_ROLLBACK_OVERLAY:-} == /* && -r $RTC_ROLLBACK_OVERLAY ]] || exit 1
+  for image in "${BILI_RTC_ROLLBACK_APP_IMAGE:-}" "${BILI_RTC_ROLLBACK_CADDY_IMAGE:-}"; do
+    if [[ ! $image =~ ^sha256:[0-9a-f]{64}$ ||
+          $(docker image inspect --format '{{.Id}}' "$image" 2>/dev/null) != "$image" ]]; then
+      printf '%s\n' 'An approved RTC rollback image is unavailable.'
+      exit 1
+    fi
+  done
+  rollback=(docker compose --project-name "$COMPOSE_PROJECT_NAME" "${env_files[@]}"
+    -f compose.yaml -f compose.release.yaml -f "$RTC_ROLLBACK_OVERLAY")
+  "${rollback[@]}" config --format json 2>/dev/null |
+    jq -e --arg app "$BILI_RTC_ROLLBACK_APP_IMAGE" --arg caddy "$BILI_RTC_ROLLBACK_CADDY_IMAGE" '
+      .services.app.image == $app and .services.caddy.image == $caddy and
+      (.services.app.environment | has("BILI_RTC_RUNTIME") | not)
+    ' >/dev/null 2>&1 || { printf '%s\n' 'RTC rollback Compose identity is invalid.'; exit 1; }
+  "${rollback[@]}" up -d --no-build --pull never --force-recreate --wait >/dev/null 2>&1 ||
+    { printf '%s\n' 'RTC rollback did not pass Compose health checks.'; exit 1; }
+)
+```
+
+Verify the backend HTTPS release SHA and confirm that the public web domain serves the approved rollback deployment.
