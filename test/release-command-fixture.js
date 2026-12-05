@@ -123,6 +123,12 @@ switch (command) {
     }
     assert.equal(value('--project-name'), 'existing-project');
     const owned = has('compose.rtc.yaml');
+    assert.equal(has('compose.rtc.release.yaml'), owned, 'Only guarded production uses the release pin overlay');
+    if (owned) {
+      assert.ok(args.indexOf('compose.rtc.yaml') < args.indexOf('compose.rtc.release.yaml'));
+      assert.equal(process.env.BILI_RTC_APP_IMAGE, state.probedImage);
+      assert.match(readFileSync('compose.rtc.release.yaml', 'utf8'), /BILI_RTC_APP_IMAGE:\?/);
+    }
     assert.deepEqual(signer, owned ? (has('up') ? ['a'.repeat(32), 'b'.repeat(32)] : probeSigner) :
       [undefined, undefined]);
     const envFiles = args.flatMap((arg, index) => arg === '--env-file' ? [args[index + 1]] : []);
@@ -157,7 +163,6 @@ switch (command) {
       if (stage('backend-pull')) fail();
     } else {
       assert.ok(has('up') && has('--wait') && has('--no-build') && has('never'));
-      if (owned) assert.equal(process.env.BILI_RTC_APP_IMAGE, state.probedImage);
       state.backend = process.env.RELEASE_SHA;
       state.backendDir = process.cwd();
       state.r2EnvFile = envFiles[1] ?? null;

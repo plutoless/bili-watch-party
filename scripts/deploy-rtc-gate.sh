@@ -109,7 +109,7 @@ check_rtc_candidate() {
     ' sh "$RELEASE_SHA" "$entrypoint" "$loader" >/dev/null 2>&1 ||
     fail 'RTC candidate release, entrypoint, loader, bundle or ABI verification failed.'
   export BILI_RTC_APP_IMAGE=$candidate
-  compose+=(-f compose.rtc.yaml)
+  compose+=(-f compose.rtc.yaml -f compose.rtc.release.yaml)
   compose_without_signer config --format json 2>/dev/null |
     jq -e --arg rooms "$rtc_rooms_volume" --arg tls "$rtc_tls_volume" --arg image "$candidate" \
       --arg manifest "$rtc_manifest" --arg bundle "$BILI_RTC_BUNDLE_HOST_DIR" '

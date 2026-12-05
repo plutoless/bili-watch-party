@@ -1,7 +1,5 @@
 services:
   app:
-    image: ${BILI_RTC_APP_IMAGE:?Set the verified RTC App image ID}
-    entrypoint: ["node", "/app/src/server.js"]
     init: true
     tmpfs:
       - /tmp:rw,exec,nosuid,nodev,size=192m,mode=1777

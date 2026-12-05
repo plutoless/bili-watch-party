@@ -89,7 +89,7 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   copyFileSync('test/release-command-fixture.js', fixture);
   chmodSync(fixture, 0o700);
   for (const command of ['ssh', 'flock', 'sleep', 'docker', 'vercel', 'curl', 'sha256sum']) symlinkSync(fixture, join(bin, command));
-  for (const file of ['compose.yaml', 'compose.release.yaml', 'compose.rtc.yaml', 'Dockerfile', 'Caddyfile', '.dockerignore',
+  for (const file of ['compose.yaml', 'compose.release.yaml', 'compose.rtc.yaml', 'compose.rtc.release.yaml', 'Dockerfile', 'Caddyfile', '.dockerignore',
     'package.json', 'package-lock.json', 'vercel.json', 'public', 'src', 'native', 'scripts', 'web']) {
     cpSync(file, join(repo, file), { recursive: true });
   }
