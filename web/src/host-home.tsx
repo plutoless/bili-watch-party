@@ -1,12 +1,13 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Link, useNavigate } from '@tanstack/react-router';
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Button } from './components/ui/button';
 import { Input } from './components/ui/input';
 import { createRoom, hasSession, messageOf, signIn, statusOf, uuidPattern } from './host-api';
 import type { ViewingRequest } from './host-api';
-import { legacyPairingPage, savePairingReturn } from './pairing-handoff';
+import { PairingDialog } from './pairing-dialog';
+import { savePairingReturn, takePairingReturn } from './pairing-handoff';
 import type { PairingReturn } from './pairing-handoff';
 
 const hostSessionKey = ['host-session'] as const;
@@ -24,7 +25,7 @@ function readDraft(): ViewingRequest | null {
   return null;
 }
 
-export function HostHome({ pairingReturn }: { pairingReturn: PairingReturn | null }) {
+export function HostHome({ pairingReturn, openPairing }: { pairingReturn: PairingReturn | null; openPairing: boolean }) {
   const queryClient = useQueryClient();
   const session = useQuery({
     queryKey: hostSessionKey,
@@ -44,7 +45,7 @@ export function HostHome({ pairingReturn }: { pairingReturn: PairingReturn | nul
       ? <p id="startup" role="status">{session.error?.message ?? '正在连接服务…'}</p>
       : <>
         <SignIn hidden={signedIn} onSuccess={() => queryClient.setQueryData(hostSessionKey, true)} />
-        <ViewingHome hidden={!signedIn} pairingReturn={pairingReturn}
+        <ViewingHome hidden={!signedIn} pairingReturn={pairingReturn} openPairing={openPairing}
           onUnauthorized={() => queryClient.setQueryData(hostSessionKey, false)} />
       </>}
   </>;
@@ -82,8 +83,9 @@ function SignIn({ hidden, onSuccess }: { hidden: boolean; onSuccess: () => void 
   </section>;
 }
 
-function ViewingHome({ hidden, pairingReturn, onUnauthorized }:
-  { hidden: boolean; pairingReturn: PairingReturn | null; onUnauthorized: () => void }) {
+function ViewingHome({ hidden, pairingReturn, openPairing, onUnauthorized }: {
+  hidden: boolean; pairingReturn: PairingReturn | null; openPairing: boolean; onUnauthorized: () => void;
+}) {
   const navigate = useNavigate();
   const [draft, setDraft] = useState(readDraft);
   const [source, setSource] = useState(pairingReturn?.source ?? draft?.url ?? '');
@@ -91,6 +93,21 @@ function ViewingHome({ hidden, pairingReturn, onUnauthorized }:
   const creation = useMutation({ mutationFn: createRoom, networkMode: 'always' });
   const handingOffRoom = useRef(false);
   const creationLocked = creation.isPending || creation.isSuccess;
+  const dialog = useRef<HTMLDialogElement>(null);
+  const pairingButton = useRef<HTMLButtonElement>(null);
+  const [pairingOpen, setPairingOpen] = useState(openPairing);
+
+  useEffect(() => {
+    if (pairingOpen && !hidden) dialog.current?.showModal();
+  }, [hidden, pairingOpen]);
+
+  useEffect(() => {
+    function restoreHome(event: PageTransitionEvent) {
+      if (event.persisted) dialog.current?.close();
+    }
+    window.addEventListener('pageshow', restoreHome);
+    return () => window.removeEventListener('pageshow', restoreHome);
+  }, []);
 
   function saveDraft(next: ViewingRequest | null) {
     setDraft(next);
@@ -141,13 +158,12 @@ function ViewingHome({ hidden, pairingReturn, onUnauthorized }:
     <section className="panel form-panel viewing-home">
       <div className="viewing-banner">
         <span>一起看</span>
-        <Button id="open-pairing" variant="text" disabled={creationLocked}
+        <Button id="open-pairing" ref={pairingButton} variant="text" disabled={creationLocked}
           autoFocus={!hidden && pairingReturn !== null}
           onClick={() => {
             if (handingOffRoom.current) return;
             savePairingReturn({ source, error });
-            // Opening and closing the dialog both replace the same homepage history entry.
-            void navigate({ href: legacyPairingPage, reloadDocument: true, replace: true });
+            setPairingOpen(true);
           }}>
           房主 · 搭档管理
         </Button>
@@ -165,5 +181,16 @@ function ViewingHome({ hidden, pairingReturn, onUnauthorized }:
         <Button type="submit" disabled={creationLocked}>新建观影</Button>
       </form>
     </section>
+    <PairingDialog dialog={dialog} open={pairingOpen && !hidden}
+      onClose={() => {
+        setPairingOpen(false);
+        takePairingReturn();
+        if (!hidden) pairingButton.current?.focus();
+      }}
+      onUnauthorized={() => {
+        dialog.current?.close();
+        setPairingOpen(false);
+        onUnauthorized();
+      }} />
   </section>;
 }

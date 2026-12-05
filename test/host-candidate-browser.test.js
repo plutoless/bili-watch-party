@@ -133,6 +133,12 @@ test('host candidate keeps the split HTTPS sign-in, homepage and Room handoff in
       assert.equal(await sourceInput.inputValue(), source);
       assert.equal(await pairingButton.evaluate(button => button === document.activeElement), true);
     }
+    await openPairing();
+    await legacy.locator('#open-pairing').press('Enter');
+    await legacy.locator('#pairing-status').getByText('还没有配对的搭档。').waitFor();
+    const pairingLayout = '#pairing-tools, #pairing-tools h2, #pairing-status, #invite-pairing, #pairing-tools form button';
+    assert.deepEqual(await layout(page, pairingLayout), await layout(legacy, pairingLayout));
+    await page.keyboard.press('Escape');
     await page.goBack();
     assert.equal(page.url(), previousPage);
     await guestEntry.waitFor();

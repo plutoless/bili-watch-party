@@ -1,4 +1,4 @@
-const apiOrigin = document.querySelector<HTMLMetaElement>('meta[name="watch-api-origin"]')?.content ?? '';
+export const apiOrigin = document.querySelector<HTMLMetaElement>('meta[name="watch-api-origin"]')?.content ?? '';
 const requestFailed = '请求失败，请稍后重试。';
 export const uuidPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 
@@ -16,11 +16,10 @@ export function messageOf(error: unknown) {
   return error instanceof Error ? error.message : requestFailed;
 }
 
-async function request(path: string, body?: object, cancellation?: AbortSignal) {
-  let response: Response;
+export async function requestHeaders(path: string, body?: object, cancellation?: AbortSignal) {
   try {
     const deadline = AbortSignal.timeout(12_000);
-    response = await fetch(apiOrigin + path, {
+    return await fetch(apiOrigin + path, {
       credentials: 'include',
       ...(body !== undefined && {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
@@ -30,12 +29,27 @@ async function request(path: string, body?: object, cancellation?: AbortSignal) 
   } catch {
     throw new Error('暂时无法连接服务，请检查网络后重试。');
   }
+}
+
+async function requireSuccess(response: Response) {
   if (!response.ok) {
     const payload: { error?: { message?: unknown } } | null = await response.json().catch(() => null);
     const message = payload?.error?.message;
     throw new RequestError(typeof message === 'string' && message ? message : requestFailed, response.status);
   }
   return response;
+}
+
+async function request(path: string, body?: object, cancellation?: AbortSignal) {
+  return requireSuccess(await requestHeaders(path, body, cancellation));
+}
+
+export async function readJson<T>(response: Response): Promise<T> {
+  return (await requireSuccess(response)).json();
+}
+
+export async function requestJson<T>(path: string, body?: object, signal?: AbortSignal): Promise<T> {
+  return readJson(await requestHeaders(path, body, signal));
 }
 
 export async function hasSession(signal: AbortSignal) {
@@ -55,8 +69,7 @@ export async function signIn(password: string) {
 export type ViewingRequest = { url: string; requestId: string };
 
 export async function createRoom(draft: ViewingRequest) {
-  const response = await request('/api/paired-rooms', draft);
-  const room: { id?: unknown } | null = await response.json();
+  const room = await requestJson<{ id?: unknown } | null>('/api/paired-rooms', draft);
   if (typeof room?.id !== 'string' || !uuidPattern.test(room.id)) throw new Error(requestFailed);
   return room.id;
 }

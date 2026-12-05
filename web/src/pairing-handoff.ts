@@ -1,6 +1,5 @@
-// Bridge the document navigation while Pairing still runs in the legacy entry.
+// Preserve the unfinished form if the host leaves the homepage with Pairing open.
 const returnKey = 'watch-party-pairing-return';
-export const legacyPairingPage = '/index.html?manage=pairing';
 
 export type PairingReturn = { source: string; error: string };
 
