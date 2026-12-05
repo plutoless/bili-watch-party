@@ -246,11 +246,9 @@ async function setupOpening(t, {
   await importing.promise;
   const current = {};
   const cookies = { host, guest };
-  const open = async (role, cookie = cookies[role]) => {
+  const open = async (role, cookie = cookies[role], page = { tabId: randomUUID(), pageId: randomUUID(), generation: 1 }) => {
     cookies[role] = cookie;
-    const response = await post(app, url + '/open', cookie, {
-      tabId: randomUUID(), pageId: randomUUID(), generation: 1,
-    });
+    const response = await post(app, url + '/open', cookie, page);
     assert.equal(response.status, 200);
     return current[role] = await response.json();
   };
@@ -414,7 +412,7 @@ test('RTC spent retirement requires the exact reply even after process close', a
   }
 });
 
-test('RTC replacement fences in-flight credentials and gets its own binding to the released publication', async t => {
+test('RTC reentry replaces either receiver on the same publication and fences obsolete authority', async t => {
   const r = await setupOpening(t);
   await r.command('host', 'confirm');
   await r.command('guest', 'confirm');
@@ -427,18 +425,46 @@ test('RTC replacement fences in-flight credentials and gets its own binding to t
   pub.receipt.resolve(true);
   assert.equal((await r.observe('guest')).playback.phase, 'playing');
   const pending = pub.nextBinding = Promise.withResolvers();
-  const intervening = await r.open('guest');
+  const guestPage = { tabId: randomUUID(), pageId: randomUUID(), generation: 1 };
+  const intervening = await r.open('guest', r.guest, guestPage);
   assert.equal(intervening.playback.receiver, undefined);
-  const current = await r.open('guest');
+  const refreshedGuest = { ...guestPage, pageId: randomUUID(), generation: 2 };
+  const current = await r.open('guest', r.guest, refreshedGuest);
   assert.equal(current.playback.publication, pub.id);
   assert.notEqual(current.playback.receiver.rtc.token, guestReceiver.rtc.token);
   pending.resolve();
   const stale = await post(r.app, r.url + '/presence', r.guest, { binding: intervening.binding });
   assert.equal(stale.status, 409);
   assert.equal((await stale.json()).playback.receiver, undefined);
-  assert.equal((await r.observe('guest')).playback.receiver.rtc.token, current.playback.receiver.rtc.token);
-  assert.equal((await r.app.request(r.url)).status, 401);
+  const obsoleteOpen = await post(r.app, r.url + '/open', r.guest, guestPage);
+  assert.equal(obsoleteOpen.status, 409);
+  assert.equal((await obsoleteOpen.json()).playback.receiver, undefined);
+  const repeated = await r.open('guest', r.guest, refreshedGuest);
+  assert.equal(repeated.binding, current.binding);
+  assert.deepEqual(repeated.playback.receiver, current.playback.receiver);
+  const oldProof = await r.command('guest', 'lost', r.report(guestReceiver, 'lost'));
+  assert.equal(oldProof.status, 409);
+  assert.equal((await oldProof.json()).playback.receiver, undefined);
+  const stillHost = (await r.observe('host')).playback;
+  assert.equal(stillHost.receiving, true);
+  assert.deepEqual(stillHost.receiver, hostReceiver);
+
+  const hostReentry = await r.open('host');
+  assert.equal(hostReentry.playback.publication, pub.id);
+  assert.notEqual(hostReentry.playback.receiver.rtc.token, hostReceiver.rtc.token);
+  const stillGuest = (await r.observe('guest')).playback;
+  assert.equal(stillGuest.receiving, true);
+  assert.deepEqual(stillGuest.receiver, current.playback.receiver);
+  assert.equal((await post(r.app, r.url + '/open', null, refreshedGuest)).status, 401);
+  assert.equal(r.rtcMedia.publications.length, 1);
+  assert.equal(pub.releases, 1);
   assert.equal(pub.retirements, 0);
+
+  assert.equal((await post(r.app, pairingPath, r.host, { action: 'revoke' })).status, 200);
+  assert.equal((await post(r.app, r.url + '/open', r.guest, refreshedGuest)).status, 401);
+  assert.equal((await r.open('host')).playback.receiver, undefined);
+  assert.equal(pub.retirements, 1);
+  assert.equal(r.rtcMedia.publications.length, 1);
 });
 
 async function releaseControlledRoom(t, { enabled = true, retireExactly } = {}) {

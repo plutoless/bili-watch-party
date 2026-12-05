@@ -5,7 +5,8 @@ import { isAbsolute, join } from 'node:path';
 import { withPublisherInput } from './publisher-input.js';
 
 const require = createRequire(import.meta.url);
-export const credentialLifetimeMs = 15 * 60_000;
+const credentialLifetimeSeconds = 86_400;
+export const credentialLifetimeMs = credentialLifetimeSeconds * 1000;
 const key = /^[a-fA-F0-9]{32}$/;
 
 function readerPath({ launchReader, readerExecutable }) {
@@ -57,8 +58,8 @@ export function configuredAgoraRtc(env, runtime, { wallNow = Date.now } = {}) {
       const uidLimit = 0xffffffff;
       const publisher = randomInt(1, uidLimit);
       let receiverOffset = 0;
-      let deadline;
-      function times(wall, monotonic, end = deadline) {
+      let publisherDeadline;
+      function times(wall, monotonic, end = publisherDeadline) {
         if (!end) return;
         const remaining = end.monotonic - monotonic;
         const issued = Math.floor(wall / 1000);
@@ -68,14 +69,13 @@ export function configuredAgoraRtc(env, runtime, { wallNow = Date.now } = {}) {
       }
       let publisherTaken = false;
       function issue(uid, publishes = false, seatCurrent) {
-        // Profile preparation has its own bound. Only the publisher starts
-        // the shared lifetime, before an audience credential can be issued.
-        let end, time;
+        // Audience issuance requires a current publisher and starts its own lifetime.
+        let launchDeadline, time;
         function sample() {
           const wall = wallNow();
           const now = clockNow();
-          end = publishes ? { wall: wall + credentialLifetimeMs, monotonic: now + credentialLifetimeMs } : deadline;
-          time = times(wall, now, end);
+          if (publishes) launchDeadline = { wall: wall + credentialLifetimeMs, monotonic: now + credentialLifetimeMs };
+          time = times(wall, now, launchDeadline);
           return { now, credentialsCurrent: Boolean(time) };
         }
         if (!publishes && audienceReason) {
@@ -86,7 +86,7 @@ export function configuredAgoraRtc(env, runtime, { wallNow = Date.now } = {}) {
           sample();
         }
         if (!time) throw new Error('RTC credentials are no longer current');
-        const seconds = time.expiry - time.issued;
+        const seconds = publishes ? time.expiry - time.issued : credentialLifetimeSeconds;
         const rtc = new ServiceRtc(channel, uid);
         rtc.add_privilege(ServiceRtc.kPrivilegeJoinChannel, seconds);
         if (publishes) {
@@ -99,7 +99,7 @@ export function configuredAgoraRtc(env, runtime, { wallNow = Date.now } = {}) {
         builder.add_service(rtc);
         const token = builder.build();
         if (typeof token !== 'string' || !token.startsWith('007')) throw new Error('RTC token issuance failed');
-        if (publishes) deadline = end;
+        if (publishes) publisherDeadline = launchDeadline;
         return token;
       }
       return {
