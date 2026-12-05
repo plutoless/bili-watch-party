@@ -35,7 +35,7 @@ function clockReceipt(value) {
 
 function cleanDrain(reply) {
   return reply.reason === 'clean-eof' &&
-    [reply.videoFrames, reply.audioBlocks, reply.audioSamples].every(value => Number.isSafeInteger(value) && value >= 0) &&
+    [reply.videoFrames, reply.audioBlocks, reply.audioSamples].every(value => Number.isSafeInteger(value) && value > 0) &&
     reply.audioSamples === reply.audioBlocks * 480;
 }
 
@@ -146,22 +146,29 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
       (retirementRequest?.item.id === reply.id ? retirementRequest : undefined);
     if (!waiter?.written || reply.generation !== waiter.item.generation) return;
     if (incarnation && (reply.incarnation !== incarnation || reply.domain !== domain)) return;
-    if (!waiter.accepts(reply)) return;
-    if (waiter === retirementRequest) {
-      retirementReply ??= { ...reply, sent: ['sent', 'partial'].includes(reply.outcome) };
-    }
     waiter.receive(reply);
   });
 
-  function exchange(item, accepts, beforeWrite = () => true, timeout = waitMs, qualifyReply) {
+  function exchange(item, accepts, beforeWrite = () => true, timeout = waitMs, qualifyReply, commitReply) {
     item = { id: nextId++, incarnation, domain, ...item };
     return new Promise(resolve => {
-      const request = { item, accepts, written: false, finish, receive };
+      const request = { item, written: false, finish, receive };
       const deadline = performance.now() + timeout;
       const timeoutReply = () => unknown('reply-timeout');
       const timer = setTimeout(() => finish(timeoutReply()), timeout);
       let replied = false;
       function receive(reply) {
+        const receivedAt = commitReply && performance.now();
+        if (!accepts(reply)) return;
+        if (request === retirementRequest) {
+          retirementReply ??= { ...reply, sent: ['sent', 'partial'].includes(reply.outcome) };
+        }
+        if (commitReply) {
+          // The timer might still be queued while FD6 delivers a line. Check
+          // reception before publishing any new cursor to following lines.
+          if (receivedAt >= deadline) return finish(timeoutReply());
+          commitReply(reply);
+        }
         if (!qualifyReply) return finish(reply);
         if (replied) return;
         replied = true;
@@ -316,17 +323,19 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
       if (!current() || response.playing !== expectedPlaying || at === undefined ||
           at < started || at < cursor.at || at >= cutoff || !receiptTimeIsCurrent(at)) return false;
       if (op === 'seek') {
-        if (response.cursorId !== response.id || response.pts !== target?.pts || response.sample !== target.sample) return false;
-        cursor = { id: response.id, at, committed: false };
-        return true;
+        return response.cursorId === response.id && response.pts === target?.pts && response.sample === target.sample;
       }
-      if (response.cursorId !== cursor.id) return false;
-      cursor.at = at;
-      return true;
+      return response.cursorId === cursor.id;
+    };
+    const commit = response => {
+      if (!playbackReceipts || response.event !== 'controlled') return;
+      const at = clockReceipt(response.atNs);
+      if (op === 'seek') cursor = { id: response.id, at, committed: false };
+      else cursor.at = at;
     };
     return exchange({
       op, generation, permitId: permit.permitId, expiryNs: String(cutoff), ...target,
-    }, accepts, () => current() && sample().ns < cutoff, 3_000);
+    }, accepts, () => current() && sample().ns < cutoff, 3_000, undefined, commit);
   }
 
   return {

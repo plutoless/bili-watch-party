@@ -9,6 +9,7 @@ import { PassThrough, Writable } from 'node:stream';
 import { setImmediate as turn } from 'node:timers/promises';
 import test from 'node:test';
 import { configuredAgoraRtc, credentialLifetimeMs } from '../src/agora-rtc.js';
+import { createDetachedOpeningOwner, openingAcceptedPair } from '../src/detached-opening-owner.js';
 import { openingWindowMs } from '../src/opening-clock.js';
 import { createRoomOpening } from '../src/room-opening.js';
 import { createRtcMedia } from '../src/rtc-media.js';
@@ -181,10 +182,7 @@ async function receivingRoom(t) {
   };
 }
 
-async function fd6Room(t, { playbackReceipts = true, closeProfile = () => true } = {}) {
-  const root = await temporaryDirectory(t);
-  const path = join(root, 'source');
-  await writeFile(path, 'synthetic private source');
+function fd6Transport({ replyToRelease = true } = {}) {
   const ns = 10_000_000_000n;
   const domain = 'linux-boottime:abcd:time:[1]';
   const incarnation = 'publisher';
@@ -193,15 +191,14 @@ async function fd6Room(t, { playbackReceipts = true, closeProfile = () => true }
   const demand = new PassThrough();
   const stop = new PassThrough();
   const wire = [];
-  const terminalStates = [];
-  const acknowledged = [];
-  const launched = Promise.withResolvers();
+  const releaseWritten = Promise.withResolvers();
   let release;
-  let publication;
   function row(command, fields) {
     return { id: command.id, generation: command.generation, incarnation, domain, permitId, ...fields };
   }
   const send = (...rows) => replies.write(rows.map(item => JSON.stringify(item) + '\n').join(''));
+  const acceptedPair = () => row(release, { event: 'sent', outcome: 'sent', reason: 'pair-accepted', sent: true,
+    spent: true, videoAccepted: true, audioAccepted: true });
   const child = Object.assign(new EventEmitter(), {
     stdio: [null, null, null, new PassThrough(), demand, null, replies, stop],
     stdin: new Writable({
@@ -212,8 +209,8 @@ async function fd6Room(t, { playbackReceipts = true, closeProfile = () => true }
         if (command.op === 'issue') send(row(command, { event: 'permit', expiryNs: command.expiryNs }));
         if (command.op === 'release') {
           release = command;
-          send(row(command, { event: 'sent', outcome: 'sent', reason: 'pair-accepted', sent: true, spent: true,
-            videoAccepted: true, audioAccepted: true }));
+          releaseWritten.resolve(release);
+          if (replyToRelease) send(acceptedPair());
         }
         if (command.op === 'retire') {
           send(row(command, { event: 'retired', outcome: 'sent', spent: true, teardowns: 1 }));
@@ -228,6 +225,28 @@ async function fd6Room(t, { playbackReceipts = true, closeProfile = () => true }
       },
     }),
   });
+  return {
+    ns, domain, child, wire, row, send, acceptedPair, releaseWritten,
+    controlled(command, fields) {
+      return row(command, { event: 'controlled', op: command.op, atNs: String(ns), ...fields });
+    },
+    finish(cursorId, fields) {
+      return row(release, { event: 'playback-terminal', cursorId, outcome: 'finished', reason: 'clean-eof',
+        pts: 30_000_000, atNs: String(ns), videoFrames: 3, audioBlocks: 3, audioSamples: 1440, ...fields });
+    },
+  };
+}
+
+async function fd6Room(t, { playbackReceipts = true, closeProfile = () => true } = {}) {
+  const root = await temporaryDirectory(t);
+  const path = join(root, 'source');
+  await writeFile(path, 'synthetic private source');
+  const transport = fd6Transport();
+  const { ns, domain, child } = transport;
+  const terminalStates = [];
+  const acknowledged = [];
+  const launched = Promise.withResolvers();
+  let publication;
   const publisher = createRtcPublisher({
     root, cleanupWaitMs: 60,
     acquire: () => ({
@@ -292,14 +311,7 @@ async function fd6Room(t, { playbackReceipts = true, closeProfile = () => true }
       controlRevision: state.control?.revision, commandId: String(++commandNumber) });
   };
   return {
-    publication, wire, row, send, release, terminalStates, acknowledged, observe, control,
-    controlled(command, fields) {
-      return row(command, { event: 'controlled', op: command.op, atNs: String(ns), ...fields });
-    },
-    finish(cursorId, fields) {
-      return row(release, { event: 'playback-terminal', cursorId, outcome: 'finished', reason: 'clean-eof',
-        pts: 30_000_000, atNs: String(ns), videoFrames: 3, audioBlocks: 3, audioSamples: 1440, ...fields });
-    },
+    ...transport, release: await transport.releaseWritten.promise, publication, terminalStates, acknowledged, observe, control,
   };
 }
 
@@ -332,6 +344,84 @@ test('FD6 acknowledges exact Seek before same-chunk clean Finish', { timeout: 50
   assert.deepEqual(r.acknowledged, [0.8]);
   assert.deepEqual(r.terminalStates, ['finished']);
   assert.equal(r.observe().phase, 'finished');
+});
+
+test('FD6 local receive deadline wins for applied, refused and failed replies', { timeout: 5000 }, async t => {
+  let localTime = 20_000;
+  t.mock.method(performance, 'now', () => localTime);
+  for (const outcome of ['controlled', 'control-refused', 'control-failed']) {
+    const r = await fd6Room(t);
+    assert.equal(r.control('seek', 0.8), true);
+    await turn();
+    const seek = r.wire.at(-1);
+    assert.equal(seek.op, 'seek');
+    localTime += outcome === 'controlled' ? 3_000 : 3_001;
+    const reply = outcome === 'controlled'
+      ? r.controlled(seek, { playing: true, pts: seek.pts, sample: seek.sample, cursorId: seek.id })
+      : r.row(seek, { event: outcome, op: 'seek' });
+    // The local deadline passed without advancing real timers or the fake
+    // publisher clock. In the applied case, the native emission was on time.
+    r.send(reply, r.finish(seek.id));
+    await turn();
+    const state = r.observe();
+    assert.equal(state.control.pending, undefined);
+    assert.equal(state.control.failure, 'unconfirmed');
+    assert.equal(state.control.position, 0);
+    assert.deepEqual(r.acknowledged, []);
+    assert.deepEqual(r.terminalStates, []);
+    // A real failure on the opening cursor must still be recognizable. A
+    // late Seek matcher that changed the cursor would discard this receipt.
+    r.send(r.finish(r.release.id, { outcome: 'failed', reason: 'decoder' }));
+    await turn();
+    assert.deepEqual(r.terminalStates, ['failed']);
+  }
+});
+
+test('FD6 clean Finish rejects either missing lane and incoherent PCM samples', { timeout: 5000 }, async t => {
+  const r = await fd6Room(t);
+  r.send(r.finish(r.release.id, { videoFrames: 0 }),
+    r.finish(r.release.id, { audioBlocks: 0, audioSamples: 0 }),
+    r.finish(r.release.id, { audioSamples: 1439 }));
+  await turn();
+  assert.equal(r.observe().phase, 'playing');
+  assert.deepEqual(r.terminalStates, []);
+  r.send(r.finish(r.release.id));
+  await turn();
+  assert.deepEqual(r.terminalStates, ['finished']);
+});
+
+test('FD6 buffers one clean terminal until the Release pair qualifies', { timeout: 5000 }, async t => {
+  const wire = fd6Transport({ replyToRelease: false });
+  const qualification = Promise.withResolvers();
+  let qualified = false;
+  const source = () => true;
+  source.settlement = () => qualified || qualification.promise;
+  const supervisor = createDetachedOpeningOwner({
+    sample: () => ({ domain: wire.domain, ns: wire.ns }), spawnChild: () => wire.child, sourceGuard: () => source,
+    controlReplyFd: 6, nativeStartup: true, preReadyNeutral: true, playbackReceipts: true,
+  });
+  const generation = 1;
+  const expiresAt = Number(wire.ns / 1_000_000n) + 500;
+  const owner = supervisor.openGeneration({ roomId: 'room', attempt: 1, generation,
+    startup: { epoch: 'revision', version: 0, expiresAt } });
+  t.after(async () => {
+    qualification.resolve(false);
+    await owner.request({ op: 'retire', generation });
+    await supervisor.close();
+  });
+  const delivered = [];
+  void owner.playback.completion.then(receipt => delivered.push(receipt));
+  const pending = owner.request({ op: 'release', generation, expiresAt, canRelease: () => true });
+  const command = await wire.releaseWritten.promise;
+  wire.send(wire.finish(command.id, { pts: 10 }), wire.acceptedPair(),
+    wire.finish(command.id), wire.finish(command.id, { pts: 20 }));
+  await turn();
+  assert.deepEqual(delivered, []);
+  qualified = true;
+  qualification.resolve(true);
+  assert.equal(openingAcceptedPair(owner, await pending), true);
+  await turn();
+  assert.deepEqual(delivered.map(receipt => [receipt.id, receipt.cursorId, receipt.pts]), [[command.id, command.id, 30_000_000]]);
 });
 
 test('FD6 distinguishes correlated failure from unconfirmed delivery', { timeout: 6000 }, async t => {
