@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync, statSync } from 'node:fs';
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -132,7 +132,7 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   writeFileSync(stateFile, JSON.stringify({ pages: {}, players: {} }));
   const readState = () => JSON.parse(readFileSync(stateFile, 'utf8'));
   function release(sha, failure, expected, variables = {}) {
-    writeFileSync(stateFile, JSON.stringify({ ...readState(), stages: [], failure }));
+    writeFileSync(stateFile, JSON.stringify({ ...readState(), snapshotDir: undefined, stages: [], failure }));
     const result = spawnSync('bash', ['-x', 'scripts/release.sh'], {
       cwd: repo, env: { ...env, RELEASE_SHA: sha, ...variables }, encoding: 'utf8',
     });
@@ -143,6 +143,7 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
     if (expected) assert.match(output, expected);
     if (!expected) assert.equal(output.includes('Owned RTC verified'), Boolean(variables.BILI_RTC_RELEASE_APPROVAL_SHA256));
     assert.equal(readFileSync(composeEnv, 'utf8'), hostSettings);
+    assert.ok(!readdirSync(conf).some(file => file.startsWith('.rtc-inputs.')), 'Private RTC inputs must be removed');
     return readState();
   }
   assert.deepEqual(release(first, '', /缺少生产发布配置 VERCEL_TOKEN/, { VERCEL_TOKEN: '' }).stages, []);
@@ -235,8 +236,11 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   state = release(second, 'rtc-running-dormant', /Running App does not match the verified owned RTC release/, approvedRtc);
   assert.ok(state.stages.includes('rtc-running') && !state.stages.includes('backend-https'));
   writeFileSync(stateFile, JSON.stringify(dormantState));
-  state = release(second, 'rtc-approval-rotate', undefined, approvedRtc);
+  state = release(second, 'rtc-approval-rotate', undefined, { ...approvedRtc, rtc_verified_media: 'inherited-fixture' });
   assert.equal(state.stages.filter(stage => stage === 'rtc-approval-digest').length, 1);
+  assert.ok(state.stages.includes('rtc-env-rotate'));
+  assert.equal(JSON.stringify(state.runningMedia) === JSON.stringify(dormantState.runningMedia), true,
+    'Changing the original host config after verification must not change enabled recreation');
   assert.ok(state.stages.includes('rtc-runtime') && state.stages.includes('compose-up'));
   assert.ok(state.stages.includes('rtc-running'), 'Same-SHA activation requires a private enabled-state readback');
   assert.ok(state.stages.indexOf('rtc-runtime') < state.stages.indexOf('compose-up'));
@@ -388,7 +392,10 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   state = release(rtcNext, 'rtc-running-image', /Running App does not match the verified owned RTC release/, enabled);
   assert.ok(state.stages.includes('rtc-running') && !state.stages.includes('promote'));
   writeFileSync(stateFile, JSON.stringify(r2Rollback));
-  state = release(rtcNext, '', undefined, enabled);
+  state = release(rtcNext, 'rtc-env-rotate', undefined, enabled);
+  assert.ok(state.stages.includes('rtc-env-rotate'));
+  assert.equal(JSON.stringify(state.runningMedia) === JSON.stringify(r2Rollback.runningMedia), true,
+    'Changing the original CI R2 config after verification must not change enabled recreation');
   assert.ok(state.stages.indexOf('backend-build') < state.stages.indexOf('rtc-runtime'));
   assert.ok(state.stages.indexOf('rtc-runtime') < state.stages.indexOf('compose-up'));
   assert.ok(state.stages.indexOf('rtc-running') < state.stages.indexOf('backend-https'));

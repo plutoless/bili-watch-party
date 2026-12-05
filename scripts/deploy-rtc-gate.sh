@@ -50,24 +50,38 @@ prepare_rtc_release() {
 
   [[ $rollback_dir == "$root/$rollback_sha."* && -d $rollback_dir &&
      ${rollback_dir#"$root/"} != */* && $(realpath -- "$rollback_dir" 2>/dev/null) == "$rollback_dir" &&
-     -r $rollback_dir/compose.yaml && -r $rollback_dir/compose.release.yaml &&
-     $(file_digest "$config/compose.env" 2>/dev/null) == "$rollback_env_digest" ]] ||
+     -r $rollback_dir/compose.yaml && -r $rollback_dir/compose.release.yaml ]] ||
     fail 'RTC rollback release or host configuration has not been verified.'
 
-  local -a rollback=(docker compose --project-name "$COMPOSE_PROJECT_NAME" --env-file "$config/compose.env")
+  # Compose reopens env files on each invocation. Verify the private copies
+  # used for both projections and recreation, away from the Docker build context.
+  rtc_env_dir=$(mktemp -d "$config/.rtc-inputs.XXXXXXXX" 2>/dev/null) ||
+    fail 'Cannot capture private RTC configuration.'
+  trap 'rm -rf -- "$rtc_env_dir" 2>/dev/null' EXIT
+  local host_env="$rtc_env_dir/compose.env" ci_env="$rtc_env_dir/r2.env"
+  cat "$config/compose.env" 2>/dev/null >"$host_env" &&
+    chmod 0400 "$host_env" 2>/dev/null &&
+    [[ $(file_digest "$host_env" 2>/dev/null) == "$rollback_env_digest" ]] ||
+    fail 'RTC rollback release or host configuration has not been verified.'
+
+  local -a rtc_env_files=(--env-file "$host_env")
   if [[ -e $rollback_dir/.ci-r2 ]]; then
     rollback_r2="${root%/*}/r2-config/${rollback_dir##*/}.env"
     [[ -f $rollback_r2 && ! -L $rollback_r2 && -O $rollback_r2 && $(private_mode "$rollback_r2") == 600 &&
-       $(file_digest "$rollback_r2" 2>/dev/null) == "$rollback_r2_digest" &&
-       -n $r2_file ]] && cmp -s "$rollback_r2" "$r2_file" ||
+       -n $r2_file ]] &&
+      cat "$r2_file" 2>/dev/null >"$ci_env" &&
+      chmod 0400 "$ci_env" 2>/dev/null &&
+      [[ $(file_digest "$ci_env" 2>/dev/null) == "$rollback_r2_digest" ]] &&
+      cmp -s "$rollback_r2" "$ci_env" ||
       fail 'RTC rollback requires the retained compatible R2 configuration.'
-    rollback+=(--env-file "$rollback_r2")
+    rtc_env_files+=(--env-file "$ci_env")
   else
     [[ -z $r2_file && $rollback_r2_digest == null ]] ||
       fail 'RTC rollback requires the retained compatible host media configuration.'
   fi
   local -x BILI_RTC_ROLLBACK_APP_IMAGE=$rollback_image BILI_RTC_ROLLBACK_CADDY_IMAGE=$rollback_caddy_image
-  rollback+=(-f "$rollback_dir/compose.yaml" -f "$rollback_dir/compose.release.yaml" -f "$release/compose.rtc.rollback.yaml")
+  local -a rollback=(docker compose --project-name "$COMPOSE_PROJECT_NAME" "${rtc_env_files[@]}"
+    -f "$rollback_dir/compose.yaml" -f "$rollback_dir/compose.release.yaml" -f "$release/compose.rtc.rollback.yaml")
   app_id=$(RELEASE_SHA=$rollback_sha "${rollback[@]}" ps -q --no-trunc app 2>/dev/null) &&
     caddy_id=$(RELEASE_SHA=$rollback_sha "${rollback[@]}" ps -q --no-trunc caddy 2>/dev/null) ||
     fail 'RTC rollback containers are unavailable.'
@@ -82,21 +96,24 @@ prepare_rtc_release() {
 
   # Credentials only flow over the local pipe. Inspect only the media keys and
   # split each entry at its first "=" so padding and other characters survive.
-  {
+  unset rtc_verified_media
+  rtc_verified_media=$({
     RELEASE_SHA=$rollback_sha "${rollback[@]}" config --format json &&
       docker inspect --format '{{range .Config.Env}}{{if eq (index (split . "=") 0) "MEDIA_ORIGIN" "R2_ACCOUNT_ID" "R2_BUCKET" "R2_ACCESS_KEY_ID" "R2_SECRET_ACCESS_KEY"}}{{println (json .)}}{{end}}{{end}}' "$app_id"
-  } 2>/dev/null | jq -se --arg app "$rollback_image" --arg caddy "$rollback_caddy_image" \
+  } 2>/dev/null | jq -ces --arg app "$rollback_image" --arg caddy "$rollback_caddy_image" \
     --arg rooms "$rtc_rooms_volume" --arg tls "$rtc_tls_volume" '
       .[0] as $rollback |
       (.[1:] | map(index("=") as $split | {key: .[:$split], value: .[$split + 1:]}) | from_entries) as $live |
-      length == 6 and ($live | length) == 5 and
+      select(length == 6 and ($live | length) == 5 and
       $rollback.services.app.image == $app and $rollback.services.caddy.image == $caddy and
       $rollback.volumes.rooms.name == $rooms and $rollback.volumes.tls.name == $tls and
       ($rollback.services.app.environment | has("BILI_RTC_RUNTIME") | not) and
       ($rollback.services.app.environment | with_entries(select(.key |
-        IN("MEDIA_ORIGIN", "R2_ACCOUNT_ID", "R2_BUCKET", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY")))) == $live
-    ' >/dev/null 2>&1 || fail 'RTC rollback Compose identity or running media configuration does not match.'
+        IN("MEDIA_ORIGIN", "R2_ACCOUNT_ID", "R2_BUCKET", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY")))) == $live) |
+      $live
+    ' 2>/dev/null) || fail 'RTC rollback Compose identity or running media configuration does not match.'
 
+  compose+=("${rtc_env_files[@]}")
   # The default-off release may already be running at this SHA. Preserve its
   # retained rollback tag by probing and reusing that exact image in this case.
   if [[ $rollback_sha == "$RELEASE_SHA" ]]; then rtc_reuse_image=$rollback_image; fi
@@ -128,17 +145,39 @@ check_rtc_candidate() {
     fail 'RTC candidate release, entrypoint, loader, bundle or ABI verification failed.'
   export BILI_RTC_APP_IMAGE=$candidate
   compose+=(-f compose.rtc.yaml -f compose.rtc.release.yaml)
-  compose_without_signer config --format json 2>/dev/null |
+  compose_with_rtc_media config --format json 2>/dev/null |
     jq -e --arg rooms "$rtc_rooms_volume" --arg tls "$rtc_tls_volume" --arg image "$candidate" \
-      --arg manifest "$rtc_manifest" --arg bundle "$BILI_RTC_BUNDLE_HOST_DIR" '
+      --arg manifest "$rtc_manifest" --arg bundle "$BILI_RTC_BUNDLE_HOST_DIR" --arg api "$api_origin" --arg web "$web_origin" '
       .volumes.rooms.name == $rooms and .volumes.tls.name == $tls and
       .services.app.image == $image and .services.app.entrypoint == ["node", "/app/src/server.js"] and
+      .services.app.environment.PUBLIC_ORIGIN == $api and .services.caddy.environment.PUBLIC_ORIGIN == $api and
+      .services.app.environment.WEB_ORIGIN == $web and
       .services.app.environment.BILI_RTC_RUNTIME == "owned" and
       .services.app.environment.BILI_RTC_RUNTIME_SHA256 == $manifest and
       ([.services.app.volumes[] | select(.target == "/opt/bili-rtc")] |
        length == 1 and (.[0] | .type == "bind" and .source == $bundle and .read_only == true)) and
       (.services.caddy.environment | has("AGORA_APP_ID") or has("AGORA_APP_CERTIFICATE") | not)
     ' >/dev/null 2>&1 || fail 'RTC Compose image, entrypoint, bundle, rollback volumes or signing boundary do not match.'
+}
+
+compose_with_rtc_media() {
+  # Process environment wins over dotenv expansion. Reuse the verified media
+  # values even when a host expression refers to release-specific variables.
+  local -x MEDIA_ORIGIN R2_ACCOUNT_ID R2_BUCKET R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY
+  {
+    IFS= read -r -d '' MEDIA_ORIGIN &&
+      IFS= read -r -d '' R2_ACCOUNT_ID &&
+      IFS= read -r -d '' R2_BUCKET &&
+      IFS= read -r -d '' R2_ACCESS_KEY_ID &&
+      IFS= read -r -d '' R2_SECRET_ACCESS_KEY
+  } < <(printf '%s' "$rtc_verified_media" | jq -j '
+    [.MEDIA_ORIGIN, .R2_ACCOUNT_ID, .R2_BUCKET, .R2_ACCESS_KEY_ID, .R2_SECRET_ACCESS_KEY][] | ., "\u0000"
+  ' 2>/dev/null) || fail 'Cannot reuse verified RTC media configuration.'
+  if [[ $1 == up ]]; then
+    AGORA_APP_ID=$rtc_app AGORA_APP_CERTIFICATE=$rtc_certificate "${compose[@]}" "$@"
+  else
+    compose_without_signer "$@"
+  fi
 }
 
 verify_running_rtc_release() {

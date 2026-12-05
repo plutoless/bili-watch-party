@@ -2,8 +2,8 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { cpSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 
 const [command, ...args] = [basename(process.argv[1]), ...process.argv.slice(2)];
 const stateFile = process.env.FIXTURE_STATE;
@@ -19,7 +19,8 @@ function stage(name) {
 const fail = () => process.exit(1);
 const home = process.env.FIXTURE_REMOTE_HOME;
 
-// R2 input is available to the release shell, then only to the authenticated SSH stream.
+// CI R2 enters the host over SSH. The verified media values reach only the
+// final enabled Compose projection and recreation through its environment.
 const r2Keys = ['R2_ACCOUNT_ID', 'R2_BUCKET', 'R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY'];
 const mediaKeys = ['MEDIA_ORIGIN', ...r2Keys];
 function mediaSettings(envFiles) {
@@ -28,9 +29,11 @@ function mediaSettings(envFiles) {
       const split = entry.indexOf('=');
       return [entry.slice(0, split), entry.slice(split + 1)];
     })));
-  return Object.fromEntries(mediaKeys.map(key => [key, environment[key] ?? '']));
+  return Object.fromEntries(mediaKeys.map(key => [key, process.env[key] ?? environment[key] ?? '']));
 }
-assert.ok(r2Keys.every(key => process.env[key] === undefined), 'Unexpected R2 child environment');
+const rtcMedia = command === 'docker' && has('compose.rtc.yaml') && (has('config') || has('up'));
+assert.ok(r2Keys.every(key => (process.env[key] !== undefined) === rtcMedia), 'Unexpected R2 child environment');
+assert.ok(!process.env.rtc_verified_media?.includes('synthetic-r2-'), 'Verified media must stay in shell scope');
 assert.ok(args.every(arg => !arg.includes('synthetic-r2-')), 'Unexpected R2 command argument');
 const signer = [process.env.AGORA_APP_ID, process.env.AGORA_APP_CERTIFICATE];
 const probeSigner = ['0'.repeat(32), '0'.repeat(32)];
@@ -166,13 +169,28 @@ switch (command) {
     assert.deepEqual(signer, owned ? (has('up') ? ['a'.repeat(32), 'b'.repeat(32)] : probeSigner) :
       [undefined, undefined]);
     const envFiles = args.flatMap((arg, index) => arg === '--env-file' ? [args[index + 1]] : []);
-    assert.equal(envFiles[0], join(home, '.config/bili-watch-party/compose.env'));
+    const hostEnv = join(home, '.config/bili-watch-party/compose.env');
+    const currentRelease = join(home, '.local/share/bili-watch-party-deploy/r2-config', basename(process.cwd()) + '.env');
+    const snapshotDir = dirname(envFiles[0]);
+    const snapshot = basename(snapshotDir).startsWith('.rtc-inputs.');
+    if (owned || rollback) assert.ok(snapshot);
+    if (snapshot) {
+      assert.equal(dirname(snapshotDir), dirname(hostEnv));
+      assert.equal(statSync(snapshotDir).mode & 0o777, 0o700);
+      assert.equal(snapshotDir, state.snapshotDir ?? snapshotDir);
+      state.snapshotDir = snapshotDir;
+      if (rollback) save();
+      assert.equal(envFiles[0], join(snapshotDir, 'compose.env'));
+      assert.ok(envFiles.every(file => (statSync(file).mode & 0o777) === 0o400));
+    } else {
+      assert.equal(envFiles[0], hostEnv);
+    }
     assert.ok(envFiles.length <= 2);
     if (envFiles[1]) {
-      assert.equal(process.env.MEDIA_ORIGIN, undefined);
-      const currentRelease = join(home, '.local/share/bili-watch-party-deploy/r2-config', basename(process.cwd()) + '.env');
+      assert.equal(process.env.MEDIA_ORIGIN !== undefined, rtcMedia);
       const rollbackRelease = args.some(arg => arg === join(state.backendDir ?? '', 'compose.yaml'));
-      assert.equal(envFiles[1], rollbackRelease ? state.r2EnvFile : state.rollbackEnvFile ?? currentRelease);
+      assert.equal(envFiles[1], snapshot ? join(snapshotDir, 'r2.env') :
+        rollbackRelease ? state.r2EnvFile : state.rollbackEnvFile ?? currentRelease);
     }
     assert.ok(args.some(arg => arg.endsWith('compose.yaml')) && args.some(arg => arg.endsWith('compose.release.yaml')));
     if (has('ps')) {
@@ -204,8 +222,22 @@ switch (command) {
       assert.ok(has('up') && has('--wait') && has('--no-build') && has('never'));
       state.backend = process.env.RELEASE_SHA;
       state.backendDir = process.cwd();
-      state.r2EnvFile = envFiles[1] ?? null;
-      state.runningMedia = mediaSettings(envFiles);
+      state.r2EnvFile = snapshot && envFiles[1] ? currentRelease : envFiles[1] ?? null;
+      if (owned && ['rtc-approval-rotate', 'rtc-env-rotate'].includes(state.failure)) {
+        // A writer edits the original input after validation, just before Compose reads it for up.
+        const source = envFiles[1] ? currentRelease : hostEnv;
+        const original = readFileSync(source);
+        try {
+          writeFileSync(source, '\nR2_SECRET_ACCESS_KEY=synthetic-r2-rotated\n', { flag: 'a' });
+          assert.ok(readFileSync(envFiles.at(-1)).equals(original), 'Verified env file must keep its original bytes');
+          state.runningMedia = mediaSettings(envFiles);
+          stage('rtc-env-rotate');
+        } finally {
+          writeFileSync(source, original);
+        }
+      } else {
+        state.runningMedia = mediaSettings(envFiles);
+      }
       state.runningImage = owned ? process.env.BILI_RTC_APP_IMAGE : rollbackImage;
       if (stage('compose-up')) fail();
     }
