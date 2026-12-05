@@ -21,12 +21,22 @@ const home = process.env.FIXTURE_REMOTE_HOME;
 
 // R2 input is available to the release shell, then only to the authenticated SSH stream.
 const r2Keys = ['R2_ACCOUNT_ID', 'R2_BUCKET', 'R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY'];
+const mediaKeys = ['MEDIA_ORIGIN', ...r2Keys];
+function mediaSettings(envFiles) {
+  const environment = Object.fromEntries(envFiles.flatMap(file =>
+    readFileSync(file, 'utf8').trimEnd().split('\n').map(entry => {
+      const split = entry.indexOf('=');
+      return [entry.slice(0, split), entry.slice(split + 1)];
+    })));
+  return Object.fromEntries(mediaKeys.map(key => [key, environment[key] ?? '']));
+}
 assert.ok(r2Keys.every(key => process.env[key] === undefined), 'Unexpected R2 child environment');
 assert.ok(args.every(arg => !arg.includes('synthetic-r2-')), 'Unexpected R2 command argument');
 const signer = [process.env.AGORA_APP_ID, process.env.AGORA_APP_CERTIFICATE];
 const probeSigner = ['0'.repeat(32), '0'.repeat(32)];
 const rollbackImage = 'sha256:' + '3'.repeat(64);
 const candidateImage = 'sha256:' + '4'.repeat(64);
+const caddyImage = 'sha256:' + '5'.repeat(64);
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const signingValues = /a{32}|b{32}/;
 assert.ok(args.every(arg => !signingValues.test(arg)), 'Unexpected RTC signing value in command argument');
@@ -75,10 +85,17 @@ switch (command) {
         console.log(state.failure === 'rtc-abi' ? 'linux/amd64' : 'linux/arm64');
       } else if (has('image')) {
         const candidate = state.backend === process.env.RELEASE_SHA ? rollbackImage : candidateImage;
-        console.log(value('--format') === '{{.Id}}' ? rollbackImage : 'linux/arm64 ' + candidate);
+        if (value('--format') === '{{.Id}}') {
+          const ref = args.at(-1);
+          assert.ok([rollbackImage, caddyImage].includes(ref), 'Rollback must inspect the exact image ID');
+          if (state.failure === 'rtc-rollback-missing' && ref === caddyImage) fail();
+          console.log(ref);
+        } else {
+          console.log('linux/arm64 ' + candidate);
+        }
       } else if (has('inspect')) {
         const format = value('--format');
-        if (format.includes('.State.Health.Status')) {
+        if (format.includes('.Path')) {
           assert.equal(args.at(-1), '1'.repeat(64));
           stage('rtc-running');
           const running = state.failure === 'rtc-running-image' ? rollbackImage : state.runningImage;
@@ -87,8 +104,18 @@ switch (command) {
             console.log('owned\nBILI_RTC_RUNTIME_SHA256=' + process.env.BILI_RTC_RUNTIME_SHA256);
             console.log('bind false ' + process.env.BILI_RTC_BUNDLE_HOST_DIR);
           }
+        } else if (format.includes('MEDIA_ORIGIN')) {
+          assert.equal(args.at(-1), '1'.repeat(64));
+          const media = { ...state.runningMedia };
+          if (state.failure === 'rtc-media') media.R2_SECRET_ACCESS_KEY = 'synthetic-r2-running-drift';
+          for (const [key, val] of Object.entries(media)) console.log(JSON.stringify(key + '=' + val));
         } else if (format.startsWith('{{.Image}}')) {
-          console.log((state.failure === 'rtc-rollback' ? candidateImage : rollbackImage) + ' ' + state.backendDir);
+          const app = args.at(-1) === '1'.repeat(64);
+          const drift = state.failure === (app ? 'rtc-rollback' : 'rtc-caddy-drift');
+          const identity = drift ? candidateImage : app ? rollbackImage : caddyImage;
+          const health = app ? (state.failure === 'rtc-rollback-unhealthy' ? ' unhealthy' : ' healthy') : '';
+          const status = app && state.failure === 'rtc-rollback-paused' ? ' paused' : ' running';
+          console.log(identity + status + health + ' ' + state.backendDir);
         } else {
           console.log(args.at(-1) === '1'.repeat(64) ? 'fixture-rooms' : 'fixture-tls');
         }
@@ -123,6 +150,13 @@ switch (command) {
     }
     assert.equal(value('--project-name'), 'existing-project');
     const owned = has('compose.rtc.yaml');
+    const rollback = args.some(arg => basename(arg) === 'compose.rtc.rollback.yaml');
+    if (rollback) {
+      assert.ok(!owned);
+      assert.equal(process.env.BILI_RTC_ROLLBACK_APP_IMAGE, rollbackImage);
+      assert.equal(process.env.BILI_RTC_ROLLBACK_CADDY_IMAGE, caddyImage);
+      assert.ok(readFileSync(args.find(arg => basename(arg) === 'compose.rtc.rollback.yaml'), 'utf8').length);
+    }
     assert.equal(has('compose.rtc.release.yaml'), owned, 'Only guarded production uses the release pin overlay');
     if (owned) {
       assert.ok(args.indexOf('compose.rtc.yaml') < args.indexOf('compose.rtc.release.yaml'));
@@ -147,7 +181,12 @@ switch (command) {
     }
     if (has('config')) {
       const environment = { PUBLIC_ORIGIN: process.env.API_ORIGIN, WEB_ORIGIN: process.env.WEB_ORIGIN };
-      const app = { environment: { ...environment } };
+      const app = { environment: { ...environment, ...mediaSettings(envFiles) } };
+      const caddy = { environment };
+      if (rollback) {
+        app.image = process.env.BILI_RTC_ROLLBACK_APP_IMAGE;
+        caddy.image = process.env.BILI_RTC_ROLLBACK_CADDY_IMAGE;
+      }
       if (owned) {
         app.image = state.failure === 'rtc-compose-image' ? rollbackImage : process.env.BILI_RTC_APP_IMAGE;
         app.entrypoint = ['node', '/app/src/server.js'];
@@ -155,7 +194,7 @@ switch (command) {
         app.environment.BILI_RTC_RUNTIME_SHA256 = process.env.BILI_RTC_RUNTIME_SHA256;
         app.volumes = [{ type: 'bind', source: process.env.BILI_RTC_BUNDLE_HOST_DIR, target: '/opt/bili-rtc', read_only: true }];
       }
-      console.log(JSON.stringify({ services: { app, caddy: { environment } },
+      console.log(JSON.stringify({ services: { app, caddy },
         volumes: { rooms: { name: 'fixture-rooms' }, tls: { name: 'fixture-tls' } } }));
     } else if (has('build')) {
       if (stage('backend-build')) fail();
@@ -166,6 +205,7 @@ switch (command) {
       state.backend = process.env.RELEASE_SHA;
       state.backendDir = process.cwd();
       state.r2EnvFile = envFiles[1] ?? null;
+      state.runningMedia = mediaSettings(envFiles);
       state.runningImage = owned ? process.env.BILI_RTC_APP_IMAGE : rollbackImage;
       if (stage('compose-up')) fail();
     }

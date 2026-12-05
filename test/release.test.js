@@ -89,13 +89,16 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   copyFileSync('test/release-command-fixture.js', fixture);
   chmodSync(fixture, 0o700);
   for (const command of ['ssh', 'flock', 'sleep', 'docker', 'vercel', 'curl', 'sha256sum']) symlinkSync(fixture, join(bin, command));
-  for (const file of ['compose.yaml', 'compose.release.yaml', 'compose.rtc.yaml', 'compose.rtc.release.yaml', 'Dockerfile', 'Caddyfile', '.dockerignore',
+  for (const file of ['compose.yaml', 'compose.release.yaml', 'compose.rtc.yaml', 'compose.rtc.release.yaml',
+    'compose.rtc.rollback.yaml', 'Dockerfile', 'Caddyfile', '.dockerignore',
     'package.json', 'package-lock.json', 'vercel.json', 'public', 'src', 'native', 'scripts', 'web']) {
     cpSync(file, join(repo, file), { recursive: true });
   }
   writeFileSync(join(conf, 'compose-project'), 'existing-project\n');
   const composeEnv = join(conf, 'compose.env');
-  const hostSettings = 'HOST_PASSWORD=synthetic-password\nENDED_ROOM_RETENTION_HOURS=48\n';
+  const hostSettings = 'HOST_PASSWORD=synthetic-password\nENDED_ROOM_RETENTION_HOURS=48\n' +
+    'MEDIA_ORIGIN=https://host-media.fixture.test\nR2_ACCOUNT_ID=0123456789abcdef0123456789abcdef\n' +
+    'R2_BUCKET=fixture-host-media\nR2_ACCESS_KEY_ID=synthetic-r2-host-id\nR2_SECRET_ACCESS_KEY=synthetic-r2-host-secret=padded\n';
   writeFileSync(composeEnv, hostSettings);
   const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
   git('init', '-q', '-b', 'main');
@@ -197,6 +200,7 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
     release: second, project: 'existing-project', bundleDir,
     manifestSha256: 'cc20551bb9ae38de6b446fe6a44ff875f447cb0031c653c468e9e6bdb25c434a',
     rollback: { release: second, directory: state.backendDir, image: 'sha256:' + '3'.repeat(64),
+      caddyImage: 'sha256:' + '5'.repeat(64),
       webDeployment: state.liveId, composeEnvSha256: digest(hostSettings), r2EnvSha256: null,
       roomsVolume: 'fixture-rooms', tlsVolume: 'fixture-tls' },
   };
@@ -213,8 +217,13 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   state = release(second, '', /Missing or invalid RTC release approval/, rtc);
   assert.ok(!state.stages.includes('backend-build') && !state.stages.includes('compose-up'));
   for (const [failure, expected] of [
+    ['rtc-media', /RTC rollback Compose identity or running media configuration does not match/],
     ['rtc-abi', /requires a Linux ARM64 deployment host/],
     ['rtc-rollback', /rollback image or live volume identity/],
+    ['rtc-caddy-drift', /rollback image or live volume identity/],
+    ['rtc-rollback-missing', /rollback image or live volume identity/],
+    ['rtc-rollback-unhealthy', /rollback image or live volume identity/],
+    ['rtc-rollback-paused', /rollback image or live volume identity/],
     ['rtc-runtime', /candidate release, entrypoint, loader, bundle or ABI verification failed/],
     ['rtc-image-release', /candidate release, entrypoint, loader, bundle or ABI verification failed/],
     ['rtc-entrypoint', /candidate release, entrypoint, loader, bundle or ABI verification failed/],
@@ -369,6 +378,8 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
       webDeployment: r2Rollback.liveId, r2EnvSha256: digest(readFileSync(r2Rollback.r2EnvFile)) },
   });
   const enabled = { ...r2, ...ciRtc };
+  state = release(rtcNext, 'rtc-media', /running media configuration does not match/, enabled);
+  assert.ok(!state.stages.includes('backend-build') && !state.stages.includes('compose-up'));
   state = release(rtcNext, '', /RTC rollback requires the retained compatible R2 configuration/,
     { ...enabled, R2_BUCKET: 'fixture-different-media' });
   assert.ok(!state.stages.includes('backend-build'));

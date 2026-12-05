@@ -13,7 +13,7 @@ file_digest() {
 prepare_rtc_release() {
   local approval="$config/rtc-release.json" root="${release%/*}" rollback_dir rollback_sha rollback_image
   local approval_bytes approval_digest approval_fields
-  local app_id caddy_id caddy_image rollback_r2 rollback_env_digest rollback_r2_digest
+  local app_id caddy_id rollback_caddy_image rollback_r2 rollback_env_digest rollback_r2_digest
   [[ $rtc_approval =~ ^[0-9a-f]{64}$ && -d $config && ! -L $config && -O $config &&
      $(private_mode "$config") == 700 && -f $approval && ! -L $approval && -O $approval &&
      $(private_mode "$approval") == 600 ]] ||
@@ -32,14 +32,15 @@ prepare_rtc_release() {
       (.rollback.directory | length > 0 and (test("[[:cntrl:]]") | not)) and
       (.rollback.release | test("\\A[0-9a-f]{40}\\z")) and
       (.rollback.image | test("\\Asha256:[0-9a-f]{64}\\z")) and
+      (.rollback.caddyImage | test("\\Asha256:[0-9a-f]{64}\\z")) and
       (.rollback.roomsVolume | test("\\A[A-Za-z0-9_.-]+\\z")) and
       (.rollback.tlsVolume | test("\\A[A-Za-z0-9_.-]+\\z")) and
       (.rollback.composeEnvSha256 | test("\\A[0-9a-f]{64}\\z")) and
       (.rollback.r2EnvSha256 == null or (.rollback.r2EnvSha256 | test("\\A[0-9a-f]{64}\\z")))) |
-      [.bundleDir, .rollback.directory, .rollback.release, .rollback.image, .rollback.roomsVolume,
+      [.bundleDir, .rollback.directory, .rollback.release, .rollback.image, .rollback.caddyImage, .rollback.roomsVolume,
        .rollback.tlsVolume, .rollback.composeEnvSha256, (.rollback.r2EnvSha256 // "null")] | join("\t")
     ' 2>/dev/null) || fail 'RTC release approval does not match this release or rollback.'
-  IFS=$'\t' read -r BILI_RTC_BUNDLE_HOST_DIR rollback_dir rollback_sha rollback_image rtc_rooms_volume \
+  IFS=$'\t' read -r BILI_RTC_BUNDLE_HOST_DIR rollback_dir rollback_sha rollback_image rollback_caddy_image rtc_rooms_volume \
     rtc_tls_volume rollback_env_digest rollback_r2_digest < <(printf '%s\n' "$approval_fields")
   [[ -d $BILI_RTC_BUNDLE_HOST_DIR && $(realpath -- "$BILI_RTC_BUNDLE_HOST_DIR" 2>/dev/null) == "$BILI_RTC_BUNDLE_HOST_DIR" ]] ||
     fail 'Approved RTC bundle directory is unavailable.'
@@ -65,19 +66,36 @@ prepare_rtc_release() {
     [[ -z $r2_file && $rollback_r2_digest == null ]] ||
       fail 'RTC rollback requires the retained compatible host media configuration.'
   fi
-  rollback+=(-f "$rollback_dir/compose.yaml" -f "$rollback_dir/compose.release.yaml")
+  local -x BILI_RTC_ROLLBACK_APP_IMAGE=$rollback_image BILI_RTC_ROLLBACK_CADDY_IMAGE=$rollback_caddy_image
+  rollback+=(-f "$rollback_dir/compose.yaml" -f "$rollback_dir/compose.release.yaml" -f "$release/compose.rtc.rollback.yaml")
   app_id=$(RELEASE_SHA=$rollback_sha "${rollback[@]}" ps -q --no-trunc app 2>/dev/null) &&
-    caddy_id=$(RELEASE_SHA=$rollback_sha "${rollback[@]}" ps -q --no-trunc caddy 2>/dev/null) &&
-    caddy_image=$(docker image inspect --format '{{.Id}}' caddy:2-alpine 2>/dev/null) ||
+    caddy_id=$(RELEASE_SHA=$rollback_sha "${rollback[@]}" ps -q --no-trunc caddy 2>/dev/null) ||
     fail 'RTC rollback containers are unavailable.'
   [[ $app_id =~ ^[0-9a-f]{64}$ && $caddy_id =~ ^[0-9a-f]{64}$ &&
-     $caddy_image =~ ^sha256:[0-9a-f]{64}$ &&
-     $(docker image inspect --format '{{.Id}}' "$COMPOSE_PROJECT_NAME-app:$rollback_sha" 2>/dev/null) == "$rollback_image" &&
-     $(docker inspect --format '{{.Image}} {{index .Config.Labels "com.docker.compose.project.working_dir"}}{{range .Config.Env}}{{if eq . "BILI_RTC_RUNTIME=owned"}} RTC{{end}}{{end}}' "$app_id" 2>/dev/null) == "$rollback_image $rollback_dir" &&
-     $(docker inspect --format '{{.Image}} {{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$caddy_id" 2>/dev/null) == "$caddy_image $rollback_dir" &&
+     $(docker image inspect --format '{{.Id}}' "$rollback_image" 2>/dev/null) == "$rollback_image" &&
+     $(docker image inspect --format '{{.Id}}' "$rollback_caddy_image" 2>/dev/null) == "$rollback_caddy_image" &&
+     $(docker inspect --format '{{.Image}} {{.State.Status}} {{.State.Health.Status}} {{index .Config.Labels "com.docker.compose.project.working_dir"}}{{range .Config.Env}}{{if eq (index (split . "=") 0) "BILI_RTC_RUNTIME"}} RTC{{end}}{{end}}' "$app_id" 2>/dev/null) == "$rollback_image running healthy $rollback_dir" &&
+     $(docker inspect --format '{{.Image}} {{.State.Status}} {{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$caddy_id" 2>/dev/null) == "$rollback_caddy_image running $rollback_dir" &&
      $(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Name}}{{end}}{{end}}' "$app_id" 2>/dev/null) == "$rtc_rooms_volume" &&
      $(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Name}}{{end}}{{end}}' "$caddy_id" 2>/dev/null) == "$rtc_tls_volume" ]] ||
     fail 'RTC rollback image or live volume identity has not been verified.'
+
+  # Credentials only flow over the local pipe. Inspect only the media keys and
+  # split each entry at its first "=" so padding and other characters survive.
+  {
+    RELEASE_SHA=$rollback_sha "${rollback[@]}" config --format json &&
+      docker inspect --format '{{range .Config.Env}}{{if eq (index (split . "=") 0) "MEDIA_ORIGIN" "R2_ACCOUNT_ID" "R2_BUCKET" "R2_ACCESS_KEY_ID" "R2_SECRET_ACCESS_KEY"}}{{println (json .)}}{{end}}{{end}}' "$app_id"
+  } 2>/dev/null | jq -se --arg app "$rollback_image" --arg caddy "$rollback_caddy_image" \
+    --arg rooms "$rtc_rooms_volume" --arg tls "$rtc_tls_volume" '
+      .[0] as $rollback |
+      (.[1:] | map(index("=") as $split | {key: .[:$split], value: .[$split + 1:]}) | from_entries) as $live |
+      length == 6 and ($live | length) == 5 and
+      $rollback.services.app.image == $app and $rollback.services.caddy.image == $caddy and
+      $rollback.volumes.rooms.name == $rooms and $rollback.volumes.tls.name == $tls and
+      ($rollback.services.app.environment | has("BILI_RTC_RUNTIME") | not) and
+      ($rollback.services.app.environment | with_entries(select(.key |
+        IN("MEDIA_ORIGIN", "R2_ACCOUNT_ID", "R2_BUCKET", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY")))) == $live
+    ' >/dev/null 2>&1 || fail 'RTC rollback Compose identity or running media configuration does not match.'
 
   # The default-off release may already be running at this SHA. Preserve its
   # retained rollback tag by probing and reusing that exact image in this case.

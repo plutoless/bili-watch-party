@@ -23,14 +23,16 @@ COMPOSE_PROJECT_NAME=$(<"$config/compose-project")
 export COMPOSE_PROJECT_NAME
 cd "$release"
 compose=(docker compose --project-name "$COMPOSE_PROJECT_NAME" --env-file "$config/compose.env")
+if [[ -n $r2_file || -n $rtc_approval ]]; then
+  # Compose prefers the process environment over the retained env files.
+  unset MEDIA_ORIGIN R2_ACCOUNT_ID R2_BUCKET R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY
+fi
 if [[ -e .ci-r2 || -n $r2_file ]]; then
   r2_dir=${r2_file%/*}
   [[ $r2_file == /* && -f $r2_file && ! -L $r2_file && -O $r2_file &&
      $(private_mode "$r2_file") == 600 && -d $r2_dir && ! -L $r2_dir &&
      -O $r2_dir && $(private_mode "$r2_dir") == 700 ]] ||
     fail '后台 CI R2 配置缺失、归属错误或权限不安全。'
-  # Compose prefers the process environment over either env file.
-  unset MEDIA_ORIGIN R2_ACCOUNT_ID R2_BUCKET R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY
   compose+=(--env-file "$r2_file")
 fi
 compose+=(-f compose.yaml -f compose.release.yaml)
