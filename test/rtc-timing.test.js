@@ -94,10 +94,10 @@ test('RTC runtime gate exposes playback receipts for the qualified manifest', {
   }
 });
 
-test('RTC credentials reserve the full admitted duration after profile preparation', async t => {
+test('RTC publisher and both audience roles receive separate 24-hour credentials', async t => {
   const inputDir = await temporaryDirectory(t);
   const certificate = '1'.repeat(32);
-  const { AccessToken2 } = createRequire(import.meta.url)('agora-token/src/AccessToken2');
+  const { AccessToken2, ServiceRtc } = createRequire(import.meta.url)('agora-token/src/AccessToken2');
   let wall = 1_800_000_000_999;
   let monotonic = 10_000;
   let publisherInput;
@@ -123,30 +123,48 @@ test('RTC credentials reserve the full admitted duration after profile preparati
   owner.launchPublisher({ ...scope, generation, startup: { generation }, inputDir });
   assert.equal(owner.credentialsCurrent(), true);
 
-  function signedExpiry(serialized) {
+  function signedExpiry({ token: serialized, channel, uid }, privileges) {
     const token = new AccessToken2();
     assert.equal(Boolean(token.from_string(serialized)), true);
     assert.equal(token.verifySignature(certificate), true);
     assert.equal(token.issueTs, Math.floor(wall / 1000));
-    const expiry = (token.issueTs + token.expire) * 1000;
-    for (const duration of Object.values(token.services[0].__privileges)) {
-      assert.equal((token.issueTs + duration) * 1000, expiry);
-    }
-    return expiry;
+    assert.equal(token.expire, 86_400);
+    const [service] = token.services;
+    assert.equal(service.__channel_name.toString(), channel);
+    assert.equal(service.__uid.toString(), String(uid));
+    assert.deepEqual(service.__privileges, Object.fromEntries(privileges.map(privilege => [privilege, 86_400])));
+    return (token.issueTs + token.expire) * 1000;
   }
 
-  const publisherExpiry = signedExpiry(publisherInput.token);
-  assert.equal(publisherExpiry, 1_800_000_905_000);
+  const join = [ServiceRtc.kPrivilegeJoinChannel];
+  const publisherExpiry = signedExpiry(publisherInput, [...join, ServiceRtc.kPrivilegePublishAudioStream,
+    ServiceRtc.kPrivilegePublishVideoStream, ServiceRtc.kPrivilegePublishDataStream]);
+  assert.equal(publisherExpiry, 1_800_086_405_000);
   advance(openingWindowMs - 1);
   const host = owner.audience('host');
   assert.equal(host.channel, publisherInput.channel);
-  assert.equal(signedExpiry(host.token), publisherExpiry);
+  assert.equal(host.publisher, Number(publisherInput.uid));
+  assert.equal(signedExpiry(host, join), publisherExpiry + 5000);
   assert.ok(publisherExpiry >= wall + maximumDurationMs);
+  advance(10_000);
   wall -= 2000;
   const guest = owner.audience('visitor');
+  assert.equal(guest.channel, host.channel);
+  assert.equal(guest.publisher, host.publisher);
   assert.notEqual(guest.uid, host.uid);
-  assert.equal(signedExpiry(guest.token), publisherExpiry - 2000);
-  monotonic = launchedMonotonic + credentialLifetimeMs;
+  assert.notEqual(guest.uid, host.publisher);
+  assert.notEqual(host.uid, host.publisher);
+  assert.equal(signedExpiry(guest, join), publisherExpiry + 13_000);
+  advance(86_380_000);
+  const lateHost = owner.audience('host');
+  assert.equal(signedExpiry(lateHost, join), publisherExpiry + 86_393_000);
+  assert.notEqual(lateHost.uid, host.uid);
+  const lateWall = wall;
+  wall = publisherExpiry;
+  assert.equal(owner.credentialsCurrent(), false);
+  assert.throws(() => owner.audience('host'), /no longer current/);
+  wall = lateWall;
+  monotonic = launchedMonotonic + 86_400_000;
   assert.equal(owner.credentialsCurrent(), false);
   assert.throws(() => owner.audience('visitor'), /no longer current/);
 });
