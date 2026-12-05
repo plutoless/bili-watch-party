@@ -147,6 +147,7 @@ test('paused RTC rejoin authorizes locally and keeps the receiver through Play',
   const attached = [];
   const gestures = [];
   const autoplay = Promise.withResolvers();
+  const tracksReady = Promise.withResolvers();
   const client = visitorPage(undefined, {
     path: '/rooms/synthetic',
     createRtcReceiver: () => ({
@@ -155,7 +156,7 @@ test('paused RTC rejoin authorizes locally and keeps the receiver through Play',
         assert.equal(opening(), false);
         attached.push(opening);
         return {
-          tracksReady: Promise.resolve(),
+          tracksReady: tracksReady.promise,
           tracksPresent: () => true,
           async authorize({ gesture }) {
             gestures.push(gesture);
@@ -178,6 +179,9 @@ test('paused RTC rejoin authorizes locally and keeps the receiver through Play',
   assert.equal(client.element('rtc-controls').hidden, true);
   assert.equal(attached.length, 1);
   assert.equal(client.element('allow-opening').hidden, true);
+  assert.equal(client.element('presence-status').textContent, '正在重新连接…');
+  tracksReady.resolve();
+  await turn();
   await client.tick();
   assert.match(client.requests[1].path, /\/presence$/);
   await client.reply(1, { ...room, playback });
