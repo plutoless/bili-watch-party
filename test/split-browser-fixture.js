@@ -20,7 +20,7 @@ export async function readLoopbackTls(directory) {
   };
 }
 
-export async function startSplitFixture(directory, { mediaOrigin = '', tls } = {}) {
+export async function startSplitFixture(directory, { mediaOrigin = '', tls, hostReleaseSha } = {}) {
   const webOutput = join(directory, 'web');
   await mkdir(webOutput);
   const webSource = process.env.BROWSER_WEB_SOURCE ?? fileURLToPath(new URL('../', import.meta.url));
@@ -28,6 +28,10 @@ export async function startSplitFixture(directory, { mediaOrigin = '', tls } = {
   await cp(join(webSource, 'scripts/build-web.js'), join(webOutput, 'scripts/build-web.js'), { recursive: true });
   await cp(join(webSource, 'src/rtc-web.js'), join(webOutput, 'src/rtc-web.js'), { recursive: true })
     .catch(error => { if (error.code !== 'ENOENT') throw error; });
+  if (hostReleaseSha) {
+    await cp(join(webSource, 'web'), join(webOutput, 'web'), { recursive: true });
+    await cp(join(webSource, 'package.json'), join(webOutput, 'package.json'));
+  }
   await symlink(join(webSource, 'node_modules'), join(webOutput, 'node_modules'));
   tls ??= await createLoopbackTls(directory);
   const assets = {
@@ -40,10 +44,23 @@ export async function startSplitFixture(directory, { mediaOrigin = '', tls } = {
   };
   const web = createServer(tls, async (req, res) => {
     const path = new URL(req.url, 'https://localhost').pathname;
-    const asset = path === '/' || /^\/(rooms|invite)\/[a-f0-9-]+$/.test(path) ? '/index.html' : path;
-    if (!Object.hasOwn(assets, asset)) return res.writeHead(404).end();
-    res.writeHead(200, { 'Content-Type': assets[asset], 'Permissions-Policy': 'microphone=()' });
-    res.end(await readFile(join(webOutput, 'dist', asset)));
+    const asset = path === '/' || path === '/pair' || /^\/(rooms|invite)\/[a-f0-9-]+$/.test(path)
+      ? '/index.html' : path;
+    let type = Object.hasOwn(assets, asset) ? assets[asset] : undefined;
+    if (hostReleaseSha && /^\/assets\/[\w-]+\.(js|css)$/.test(asset)) {
+      type = asset.endsWith('.js') ? 'text/javascript' : 'text/css';
+    }
+    if (!type) return res.writeHead(404).end();
+    const data = await readFile(join(webOutput, 'dist', asset)).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+    if (!data) return res.writeHead(404).end();
+    res.writeHead(200, {
+      'Content-Type': type, 'Content-Security-Policy': "frame-ancestors 'none'",
+      'Permissions-Policy': 'microphone=()', 'Referrer-Policy': 'no-referrer',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    res.end(data);
   });
   let backend;
   const api = createServer(tls, (req, res) => {
@@ -70,8 +87,11 @@ export async function startSplitFixture(directory, { mediaOrigin = '', tls } = {
   };
   try {
     const [webOrigin, apiOrigin] = await Promise.all([listen(web), listen(api)]);
-    execFileSync(process.execPath, ['scripts/build-web.js'], {
-      cwd: webOutput, env: { ...process.env, API_ORIGIN: apiOrigin, MEDIA_ORIGIN: mediaOrigin }, stdio: 'ignore',
+    execFileSync(process.execPath, ['scripts/build-web.js', ...(hostReleaseSha ? ['--host-candidate'] : [])], {
+      cwd: webOutput,
+      env: { ...process.env, API_ORIGIN: apiOrigin, MEDIA_ORIGIN: mediaOrigin,
+        ...(hostReleaseSha && { RELEASE_SHA: hostReleaseSha }) },
+      stdio: hostReleaseSha ? ['ignore', 'ignore', 'inherit'] : 'ignore',
     });
     return { webOrigin, apiOrigin, bind(app) { backend = app.localOrigin; }, close };
   } catch (error) {

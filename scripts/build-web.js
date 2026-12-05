@@ -19,6 +19,7 @@ if (mediaOrigin) {
 
 const output = new URL('../dist/', import.meta.url);
 const source = new URL('../public/', import.meta.url);
+const hostCandidate = process.argv.includes('--host-candidate');
 const html = await readFile(new URL('index.html', source), 'utf8');
 const rtcSdk = process.env.RTC_WEB_SDK_FILE === undefined ? undefined : await readRtcSdk(process.env.RTC_WEB_SDK_FILE);
 const policy = "default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; " +
@@ -33,7 +34,22 @@ const page = html.replace('<meta charset="utf-8">', `<meta charset="utf-8">
 await rm(output, { recursive: true, force: true });
 await mkdir(output);
 if (rtcSdk) await writeFile(new URL(rtcSdkAsset, output), rtcSdk);
-await writeFile(new URL('index.html', output), rtcSdk ? withRtcSdk(page) : page);
+let entry = rtcSdk ? withRtcSdk(page) : page;
+if (hostCandidate) {
+  const legacyEntry = '<script type="module" src="/app.js"></script>';
+  if (!entry.includes(legacyEntry)) throw new Error('Cannot find the legacy web entry script.');
+  const { build } = await import('vite');
+  const { fileURLToPath } = await import('node:url');
+  await build({
+    configFile: fileURLToPath(new URL('../web/vite.config.js', import.meta.url)),
+    build: { outDir: fileURLToPath(output), emptyOutDir: false },
+  });
+  const manifest = new URL('.vite/manifest.json', output);
+  const { file } = JSON.parse(await readFile(manifest, 'utf8'))['src/entry.ts'];
+  entry = entry.replace(legacyEntry, `<script type="module" src="/${file}"></script>`);
+  await rm(new URL('.vite/', output), { recursive: true, force: true });
+}
+await writeFile(new URL('index.html', output), entry);
 for (const file of ['app.js', 'player.js', 'rtc-receiver.js', 'style.css']) {
   await copyFile(new URL(file, source), new URL(file, output));
 }

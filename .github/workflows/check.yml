@@ -22,4 +22,32 @@ jobs:
       - run: npm run build:web
         env:
           API_ORIGIN: https://api-watch.example.org
+      - run: npm run build:web:host
+        env:
+          API_ORIGIN: https://api-watch.example.org
+          RELEASE_SHA: ${{ github.sha }}
       - run: npm run test:release:compose
+  web-lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - run: npm ci
+      - run: npm run lint:web
+  web-types:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - run: npm ci
+      - run: npm run typecheck:web
