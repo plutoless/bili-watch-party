@@ -66,15 +66,15 @@ During the web-first release, check that the live page's `Content-Security-Polic
 
 隔离测试发现 WebKit 对公开直链频繁变速时会卡顿。公开媒体用正常速度播放，较大偏差仍使用原有的跳转纠正。受保护本地媒体沿用原有变速纠偏。
 
-本机隔离模式使用三个 HTTPS Origin，网页走同一套静态构建，后台使用真实导入与会话接口，媒体用回环对象存储夹具。合成模式生成独立音画轨道并经过实际 FFmpeg 轨道复制和 FFprobe 验证。
+The isolated R2 fixture uses three HTTPS origins for the pre-Pairing webpage, the backend's real import and session routes, and loopback object storage. Synthetic mode generates separate audio and video tracks and checks the actual FFmpeg remux with FFprobe.
 
-常规检查使用 `npm ci` 和 `npm test`。需要浏览器时，按 [项目验收规则](../AGENTS.md#validation) 使用桌面 WebKit。以下自动化夹具会启动 Chromium 和 WebKit，仅在项目负责人明确要求本轮使用 Chromium 时运行。
+Use `npm ci` and `npm test` for routine checks. Desktop WebKit is the default for browser acceptance. The following harness runs both Chromium and WebKit and requires the project owner's explicit request to use Chromium for the current work. Set `LEGACY_WEB_SOURCE` to the absolute path of the installed pre-Pairing checkout described in the split-deployment guide. The harness builds that checkout to exercise ordinary Room creation. [Validation rules](../AGENTS.md#validation) · [Legacy invitation harness](split-deployment.md#legacy-invitation-harness)
 
 ```sh
 npx playwright install chromium webkit
-SYNTHETIC_VIDEO=1 BROWSER_R2_FIXTURE=1 npm run test:browser
-BROWSER_R2_FIXTURE=1 npm run test:browser
-SYNTHETIC_VIDEO=1 BROWSER_SYNTHETIC_SPLIT=1 npm run test:browser
+BROWSER_WEB_SOURCE="$LEGACY_WEB_SOURCE" BROWSER_R2_FIXTURE=1 SYNTHETIC_VIDEO=1 npm run test:browser
+BROWSER_WEB_SOURCE="$LEGACY_WEB_SOURCE" BROWSER_R2_FIXTURE=1 npm run test:browser
+BROWSER_WEB_SOURCE="$LEGACY_WEB_SOURCE" BROWSER_SYNTHETIC_SPLIT=1 SYNTHETIC_VIDEO=1 npm run test:browser
 ```
 
 第二个浏览器命令使用公开 B 站样本，需要本机能够访问 B 站 API 及媒体 CDN。浏览器测试会在用户界面提交链接、验证直接播放的 `Range` 和 `206`，并用夹具删除对象验证重导入。数据与媒体生成在私有临时目录，退出时清理。
@@ -83,7 +83,9 @@ The split HTTPS and R2 fixtures cover session-protected local media, anonymous d
 
 实际环境验收可复用获准的现有 Vercel 项目、Vultr 主机和本应用专用的成品媒体桶。通过正常发布流程确认网页和后台对应获准验收的版本。将验收操作和临时产物限定在本轮新建的验收房间及其导入对象，故障注入使用隔离夹具或仅影响本轮上传的作用域。
 
-在共享部署上，先为本轮预留公开 B 站片源和分 P，默认通过网页控件手动验收。房间按规范化的 BV 号与分 P 去重。点击「创建房间并导入」前打开浏览器网络面板，提交一次并查看该次 `POST /api/rooms` 的响应。提交创建新房间时会开始导入。收到 `201` 后，核对响应的房间 ID 与页面一致，并在私有记录中确认它是本轮新建房间。此后才能分享或更换邀请、审批、重试导入或重导入、删除成品和结束房间。若收到 `200`（复用房间）或无法确认响应或归属，立即停止该次验收并离开房间，禁止对该房间继续写入。
+For manual `POST /api/rooms` acceptance, serve the explicitly built pre-Pairing frontend from the approved test web origin. Run `npm run build:web` from that historical checkout with the intended `API_ORIGIN` and `MEDIA_ORIGIN`. Both homepages in the current checkout, including the one selected by `build:web:legacy`, create paired Rooms through `POST /api/paired-rooms`. [Legacy build recipe](split-deployment.md#legacy-invitation-harness)
+
+On a shared deployment, reserve a public Bilibili video and part for this run. Rooms are deduplicated by normalized BV ID and part. Open the browser network inspector before clicking 「创建房间并导入」, submit once, and check the `POST /api/rooms` response. A `201` starts a new import. Match its Room ID to the page and record that it belongs to this run before sharing or replacing invitations, approving a guest, retrying or repeating an import, deleting media, or ending the Room. A `200` reuses a Room. Stop and leave the Room if the response is `200` or if ownership is uncertain.
 
 原部署浏览器命令使用固定片源，只有在能保证它创建新房间时才使用，例如已有隔离的房间数据，或已为本轮保留脚本使用的片源且可排除同一分 P 的已有房间和并发提交。
 
