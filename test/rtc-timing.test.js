@@ -255,7 +255,7 @@ async function receivingRoom(t) {
   };
 }
 
-function fd6Transport({ replyToRelease = true, onRetire } = {}) {
+function fd6Transport({ replyToRelease = true, onRetire, exitBeforeReceipts = false, exactRetire = true } = {}) {
   const ns = 10_000_000_000n;
   const domain = 'linux-boottime:abcd:time:[1]';
   const incarnation = 'publisher';
@@ -286,10 +286,11 @@ function fd6Transport({ replyToRelease = true, onRetire } = {}) {
           if (replyToRelease) send(acceptedPair());
         }
         if (command.op === 'retire') {
+          if (exitBeforeReceipts) child.emit('exit', 0, null);
           onRetire?.(release, send, row);
-          send(row(command, { event: 'retired', outcome: 'sent', spent: true, teardowns: 1 }));
+          if (exactRetire) send(row(command, { event: 'retired', outcome: 'sent', spent: true, teardowns: 1 }));
           void turn().then(() => {
-            child.emit('exit', 0, null);
+            if (!exitBeforeReceipts) child.emit('exit', 0, null);
             child.emit('close', 0, null);
             replies.end();
             demand.end();
@@ -311,13 +312,16 @@ function fd6Transport({ replyToRelease = true, onRetire } = {}) {
   };
 }
 
-async function fd6Room(t, { playbackReceipts = true, closeProfile = () => true, onRetire, savedPosition } = {}) {
+async function fd6Room(t, { playbackReceipts = true, closeProfile = () => true, savedPosition, onReconcile,
+  onRetire, exitBeforeReceipts, exactRetire } = {}) {
   const root = await temporaryDirectory(t);
   const path = join(root, 'source');
   await writeFile(path, 'synthetic private source');
-  const transport = fd6Transport({ onRetire });
+  const transport = fd6Transport({ onRetire, exitBeforeReceipts, exactRetire });
   const { ns, domain, child } = transport;
   const terminalStates = [];
+  const parkedWrites = [];
+  const parkedSaved = Promise.withResolvers();
   let time = 0, deadline;
   const acknowledged = [];
   const targets = [];
@@ -354,6 +358,14 @@ async function fd6Room(t, { playbackReceipts = true, closeProfile = () => true, 
   const room = createRoomOpening('room', {
     media: { prepare(input) {
       publication = media.prepare(input);
+      if (onReconcile) {
+        const reconcile = publication.reconcileClose;
+        publication.reconcileClose = async parking => {
+          const result = await reconcile(parking);
+          onReconcile(result);
+          return result;
+        };
+      }
       return publication;
     } },
     room: () => ({ attempt: 1, status: 'ready', duration: 30 }),
@@ -361,7 +373,10 @@ async function fd6Room(t, { playbackReceipts = true, closeProfile = () => true, 
     seatCurrent: (role, binding) => seats[role] === binding,
     guestEligible: () => true,
     saveTerminal: outcome => terminalStates.push(outcome),
-    saveParked() {},
+    saveParked(position, stoppedAt) {
+      parkedWrites.push({ position, stoppedAt });
+      parkedSaved.resolve();
+    },
     clearParked() {},
     ...(savedPosition !== undefined && { parkedRoom: { position: savedPosition, stoppedAt: Date.now() } }),
     emptySince: () => 8_000,
@@ -385,7 +400,7 @@ async function fd6Room(t, { playbackReceipts = true, closeProfile = () => true, 
   if (controls) {
     const acknowledge = controls.acknowledgeSeek;
     controls.acknowledgeSeek = operation => {
-      acknowledged.push(observe().control.position);
+      acknowledged.push(observe().control?.position);
       acknowledge(operation);
     };
   }
@@ -403,7 +418,7 @@ async function fd6Room(t, { playbackReceipts = true, closeProfile = () => true, 
       controlRevision: state.control?.revision, commandId: String(++commandNumber) });
   };
   return {
-    ...transport, release: await transport.releaseWritten.promise, publication, terminalStates, acknowledged, observe, control, targets,
+    ...transport, release: await transport.releaseWritten.promise, publication, terminalStates, parkedWrites, parkedSaved: parkedSaved.promise, acknowledged, observe, control, targets,
     emptyRoom() {
       time = 68_000;
       deadline();
@@ -569,15 +584,20 @@ test('FD6 positioned opening binds the saved source sample to the successor prof
   assert.equal(r.observe().savedPosition, undefined);
 });
 
-test('FD6 clean Finish preceding exact Retire wins an empty stop race', async t => {
+test('FD6 clean Finish retains an in-flight Seek on the retiring Publication', async t => {
+  let seek;
   const r = await fd6Room(t, {
     onRetire(release, send, row) {
       send(row(release, { event: 'playback-terminal', outcome: 'finished', reason: 'clean-eof',
-        cursorId: release.id, pts: 30_000_000, atNs: '10000000000',
+        cursorId: seek.id, pts: 30_000_000, atNs: '10000000000',
         videoFrames: 3, audioBlocks: 3, audioSamples: 1440 }));
     },
   });
+  assert.equal(r.control('seek', 1), true);
+  await turn();
+  seek = r.wire.at(-1);
   r.emptyRoom();
+  r.send(r.controlled(seek, { playing: true, pts: seek.pts, sample: seek.sample, cursorId: seek.id }));
   await turn();
   const pause = r.wire.at(-1);
   assert.equal(pause.op, 'pause');
@@ -587,6 +607,57 @@ test('FD6 clean Finish preceding exact Retire wins an empty stop race', async t 
   await turn();
   assert.deepEqual(r.terminalStates, ['finished']);
   assert.equal(r.observe().savedPosition, undefined);
+  assert.equal(r.wire.filter(command => command.op === 'retire').length, 1);
+});
+
+for (const exactRetire of [true, false]) {
+  test('FD6 exit before buffered Finish requires an exact Retire, exact=' + exactRetire, async t => {
+    const r = await fd6Room(t, {
+      exitBeforeReceipts: true, exactRetire,
+      onRetire(release, send, row) {
+        send(row(release, { event: 'playback-terminal', outcome: 'finished', reason: 'clean-eof',
+          cursorId: release.id, pts: 30_000_000, atNs: '10000000000',
+          videoFrames: 3, audioBlocks: 3, audioSamples: 1440 }));
+      },
+    });
+    r.emptyRoom();
+    await turn();
+    const pause = r.wire.at(-1);
+    r.send(r.row(pause, { event: 'control-refused', op: 'pause' }));
+    await turn();
+    assert.equal(await r.publication.reconcileClose(true), exactRetire);
+    await turn();
+    assert.deepEqual(r.terminalStates, exactRetire ? ['finished'] : []);
+    assert.deepEqual(r.parkedWrites, []);
+    assert.equal(r.wire.filter(command => command.op === 'retire').length, 1);
+  });
+}
+
+test('FD6 parks exactly once when cleanup confirms after all bounded retries', { timeout: 5000 }, async t => {
+  const closeProfile = Promise.withResolvers();
+  const tried = Promise.withResolvers();
+  let retries = 0;
+  const r = await fd6Room(t, {
+    closeProfile: () => closeProfile.promise,
+    onReconcile(result) {
+      if (++retries !== 3) return;
+      assert.equal(result, false);
+      tried.resolve();
+    },
+  });
+  try {
+    r.emptyRoom();
+    await turn();
+    const pause = r.wire.at(-1);
+    r.send(r.controlled(pause, { playing: false, pts: 3_250_000, cursorId: r.release.id }));
+    await tried.promise;
+    assert.deepEqual(r.parkedWrites, []);
+  } finally {
+    closeProfile.resolve(true);
+  }
+  await r.parkedSaved;
+  assert.equal(r.observe().phase, 'parked');
+  assert.deepEqual(r.parkedWrites.map(write => write.position), [3.25]);
   assert.equal(r.wire.filter(command => command.op === 'retire').length, 1);
 });
 

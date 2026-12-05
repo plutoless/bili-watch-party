@@ -50,6 +50,8 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
   let exited = false;
   let revoked = false;
   let preserveFinish = false;
+  let replyDrainClosed = false;
+  let bufferedFinish = false;
   let issueWriteAttempted = false;
   let permitRequest;
   let permit;
@@ -61,6 +63,7 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
   let cleanup;
   let retirementRequest;
   let retirementReply;
+  const retirementObserved = Promise.withResolvers();
   let spent = false;
   let pairReceived = false;
   let cursor;
@@ -77,7 +80,7 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
   const unknownDelivery = reply => reply.event === 'unknown' && reply.sent === 'unknown';
 
   function publishTerminal() {
-    if ((!revoked || preserveFinish) && acceptedRelease && terminal && cursor.committed) completion.resolve(terminal);
+    if ((!revoked || preserveFinish) && !bufferedFinish && acceptedRelease && terminal && cursor.committed) completion.resolve(terminal);
   }
 
   function receiptTimeIsCurrent(at) {
@@ -91,7 +94,9 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
 
   function receiveTerminal(reply) {
     const retiringFinish = preserveFinish && !retirementReply && reply.outcome === 'finished';
-    if (!playbackReceipts || (revoked && !retiringFinish) || exited || terminal || !pairReceived || reply.id !== releaseId ||
+    const draining = retiringFinish && retirementRequest?.written && !replyDrainClosed;
+    if (!playbackReceipts || (revoked && !retiringFinish) || (exited && !draining) ||
+        terminal || !pairReceived || reply.id !== releaseId ||
         reply.generation !== generation || reply.incarnation !== incarnation || reply.domain !== domain ||
         reply.permitId !== permit?.permitId || reply.cursorId !== cursor.id ||
         !Number.isSafeInteger(reply.pts) || reply.pts < 0) return;
@@ -100,31 +105,48 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
       if (!cleanDrain(reply) || at === undefined || at < cursor.at || !receiptTimeIsCurrent(at)) return;
     } else if (reply.outcome !== 'failed' || !['decoder', 'pacer-or-sender', 'seek'].includes(reply.reason)) return;
     terminal = reply;
+    bufferedFinish = exited;
     publishTerminal();
   }
 
   function connectionLost() {
     if (exited) return;
     exited = true;
-    for (const request of pending.values()) request.finish(unknown('process-loss'));
+    // Disable writes at exit, but let the existing Retire waiter drain FD6.
+    const draining = preserveFinish && retirementRequest?.written && !replyDrainClosed;
+    for (const request of pending.values()) {
+      if (!draining || request !== retirementRequest) request.finish(unknown('process-loss'));
+    }
     if (!acceptedRelease || !terminal) {
-      completion?.resolve();
+      if (!draining) completion?.resolve();
       for (const listener of lossListeners) listener();
     }
     lossListeners.clear();
   }
 
+  function endReplyDrain() {
+    replyDrainClosed = true;
+    connectionLost();
+    retirementRequest?.finish(unknown('process-loss'));
+    retirementObserved.resolve(retirementReply);
+    if (!terminal || bufferedFinish && !retirementReply) completion?.resolve();
+  }
+
   child.once('exit', connectionLost);
-  child.once('close', connectionLost);
+  child.once('close', controlReplyFd === 6 ? endReplyDrain : connectionLost);
   child.once('error', connectionLost);
   child.stdin.on('error', connectionLost);
   const lines = createInterface({ input: replies });
   if (controlReplyFd === 6) {
-    lines.once('close', connectionLost);
-    lines.once('error', connectionLost);
-    replies.once('close', connectionLost);
+    // readline emits an unterminated tail at EOF. FD6 retirement evidence
+    // must come from complete, ordered lines.
+    replies.prependOnceListener('end', () => { replyDrainClosed = true; });
+    lines.once('close', endReplyDrain);
+    lines.once('error', endReplyDrain);
+    replies.once('close', endReplyDrain);
   }
   lines.on('line', line => {
+    if (replyDrainClosed) return;
     let reply;
     try {
       reply = JSON.parse(line);
@@ -164,6 +186,7 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
         if (!accepts(reply)) return;
         if (request === retirementRequest) {
           retirementReply ??= { ...reply, sent: ['sent', 'partial'].includes(reply.outcome) };
+          retirementObserved.resolve(retirementReply);
         }
         if (commitReply) {
           // The timer might still be queued while FD6 delivers a line. Check
@@ -296,7 +319,11 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
   async function retire() {
     // Revocation is already set. Without an attempted issue there can be no
     // release. The supervisor still has to confirm the exact child exit.
-    if (!issueWriteAttempted) return retirementReply = { event: 'retired', sent: false, generation };
+    if (!issueWriteAttempted) {
+      retirementReply = { event: 'retired', sent: false, generation };
+      retirementObserved.resolve(retirementReply);
+      return retirementReply;
+    }
     const permit = await permitRequest;
     if (permit?.event !== 'permit') return unknown('permit-unresolved');
     const reply = await exchange({ op: 'retire', generation, permitId: permit.permitId }, response =>
@@ -372,6 +399,16 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
     confirmsRelease(result) { return acceptedRelease?.result === result && acceptedRelease.canSettle(); },
     confirmsRetirement(reply) { return reply.sent || !spent; },
     retirementReceipt: () => retirementReply,
+    retirementObserved: retirementObserved.promise,
+    confirmBufferedFinish(clean) {
+      if (!bufferedFinish) return;
+      if (!clean) {
+        completion.resolve();
+        return;
+      }
+      bufferedFinish = false;
+      publishTerminal();
+    },
     ...(playbackReceipts && { playback: {
       completion: completion.promise,
       acknowledgeSeek(id) {
@@ -552,16 +589,22 @@ export function createDetachedOpeningOwner({ sample, spawnChild, sourceGuard, co
         failedAcquisitions.set(failure, { request, supervisor, confirmed: confirmation.promise });
         throw failure;
       }
+      const confirmsRetirement = result => owner.confirmsRetirement(result) &&
+        (!requireCleanSpentExit || !result.sent || cleanExit && cleanClose);
+      const retirementEvidence = Promise.all([owner.retirementObserved, closed]).then(([result]) => {
+        const exact = Boolean(result && confirmsRetirement(result) && owner.startupCleanup() !== 'unconfirmed');
+        owner.confirmBufferedFinish(exact && cleanExit && cleanClose);
+        return exact;
+      });
       const generationOwner = {
-        ...(owner.playback && { playback: owner.playback }),
+        ...(owner.playback && { playback: owner.playback, retirementEvidence }),
         transportLive: owner.transportLive,
         awaitReady: owner.awaitReady,
         spent: owner.spent,
         onLoss: owner.onLoss,
         async reconcileRetirement() {
           const result = owner.retirementReceipt();
-          if (!result || !await reap(scope, () => owner.confirmsRetirement(result) &&
-              (!requireCleanSpentExit || !result.sent || cleanExit && cleanClose))) return false;
+          if (!result || !await reap(scope, () => confirmsRetirement(result))) return false;
           return owner.startupCleanup() !== 'unconfirmed';
         },
         canRecoverTimedOutRelease(expiresAt) {
@@ -583,8 +626,7 @@ export function createDetachedOpeningOwner({ sample, spawnChild, sourceGuard, co
             });
           }
           if (result.event === 'retired' || result.event === 'canceled') {
-            if (!await reap(scope, () => owner.confirmsRetirement(result) &&
-                (!requireCleanSpentExit || !result.sent || cleanExit && cleanClose))) {
+            if (!await reap(scope, () => confirmsRetirement(result))) {
               return { event: 'unknown', sent: 'unknown', generation, ...(startup && { nativeCleanup: 'unconfirmed' }) };
             }
             const nativeCleanup = owner.startupCleanup();

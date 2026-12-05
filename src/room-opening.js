@@ -29,16 +29,9 @@ export function createRoomOpening(id, {
   let active;
   let retiring;
   let terminal = room()?.playbackTerminal;
-  let controlRevision = randomUUID();
-  let position = 0;
   let parked = parkedRoom;
   let resuming = false;
   let emptyTimer;
-  let pending;
-  let lastSeek;
-  let unconfirmedSeek = false;
-  let controlFailure;
-  const accepted = new Map();
   let acceptedEnd;
   const released = () => phase === 'playing' || phase === 'paused';
 
@@ -62,9 +55,7 @@ export function createRoomOpening(id, {
     if (!Number.isFinite(deadline)) return;
     if (monotonic() >= deadline) {
       revision = randomUUID();
-      controlRevision = randomUUID();
       seats = {};
-      accepted.clear();
       retireOpening(undefined, true);
     } else if (emptyTimer?.deadline !== deadline) {
       emptyTimer?.cancel();
@@ -83,7 +74,6 @@ export function createRoomOpening(id, {
     emptyTimer = undefined;
     const old = active;
     active = undefined;
-    if (!park) pending = undefined;
     phase = 'waiting';
     failure = reason;
     if (!old?.publication) {
@@ -97,63 +87,67 @@ export function createRoomOpening(id, {
       if (park) await old.controlSettled;
       return old.publication.retire(park && !terminal);
     };
+    if (park) {
+      void old.publication.retirementConfirmed?.then(result => commitRetirement(old, result));
+    }
     settleRetirement(old, stop, Boolean(terminal) || park);
   }
 
   function reset(reason) {
     seats = {};
     revision = randomUUID();
-    controlRevision = randomUUID();
-    controlFailure = undefined;
-    lastSeek = undefined;
-    unconfirmedSeek = false;
-    position = 0;
     resuming = false;
-    accepted.clear();
     retireOpening(reason);
   }
 
   function terminate(outcome) {
     terminal = outcome;
     parked = undefined;
-    accepted.clear();
-    lastSeek = undefined;
     retireOpening();
     saveTerminal(outcome);
+  }
+
+  function exactStop(opening, result) {
+    return opening.parking && result?.publication === opening.publication.id &&
+      Number.isFinite(result.position) && result.position >= 0 && result.position < room()?.duration &&
+      Number.isSafeInteger(result.stoppedAt) && result.stoppedAt >= 0;
+  }
+
+  function commitRetirement(opening, result) {
+    if (retiring !== opening) return true;
+    const stopped = exactStop(opening, result);
+    if (result !== true && !stopped) return false;
+    if (opening.parking && !terminal) {
+      if (stopped) {
+        saveParked(result.position, result.stoppedAt);
+        parked = { position: result.position, stoppedAt: result.stoppedAt };
+      } else {
+        terminate('failed');
+      }
+    }
+    retiring = undefined;
+    failure = opening.reason;
+    if (terminal === 'ending' || terminal === 'end-unconfirmed') {
+      terminal = 'ended';
+      saveTerminal(terminal);
+    }
+    return true;
   }
 
   function settleRetirement(opening, check, reconcile = false) {
     const confirm = operation => Promise.resolve().then(operation).catch(() => false);
     opening.cleanup = (async () => {
-      const exactStop = result => opening.parking && result?.publication === opening.publication.id &&
-        Number.isFinite(result.position) && result.position >= 0 && result.position < room()?.duration;
-      const closed = result => result === true || exactStop(result);
-      let result = await confirm(check);
+      if (commitRetirement(opening, await confirm(check))) return;
       if (reconcile) {
         for (const interval of terminalReconciliationDelays) {
-          if (closed(result) || retiring !== opening) break;
           await delay(interval);
-          result = await confirm(() => opening.publication.reconcileClose(opening.parking));
+          if (retiring !== opening ||
+              commitRetirement(opening, await confirm(() => opening.publication.reconcileClose(opening.parking)))) return;
         }
       }
-      if (retiring !== opening) return;
-      const exact = closed(result);
-      if (exact && opening.parking && !terminal) {
-        if (exactStop(result)) {
-          const stoppedAt = result.stoppedAt ?? now();
-          saveParked(result.position, stoppedAt);
-          parked = { position: result.position, stoppedAt };
-        } else {
-          terminate('failed');
-        }
-      }
-      if (exact) {
-        retiring = undefined;
-        failure = opening.reason;
-        pending = undefined;
-      } else failure = 'cleanup';
-      if (terminal === 'ending' || (terminal === 'end-unconfirmed' && exact === true)) {
-        terminal = exact === true ? 'ended' : 'end-unconfirmed';
+      failure = 'cleanup';
+      if (terminal === 'ending') {
+        terminal = 'end-unconfirmed';
         saveTerminal(terminal);
       }
     })().finally(() => { opening.cleanup = undefined; });
@@ -217,7 +211,11 @@ export function createRoomOpening(id, {
     if (!admitted) return;
     phase = 'preparing';
     failure = undefined;
-    const opening = active = { receivers: {}, resume: resuming, startPosition: resuming ? parked.position : 0 };
+    const startPosition = resuming ? parked.position : 0;
+    const opening = active = {
+      receivers: {}, resume: resuming,
+      control: { revision: randomUUID(), position: startPosition, accepted: new Map() },
+    };
     const current = () => {
       if (retiring === opening && opening.parking && !terminal) return true;
       if (active !== opening) return false;
@@ -227,7 +225,7 @@ export function createRoomOpening(id, {
     };
     const lost = reason => publicationFailed(opening, reason);
     try {
-      opening.publication = media.prepare({ roomId: id, attempt, revision, source: admitted, startPosition: opening.startPosition, isCurrent: current,
+      opening.publication = media.prepare({ roomId: id, attempt, revision, source: admitted, startPosition, isCurrent: current,
         onLoss: reason => queueMicrotask(() => lost(reason)) });
       void opening.publication.prepared.then(() => {
         if (active !== opening) return;
@@ -261,13 +259,13 @@ export function createRoomOpening(id, {
       if (active !== opening) return;
       if (receipt === true && current()) {
         phase = 'playing';
-        position = opening.startPosition;
         watchAbsence();
         controls(opening)?.completion.then(result => {
           if (active !== opening && !(retiring === opening && opening.parking && !terminal)) return;
-          if (result?.outcome === 'finished' && result.publication === opening.publication.id && result.seek === lastSeek &&
-              !(controlFailure === 'unconfirmed' && unconfirmedSeek) &&
-              Number.isFinite(result.position) && result.position >= position) terminate('finished');
+          const control = opening.control;
+          if (result?.outcome === 'finished' && result.publication === opening.publication.id &&
+              result.seek === control.lastSeek && !control.unconfirmedSeek &&
+              Number.isFinite(result.position) && result.position >= control.position) terminate('finished');
           else publicationFailed(opening);
         }, () => publicationFailed(opening));
       } else publicationFailed(opening);
@@ -304,14 +302,16 @@ export function createRoomOpening(id, {
       phase === 'receiving' && seats[role] === binding && bothCurrent());
     const slot = canAttach && includeReceiver ? receiverFor(role, binding) : active?.receivers[role];
     const receiver = active && canAttach && includeReceiver && slot?.seat === binding ? slot.binding : undefined;
+    const control = active?.control;
+    const unsupportedSource = attempt !== undefined && unsupportedAttempt === attempt;
     const parkedPhase = expired() ? 'expired' : parked && !resuming ? 'parked' : undefined;
     return {
       revision, phase: terminal ?? (retiring?.parking ? 'parking' : parkedPhase ?? phase), failure,
       ...(parked && parkedPhase !== 'expired' && !terminal && {
         savedPosition: parked.position,
-        canResume: role === 'host' && owns === true && parkedPhase === 'parked' && !retiring && guestEligible(),
+        canResume: role === 'host' && owns === true && parkedPhase === 'parked' && !retiring && !unsupportedSource && guestEligible(),
       }),
-      unsupportedSource: attempt !== undefined && unsupportedAttempt === attempt,
+      unsupportedSource,
       retiring: Boolean(retiring),
       publication: active?.publication.id,
       canCancel: role === 'host' && !terminal && !parkedPhase && !released() && !active?.dispatched && !retiring?.dispatched &&
@@ -321,7 +321,7 @@ export function createRoomOpening(id, {
       ...(receiver && { receiver }),
       ...(owns && released() && slot?.seat === binding && slot.binding && { receiving: true }),
       ...(released() && controls(active) && { control: {
-        revision: controlRevision, position, pending: pending?.action, failure: controlFailure,
+        revision: control.revision, position: control.position, pending: control.pending?.action, failure: control.failure,
       } }),
     };
   }
@@ -330,19 +330,20 @@ export function createRoomOpening(id, {
     if (role !== 'host' || !seatCurrent(role, binding)) return false;
     if (terminal) return action === 'end' && acceptedEnd?.commandId === commandId &&
       acceptedEnd.binding === binding && acceptedEnd.publication === publication && acceptedEnd.revision === expected;
-    const prior = accepted.get(commandId);
-    if (prior) return prior.binding === binding && prior.publication === publication &&
-      prior.revision === expected && prior.action === action && prior.position === target;
-
     const opening = active;
     const adapter = controls(opening);
-    if (!released() || !adapter || publication !== opening.publication.id || expected !== controlRevision ||
-        (pending || controlFailure === 'unconfirmed') && action !== 'end' || action === 'pause' && phase !== 'playing' ||
+    if (!released() || !adapter || publication !== opening.publication.id) return false;
+    const state = opening.control;
+    const prior = state.accepted.get(commandId);
+    if (prior) return prior.binding === binding && prior.revision === expected && prior.action === action && prior.position === target;
+
+    if (expected !== state.revision || (state.pending || state.failure === 'unconfirmed') && action !== 'end' ||
+        action === 'pause' && phase !== 'playing' ||
         action === 'play' && phase !== 'paused') return false;
     if (action === 'seek' && (!Number.isFinite(target) || target < 0 || !(target < room()?.duration))) return false;
 
-    controlRevision = randomUUID();
-    controlFailure = undefined;
+    state.revision = randomUUID();
+    state.failure = undefined;
     if (action === 'end') {
       acceptedEnd = { commandId, binding, publication, revision: expected };
       terminate('ending');
@@ -351,31 +352,31 @@ export function createRoomOpening(id, {
     const playing = action === 'play' || action === 'seek' && phase === 'playing';
     const operation = Object.freeze({ roomId: id, binding, publication, revision: expected,
       commandId, action, position: target, playing });
-    accepted.set(commandId, operation);
-    pending = operation;
+    state.accepted.set(commandId, operation);
+    state.pending = operation;
     // A refresh supersedes future commands from the old page. An accepted
     // operation belongs to this Publication until a terminal transition.
-    const current = () => pending === operation && !terminal &&
+    const current = () => state.pending === operation && !terminal &&
       (active === opening || retiring === opening && opening.parking);
     function unconfirmed() {
-      pending = undefined;
-      controlFailure = 'unconfirmed';
-      unconfirmedSeek = action === 'seek';
+      state.pending = undefined;
+      state.failure = 'unconfirmed';
+      state.unconfirmedSeek = action === 'seek';
     }
     opening.controlSettled = Promise.resolve().then(() => current() && adapter.execute(operation, current)).then(result => {
       if (!current()) return;
       if (result?.operation !== operation) return unconfirmed();
-      pending = undefined;
+      state.pending = undefined;
       if (result.outcome === 'refused') {
-        controlFailure = 'refused';
+        state.failure = 'refused';
       } else if (result.outcome === 'failed') {
         publicationFailed(opening);
       } else if (result.outcome === 'applied' && result.playing === playing &&
           Number.isFinite(result.position) && result.position >= 0 && result.position < room()?.duration) {
-        position = result.position;
+        state.position = result.position;
         if (active === opening) phase = playing ? 'playing' : 'paused';
         if (action === 'seek') {
-          lastSeek = operation;
+          state.lastSeek = operation;
           adapter.acknowledgeSeek?.(operation);
         }
       } else unconfirmed();
@@ -396,7 +397,7 @@ export function createRoomOpening(id, {
       refresh();
       if (terminal || expired() || expected !== revision || !seatCurrent(role, binding)) return false;
       if (action === 'resume') {
-        if (role !== 'host' || !parked || resuming || retiring || !guestEligible()) return false;
+        if (role !== 'host' || !parked || resuming || retiring || unsupportedAttempt === attempt || !guestEligible()) return false;
         resuming = true;
         revision = randomUUID();
         seats = { host: binding };
@@ -453,11 +454,11 @@ export function createRoomOpening(id, {
       if (active) reset();
       await retiring?.cleanup;
       const old = retiring;
-      if (old && !old.publication.resourcesClosed()) {
+      if (old && (old.parking || !old.publication.resourcesClosed())) {
         settleRetirement(old, () => old.publication.reconcileClose(old.parking));
         await old.cleanup;
       }
-      return !retiring || retiring.publication.resourcesClosed();
+      return !retiring || !retiring.parking && retiring.publication.resourcesClosed();
     },
   };
 }

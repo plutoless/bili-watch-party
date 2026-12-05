@@ -102,6 +102,7 @@ export function createRtcMedia(agora, {
             stop.abort();
           }
         },
+        retirementConfirmed: native.retirementConfirmed,
         reconcileClose: savePosition => native.reconcileClose(scope, savePosition),
         resourcesClosed: native.resourcesClosed,
       };

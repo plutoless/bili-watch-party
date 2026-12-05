@@ -122,6 +122,11 @@ export function createRtcPublisher({ root, acquire, cleanupWaitMs = 15_000 }) {
       }
 
       let stopped;
+      const retirementConfirmed = Promise.withResolvers();
+      function confirmRetirement(closedExactly) {
+        if (closedExactly) retirementConfirmed.resolve(stopped ?? true);
+        return closedExactly;
+      }
       // The native Pause commits on the source cursor, between media writes.
       // Its position can only be exposed once the same publisher closes.
       async function confirmStop() {
@@ -133,6 +138,7 @@ export function createRtcPublisher({ root, acquire, cleanupWaitMs = 15_000 }) {
         if (result.event !== 'controlled') return;
         const received = transport.sample().ns;
         const acknowledged = BigInt(result.atNs);
+        if (received < acknowledged) return;
         stopped = {
           publication: scope.generation,
           position: result.pts / 1_000_000,
@@ -144,7 +150,12 @@ export function createRtcPublisher({ root, acquire, cleanupWaitMs = 15_000 }) {
         return retirement ??= (async () => {
           await prepared.catch(() => {});
           let result;
-          if (savePosition) await confirmStop().catch(() => {});
+          if (savePosition) {
+            await confirmStop().catch(() => {});
+            // Match late native evidence even after the outward waits expire.
+            // The same reconciliation owns all remaining resource closure.
+            void owner?.retirementEvidence?.then(exact => { if (exact) return reconcile(); }).catch(() => {});
+          }
           try {
             result = await owner?.request({
               op: 'retire', generation: nativeGeneration, preserveFinish: savePosition,
@@ -152,13 +163,17 @@ export function createRtcPublisher({ root, acquire, cleanupWaitMs = 15_000 }) {
           } catch { /* Still verify process and reader close. */ }
           return await closeOwnedResources() && (!mayOwnChild ||
             result?.event === 'retired' && result.nativeCleanup !== 'unconfirmed');
-        })();
+        })().then(confirmRetirement);
       }
 
       async function reconcileClose() {
         if (await retirement) return true;
         if (!await closeOwnedResources()) return false;
         return !mayOwnChild || await owner?.reconcileRetirement() === true;
+      }
+
+      function reconcile() {
+        return reconciliation ??= reconcileClose().then(confirmRetirement).finally(() => { reconciliation = undefined; });
       }
 
       async function boundedCleanup(attempt) {
@@ -243,12 +258,12 @@ export function createRtcPublisher({ root, acquire, cleanupWaitMs = 15_000 }) {
           if (exact !== scope || !await boundedCleanup(retire(savePosition))) return false;
           return savePosition && stopped ? stopped : true;
         },
+        retirementConfirmed: retirementConfirmed.promise,
         resourcesClosed: () => closed,
         async reconcileClose(exact, savePosition) {
           if (exact !== scope || !retirement) return false;
           if (transport?.playbackReceipts !== true) return reconcileClose();
-          reconciliation ??= reconcileClose().finally(() => { reconciliation = undefined; });
-          if (!await boundedCleanup(reconciliation)) return false;
+          if (!await boundedCleanup(reconcile())) return false;
           return savePosition && stopped ? stopped : true;
         },
       };
