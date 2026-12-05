@@ -175,6 +175,7 @@ export async function startServer({
   r2Media,
   rtcMedia,
   rtcSdk,
+  scheduleRoomDeadline,
 } = {}) {
   if (typeof password !== 'string' || password.length < 16) {
     throw new Error('设置至少 16 字符的 HOST_PASSWORD。');
@@ -270,14 +271,21 @@ export async function startServer({
     });
     const room = rooms.getPaired(id);
     if (!room) return send(res, 200, { id, role, status: 'ended' });
-    if (!action) return send(res, 200, view());
+    if (!action) {
+      opening();
+      return send(res, 200, view());
+    }
 
     function opening() {
       if (rtcMedia && !openings.has(id)) {
         openings.set(id, createRoomOpening(id, {
           media: rtcMedia, room: () => rooms.getPaired(id), source: attempt => rooms.pairedSource(id, attempt),
           seatCurrent: (role, binding) => (role !== 'guest' || guestEligible()) && presence.current(id, role, binding),
-          guestEligible,
+          guestEligible, now, monotonic: playbackNow, schedule: scheduleRoomDeadline,
+          emptySince: () => presence.lastLeaseExpiry(id, guestEligible()),
+          parkedRoom: rooms.parkedRoom(id),
+          saveParked: (position, stoppedAt) => rooms.saveParkedRoom(id, position, stoppedAt),
+          clearParked: () => rooms.clearParkedRoom(id),
           saveTerminal: outcome => rooms.savePairedTerminal(id, outcome),
         }));
       }
@@ -315,19 +323,24 @@ export async function startServer({
       return send(res, 200, view(body.binding));
     }
     opening()?.refresh();
-    presence.renew(id, role, body.binding);
     if (action === 'playback') {
       const receiverActions = ['ready', 'lost', 'permission-pending'];
-      if (!isUuid(body.revision) || !['confirm', 'cancel', ...receiverActions].includes(body.action) ||
+      if (!isUuid(body.revision) || !['confirm', 'cancel', 'resume', ...receiverActions].includes(body.action) ||
           (receiverActions.includes(body.action) && (!isUuid(body.publication) || !isUuid(body.proof)))) {
         throw new HttpError(400, '观影操作无效。');
       }
-      if (body.action === 'cancel' && role !== 'host') throw new HttpError(403, '只有房主可以取消开播。');
+      if (role !== 'host' && ['cancel', 'resume'].includes(body.action)) {
+        throw new HttpError(403, '只有房主可以操作观影。');
+      }
       if (!opening().command(role, body.binding, body)) {
         return send(res, 409, { ...view(body.binding, false), playbackConflict: true });
       }
     }
-    if (action === 'retry' && !room.playbackTerminal) rooms.retryPaired(id, body.attempt);
+    if (action === 'retry') {
+      if (!room.error?.retryable || room.playbackTerminal || body.attempt !== room.attempt) return send(res, 200, view());
+      rooms.retryPaired(id, body.attempt);
+    }
+    presence.renew(id, role, body.binding);
     return send(res, 200, view(body.binding));
   }
 

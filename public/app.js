@@ -47,6 +47,8 @@ const statusLabels = {
   ready: '视频已就绪',
   playing: '正在播放',
   paused: '已暂停',
+  parking: '正在停播…',
+  parked: '已停播',
   'media-expired': '公开视频已过期',
   failed: '导入失败',
   pending: '等待房主批准',
@@ -57,6 +59,7 @@ const statusLabels = {
   ending: '正在结束房间…',
   'end-unconfirmed': '房间已关闭访问，尚无法确认播放器已停止。',
   finished: '已播完。',
+  'room-expired': '此房间的续播期限已过。',
   'playback-failed': '本场播放中断。',
   missing: '找不到房间。',
   unauthorized: '请使用已配对的浏览器，或以房主身份登录。',
@@ -209,10 +212,16 @@ function pairedTerminal(state, room) {
   byId('room-signin').hidden = state !== 'unauthorized';
 }
 
+function formatRoomTime(seconds) {
+  const whole = Math.floor(seconds);
+  return Math.floor(whole / 60) + ':' + String(whole % 60).padStart(2, '0');
+}
+
 function renderPairedRoom(room) {
   roomMode = 'paired';
   if (roomPresentation) {
     if (room.status === 'ended') return pairedTerminal('ended', room);
+    if (room.playback?.phase === 'expired') return pairedTerminal('room-expired', room);
     if (room.playbackTerminal) {
       return pairedTerminal(room.playbackTerminal === 'failed' ? 'playback-failed' : room.playbackTerminal, room);
     }
@@ -231,6 +240,11 @@ function renderPairedRoom(room) {
   byId('back').hidden = room.role === 'guest';
   byId('room-signin').hidden = true;
   if (room.status === 'ended') return pairedTerminal('ended');
+  if (room.playback?.phase === 'expired') {
+    pairedTerminal('room-expired');
+    setText(byId('title'), room.title || room.bvid + ' · P' + room.part);
+    return;
+  }
   if (room.playbackTerminal) {
     pairedTerminal(room.playbackTerminal === 'failed' ? 'playback-failed' : room.playbackTerminal);
     setText(byId('title'), room.title || room.bvid + ' · P' + room.part);
@@ -250,10 +264,7 @@ function renderPairedRoom(room) {
   byId('room-preview').hidden = false;
   const duration = byId('room-duration');
   duration.hidden = !Number.isFinite(room.duration);
-  if (!duration.hidden) {
-    const seconds = Math.floor(room.duration);
-    setText(duration, Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0'));
-  }
+  if (!duration.hidden) setText(duration, formatRoomTime(room.duration));
   renderRtc(room);
 }
 
@@ -383,21 +394,28 @@ function renderRtc(room) {
     byId('rtc-seek').max = room.duration;
     byId('rtc-seek').placeholder = String(control.position);
   }
+  if (phase === 'parked') setText(byId('status'), statusLabels.parked);
   setText(byId('presence-status'), roomFeedback(room));
   const confirm = byId('confirm-opening');
-  setText(confirm, confirmLabel(room));
-  confirm.hidden = !canConfirm(room);
+  setText(confirm, openingLabel(room));
+  confirm.hidden = !canResume(room) && !canConfirm(room);
   byId('cancel-opening').hidden = !host || !state.canCancel;
   renderRtcPermission();
 }
 
-function confirmLabel(room) {
+function openingLabel(room) {
+  if (room.playback.phase === 'parked') return '从 ' + formatRoomTime(room.playback.savedPosition) + ' 继续';
   return room.playback.failure === 'unavailable' ? '重试播放器' : room.role === 'host' ? '开始一起看' : '加入观看';
+}
+
+function canResume(room) {
+  return room.role === 'host' && room.playback?.phase === 'parked' && room.playback.canResume === true;
 }
 
 function canConfirm(room) {
   const state = room.playback;
-  return state && !rtcActive(state) && !state.retiring && !state.unsupportedSource &&
+  return state && !rtcActive(state) && state.phase !== 'parking' && state.phase !== 'parked' &&
+    !state.retiring && !state.unsupportedSource &&
     (state.failure === 'unavailable' || state.seats[room.role] === 'idle') && room.status !== 'failed';
 }
 
@@ -408,6 +426,10 @@ function roomFeedback(room) {
   const state = room.playback;
   if (!state) return room.presence[otherRole] ? other + '在线' : '等待' + other + '进入';
   const { phase, seats, failure, retiring, control } = state;
+  if (phase === 'parked') {
+    const saved = '已保存进度 ' + formatRoomTime(state.savedPosition);
+    return host ? saved + '。' : saved + '，等待房主继续。';
+  }
   const local = seats[room.role];
   const peer = seats[otherRole];
   const reconnecting = !rtcSelection?.tracksReady || rtcSelection.lost;
@@ -440,6 +462,7 @@ function roomActions(room) {
   const availability = (blocked = false) => pendingHostAction || blocked ? 'disabled' : 'enabled';
   const actions = {};
   if (canConfirm(room)) actions.confirm = availability();
+  if (canResume(room)) actions.resume = availability();
   if (rtcNeedsGesture && state) {
     actions.allow = rtcSelection?.tracksReady && !rtcSelection.lost && !rtcSelection.authorizing
       ? 'enabled' : 'disabled';
@@ -463,17 +486,18 @@ function publishPairedRoom(error) {
   const room = pairedRoom;
   const state = room.playback;
   const viewing = rtcActive(state);
-  const status = viewing ? state.phase : room.status;
+  const parkingPhase = state?.phase === 'parking' || state?.phase === 'parked' ? state.phase : undefined;
+  const status = viewing ? state.phase : parkingPhase ?? room.status;
   const actions = roomActions(room);
   roomPresentation.show({
-    phase: viewing ? 'viewing' : 'opening',
+    phase: viewing ? 'viewing' : parkingPhase ?? 'opening',
     role: room.role, title: room.title || room.bvid + ' · P' + room.part,
     detail: room.partTitle, status, label: statusLabels[status],
     feedback: !viewing && rtcSelection?.lost ? '本端播放器连接已中断。' : roomFeedback(room),
     error: roomViewError || room.error?.message || '',
     duration: Number.isFinite(room.duration) ? room.duration : undefined,
     position: state?.control?.position, actions,
-    confirmLabel: actions.confirm ? confirmLabel(room) : undefined,
+    openingLabel: actions.confirm || actions.resume ? openingLabel(room) : undefined,
     hasVideo: Boolean(rtcSelection?.connection && !rtcSelection.lost),
   });
 }
@@ -545,7 +569,7 @@ function scheduleRoomPoll() {
 }
 
 function roomKeepsPolling(room) {
-  return room.status !== 'ended' && (!room.playbackTerminal || room.playbackTerminal === 'ending');
+  return room.status !== 'ended' && room.playback?.phase !== 'expired' && (!room.playbackTerminal || room.playbackTerminal === 'ending');
 }
 
 function retireStaleVisitorJoin(join) {
@@ -743,7 +767,8 @@ sourceForm.addEventListener('submit', async event => {
 retry.addEventListener('click', () => hostAction('retry', { attempt: failedAttempt }, retry, roomError));
 function sendRtcOpening(action, button) {
   if (!rtcState || pendingHostAction) return;
-  if (action === 'confirm') {
+  if (action === 'resume' && (rtcState.phase !== 'parked' || !rtcState.canResume)) return;
+  if (action === 'confirm' || action === 'resume') {
     rtcReceiver ??= createRtcReceiver();
     void rtcReceiver.prime(roomPresentation?.video ?? byId('rtc-video')).catch(() => {});
   }
@@ -751,7 +776,10 @@ function sendRtcOpening(action, button) {
 }
 
 for (const [id, action] of [['confirm-opening', 'confirm'], ['cancel-opening', 'cancel']]) {
-  byId(id).addEventListener('click', event => sendRtcOpening(action, event.currentTarget));
+  byId(id).addEventListener('click', event => {
+    const command = action === 'confirm' && rtcState?.phase === 'parked' ? 'resume' : action;
+    sendRtcOpening(command, event.currentTarget);
+  });
 }
 byId('allow-opening').addEventListener('click', () => { if (rtcSelection?.tracksReady) void authorizeRtc(rtcSelection, true); });
 function sendRtcControl(action, button, fields = {}) {
@@ -1026,6 +1054,7 @@ function performRoomAction(action, position) {
       void authorizeRtc(rtcSelection, true);
       break;
     case 'confirm':
+    case 'resume':
     case 'cancel':
       sendRtcOpening(action);
       break;

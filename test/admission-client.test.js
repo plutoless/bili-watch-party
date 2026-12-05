@@ -438,6 +438,142 @@ test('RTC closing view polls for confirmation and stops polling when closure is 
   assert.deepEqual(client.delays, []);
 });
 
+test('parked Room shows the saved time and requires an explicit host Resume', async () => {
+  const createRtcReceiver = () => ({ prime: async () => {} });
+  const host = visitorPage(undefined, { path: '/rooms/synthetic', createRtcReceiver });
+  const guest = visitorPage(undefined, { path: '/rooms/synthetic' });
+  const room = { id: randomUUID(), status: 'ready', title: 'Synthetic', duration: 120,
+    presence: { host: true, guest: true } };
+  const playback = { revision: randomUUID(), phase: 'parked', savedPosition: 67, seats: { host: 'idle', guest: 'idle' } };
+  const binding = randomUUID();
+  await host.reply(0, { ...room, role: 'host', binding, playback: { ...playback, canResume: true } });
+  await guest.reply(0, { ...room, role: 'guest', binding: randomUUID(), playback });
+  assert.equal(guest.element('confirm-opening').hidden, true);
+  assert.match(guest.element('presence-status').textContent, /1:07.*等待房主继续/);
+  assert.equal(host.element('confirm-opening').textContent, '从 1:07 继续');
+  assert.equal(host.requests.length, 1);
+  host.element('confirm-opening').dispatchEvent(new Event('click'));
+  assert.deepEqual(JSON.parse(host.requests[1].options.body), { binding, action: 'resume', revision: playback.revision });
+  await host.reply(1, { ...room, role: 'host', playback: { phase: 'expired' } });
+  assert.equal(host.element('room-opening-actions').hidden, true);
+  assert.match(host.element('status').textContent, /续播期限已过/);
+  assert.deepEqual(host.delays, []);
+});
+
+test('candidate Room Resume uses the current parked revision and authorizes only the fresh publication', async () => {
+  const views = [];
+  const attachments = [];
+  const primed = [];
+  const oldAuthorization = Promise.withResolvers();
+  const video = {};
+  const loadSdk = () => {};
+  const host = visitorPage(undefined, {
+    path: '/rooms/synthetic',
+    presentation: { show: view => views.push(view), hide() {}, video, loadSdk },
+    createRtcReceiver() {
+      return {
+        canAttach: () => true,
+        async prime(element) { primed.push(element); },
+        attach(options) {
+          const attachment = { options, detached: false };
+          attachments.push(attachment);
+          return {
+            tracksReady: Promise.resolve(),
+            tracksPresent: () => true,
+            authorize: () => attachments.length === 1 ? oldAuthorization.promise : Promise.resolve(),
+            detach() { attachment.detached = true; },
+          };
+        },
+      };
+    },
+  });
+  const binding = randomUUID();
+  const room = { id: 'synthetic', role: 'host', status: 'ready', title: 'Synthetic', attempt: 1, duration: 120,
+    presence: { host: true, guest: true } };
+  const project = (epoch, generation) => ({
+    scope: { roomId: room.id, attempt: room.attempt, version: 0, epoch, generation }, proof: randomUUID(),
+  });
+  const old = project(randomUUID(), randomUUID());
+  await host.reply(0, { ...room, binding, playback: {
+    phase: 'playing', revision: old.scope.epoch, publication: old.scope.generation,
+    seats: { host: 'ready', guest: 'ready' }, receiving: true, receiver: old,
+  } });
+  assert.equal(views.at(-1).hasVideo, true);
+
+  const revision = randomUUID();
+  const seats = { host: 'idle', guest: 'idle' };
+  await host.tick();
+  await host.reply(1, { ...room, playback: { phase: 'parking', revision, seats, retiring: true } });
+  assert.equal(views.at(-1).phase, 'parking');
+  assert.equal(views.at(-1).hasVideo, false);
+  assert.equal(views.at(-1).actions.resume, undefined);
+  assert.equal(attachments[0].detached, true);
+  oldAuthorization.resolve();
+  await turn();
+
+  const parked = { phase: 'parked', revision, seats, savedPosition: 67 };
+  await host.tick();
+  assert.match(host.requests[2].path, /\/presence$/);
+  await host.reply(2, { ...room, playback: parked });
+  assert.equal(views.at(-1).feedback, '已保存进度 1:07。');
+  host.act('resume');
+  assert.equal(host.requests.length, 3);
+  await host.tick();
+  await host.reply(3, { ...room, playback: { ...parked, canResume: true } });
+  assert.equal(views.at(-1).phase, 'parked');
+  assert.equal(views.at(-1).openingLabel, '从 1:07 继续');
+  assert.equal(views.at(-1).actions.confirm, undefined);
+  host.act('resume');
+  assert.deepEqual(primed, [video]);
+  assert.equal(views.at(-1).actions.resume, 'disabled');
+  assert.deepEqual(JSON.parse(host.requests[4].options.body), { action: 'resume', revision, binding });
+
+  const fresh = project(randomUUID(), randomUUID());
+  const receiving = { phase: 'receiving', revision: fresh.scope.epoch, publication: fresh.scope.generation,
+    seats: { host: 'confirmed', guest: 'confirmed' }, savedPosition: 67 };
+  await host.reply(4, { ...room, playback: { ...receiving, receiver: old } });
+  assert.equal(attachments.length, 1, 'scope from the retired publication cannot attach');
+  await host.tick();
+  await host.reply(5, { ...room, playback: { ...receiving, receiver: fresh } });
+  assert.equal(attachments.length, 2);
+  assert.equal(attachments[1].options.binding.proof, fresh.proof);
+  assert.equal(attachments[1].options.loadSdk, loadSdk);
+  attachments[0].options.onLoss();
+  await host.tick();
+  assert.deepEqual(JSON.parse(host.requests[6].options.body), {
+    action: 'ready', revision: fresh.scope.epoch, publication: fresh.scope.generation, proof: fresh.proof, binding,
+  });
+  host.dispose();
+});
+
+test('candidate guest sees the parked position and stops polling at Room expiry', async () => {
+  const views = [];
+  const page = visitorPage(undefined, {
+    path: '/rooms/synthetic', presentation: { show: view => views.push(view), hide() {} },
+  });
+  const room = { id: 'synthetic', status: 'ready', role: 'guest', title: 'Synthetic',
+    presence: { host: false, guest: true } };
+  await page.reply(0, { ...room, binding: randomUUID(), playback: {
+    phase: 'parked', revision: randomUUID(), seats: { host: 'idle', guest: 'idle' }, savedPosition: 67,
+  } });
+  assert.equal(views.at(-1).phase, 'parked');
+  assert.equal(views.at(-1).feedback, '已保存进度 1:07，等待房主继续。');
+  assert.equal(views.at(-1).actions.resume, undefined);
+  assert.equal(views.at(-1).actions.confirm, undefined);
+  page.act('resume');
+  assert.equal(page.requests.length, 1);
+  await page.tick();
+  assert.match(page.requests[1].path, /\/presence$/);
+  await page.reply(1, { ...room, playback: { phase: 'expired' } });
+  assert.equal(views.at(-1).phase, 'terminal');
+  assert.equal(views.at(-1).status, 'room-expired');
+  assert.equal(views.at(-1).role, 'guest');
+  assert.equal(views.at(-1).title, 'Synthetic');
+  assert.equal(views.at(-1).actions, undefined);
+  assert.deepEqual(page.delays, []);
+  page.dispose();
+});
+
 test('a stalled old join cannot delay the new invitation or render on late success', async () => {
   const page = visitorPage();
   await page.reply(0, pending('first-request'));

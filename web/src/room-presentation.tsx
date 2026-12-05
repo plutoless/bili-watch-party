@@ -4,12 +4,12 @@ import './room-presentation.css';
 
 type Control = 'enabled' | 'disabled';
 type OpeningActions = { confirm?: Control; allow?: Control };
-type HostActions = { cancel?: Control; retry?: Control; play?: Control; pause?: Control; seek?: Control; end?: Control };
+type HostActions = { resume?: Control; cancel?: Control; retry?: Control; play?: Control; pause?: Control; seek?: Control; end?: Control };
 export type RoomAction = keyof (OpeningActions & HostActions) | 'sign-in';
 
 type RoomStatus = 'queued' | 'downloading' | 'preparing' | 'publishing' | 'ready' | 'failed' | 'media-expired';
 type TerminalStatus = 'unauthorized' | 'superseded' | 'missing' | 'ended' | 'ending' |
-  'end-unconfirmed' | 'finished' | 'playback-failed';
+  'end-unconfirmed' | 'finished' | 'room-expired' | 'playback-failed';
 type Role = 'host' | 'guest';
 type RoomCopy = {
   title: string;
@@ -19,12 +19,14 @@ type RoomCopy = {
   error: string;
   duration?: number;
   position?: number;
-  confirmLabel?: string;
+  openingLabel?: string;
   hasVideo: boolean;
 };
 type RoomPhase =
   | { phase: 'opening'; status: RoomStatus }
-  | { phase: 'viewing'; status: 'playing' | 'paused' };
+  | { phase: 'viewing'; status: 'playing' | 'paused' }
+  | { phase: 'parking'; status: 'parking' }
+  | { phase: 'parked'; status: 'parked' };
 type RoomAccess =
   | { role: 'host'; actions: OpeningActions & HostActions }
   | { role: 'guest'; actions: OpeningActions & Partial<Record<keyof HostActions, never>> };
@@ -54,7 +56,7 @@ export function RoomPresentation({ view, videoRef, onAction, receiverFeedback }:
   view: RoomView; videoRef: Ref<HTMLVideoElement>; onAction: (action: RoomAction, position?: number) => void;
   receiverFeedback?: ReactNode;
 }) {
-  const active = view.phase === 'opening' || view.phase === 'viewing' ? view : undefined;
+  const active = 'actions' in view ? view : undefined;
   const { role, title = '观影房间', status, label = '正在连接服务…' } = view.phase === 'loading' ? {} : view;
   const host = role === 'host';
   const viewing = view.phase === 'viewing';
@@ -94,9 +96,10 @@ export function RoomPresentation({ view, videoRef, onAction, receiverFeedback }:
         </div>
       )}
       {viewing ? [preview, heading] : [heading, preview]}
-      {active && actions && (actions.confirm || actions.allow || (host && actions.cancel)) && (
+      {active && actions && (actions.confirm || actions.allow || (host && (actions.resume || actions.cancel))) && (
         <div id="room-opening-actions" className="actions">
-          {action('confirm', active.confirmLabel ?? (host ? '开始一起看' : '加入观看'), actions.confirm)}
+          {action('confirm', active.openingLabel ?? (host ? '开始一起看' : '加入观看'), actions.confirm)}
+          {host && action('resume', active.openingLabel ?? '继续播放', actions.resume)}
           {action('allow', '允许播放', actions.allow)}
           {host && action('cancel', '取消开播', actions.cancel, true)}
         </div>
