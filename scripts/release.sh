@@ -94,19 +94,25 @@ printf '%s\n' 'SSH 检查通过'
 git archive --format=tar --output="$work/backend.tar" "$RELEASE_SHA" \
   Dockerfile .dockerignore compose.yaml compose.release.yaml Caddyfile package.json package-lock.json src public native/opening/startup-profile.mjs scripts/deploy-backend.sh
 mkdir -p "$work/web/.vercel"
-git archive "$RELEASE_SHA" vercel.json package.json package-lock.json public scripts/build-web.js src/rtc-web.js |
+git archive "$RELEASE_SHA" vercel.json package.json package-lock.json public scripts/build-web.js src/rtc-web.js web |
   tar -x -C "$work/web"
-printf '{"orgId":"%s","projectId":"%s","settings":{"framework":null,"nodeVersion":"24.x","installCommand":"npm ci --omit=dev --no-audit --no-fund"}}\n' \
+printf '{"orgId":"%s","projectId":"%s","settings":{"framework":null,"nodeVersion":"24.x","installCommand":"npm ci --include=dev --no-audit --no-fund"}}\n' \
   "$VERCEL_ORG_ID" "$VERCEL_PROJECT_ID" >"$work/web/.vercel/project.json"
 vercel_cli=(vercel --cwd "$work/web")
 printf '网页构建 %s\n' "$RELEASE_SHA"
 env -u VERCEL_TOKEN -u VERCEL_AUTOMATION_BYPASS_SECRET \
   "${vercel_cli[@]}" build --prod >/dev/null 2>&1 || fail 'Vercel 网页构建失败。'
-index="$work/web/.vercel/output/static/index.html"
-player_asset="$work/web/.vercel/output/static/xgplayer.js"
+static="$work/web/.vercel/output/static"
+index="$static/index.html"
 grep -Fq "name=\"watch-release\" content=\"$RELEASE_SHA\"" "$index" 2>/dev/null ||
   fail 'Vercel 产物缺少通过验证的提交标识。'
-[[ -s $player_asset ]] || fail 'Vercel 产物缺少播放器脚本。'
+[[ -s $static/xgplayer.js ]] || fail 'Vercel 产物缺少播放器脚本。'
+entry_assets=("$static"/assets/entry-*.js)
+rtc_assets=("$static"/assets/room-rtc-*.js)
+[[ ${#entry_assets[@]} == 1 && -s ${entry_assets[0]} &&
+   ${#rtc_assets[@]} == 1 && -s ${rtc_assets[0]} ]] &&
+  grep -Fq "src=\"/assets/${entry_assets[0]##*/}\"" "$index" ||
+  fail 'Vercel 产物缺少 React 入口或 RTC 脚本。'
 
 media_origin_allowed() {
   awk -v origin="$MEDIA_ORIGIN" '
@@ -158,14 +164,16 @@ active_web() {
 }
 
 check_web() {
-  local origin=$1 status path
+  local origin=$1 status path asset
   shift
-  for path in / /pair /rooms/00000000-0000-4000-8000-000000000000 /invite/00000000-0000-4000-8000-000000000000; do
+  for path in / /index.html /pair /rooms/00000000-0000-4000-8000-000000000000 /invite/00000000-0000-4000-8000-000000000000; do
     status=$(curl_request "$@" -o "$work/page" -w '%{http_code}' "$origin$path?release=$RELEASE_SHA") &&
       [[ $status == 200 ]] && cmp -s "$index" "$work/page" || return 1
   done
-  status=$(curl_request "$@" -o "$work/page" -w '%{http_code}' "$origin/xgplayer.js?release=$RELEASE_SHA") &&
-    [[ $status == 200 ]] && cmp -s "$player_asset" "$work/page"
+  for asset in "$static/xgplayer.js" "${entry_assets[0]}" "${rtc_assets[0]}"; do
+    status=$(curl_request "$@" -o "$work/page" -w '%{http_code}' "$origin/${asset#"$static/"}?release=$RELEASE_SHA") &&
+      [[ $status == 200 ]] && cmp -s "$asset" "$work/page" || return 1
+  done
 }
 
 printf '%s\n' 'Vercel 正式域名配置检查与候选网页部署'

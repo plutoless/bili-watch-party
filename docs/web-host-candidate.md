@@ -1,15 +1,15 @@
 # Host frontend candidate
 
-Issues #48–#50 add the React host homepage, Pairing management, guest entrypoints, and paired Room to an opt-in static build. Build the candidate in a dedicated checkout for isolated validation. The default `npm run build:web` command and production release use the legacy entry. Both builds replace `dist/`.
+Issues #48–#50 add the React host homepage, Pairing management, guest entrypoints, and paired Room. Issue #51 selects that build for the production workflow. Use a dedicated checkout for isolated validation. `npm run build:web:legacy` builds the previous frontend for compatibility checks. Both builds replace `dist/`.
 
 ```sh
 npm ci
-API_ORIGIN=https://api-watch.example.org RELEASE_SHA="$(git rev-parse HEAD)" npm run build:web:host
+API_ORIGIN=https://api-watch.example.org RELEASE_SHA="$(git rev-parse HEAD)" npm run build:web
 ```
 
-Set `API_ORIGIN` to the isolated backend HTTPS origin and configure that backend with the matching `PUBLIC_ORIGIN` and the isolated frontend's `WEB_ORIGIN`. Serve `dist/` with the existing `vercel.json` headers and rewrites. Both builds accept the same API origin, release marker and optional media origin. The candidate bundles one Agora Web SDK through `agora-rtc-react` and loads it when a paired Room attaches a receiver. `RTC_WEB_SDK_FILE` configures the standalone SDK for the default legacy build.
+Set `API_ORIGIN` to the isolated backend HTTPS origin and configure that backend with the matching `PUBLIC_ORIGIN` and the isolated frontend's `WEB_ORIGIN`. Serve `dist/` with the existing `vercel.json` headers and rewrites. Both builds accept the same API origin, release marker and optional media origin. The React build bundles one Agora Web SDK through `agora-rtc-react` and loads it when a paired Room attaches a receiver. `RTC_WEB_SDK_FILE` configures the standalone SDK for the legacy build.
 
-The candidate mounts React at `/`, `/pair`, `/invite/:id` and paired `/rooms/:id`. Pairing management is a dialog on the homepage. A returning paired guest follows the Room URL chosen by the backend. An approved guest using a legacy invitation stays at `/invite/:id` and uses the released player. Unpaired legacy Rooms use the incumbent Room view and player. #51 owns the production switch.
+The candidate mounts React at `/`, `/pair`, `/invite/:id` and paired `/rooms/:id`. Pairing management is a dialog on the homepage. A returning paired guest follows the Room URL chosen by the backend. An approved guest using a legacy invitation stays at `/invite/:id` and uses the released player. Unpaired legacy Rooms and direct `/index.html` visits use the incumbent view. The compatibility link `/index.html?manage=pairing` opens the React homepage and its Pairing dialog.
 
 The candidate uses TanStack Router for routing and TanStack Query for homepage and Pairing server state. The existing Room workflow owns Room requests and receiver lifecycle. The legacy stylesheet preserves the released layout. Tailwind utilities and the adapted shadcn Button and Input primitives live in `web/src/`. Tailwind Preflight is omitted while the candidate shares the legacy stylesheet.
 

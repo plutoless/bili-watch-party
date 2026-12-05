@@ -39,7 +39,7 @@
 ## 手动发布 Vercel 网页
 
 1. 准备一个手动发布的 Vercel 项目，在项目中绑定并验证正式网页域 `watch.example.org`。在 Production 环境设置公开变量 `API_ORIGIN=https://api-watch.example.org`，源地址末尾不带斜杠。房主密码和运行数据只保留在 Vultr。
-2. 在本机使用 Node.js 24 或更高版本，从同一提交的干净检出目录运行以下命令。仓库的 `vercel.json` 指定静态构建及房间、邀请的深链接重写。`build:web` 将浏览器所需的静态文件和公开的后台地址写入 `dist/`。预构建发布上传静态产物。
+2. Use Node.js 24 or later and a clean checkout of the same commit. `vercel.json` runs `npm run build:web` to write the React distribution and public API origin to `dist/`. It rewrites `/pair`, `/rooms/:id`, and `/invite/:id` to the static entry. The prebuilt deployment uploads that static output.
 
    ```sh
    vercel link
@@ -49,26 +49,30 @@
    ```
 
    参考 [Vercel 本地构建](https://vercel.com/docs/cli/build) 和 [预构建发布](https://vercel.com/docs/cli/deploy#prebuilt)。
-3. 使用正式网页域验收首页登录、房间刷新、邀请审批和两端播放与跳转。在专用测试实例中，向测试进程提供该实例的 `HOST_PASSWORD`，并运行以下命令。浏览器测试会创建和结束测试房间。
+3. Check that the deployment serves the homepage, `/pair`, and Room and invitation deep links with the expected API origin and security policy. Use the isolated desktop WebKit fixtures below to verify sign-in, creation, Pairing, and invitation behavior.
 
-   ```sh
-   BROWSER_ORIGIN=https://watch.example.org \
-   BROWSER_API_ORIGIN=https://api-watch.example.org \
-     npm run test:browser
-   ```
+## Isolated desktop WebKit validation
 
-## 本机隔离验收
-
-可使用两个回环 HTTPS 端口重现同站跨源访问。在一套独立测试环境中，把后台的 `PUBLIC_ORIGIN` 设成 `https://localhost:8443`，把 `WEB_ORIGIN` 设成 `https://localhost:8444`。使用 Compose 时同时设置 `WATCH_BIND_IP=127.0.0.1`、`WATCH_HTTPS_PORT=8443`、独立的 Compose 项目名及数据卷和 TLS 卷。也可以在 Node.js 24 下启动应用，通过 Caddy 将 8443 转发到应用的回环监听端口。准备 FFmpeg、FFprobe 和浏览器后，构建网页产物。
+Run the existing candidate fixtures from the candidate checkout. They build the React entry and start isolated HTTPS web and API origins with synthetic data. The host fixture covers sign-in, session refresh, creation, and Room navigation. The Pairing and invitation fixture uses independent browser contexts for guest links, approvals, and refresh.
 
 ```sh
 npm ci
-npx playwright install chromium webkit
+npx playwright install webkit
+npm run test:browser:host
+node --test test/pairing-candidate-browser.test.js
+```
+
+### Serve the candidate on loopback HTTPS
+
+To serve the candidate through Caddy, use separate loopback HTTPS origins. Set backend `PUBLIC_ORIGIN=https://localhost:8443` and `WEB_ORIGIN=https://localhost:8444`. With Compose, set `WATCH_BIND_IP=127.0.0.1`, `WATCH_HTTPS_PORT=8443`, and use a separate Compose project, data volume, and TLS volume. You can also proxy port 8443 to a local Node.js 24 backend.
+
+```sh
+npm ci
 API_ORIGIN=https://localhost:8443 npm run build:web
 export WATCH_WEB_DIST="$PWD/dist"
 ```
 
-在独立的 Caddy 配置中添加下列静态网页站点。可将 Caddy 的数据目录和配置目录指向私有临时目录。用 Caddy 本地 CA 单独验证两个站点的 TLS，浏览器测试用 `BROWSER_LOCAL_TLS=1` 接受本地测试证书。
+Add this static site to the isolated Caddy configuration. Use a private temporary directory for Caddy data and configuration, and verify TLS on both origins with the Caddy local CA.
 
 ```caddyfile
 {
@@ -83,22 +87,38 @@ https://localhost:8444 {
     header Permissions-Policy "microphone=()"
     header Referrer-Policy "no-referrer"
     header Content-Security-Policy "frame-ancestors 'none'"
-    @deep path_regexp ^/(rooms|invite)/[a-f0-9-]+$
+    header X-Content-Type-Options "nosniff"
+    @deep path_regexp ^/(pair|(rooms|invite)/[a-f0-9-]+)$
     rewrite @deep /index.html
     root * {$WATCH_WEB_DIST}
     file_server
 }
 ```
 
-向测试进程提供测试实例的 `HOST_PASSWORD`。可选的 `BROWSER_DATA_DIR` 指向本机可读取的后台数据目录，用于验证成品音画轨道和完整解码。
+### Legacy invitation harness
+
+`npm run test:browser` launches Chromium and WebKit. Run it and install its browsers only when the project owner explicitly requests Chromium for the current work. The harness creates and ends ordinary Rooms through the old invitation workflow. It needs a pre-Pairing web checkout whose homepage creates Rooms with `POST /api/rooms`, such as revision `9e124d6d52fc9b8da68e3ceb6fa7b058355d8bc6`. The current checkout's `build:web:legacy` still builds a homepage that creates paired Rooms.
+
+For the built-in split harness, set `LEGACY_WEB_SOURCE` to the absolute path to that checkout. The harness builds the historical web source itself. Run these commands from the current checkout with FFmpeg and FFprobe installed.
+
+```sh
+(cd "$LEGACY_WEB_SOURCE" && npm ci)
+npx playwright install chromium webkit
+BROWSER_WEB_SOURCE="$LEGACY_WEB_SOURCE" BROWSER_SYNTHETIC_SPLIT=1 SYNTHETIC_VIDEO=1 npm run test:browser
+```
+
+For the Caddy setup above, run the explicit legacy build from the historical checkout and set `WATCH_WEB_DIST` to its `dist/` before starting the static site. Supply the isolated backend's `HOST_PASSWORD` to the test process. `BROWSER_LOCAL_TLS=1` allows the local test certificates. `BROWSER_DATA_DIR` optionally points to readable backend data for FFprobe and full decode checks.
+
+```sh
+(cd "$LEGACY_WEB_SOURCE" && API_ORIGIN=https://localhost:8443 npm run build:web)
+export WATCH_WEB_DIST="$LEGACY_WEB_SOURCE/dist"
+```
 
 ```sh
 BROWSER_ORIGIN=https://localhost:8444 BROWSER_API_ORIGIN=https://localhost:8443 \
   BROWSER_LOCAL_TLS=1 npm run test:browser
 ```
 
-### 隔离验收结果
+### Historical legacy invitation results
 
-在 Caddy 提供的两个回环 HTTPS Origin 上，用 Chromium 的 Pixel 7 和 WebKit 的 iPhone 13 模拟环境验证了公开投稿 `BV1TDyazeEuY` 的实际导入。两个浏览器均通过网页域登录、刷新房间和邀请页面、批准访客、同步播放与跳转。已授权房主及访客的 `HEAD` 返回 `200`，浏览器跨源请求视频片段返回 `206`。未获批准的会话直接请求后台媒体返回 `401`，陌生 Origin 的 API 请求返回 `403`。成品为 H.264 480p 与 AAC，时长 818.79 秒，完整解码通过。
-
-本地 Vercel 预构建生成了静态网页和两类深链接重写，单机和拆分的 Compose 配置均通过检查。生产环境待验证实际 Vercel 项目发布及深链接重写、Vultr 主机上的 Compose 启动与持久卷复用、两个子域的 DNS 和公开可信证书，以及通过正式域名的房间与媒体验收。隔离测试使用回环端口和本地 CA。
+The original loopback Caddy run imported public video `BV1TDyazeEuY` in Chromium with Pixel 7 emulation and WebKit with iPhone 13 emulation. Both engines verified sign-in, Room and invitation refresh, guest approval, playback and seeking. Authorized `HEAD` returned `200`, cross-origin video ranges returned `206`, unapproved media access returned `401`, and a foreign Origin received `403`. The 818.79-second H.264 480p and AAC output decoded in full. That run covered the legacy Room and invitation rewrites and the isolated single-host and split Compose configurations.

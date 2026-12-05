@@ -10,9 +10,11 @@ Production is skipped when a two-parent PR merge on `main` changes only regular 
 
 For releases that reach production, a successful CI run covers the build, deployment, and live HTTP checks. Record a successful HTTPS `GET /api/release` with `200` and the expected SHA as backend health. Record the first real R2 upload and public `Range` read separately, using the [R2 acceptance steps](r2-media.md#验收).
 
-The web checks include the stable guest entry at `/pair`. During a backend-first release, the previous web revision can still create and reuse legacy Rooms by source and use their invitations and media. The shared volume keeps the legacy queue and media paths available to the previous backend. Paired Room records, seat bindings, and private sources survive a backend rollback and become available again on a compatible web and backend revision. During the rollback, the previous backend serves legacy Rooms.
+The web checks compare the homepage, `/index.html`, `/pair`, Room and invitation deep links, and the React entry, RTC and legacy player scripts with the candidate artifact.
 
-The paired homepage submits creation to `POST /api/paired-rooms`. The previous backend rejects that route during rollback, so the homepage keeps the draft and asks the host to retry after the compatible backend returns. The previous web revision continues to use `POST /api/rooms`.
+For the React cutover, the prior production frontend loads `/app.js` and submits creation to `POST /api/paired-rooms`, as does the React homepage. The saved production backend `61de497824ae8cd20b8d71cfad00be7a8798dd25` supports either homepage. With the existing production Compose configuration, both frontends support paired imports and Room status without paired RTC playback. Authenticated clients can still create ordinary Rooms with `POST /api/rooms`, and existing ordinary Room and invitation links use the existing player and media delivery. The saved frontend also remains compatible with the new backend during a backend-first release or a web-only rollback.
+
+The historical pre-Pairing rollback fixture uses a backend that rejects `POST /api/paired-rooms` for either paired homepage. A paired homepage retains its draft for retry once a compatible backend returns. With its matching historical web entry, the pre-Pairing backend can create and reuse ordinary Rooms by source and serve their invitations and media from the shared volume. Paired Room records, seat bindings, and private sources on that volume become available again when a compatible web and backend revision returns.
 
 ## 首次设置
 
@@ -77,7 +79,7 @@ CI 的 R2 配置保存在 Vultr 的私有 `r2-config` 目录。发布根目录�
 
 - `npm run check`、`npm test`、`npm run test:release` 验证代码与隔离发布流程。发布夹具使用本地 Git 仓库并替代 SSH、Compose 和 Vercel 的外部命令，覆盖默认与自定义 SSH 端口、缺失配置、主机身份异常、连接失败、构建和健康检查错误、Vercel 切换及回退、同 SHA 重试和旧 SHA 跳过。
 - `npm run test:release:compose` 在独立 Linux Docker Engine 上验证首次启用和两次升级。需要回环 TCP 18443 端口、Compose v2、curl 和 jq。夹具创建专用项目和卷，使用 Caddy 本地 CA 检查 HTTPS，并验证应用数据与 CA 卷得以复用。
-- 在回环 HTTPS 上用桌面 WebKit 验收旧网页对新后台的兼容性。检查独立会话、房间与邀请深链接、访客审批、授权 `206`、陌生 Origin 拒绝、播放和跳转。只有项目负责人明确要求本轮使用 Chromium 时，才安装 Chromium、WebKit、FFmpeg 和 FFprobe，并运行 `BROWSER_SYNTHETIC_SPLIT=1 SYNTHETIC_VIDEO=1 npm run test:browser`。该夹具启动两种引擎，生成并清理合成视频。用 `BROWSER_WEB_SOURCE` 指向上一份网页源码的私有检出，省略时夹具使用当前网页源码。
+- Use the existing split HTTPS desktop WebKit fixtures for the React candidate. For historical ordinary Room compatibility, the separate legacy invitation harness covers guest approval, authorized `206`, playback, and seeking. That harness needs the pre-Pairing web checkout and runs only when the project owner explicitly requests Chromium for the current work. [Split deployment validation](split-deployment.md#isolated-desktop-webkit-validation)
 
 实际生产首发由维护者另行启用。核对域名、凭据和既有卷后，运行当前 `main` 的 **Release production**。通过两个正式 HTTPS 域检查网页和后台的 SHA，再用公开片源在独立验收房间测试登录、审批、播放和跳转。记录 Actions 运行链接、日期、两端 SHA、HTTPS 和浏览器验收结果及是否复用原卷。配置、Cookie、邀请、媒体地址、影片及原始日志留在私有位置。
 
