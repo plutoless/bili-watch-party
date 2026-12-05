@@ -76,6 +76,11 @@ export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media }) {
         roomId TEXT PRIMARY KEY REFERENCES paired_rooms(id) ON DELETE CASCADE,
         outcome TEXT NOT NULL CHECK(outcome IN ('ending', 'end-unconfirmed', 'ended', 'finished', 'failed'))
       );
+      CREATE TABLE IF NOT EXISTS parked_rooms (
+        roomId TEXT PRIMARY KEY REFERENCES paired_rooms(id) ON DELETE CASCADE,
+        position REAL NOT NULL,
+        stoppedAt INTEGER NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS room_creations (
         requestId TEXT PRIMARY KEY,
         roomId TEXT NOT NULL UNIQUE,
@@ -120,6 +125,12 @@ export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media }) {
   `);
   const ownsGuestSeat = db.prepare('SELECT 1 FROM paired_rooms WHERE id = ? AND pairingId = ?');
   const pairedTerminal = db.prepare('SELECT outcome FROM paired_room_terminals WHERE roomId = ?');
+  const parkedRoom = db.prepare('SELECT position, stoppedAt FROM parked_rooms WHERE roomId = ?');
+  const saveParkedRoom = db.prepare(`
+    INSERT INTO parked_rooms VALUES (?, ?, ?)
+    ON CONFLICT(roomId) DO UPDATE SET position = excluded.position, stoppedAt = excluded.stoppedAt
+  `);
+  const clearParkedRoom = db.prepare('DELETE FROM parked_rooms WHERE roomId = ?');
   const savePairedTerminal = db.prepare(`
     INSERT INTO paired_room_terminals VALUES (?, ?)
     ON CONFLICT(roomId) DO UPDATE SET outcome = excluded.outcome
@@ -308,7 +319,13 @@ export function openRooms(dataDir, importVideo, { now, retentionMs, r2Media }) {
     },
     get,
     getPaired: id => get(id, paired),
-    savePairedTerminal: (id, outcome) => savePairedTerminal.run(id, outcome),
+    savePairedTerminal: (id, outcome) => transaction(db, () => {
+      savePairedTerminal.run(id, outcome);
+      clearParkedRoom.run(id);
+    }),
+    parkedRoom: id => parkedRoom.get(id),
+    saveParkedRoom: (id, position, stoppedAt) => saveParkedRoom.run(id, position, stoppedAt),
+    clearParkedRoom: id => clearParkedRoom.run(id),
     pairedSource(id, attempt) {
       const room = paired.find.get(id);
       if (room?.status === 'ready' && room.attempt === attempt && !pairedTerminal.get(id)) {

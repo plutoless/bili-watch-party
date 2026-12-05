@@ -60,6 +60,11 @@ export function createPresence(db, now) {
       occupy(id, role);
       return true;
     },
+    // Once both leases expire, the last expiry is the start of continuous absence.
+    lastLeaseExpiry(id, guestEligible) {
+      const room = leases.get(id);
+      return Math.max(room?.host ?? -Infinity, guestEligible ? room?.guest ?? -Infinity : -Infinity);
+    },
     view(id, guestEligible) {
       const room = leases.get(id);
       const time = now();

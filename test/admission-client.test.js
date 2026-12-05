@@ -215,6 +215,28 @@ test('RTC closing view polls for confirmation and stops polling when closure is 
   assert.deepEqual(client.delays, []);
 });
 
+test('parked Room shows the saved time and requires an explicit host Resume', async () => {
+  const createRtcReceiver = () => ({ prime: async () => {} });
+  const host = visitorPage(undefined, { path: '/rooms/synthetic', createRtcReceiver });
+  const guest = visitorPage(undefined, { path: '/rooms/synthetic' });
+  const room = { id: randomUUID(), status: 'ready', title: 'Synthetic', duration: 120,
+    presence: { host: true, guest: true } };
+  const playback = { revision: randomUUID(), phase: 'parked', savedPosition: 67, seats: { host: 'idle', guest: 'idle' } };
+  const binding = randomUUID();
+  await host.reply(0, { ...room, role: 'host', binding, playback: { ...playback, canResume: true } });
+  await guest.reply(0, { ...room, role: 'guest', binding: randomUUID(), playback });
+  assert.equal(guest.element('confirm-opening').hidden, true);
+  assert.match(guest.element('presence-status').textContent, /1:07.*等待房主继续/);
+  assert.equal(host.element('confirm-opening').textContent, '从 1:07 继续');
+  assert.equal(host.requests.length, 1);
+  host.element('confirm-opening').dispatchEvent(new Event('click'));
+  assert.deepEqual(JSON.parse(host.requests[1].options.body), { binding, action: 'resume', revision: playback.revision });
+  await host.reply(1, { ...room, role: 'host', playback: { phase: 'expired' } });
+  assert.equal(host.element('room-opening-actions').hidden, true);
+  assert.match(host.element('status').textContent, /续播期限已过/);
+  assert.deepEqual(host.delays, []);
+});
+
 test('a stalled old join cannot delay the new invitation or render on late success', async () => {
   const page = visitorPage();
   await page.reply(0, pending('first-request'));
