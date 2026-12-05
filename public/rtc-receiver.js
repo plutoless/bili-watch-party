@@ -184,9 +184,13 @@ export function createRtcReceiver({
 
       async function authorize() {
         if (!same() || !remote.live()) throw new Error('Selected tracks no longer available');
-        const before = frameCount(video);
+        const before = opening() ? frameCount(video) : undefined;
         await Promise.all([video.play(), audio.play()]);
-        if (!opening() && same() && remote.qualify()) return;
+        controller.signal.throwIfAborted();
+        if (!opening()) {
+          if (!remote.qualify()) throw new Error('Selected tracks no longer available');
+          return;
+        }
         const until = performance.now() + 1600;
         while (same() && performance.now() < until) {
           // Selected local neutral frame activity is readiness only. It has no source PTS.

@@ -302,21 +302,22 @@ export async function startServer({
       throw new HttpError(400, '缺少导入次数。请刷新房间后重试。');
     }
     if (!presence.owns(id, role, body.binding)) return send(res, 409, view());
+    if (action === 'playback' && hostPlaybackActions.includes(body.action)) {
+      if (role !== 'host') throw new HttpError(403, '只有房主可以操作共享播放。');
+      if (![body.commandId, body.publication, body.controlRevision].every(isUuid) ||
+          (body.action === 'seek' ? !Number.isFinite(body.position) : body.position !== undefined)) {
+        throw new HttpError(400, '观影操作无效。');
+      }
+      if (!presence.current(id, role, body.binding) || !opening().control(role, body.binding, body)) {
+        return send(res, 409, { ...view(body.binding, false), playbackConflict: true });
+      }
+      presence.renew(id, role, body.binding);
+      return send(res, 200, view(body.binding));
+    }
     opening()?.refresh();
     presence.renew(id, role, body.binding);
     if (action === 'playback') {
       const receiverActions = ['ready', 'lost', 'permission-pending'];
-      if (hostPlaybackActions.includes(body.action)) {
-        if (role !== 'host') throw new HttpError(403, '只有房主可以操作共享播放。');
-        if (![body.commandId, body.publication, body.controlRevision].every(isUuid) ||
-            (body.action === 'seek' ? !Number.isFinite(body.position) : body.position !== undefined)) {
-          throw new HttpError(400, '观影操作无效。');
-        }
-        if (!opening().control(role, body.binding, body)) {
-          return send(res, 409, { ...view(body.binding, false), playbackConflict: true });
-        }
-        return send(res, 200, view(body.binding));
-      }
       if (!isUuid(body.revision) || !['confirm', 'cancel', ...receiverActions].includes(body.action) ||
           (receiverActions.includes(body.action) && (!isUuid(body.publication) || !isUuid(body.proof)))) {
         throw new HttpError(400, '观影操作无效。');

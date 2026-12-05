@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 
 const roles = ['host', 'guest'];
+const terminalReconciliationDelays = [100, 250, 500];
 export const hostPlaybackActions = ['pause', 'play', 'seek', 'end'];
 
 // Mutate room authority synchronously. Native outcomes return against the exact
@@ -22,6 +24,7 @@ export function createRoomOpening(id, { media, room, source, seatCurrent, guestE
   let unconfirmedSeek = false;
   let controlFailure;
   const accepted = new Map();
+  let acceptedEnd;
   const released = () => phase === 'playing' || phase === 'paused';
 
   function controls(opening) {
@@ -47,7 +50,7 @@ export function createRoomOpening(id, { media, room, source, seatCurrent, guestE
     }
     retiring = old;
     old.reason = reason;
-    settleRetirement(old, () => old.publication.retire());
+    settleRetirement(old, () => old.publication.retire(), Boolean(terminal));
   }
 
   function reset(reason) {
@@ -64,19 +67,33 @@ export function createRoomOpening(id, { media, room, source, seatCurrent, guestE
 
   function terminate(outcome) {
     terminal = outcome;
-    pending = undefined;
+    accepted.clear();
+    lastSeek = undefined;
     retireOpening();
     saveTerminal(outcome);
   }
 
-  function settleRetirement(opening, check) {
-    opening.cleanup = Promise.resolve().then(check).catch(() => false).then(exact => {
+  function settleRetirement(opening, check, reconcile = false) {
+    const confirm = operation => Promise.resolve().then(operation).catch(() => false);
+    opening.cleanup = (async () => {
+      let exact = await confirm(check);
+      if (reconcile) {
+        for (const interval of terminalReconciliationDelays) {
+          if (exact === true || retiring !== opening) break;
+          await delay(interval);
+          exact = await confirm(() => opening.publication.reconcileClose());
+        }
+      }
       if (retiring !== opening) return;
       if (exact === true) {
         retiring = undefined;
         failure = opening.reason;
       } else failure = 'cleanup';
-    }).finally(() => { opening.cleanup = undefined; });
+      if (terminal === 'ending' || (terminal === 'end-unconfirmed' && exact === true)) {
+        terminal = exact === true ? 'ended' : 'end-unconfirmed';
+        saveTerminal(terminal);
+      }
+    })().finally(() => { opening.cleanup = undefined; });
   }
 
   function bothCurrent() {
@@ -102,10 +119,10 @@ export function createRoomOpening(id, { media, room, source, seatCurrent, guestE
   }
 
   function refresh() {
+    if (terminal) return;
     const current = room();
     const old = retiring;
     if (old && !old.cleanup) settleRetirement(old, () => old.publication.reconcileClose());
-    if (terminal) return;
     if (released()) {
       // Ordinary presence changes leave a healthy publication running.
       if (!guestEligible()) reset('revoked');
@@ -228,6 +245,8 @@ export function createRoomOpening(id, { media, room, source, seatCurrent, guestE
 
   function control(role, binding, { action, commandId, publication, controlRevision: expected, position: target }) {
     if (role !== 'host' || !seatCurrent(role, binding)) return false;
+    if (terminal) return action === 'end' && acceptedEnd?.commandId === commandId &&
+      acceptedEnd.binding === binding && acceptedEnd.publication === publication && acceptedEnd.revision === expected;
     const prior = accepted.get(commandId);
     if (prior) return prior.binding === binding && prior.publication === publication &&
       prior.revision === expected && prior.action === action && prior.position === target;
@@ -239,16 +258,17 @@ export function createRoomOpening(id, { media, room, source, seatCurrent, guestE
         action === 'play' && phase !== 'paused') return false;
     if (action === 'seek' && (!Number.isFinite(target) || target < 0 || !(target < room()?.duration))) return false;
 
+    controlRevision = randomUUID();
+    controlFailure = undefined;
+    if (action === 'end') {
+      acceptedEnd = { commandId, binding, publication, revision: expected };
+      terminate('ending');
+      return true;
+    }
     const playing = action === 'play' || action === 'seek' && phase === 'playing';
     const operation = Object.freeze({ roomId: id, binding, publication, revision: expected,
       commandId, action, position: target, playing });
     accepted.set(commandId, operation);
-    controlRevision = randomUUID();
-    controlFailure = undefined;
-    if (action === 'end') {
-      terminate('ended');
-      return true;
-    }
     pending = operation;
     // A refresh supersedes future commands from the old page. An accepted
     // operation belongs to this Publication until a terminal transition.
@@ -335,10 +355,13 @@ export function createRoomOpening(id, { media, room, source, seatCurrent, guestE
     },
     async close() {
       if (active) reset();
+      await retiring?.cleanup;
       const old = retiring;
-      await old?.cleanup;
-      if (old && !old.publication.resourcesClosed()) await old.publication.reconcileClose();
-      return !old || old.publication.resourcesClosed();
+      if (old && !old.publication.resourcesClosed()) {
+        settleRetirement(old, () => old.publication.reconcileClose());
+        await old.cleanup;
+      }
+      return !retiring || retiring.publication.resourcesClosed();
     },
   };
 }

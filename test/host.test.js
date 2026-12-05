@@ -198,9 +198,9 @@ function openingMedia(retireExactly, controls) {
           publication.retirements++;
           dispatchAllowed.resolve();
           receipt.resolve(false);
-          return retireExactly ?? true;
+          return typeof retireExactly === 'function' ? retireExactly() : retireExactly ?? true;
         },
-        reconcileClose: async () => publication.exactEvidence === true,
+        reconcileClose: async () => publication.reconcile ? publication.reconcile() : publication.exactEvidence === true,
         resourcesClosed: () => publication.retirements > 0,
       };
       if (controls) publication.controls = controls(publication);
@@ -423,10 +423,10 @@ test('RTC replacement fences in-flight credentials and gets its own binding to t
   assert.equal(pub.retirements, 0);
 });
 
-async function releaseControlledRoom(t, { enabled = true } = {}) {
+async function releaseControlledRoom(t, { enabled = true, retireExactly } = {}) {
   const operations = [];
   const completion = Promise.withResolvers();
-  const r = await setupOpening(t, { controls: enabled ? () => ({
+  const r = await setupOpening(t, { retireExactly, controls: enabled ? () => ({
     completion: completion.promise,
     execute(operation, current) {
       assert.equal(current(), true);
@@ -510,6 +510,23 @@ test('RTC controls acknowledge one current host command across refresh and rebin
   assert.equal(r.pub.retirements, 0);
 });
 
+test('RTC controls cannot renew an expired host seat before authorization', async t => {
+  const r = await releaseControlledRoom(t);
+  r.advance(8_000);
+  await r.observe('guest');
+  const pause = r.fields(r.playing);
+  const expired = await r.command('host', 'pause', pause);
+  assert.equal(expired.status, 409);
+  const denied = await expired.json();
+  assert.equal(denied.presence.host, false);
+  assert.equal(denied.playback.receiver, undefined);
+  assert.equal((await r.command('host', 'pause', pause)).status, 409);
+  assert.equal(r.operations.length, 0);
+  assert.equal((await r.observe('host')).presence.host, true);
+  assert.equal((await r.command('host', 'pause', pause)).status, 200);
+  assert.equal(r.operations.length, 1);
+});
+
 test('RTC End fences an outstanding command and keeps the newer Room and Pairing intact', async t => {
   const r = await releaseControlledRoom(t);
   assert.equal((await r.command('host', 'pause', r.fields(r.playing))).status, 200);
@@ -519,6 +536,7 @@ test('RTC End fences an outstanding command and keeps the newer Room and Pairing
   assert.equal(r.pub.retirements, 0);
   const end = r.fields(old.playback);
   assert.equal((await r.command('host', 'end', end)).status, 200);
+  assert.equal((await r.command('host', 'pause', r.fields(r.playing))).status, 409);
   const pause = r.operations[0];
   assert.equal(pause.current(), false);
   pause.reply.resolve({ operation: pause.operation, outcome: 'applied', position: 4, playing: false });
@@ -537,6 +555,50 @@ test('RTC End fences an outstanding command and keeps the newer Room and Pairing
   assert.equal(afterRestart.playback.receiver, undefined);
   assert.equal(r.rtcMedia.publications.length, 1);
 });
+
+for (const exact of [true, false]) {
+  test('RTC End reconciles autonomously with exact retirement ' + exact, { timeout: 5000 }, async t => {
+    const initial = Promise.withResolvers();
+    const r = await releaseControlledRoom(t, { retireExactly: () => initial.promise });
+    const pause = r.fields(r.playing);
+    assert.equal((await r.command('host', 'pause', pause)).status, 200);
+    const state = (await r.observe('host')).playback;
+    const end = r.fields(state);
+    const accepted = await r.command('host', 'end', end);
+    assert.equal(accepted.status, 200);
+    const closing = await accepted.json();
+    assert.equal(closing.playbackTerminal, 'ending');
+    assert.equal(closing.playback.receiver, undefined);
+    assert.equal(closing.playback.retiring, true);
+    assert.equal((await r.command('host', 'pause', pause)).status, 409);
+    assert.equal((await r.command('host', 'end', end)).status, 200);
+    assert.equal((await r.open('guest')).playback.receiver, undefined);
+    assert.equal(r.pub.request.isCurrent(), false);
+
+    r.operations[0].reply.resolve({ operation: r.operations[0].operation, outcome: 'applied', position: 4, playing: false });
+    r.completion.resolve({ publication: r.pub.id, outcome: 'finished', position: 30 });
+    const reconciled = Promise.withResolvers();
+    let attempts = 0;
+    r.pub.reconcile = () => {
+      ++attempts;
+      if (exact || attempts === 3) reconciled.resolve();
+      return exact;
+    };
+    initial.resolve(false);
+    // No HTTP request can drive this retry.
+    await reconciled.promise;
+    await setImmediate();
+    const result = await r.observe('guest');
+    assert.equal(result.playbackTerminal, exact ? 'ended' : 'end-unconfirmed');
+    assert.equal(result.playback.retiring, !exact);
+    assert.equal(result.playback.failure, exact ? undefined : 'cleanup');
+    assert.equal(result.playback.receiver, undefined);
+    assert.equal(r.pub.retirements, 1);
+    assert.equal(attempts, exact ? 1 : 3);
+    await r.app.restart();
+    assert.equal((await r.open('guest')).playbackTerminal, exact ? 'ended' : 'end-unconfirmed');
+  });
+}
 
 for (const outcome of ['finished', 'failed']) {
   test('RTC completion projects ' + outcome + ' and never reissues media', async t => {

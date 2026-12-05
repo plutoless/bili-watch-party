@@ -48,6 +48,8 @@ const statusLabels = {
   expired: '邀请已过期或失效，请向房主索取新邀请。',
   full: '唯一访客席位已被占用。',
   ended: '房间已结束。',
+  ending: '正在结束房间…',
+  'end-unconfirmed': '房间已关闭访问，尚无法确认播放器已停止。',
   finished: '已播完。',
   'playback-failed': '本场播放中断。',
   missing: '找不到房间。',
@@ -272,7 +274,7 @@ async function authorizeRtc(selected, gesture) {
     await selected.connection.authorize({ gesture });
     if (rtcSelection !== selected || selected.lost) return;
     rtcNeedsGesture = false;
-    selected.ready = true;
+    selected.authorized = true;
     byId('allow-opening').hidden = true;
     queueRtcReport(selected, 'ready');
   } catch (error) {
@@ -349,7 +351,8 @@ function renderRtc(room, otherRole, other) {
     byId('rtc-seek').placeholder = String(control.position);
   }
   const message = live ? (rtcNeedsGesture ? '浏览器需要你允许播放。'
-    : !rtcSelection?.ready || rtcSelection.lost ? '正在重新连接…'
+    : !rtcSelection?.tracksReady || rtcSelection.lost ? '正在重新连接…'
+    : phase === 'playing' && !rtcSelection.authorized ? '正在尝试本机播放…'
     : control?.pending ? '正在应用播放操作…'
     : control?.failure === 'unconfirmed' ? '无法确认播放操作结果。'
     : host && control?.failure ? '播放操作未执行。'
@@ -443,6 +446,10 @@ function scheduleRoomPoll() {
   schedulePoll(rtcReport && !rtcActive() ? 0 : opening ? 200 : 1000);
 }
 
+function roomKeepsPolling(room) {
+  return room.status !== 'ended' && (!room.playbackTerminal || room.playbackTerminal === 'ending');
+}
+
 function retireStaleVisitorJoin(join) {
   // The fragment can change before its hashchange event is dispatched.
   if (visitorJoin === join && location.hash === join.hash && !join.controller.signal.aborted) return false;
@@ -514,7 +521,7 @@ async function refreshRoom(claim = false) {
       roomMode = 'legacy';
       render(room);
     }
-    if (room.status !== 'ended' && !room.playbackTerminal) scheduleRoomPoll();
+    if (roomKeepsPolling(room)) scheduleRoomPoll();
   } catch (error) {
     if (version !== pollVersion) return;
     if (error.status === 401) return pairedTerminal('unauthorized');
@@ -539,7 +546,7 @@ async function hostAction(action, body, button, message = actionMessage) {
     if (roomMode === 'paired') renderPairedRoom(room);
     else render(room);
     if (room.playbackConflict) message.textContent = '播放状态已更新，请重试。';
-    resume = room.status !== 'ended' && !room.playbackTerminal;
+    resume = roomKeepsPolling(room);
   } catch (error) {
     button.disabled = false;
     if (roomMode === 'paired' && [401, 409].includes(error.status)) {
@@ -864,7 +871,7 @@ if (visitor) {
     if (event.persisted && !byId('room').hidden) refreshRoom(!roomMode || (roomMode === 'paired' && !binding));
   });
   document.addEventListener?.('visibilitychange', () => {
-    if (document.hidden && rtcSelection?.ready && !rtcActive()) rtcLost(rtcSelection);
+    if (document.hidden && rtcSelection?.authorized && !rtcActive()) rtcLost(rtcSelection);
   });
 } else {
   const draft = readTabState(draftKey);
