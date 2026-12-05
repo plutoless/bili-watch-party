@@ -60,12 +60,18 @@ Keep temporary references out of tracked docs.
 
 ## Validation
 
-- Use the smallest reliable local check for the changed behavior. Prefer unit or
-  focused integration checks when sufficient. Limit local browser coverage to
-  important user journeys.
+- Validate offline and locally by default. Reuse the smallest existing unit or
+  focused integration checks that verify the changed behavior. Add focused local
+  coverage only for meaningful behavior those checks leave uncovered.
+- Get project owner approval before adding each new end-to-end (E2E) test case,
+  including local, remote, and provider-backed cases. When a new case is needed,
+  briefly identify the behavior, explain why existing offline and local checks
+  cannot cover it, and describe the smallest scenario. Wait for approval before
+  adding the case.
 - Use desktop WebKit by default for browser tests and acceptance, including
-  first playback, reconnect, and sync. Use independent browser sessions when
-  validating multiple participants.
+  first playback, reconnect, and sync. Limit local browser coverage to important
+  user journeys. Use independent browser sessions when validating multiple
+  participants.
 - The RTC provider owns playback performance and synchronization across
   receivers. Network jitter can briefly desynchronize receivers. Keep
   quantitative cross-receiver accuracy targets (for example, 95% within 0.5 s)
@@ -86,8 +92,8 @@ Keep temporary references out of tracked docs.
   when it exercises the intended behavior. Record the browser, OS, and emulation
   used as relevant to the check.
 - Reuse valid evidence while the tested behavior and its relevant dependencies
-  are unchanged. This includes evidence from the initial isolated-environment
-  preflight. Rerun the checks affected by changes to their relevant inputs.
+  are unchanged, including evidence from the initial isolated-environment
+  preflight. Rerun only affected checks by default.
 - Run remote end-to-end checks only for an explicit acceptance requirement that
   depends on the deployed environment, a provider, a device, or cross-host
   behavior. Scope each check to that gap and record any required checks you defer.
