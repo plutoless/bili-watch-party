@@ -1,28 +1,50 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { createRootRoute, createRoute, createRouter, RouterProvider } from '@tanstack/react-router';
 import { createRoot } from 'react-dom/client';
+import { GuestInvitationPage } from './guest-invitation';
+import { GuestPairingPage } from './guest-pairing';
 import { HostHome } from './host-home';
+import { mountInvitation } from './invitation-playback';
 import { takePairingReturn } from './pairing-handoff';
 import './tailwind.css';
 
-const pairingReturn = takePairingReturn();
-const rootRoute = createRootRoute();
-const homeRoute = createRoute({
-  getParentRoute: () => rootRoute,
-  path: '/',
-  component: () => <HostHome pairingReturn={pairingReturn} />,
-});
-const router = createRouter({ routeTree: rootRoute.addChildren([homeRoute]) });
-
-declare module '@tanstack/react-router' {
-  interface Register { router: typeof router }
+async function candidateRouter(openPairing: boolean) {
+  const rootRoute = createRootRoute();
+  const pairingReturn = location.pathname === '/' ? takePairingReturn() : null;
+  const invitation = location.pathname.startsWith('/invite/')
+    ? await mountInvitation(location.pathname.replace('/invite/', '/api/rooms/')) : null;
+  const homeRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: '/',
+    component: () => <HostHome pairingReturn={pairingReturn} openPairing={openPairing} />,
+  });
+  const pairingRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: '/pair',
+    component: GuestPairingPage,
+  });
+  const invitationRoute = createRoute({
+    getParentRoute: () => rootRoute,
+    path: '/invite/$roomId',
+    component: function InvitationRoute() {
+      const { roomId } = invitationRoute.useParams();
+      return invitation && <GuestInvitationPage roomId={roomId} playback={invitation.playback} />;
+    },
+  });
+  const router = createRouter({ routeTree: rootRoute.addChildren([homeRoute, pairingRoute, invitationRoute]) });
+  return { router, mount: invitation?.mount ?? document.querySelector('main') };
 }
 
-const mount = document.querySelector('main');
-if (!mount) throw new Error('Missing homepage mount');
+declare module '@tanstack/react-router' {
+  interface Register { router: Awaited<ReturnType<typeof candidateRouter>>['router'] }
+}
 
-createRoot(mount).render(
-  <QueryClientProvider client={new QueryClient()}>
-    <RouterProvider router={router} />
-  </QueryClientProvider>,
-);
+export async function mountCandidate(openPairing: boolean) {
+  const { router, mount } = await candidateRouter(openPairing);
+  if (!mount) throw new Error('Missing web candidate mount');
+  createRoot(mount).render(
+    <QueryClientProvider client={new QueryClient()}>
+      <RouterProvider router={router} />
+    </QueryClientProvider>,
+  );
+}
