@@ -74,6 +74,7 @@ export function createRtcMedia(agora, {
       return {
         id: generation,
         prepared: native.prepared,
+        get controls() { return native.controls; },
         bind: (role, seatCurrent) => native.bind(role === 'guest' ? 'visitor' : role, seatCurrent),
         verify: (role, binding, proof, withdrawal = false) => (withdrawal || authorized()) &&
           native.verify(role === 'guest' ? 'visitor' : role, binding, proof),

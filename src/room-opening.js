@@ -289,8 +289,11 @@ export function createRoomOpening(id, { media, room, source, seatCurrent, guestE
       } else if (result.outcome === 'applied' && result.playing === playing &&
           Number.isFinite(result.position) && result.position >= 0 && result.position < room()?.duration) {
         position = result.position;
-        if (action === 'seek') lastSeek = operation;
         phase = playing ? 'playing' : 'paused';
+        if (action === 'seek') {
+          lastSeek = operation;
+          adapter.acknowledgeSeek?.(operation);
+        }
       } else unconfirmed();
     }, () => {
       if (current()) unconfirmed();

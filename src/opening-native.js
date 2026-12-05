@@ -177,9 +177,10 @@ function ownReaderStream(reader, lifetime) {
 // Release protocol before emitting any of the prepared records.
 export function createNativeOpening({ spawnPublisher, sample, controlReplyFd, launchReader = launchOpeningReader,
   publishOpening = grant => grant.dispatchOwner(), inspectPrepared, nativeStartup, preReadyNeutral,
-  initialRecordCount = defaultOpeningRecords, requireCleanSpentExit = false } = {}) {
+  initialRecordCount = defaultOpeningRecords, requireCleanSpentExit = false, playbackReceipts = false } = {}) {
   if (!validOpeningRecordCount(initialRecordCount)) throw new Error('Invalid initial RTC record count');
   if (typeof spawnPublisher !== 'function') throw new TypeError('An opening publisher launcher is required');
+  if (playbackReceipts && typeof sample !== 'function') throw new TypeError('Playback receipts require a verified clock');
   const staged = new Map();
   const findPrepared = scope => {
     const input = staged.get(scope.inputDir);
@@ -196,7 +197,7 @@ export function createNativeOpening({ spawnPublisher, sample, controlReplyFd, la
   };
   const openingOwner = sample
     ? createDetachedOpeningOwner({ sample, spawnChild: spawnPrepared, sourceGuard, controlReplyFd, nativeStartup, preReadyNeutral,
-      requireCleanSpentExit })
+      requireCleanSpentExit, playbackReceipts })
     : createPackagedOpeningOwner({ spawnPublisher: spawnPrepared, sourceGuard, controlReplyFd, nativeStartup, preReadyNeutral });
   return {
     openingOwner,

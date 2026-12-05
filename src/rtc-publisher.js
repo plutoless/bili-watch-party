@@ -8,7 +8,7 @@ import { connectOpeningMedia } from './opening-transport.js';
 import { openingWindowMs } from './opening-clock.js';
 import { extendedOpeningRecords } from './opening-reader-frame.js';
 
-export function createRtcPublisher({ root, acquire }) {
+export function createRtcPublisher({ root, acquire, cleanupWaitMs = 15_000 }) {
   let generation = 0;
   return {
     prepare(scope, signal, authority) {
@@ -20,7 +20,7 @@ export function createRtcPublisher({ root, acquire }) {
       let accepted = false;
       let profileId;
       let mayOwnChild = false;
-      let retirement, reconciling, descriptorClose;
+      let retirement, reconciling, reconciliation, descriptorClose;
       let closed = false;
       const prepared = (async () => {
         const mediaPath = source;
@@ -36,6 +36,7 @@ export function createRtcPublisher({ root, acquire }) {
           initialRecordCount: transport.initialRecordCount,
           nativeStartup: true, preReadyNeutral: true,
           requireCleanSpentExit: transport.rawOpening === true,
+          playbackReceipts: transport.playbackReceipts === true,
           inspectPrepared: transport.prepareProfile && (async (input, records) => {
             const { roomId, attempt, mediaPath, sourceIdentity, inputDir } = input;
             const profileSignal = AbortSignal.any([signal, AbortSignal.timeout(openingWindowMs)]);
@@ -121,8 +122,74 @@ export function createRtcPublisher({ root, acquire }) {
         })();
       }
 
+      async function reconcileClose() {
+        if (await retirement) return true;
+        if (!await closeOwnedResources()) return false;
+        return !mayOwnChild || await owner?.reconcileRetirement() === true;
+      }
+
+      async function boundedCleanup(attempt) {
+        if (transport?.playbackReceipts !== true) return attempt;
+        // An outward timeout never releases handle custody. Future attempts
+        // still observe the same retirement or reconciliation in progress.
+        let timer;
+        try {
+          return await Promise.race([attempt, new Promise(resolve => { timer = setTimeout(resolve, cleanupWaitMs, false); })]);
+        } catch {
+          return false;
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+
+      let playback;
+      function playbackControls() {
+        if (!owner?.playback) return;
+        if (playback) return playback;
+        let appliedSeek;
+        let pendingSeek;
+        return playback = {
+          completion: owner.playback.completion.then(receipt => receipt && ({
+            publication: scope.generation, outcome: receipt.outcome, position: receipt.pts / 1_000_000,
+            seek: appliedSeek?.id === receipt.cursorId ? appliedSeek.operation : undefined,
+          })),
+          async execute(operation, current) {
+            const canControl = () => accepted && !signal.aborted && isCurrent() && current();
+            const { action, playing, position } = operation;
+            if (!canControl() || operation.roomId !== scope.roomId || operation.publication !== scope.generation) {
+              return { operation, outcome: 'unconfirmed' };
+            }
+            const op = action === 'play' ? 'resume' : action;
+            let target;
+            if (op === 'seek') {
+              const sample = Math.round(position * 48_000);
+              const pts = Math.round(sample * 1_000_000 / 48_000);
+              if (!Number.isSafeInteger(sample) || sample < 0 || !Number.isSafeInteger(pts) ||
+                  !(pts / 1_000_000 < duration)) return { operation, outcome: 'refused' };
+              target = { sample, pts };
+            }
+            const reply = await owner.request({ op, generation: nativeGeneration, target, canControl, expectedPlaying: playing });
+            if (!canControl()) return { operation, outcome: 'unconfirmed' };
+            if (reply.event === 'controlled') {
+              if (op === 'seek') pendingSeek = { operation, id: reply.cursorId };
+              return { operation, outcome: 'applied', position: reply.pts / 1_000_000, playing: reply.playing };
+            }
+            if (reply.event === 'control-refused') return { operation, outcome: 'refused' };
+            if (reply.event === 'control-failed') return { operation, outcome: 'failed' };
+            return { operation, outcome: 'unconfirmed' };
+          },
+          acknowledgeSeek(operation) {
+            if (signal.aborted || pendingSeek?.operation !== operation) return;
+            appliedSeek = pendingSeek;
+            pendingSeek = undefined;
+            owner.playback.acknowledgeSeek(appliedSeek.id);
+          },
+        };
+      }
+
       return {
         prepared,
+        get controls() { return playbackControls(); },
         credentialsCurrent: monotonic => transport?.credentialsCurrent?.(monotonic) === true,
         bind(role, seatCurrent) {
           const proof = randomUUID();
@@ -145,13 +212,13 @@ export function createRtcPublisher({ root, acquire }) {
           accepted = grant.isCurrent() && openingAcceptedPair(owner, result);
           if (accepted) return { scope };
         },
-        retire: exact => exact === scope ? retire() : false,
+        retire: exact => exact === scope ? boundedCleanup(retire()) : false,
         resourcesClosed: () => closed,
-        async reconcileClose(exact) {
+        reconcileClose(exact) {
           if (exact !== scope || !retirement) return false;
-          if (await retirement) return true;
-          if (!await closeOwnedResources()) return false;
-          return !mayOwnChild || await owner?.reconcileRetirement() === true;
+          if (transport?.playbackReceipts !== true) return reconcileClose();
+          reconciliation ??= reconcileClose().finally(() => { reconciliation = undefined; });
+          return boundedCleanup(reconciliation);
         },
       };
     },
