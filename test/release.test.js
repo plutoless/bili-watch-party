@@ -148,10 +148,12 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   assert.deepEqual(release(first, 'ssh-offline', /SSH 不可达/).stages, ['ssh-offline']);
   assert.deepEqual(release(first, 'web-build', /网页构建失败/).stages, ['ssh-offline', 'web-build']);
   assert.equal(release(first, 'missing-player-build', /产物缺少播放器脚本/).backend, undefined);
+  assert.equal(release(first, 'missing-rtc-build', /产物缺少 React 入口或 RTC 脚本/).backend, undefined);
   assert.equal(release(first, 'stage-web', /候选网页部署失败/).backend, undefined);
   assert.equal(release(first, 'stage-https', /候选网页 HTTPS/).backend, undefined);
   assert.equal(release(first, 'stage-pair', /候选网页 HTTPS/).backend, undefined);
   assert.equal(release(first, 'stage-player', /候选网页 HTTPS/).backend, undefined);
+  assert.equal(release(first, 'stage-rtc', /候选网页 HTTPS/).backend, undefined);
   assert.equal(release(first, 'candidate-project', /候选网页不属于配置的项目/).backend, undefined);
   assert.equal(release(first, 'backend-build', /镜像构建或拉取失败/).backend, undefined);
   assert.equal(release(first, 'compose-up', /Compose 启动或健康检查失败/).liveId, undefined);
@@ -172,6 +174,9 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   assert.ok(state.stages.includes('restore-web'));
   assert.equal(state.liveId, 'dpl_' + first);
   state = release(second, 'live-pair', /上一个正式网页部署已恢复/, custom);
+  assert.equal(state.liveId, 'dpl_' + first);
+  assert.equal(state.backend, second);
+  state = release(second, 'live-rtc', /上一个正式网页部署已恢复/, custom);
   assert.equal(state.liveId, 'dpl_' + first);
   assert.equal(state.backend, second);
   assert.equal(release(second, '', undefined, custom).liveId, 'dpl_' + second);
@@ -197,8 +202,6 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   assert.match(state.pages[state.liveId], /media-src https:\/\/api\.fixture\.test https:\/\/media\.fixture\.test/);
 
   assert.equal(release(third, 'inexact-rtc-media-csp', /Vercel 产物未允许/, { MEDIA_ORIGIN: mediaOrigin }).backend, third);
-  state = release(third, 'rtc-media-csp', undefined, { MEDIA_ORIGIN: mediaOrigin });
-  assert.equal(state.liveId, 'dpl_' + third);
   assert.match(state.pages[state.liveId], /media\.fixture\.test blob:; worker-src/);
 
   const beforeActivation = state;

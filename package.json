@@ -4,8 +4,9 @@
   "scripts": {
     "test": "node --test test/host.test.js test/admission-client.test.js test/player.test.js test/browser-failure.test.js test/native-range-observer.test.js test/playback-stability.test.js test/paused-status-browser.test.js test/rtc-receiver.test.js test/rtc-timing.test.js",
     "start": "node src/server.js",
-    "build:web": "node scripts/build-web.js",
+    "build:web": "node scripts/build-web.js --host-candidate",
     "build:web:host": "node scripts/build-web.js --host-candidate",
+    "build:web:legacy": "node scripts/build-web.js",
     "lint:web": "eslint web/src --max-warnings=0",
     "typecheck:web": "tsc -p web/tsconfig.json",
     "test:browser:host": "node --test test/host-candidate-browser.test.js",

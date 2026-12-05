@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 
 const [command, ...args] = [basename(process.argv[1]), ...process.argv.slice(2)];
@@ -89,26 +89,29 @@ switch (command) {
         assert.ok(readFileSync(join(cwd, path)).length, `Missing web build input: ${path}`);
       }
       symlinkSync(process.env.FIXTURE_NODE_MODULES, join(cwd, 'node_modules'));
-      const result = spawnSync(process.execPath, ['scripts/build-web.js'], { cwd, stdio: 'inherit' });
+      const { buildCommand } = JSON.parse(readFileSync(join(cwd, 'vercel.json'), 'utf8'));
+      assert.equal(buildCommand, 'npm run build:web');
+      const result = spawnSync('npm', ['run', 'build:web'], { cwd, stdio: 'inherit' });
       if (result.status !== 0) fail();
-      mkdirSync(output, { recursive: true });
-      copyFileSync(join(cwd, 'dist/index.html'), join(output, 'index.html'));
-      if (['missing-media-csp', 'rtc-media-csp', 'inexact-rtc-media-csp'].includes(state.failure)) {
+      cpSync(join(cwd, 'dist'), output, { recursive: true });
+      if (['missing-media-csp', 'inexact-rtc-media-csp'].includes(state.failure)) {
         const file = join(output, 'index.html');
         const origin = process.env.MEDIA_ORIGIN;
-        const replacement = {
-          'missing-media-csp': '',
-          'rtc-media-csp': ` ${origin} blob:; worker-src 'self' blob:`,
-          'inexact-rtc-media-csp': ` ${origin}.invalid blob:; worker-src 'self' blob: ${origin}`,
-        }[state.failure];
-        writeFileSync(file, readFileSync(file, 'utf8').replace(' ' + origin, replacement));
+        const replacement = state.failure === 'missing-media-csp' ? '' :
+          ` ${origin}.invalid blob:; worker-src 'self' blob: ${origin}`;
+        writeFileSync(file, readFileSync(file, 'utf8').replace(' ' + origin + ' blob:', replacement));
       }
-      if (state.failure !== 'missing-player-build') copyFileSync(join(cwd, 'dist/xgplayer.js'), join(output, 'xgplayer.js'));
+      if (state.failure === 'missing-player-build') rmSync(join(output, 'xgplayer.js'));
+      if (state.failure === 'missing-rtc-build') {
+        const rtc = readdirSync(join(output, 'assets')).find(file => /^room-rtc-.+\.js$/.test(file));
+        rmSync(join(output, 'assets', rtc));
+      }
     } else if (has('deploy')) {
       assert.ok(has('--prod') && has('--prebuilt') && has('--skip-domain'));
       if (stage('stage-web')) fail();
       state.candidate = readFileSync(join(output, 'index.html'), 'utf8');
       state.candidatePlayer = readFileSync(join(output, 'xgplayer.js'), 'utf8');
+      state.candidateOutput = output;
       save();
       console.log('https://staged-fixture.vercel.app');
     } else {
@@ -169,6 +172,9 @@ switch (command) {
       if (url.pathname === '/xgplayer.js') {
         if (stage('stage-player')) status = 404;
         body = state.candidatePlayer;
+      } else if (url.pathname.startsWith('/assets/')) {
+        if (url.pathname.startsWith('/assets/room-rtc-') && state.failure === 'stage-rtc') status = 404;
+        body = readFileSync(join(state.candidateOutput, url.pathname));
       } else {
         if (stage('stage-https') || (url.pathname === '/pair' && stage('stage-pair'))) status = 404;
         body = state.candidate;
@@ -182,6 +188,9 @@ switch (command) {
       if (url.pathname === '/xgplayer.js') {
         if (isNew && state.failure === 'live-player') status = 404;
         body = state.players[state.liveId] ?? '';
+      } else if (isNew && url.pathname.startsWith('/assets/')) {
+        if (url.pathname.startsWith('/assets/room-rtc-') && state.failure === 'live-rtc') status = 404;
+        body = readFileSync(join(state.candidateOutput, url.pathname));
       } else {
         body = state.pages[state.liveId] ?? '';
       }
