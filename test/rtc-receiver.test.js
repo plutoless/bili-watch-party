@@ -226,3 +226,74 @@ test('wrong join UID and aborted join cannot subscribe cached or queued publicat
     assert.equal(r.closes(), 1);
   });
 });
+
+test('deferred attachment retires the exact client and reserves its slot until Leave', async () => {
+  const makeElement = () => ({ pause() {}, srcObject: null });
+  const receiver = createRtcReceiver({ audio: makeElement() });
+  const oldLoad = Promise.withResolvers();
+  const oldJoin = Promise.withResolvers();
+  const oldLeave = Promise.withResolvers();
+  const events = [];
+  const options = { binding, scope, onLoss() {} };
+  const retired = receiver.attach({ ...options, video: makeElement(), loadSdk: () => oldLoad.promise });
+  await setImmediate();
+  retired.detach();
+  oldLoad.resolve({ disableLogUpload() {}, createClient() { events.push('obsolete load'); } });
+  await assert.rejects(retired.tracksReady, { name: 'AbortError' });
+  assert.deepEqual(events, []);
+
+  const start = (label, join, leave) => {
+    const sdk = {
+      on() {}, off() {}, async setClientRole() {},
+      join: () => join.promise, leave() { events.push('leave ' + label); return leave.promise; },
+    };
+    return receiver.attach({ ...options, video: makeElement(), loadSdk: () => ({
+      disableLogUpload() {}, createClient: () => sdk,
+      onClient(client, selected) {
+        assert.equal(client, sdk);
+        events.push((selected ? 'select ' : 'retire ') + label);
+      },
+    }) });
+  };
+  const first = start('first', oldJoin, oldLeave);
+  await setImmediate();
+  first.detach();
+  const nextJoin = Promise.withResolvers();
+  const nextLeave = Promise.withResolvers();
+  const next = start('next', nextJoin, nextLeave);
+  await setImmediate();
+  assert.deepEqual(events, ['select first', 'retire first', 'select next']);
+  oldJoin.resolve(binding.rtc.uid);
+  await setImmediate();
+  assert.deepEqual(events, ['select first', 'retire first', 'select next', 'leave first']);
+  next.detach();
+  nextJoin.resolve(binding.rtc.uid);
+  await setImmediate();
+  assert.equal(receiver.canAttach(), false);
+  assert.deepEqual(events.slice(-2), ['retire next', 'leave next']);
+  oldLeave.resolve();
+  nextLeave.resolve();
+  await Promise.allSettled([first.tracksReady, next.tracksReady]);
+  assert.equal(receiver.canAttach(), true);
+});
+
+test('a failed client selection still retires and leaves the acquired client', async () => {
+  const receiver = createRtcReceiver({ audio: { pause() {} } });
+  const events = [];
+  const video = { pause() {} };
+  const sdk = {
+    on() {}, off() {}, join() { events.push('join'); }, async leave() { events.push('leave'); },
+  };
+  const attachment = receiver.attach({ binding, scope, video, onLoss() {}, loadSdk: () => ({
+    disableLogUpload() {}, createClient: () => sdk,
+    onClient(client, selected) {
+      assert.equal(client, sdk);
+      events.push(selected ? 'select' : 'retire');
+      throw new Error('observer failed');
+    },
+  }) });
+  await assert.rejects(attachment.tracksReady, /observer failed/);
+  attachment.detach();
+  await setImmediate();
+  assert.deepEqual(events, ['select', 'retire', 'leave']);
+});

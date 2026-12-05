@@ -6,3 +6,8 @@
   flex-shrink: 0;
   margin-inline-start: auto;
 }
+
+.room-presentation #rtc-toggle[aria-disabled="true"] {
+  opacity: .62;
+  cursor: wait;
+}

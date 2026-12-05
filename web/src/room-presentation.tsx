@@ -58,6 +58,8 @@ export function RoomPresentation({ view, videoRef, onAction }: {
   const host = role === 'host';
   const viewing = view.phase === 'viewing';
   const actions = active?.actions;
+  const toggle = actions?.play ? 'play' : 'pause';
+  const toggleState = actions?.[toggle];
   // Keep the same video node across opening, playback and rejoin.
   const preview = <Preview key="preview" active={active} videoRef={videoRef} />;
   const heading = (
@@ -100,8 +102,12 @@ export function RoomPresentation({ view, videoRef, onAction }: {
       )}
       {active && host && actions && (actions.play || actions.pause || actions.seek || actions.end) && (
         <div id="rtc-controls" className="actions">
-          {action('play', '播放', actions.play)}
-          {action('pause', '暂停', actions.pause)}
+          {toggleState && (
+            <Button id="rtc-toggle" aria-disabled={toggleState === 'disabled'}
+              onClick={() => { if (toggleState === 'enabled') onAction(toggle); }}>
+              {toggle === 'play' ? '播放' : '暂停'}
+            </Button>
+          )}
           {actions.seek && (
             <form id="rtc-seek-form" className="actions" onSubmit={seek}>
               <label htmlFor="rtc-seek">跳转至（秒）</label>
@@ -116,7 +122,7 @@ export function RoomPresentation({ view, videoRef, onAction }: {
       <p id="room-error" className="error" role="alert">{view.error}</p>
       {host && action('retry', '重试导入', actions?.retry)}
       {status === 'unauthorized' && action('sign-in', '房主登录', 'enabled', true)}
-      {host && <a href="/" className="back">返回首页</a>}
+      {(host || (!role && status === 'missing')) && <a href="/" className="back">返回首页</a>}
     </section>
   );
 }

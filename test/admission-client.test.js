@@ -28,7 +28,7 @@ function visitorPage(transport, {
   let historyWrites = 0;
   const element = id => {
     if (!elements.has(id)) elements.set(id, Object.assign(new EventTarget(), {
-      dataset: {}, classList: { add() {}, remove() {} }, closest: () => ({ before() {} }),
+      dataset: {}, classList: { add() {}, remove() {}, toggle() {} }, closest: () => ({ before() {} }),
     }));
     return elements.get(id);
   };
@@ -36,7 +36,7 @@ function visitorPage(transport, {
     getElementById: element,
     querySelector(selector) { return presentation && selector === 'meta[name="watch-web-candidate"]' ? {} : null; },
   });
-  const act = runInNewContext(source + (presentation ? '\nstartRoom(presentation); performRoomAction;' : ''), {
+  const workflow = runInNewContext(source + (presentation ? '\n({ startRoom, performRoomAction });' : ''), {
     window, location, navigator: {}, document, presentation,
     history: { replaceState() { historyWrites++; location.hash = ''; } },
     performance: { now: () => now }, AbortController, AbortSignal: transportClock,
@@ -56,11 +56,13 @@ function visitorPage(transport, {
     },
   });
   return {
-    element, requests, loads, location, act,
+    element, requests, loads, location, act: workflow?.performRoomAction, start: workflow?.startRoom,
+    dispose: workflow?.startRoom(presentation),
+    pageEvent(type) { window.dispatchEvent(Object.assign(new Event(type), { persisted: true })); },
     get historyWrites() { return historyWrites; },
     get delays() { return [...timers.values()].map(timer => timer.at - now); },
-    async reply(index, body) {
-      requests[index].reply.resolve(new Response(JSON.stringify(body)));
+    async reply(index, body, status = 200) {
+      requests[index].reply.resolve(new Response(JSON.stringify(body), { status }));
       await turn();
     },
     async tick() {
@@ -77,6 +79,101 @@ function visitorPage(transport, {
     },
   };
 }
+
+test('disposed candidate legacy Room commands cannot repaint or displace a current command', async t => {
+  for (const status of [200, 401]) await t.test(String(status), async () => {
+    const presentation = { show() {}, hide() {} };
+    const page = visitorPage(undefined, { path: '/rooms/synthetic', presentation });
+    const room = { id: 'synthetic', status: 'ready', title: 'Current Room', requests: [] };
+    const button = page.element('generate-invite');
+    await page.reply(0, room);
+    button.dispatchEvent(new Event('click'));
+    assert.equal(button.disabled, true);
+    page.dispose();
+    const stop = page.start(presentation);
+    await page.reply(2, room);
+    button.dispatchEvent(new Event('click'));
+    assert.match(page.requests[3].path, /\/invitation$/);
+    await page.reply(1, { ...room, title: 'Retired response' }, status);
+    assert.equal(page.element('title').textContent, 'Current Room');
+    assert.equal(page.element('signin').hidden, true);
+    assert.equal(button.disabled, true);
+    assert.deepEqual(page.delays, []);
+    await page.reply(3, { ...room, title: 'Accepted response' });
+    assert.equal(page.element('title').textContent, 'Accepted response');
+    assert.equal(button.disabled, false);
+    stop();
+  });
+});
+
+test('a restored candidate publishes reconnecting before presence returns and remounts with its own loader', async () => {
+  const views = [];
+  const attachments = [];
+  const openingAuthorization = Promise.withResolvers();
+  const previousAuthorization = Promise.withResolvers();
+  const newAuthorization = Promise.withResolvers();
+  const makePresentation = () => ({ show: view => views.push(view), hide() {}, video: {}, loadSdk() {} });
+  const presentation = makePresentation();
+  const page = visitorPage(undefined, {
+    path: '/rooms/synthetic', presentation,
+    createRtcReceiver() {
+      return {
+        canAttach: () => true,
+        attach({ loadSdk, video }) {
+          const authorization = [openingAuthorization.promise, previousAuthorization.promise, newAuthorization.promise][attachments.length];
+          const attachment = { loadSdk, video, detached: false };
+          attachments.push(attachment);
+          return {
+            tracksReady: Promise.resolve(), tracksPresent: () => true,
+            authorize: () => authorization,
+            detach() { attachment.detached = true; },
+          };
+        },
+      };
+    },
+  });
+  const scope = { roomId: 'synthetic', attempt: 1, epoch: randomUUID(), version: 0, generation: randomUUID() };
+  const room = { id: scope.roomId, role: 'guest', status: 'ready', attempt: 1, binding: randomUUID(),
+    presence: { host: true, guest: true }, playback: {
+      phase: 'playing', revision: scope.epoch, publication: scope.generation, receiving: true,
+      seats: { host: 'ready', guest: 'ready' }, receiver: { scope, proof: randomUUID() },
+    } };
+  await page.reply(0, room);
+  openingAuthorization.reject(new DOMException('Gesture required', 'NotAllowedError'));
+  await turn();
+  assert.equal(views.at(-1).feedback, '浏览器需要你允许播放。');
+  assert.equal(views.at(-1).hasVideo, true);
+  page.pageEvent('pagehide');
+  assert.equal(attachments[0].detached, true);
+  assert.equal(page.requests.length, 1, 'live teardown does not send a playback command');
+  page.pageEvent('pageshow');
+  assert.match(page.requests[1].path, /\/presence$/);
+  assert.equal(views.at(-1).hasVideo, false);
+  assert.equal(views.at(-1).feedback, '正在重新连接…');
+  const playback = { ...room.playback, phase: 'paused' };
+  await page.reply(1, { ...room, playback });
+  assert.equal(views.at(-1).label, '已暂停');
+  assert.equal(attachments[1].loadSdk, presentation.loadSdk);
+  assert.equal(views.at(-1).actions.allow, 'enabled');
+  page.act('allow');
+  page.dispose();
+  const next = makePresentation();
+  const stop = page.start(next);
+  await page.reply(2, room);
+  assert.equal(attachments[1].detached, true);
+  assert.equal(attachments[2].loadSdk, next.loadSdk);
+  assert.equal(attachments[2].video, next.video);
+  const reconnecting = views.at(-1);
+  assert.equal(reconnecting.feedback, '正在尝试本机播放…');
+  previousAuthorization.resolve();
+  await turn();
+  assert.equal(views.at(-1), reconnecting);
+  newAuthorization.resolve();
+  await turn();
+  assert.equal(views.at(-1).feedback, '');
+  assert.equal(views.at(-1).hasVideo, true);
+  stop();
+});
 
 test('the candidate Room projects role actions and fences stale Ready after host cancellation', async () => {
   const scope = { roomId: randomUUID(), attempt: 1, epoch: randomUUID(), version: 0, generation: randomUUID() };
@@ -96,11 +193,11 @@ test('the candidate Room projects role actions and fences stale Ready after host
     const client = visitorPage(undefined, {
       path: '/rooms/' + room.id,
       presentation: { show: view => views.push(view), hide() {}, video, loadSdk },
-      createRtcReceiver(options) {
-        assert.equal(options.loadSdk, loadSdk);
+      createRtcReceiver() {
         return {
           canAttach: () => true,
           attach(selected) {
+            assert.equal(selected.loadSdk, loadSdk);
             assert.equal(selected.video, video);
             assert.equal(selected.binding.proof, proof);
             assert.equal(selected.scope.generation, scope.generation);

@@ -14,6 +14,8 @@ async function joinAudience({ sdk, binding, video, audio, mediaStream, signal, c
   const tracks = new Map();
   const pending = new Set();
   const earlyPublications = new Map();
+  const listeners = [];
+  let selectionPublished = false;
   let closing, joining, joined = false, connected = false, tracksObserved = false, qualified = false;
 
   function cease() {
@@ -74,20 +76,26 @@ async function joinAudience({ sdk, binding, video, audio, mediaStream, signal, c
   function close() {
     closing ??= Promise.resolve().then(async () => {
       signal.removeEventListener('abort', abort);
-      for (const [name, callback] of Object.entries(events)) client.off(name, callback);
-      for (const { track, native, element, stream, muted, paused } of tracks.values()) {
-        native.removeEventListener('ended', cease);
-        native.removeEventListener('mute', muted);
-        element.removeEventListener?.('pause', paused);
-        if (element.srcObject === stream) {
-          element.pause();
-          element.srcObject = null;
-        }
-        track.stop();
+      if (selectionPublished) {
+        try { sdk.onClient(client, false); } catch { /* Provider feedback never owns Leave. */ }
       }
-      await joining?.catch(() => {});
-      await client.leave();
-      closed();
+      try {
+        for (const [name, callback] of listeners) client.off(name, callback);
+        for (const { track, native, element, stream, muted, paused } of tracks.values()) {
+          native.removeEventListener('ended', cease);
+          native.removeEventListener('mute', muted);
+          element.removeEventListener?.('pause', paused);
+          if (element.srcObject === stream) {
+            element.pause();
+            element.srcObject = null;
+          }
+          track.stop();
+        }
+      } finally {
+        await joining?.catch(() => {});
+        await client.leave();
+        closed();
+      }
     });
     return closing;
   }
@@ -114,7 +122,15 @@ async function joinAudience({ sdk, binding, video, audio, mediaStream, signal, c
   try {
     signal.throwIfAborted();
     signal.addEventListener('abort', abort, { once: true });
-    for (const [name, callback] of Object.entries(events)) client.on(name, callback);
+    for (const entry of Object.entries(events)) {
+      client.on(...entry);
+      listeners.push(entry);
+    }
+    if (sdk.onClient) {
+      selectionPublished = true;
+      sdk.onClient(client, true);
+    }
+    signal.throwIfAborted();
     await client.setClientRole('audience', { level: 1 });
     signal.throwIfAborted();
     joining = Promise.resolve(client.join(binding.app, binding.channel, binding.token, binding.uid));
@@ -155,7 +171,7 @@ export function createRtcReceiver({
     prime(video) {
       return Promise.all([video.play(), audio.play()]);
     },
-    attach({ binding, scope, video, onLoss, opening = () => true }) {
+    attach({ binding, scope, video, onLoss, opening = () => true, loadSdk: loadSelectedSdk = loadSdk }) {
       if (!canAttach() || !['roomId', 'attempt', 'epoch', 'version', 'generation'].every(
         key => scope[key] === binding.scope?.[key])) throw new Error('Invalid selected audience');
       const controller = owned = new AbortController();
@@ -166,7 +182,7 @@ export function createRtcReceiver({
 
       video.muted = true;
       let remote;
-      const joined = Promise.resolve().then(() => loadSdk()).then(sdk =>
+      const joined = Promise.resolve().then(() => loadSelectedSdk()).then(sdk =>
         joinAudience({ sdk, binding: binding.rtc, video, audio, mediaStream, signal: controller.signal, closed, lost, opening }), error => {
         closed();
         throw error;

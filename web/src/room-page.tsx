@@ -1,13 +1,13 @@
 import { useLayoutEffect, useRef, useState } from 'react';
-import type { ComponentType } from 'react';
-import { flushSync } from 'react-dom';
 import { RoomPresentation } from './room-presentation';
 import type { RoomView } from './room-presentation';
 import { loadRoomWorkflow } from './room-workflow';
 import type { IAgoraRTCClient } from 'agora-rtc-react';
 
-type ProviderProps = { client: IAgoraRTCClient; select: (client: IAgoraRTCClient) => void };
-type ReceiverContext = ProviderProps & { Provider: ComponentType<ProviderProps> };
+type ReceiverContext = {
+  client: IAgoraRTCClient;
+  Provider: typeof import('./room-rtc')['ReceiverProvider'];
+};
 
 export async function prepareRoomPage() {
   const legacy = document.querySelector<HTMLElement>('#room');
@@ -29,43 +29,50 @@ export function RoomPage({ workflow, legacy, player, header, mount }: RoomPagePr
     if (!video.current) throw new Error('Missing Room receiver video');
     const children = [...legacy.childNodes];
     const legacyClass = legacy.className;
-    let active = false;
+    let showingCandidate = false;
+    let mounted = true;
     function hide() {
-      if (active) {
+      if (showingCandidate) {
         legacy.replaceChildren(...children);
         legacy.className = legacyClass;
       }
       legacy.hidden = false;
       header.hidden = false;
-      active = false;
+      showingCandidate = false;
     }
 
     const stop = workflow.startRoom({
       video: video.current,
       show(next) {
-        if (!active) {
+        if (!mounted) return;
+        if (!showingCandidate) {
           legacy.replaceChildren(mount, player);
           legacy.className = '';
         }
-        active = true;
+        showingCandidate = true;
         legacy.hidden = false;
         header.hidden = true;
         setView(next);
       },
       hide,
       async loadSdk() {
-        const { ReceiverProvider, receiverSdk } = await import('./room-rtc');
-        return receiverSdk(client => {
-          let selected: IAgoraRTCClient | undefined;
-          // Join needs the selected provider client synchronously. The receiver
-          // calls this from its async attach, after checking for invalidation.
-          flushSync(() => setContext({ Provider: ReceiverProvider, client, select: value => { selected = value; } }));
-          if (selected !== client) throw new Error('Unexpected Room RTC client');
-          return selected;
-        });
+        const { AgoraRTC, ReceiverProvider } = await import('./room-rtc');
+        return {
+          disableLogUpload: () => AgoraRTC.disableLogUpload(),
+          createClient: options => AgoraRTC.createClient(options),
+          onClient(client, selected) {
+            if (selected && !mounted) return;
+            // The receiver owns this client before we publish it to React.
+            setContext(current => {
+              if (selected) return { Provider: ReceiverProvider, client };
+              return current?.client === client ? undefined : current;
+            });
+          },
+        };
       },
     });
     return () => {
+      mounted = false;
       stop();
       hide();
     };
@@ -74,7 +81,7 @@ export function RoomPage({ workflow, legacy, player, header, mount }: RoomPagePr
   return (
     <>
       <RoomPresentation view={view} videoRef={video} onAction={workflow.performRoomAction} />
-      {context && <context.Provider client={context.client} select={context.select} />}
+      {context && <context.Provider client={context.client} />}
     </>
   );
 }

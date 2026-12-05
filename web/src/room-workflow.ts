@@ -1,7 +1,9 @@
-import type { IAgoraRTC } from 'agora-rtc-react';
+import type { IAgoraRTC, IAgoraRTCClient } from 'agora-rtc-react';
 import type { RoomAction, RoomView } from './room-presentation';
 
-export type ReceiverSdk = Pick<IAgoraRTC, 'createClient' | 'disableLogUpload'>;
+type ReceiverSdk = Pick<IAgoraRTC, 'createClient' | 'disableLogUpload'> & {
+  onClient(client: IAgoraRTCClient, selected: boolean): void;
+};
 
 type RoomPresentationPort = {
   video: HTMLVideoElement;
