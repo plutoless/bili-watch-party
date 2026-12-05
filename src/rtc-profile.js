@@ -14,7 +14,7 @@ function groupGone(pid) {
   return false;
 }
 
-export function startRtcProfile({ input, records, artifacts, profile, duration }) {
+export function startRtcProfile({ input, records, artifacts, profile, duration, audioDecoder }) {
   const { signal, ...sourceInput } = input;
   signal.throwIfAborted();
   if (process.platform === 'win32') throw new Error('Profile custody requires POSIX process groups');
@@ -58,7 +58,7 @@ export function startRtcProfile({ input, records, artifacts, profile, duration }
   if (signal.aborted) requestStop();
   else {
     try {
-      child.send({ module: artifacts['profile.mjs'], input: sourceInput, records, artifacts, profile, duration }, sendFailed);
+      child.send({ module: artifacts['profile.mjs'], input: sourceInput, records, artifacts, profile, duration, audioDecoder }, sendFailed);
     } catch (failure) {
       sendFailed(failure);
     }

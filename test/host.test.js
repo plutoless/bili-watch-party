@@ -11,7 +11,9 @@ import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { createDetachedOpeningOwner } from '../src/detached-opening-owner.js';
 import { createImporter, ImportError } from '../src/importer.js';
+import { openingSourceIdentity } from '../src/opening-native.js';
 import { createR2Media } from '../src/r2-media.js';
+import { startRtcProfile } from '../src/rtc-profile.js';
 import { startServer } from '../src/server.js';
 import { startR2Fixture } from './r2-fixture.js';
 
@@ -166,8 +168,7 @@ function openingMedia(retireExactly, controls) {
   const publications = [];
   return {
     publications,
-    prepare(request) {
-      const id = randomUUID();
+    prepare(request, id = randomUUID()) {
       const prepared = Promise.withResolvers();
       const releaseEntered = Promise.withResolvers();
       const dispatchAllowed = Promise.withResolvers();
@@ -210,11 +211,13 @@ function openingMedia(retireExactly, controls) {
   };
 }
 
-async function setupOpening(t, { retireExactly, supportsDuration, controls } = {}) {
+async function setupOpening(t, {
+  retireExactly, supportsDuration, controls, media = openingMedia(retireExactly, controls),
+} = {}) {
   let time = 1000;
   const importing = Promise.withResolvers();
   const finishImport = Promise.withResolvers();
-  const rtcMedia = { ...openingMedia(retireExactly, controls), supportsDuration };
+  const rtcMedia = { ...media, supportsDuration };
   const app = await setup(t, async ({ output, update, signal }) => {
     update({ title: 'Synthetic opening' });
     importing.resolve();
@@ -734,6 +737,149 @@ for (const permanent of [true, false]) {
     assert.equal((await r.command('host', 'confirm')).status, permanent ? 409 : 200);
   });
 }
+
+test('RTC decoded AAC overlap reaches both Room seats through profile custody', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'rtc-opening-audio-test-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const profileModule = join(directory, 'profile.mjs');
+  const rawProfile = join(directory, 'raw-profile.json');
+  await writeFile(rawProfile, JSON.stringify({
+    version: 1, name: 'decoded-source-arm64', sourceFrameRate: '30000/1001', sampleAspects: ['1:1', '640:639'],
+  }));
+  await writeFile(profileModule, `
+    import assert from 'node:assert/strict';
+    import { readSync } from 'node:fs';
+    export function prepareProfile({ input, records, profile }) {
+      const source = Buffer.alloc(24);
+      assert.equal(readSync(input.sourceFd, source, 0, source.length, 0), source.length);
+      assert.equal(source.toString(), 'private synthetic source');
+      assert.deepEqual(records.map(({ kind, pts }) => [kind, pts]), [['V', 0], ['A', 0]]);
+      assert.equal(profile.sourceFrameRate, '30000/1001');
+      assert.equal(profile.width, 852);
+      return 'a'.repeat(64);
+    }
+  `);
+  const profile = {
+    name: 'decoded-source-arm64', publisherInput: 'decoded-fd', width: 852, height: 480, sourceFrameRate: '30000/1001',
+  };
+  const records = [
+    { kind: 'V', key: true, pts: 0, payload: Buffer.from('synthetic video') },
+    { kind: 'A', pts: 0, aux: 0, payload: Buffer.alloc(960) },
+  ];
+  for (const mode of ['overlap', 'continuous', 'timeout', 'short read', 'ambiguous']) {
+    await t.test(mode, async t => {
+      const decoder = join(directory, 'decode-' + mode);
+      await writeFile(decoder, `#!${process.execPath}
+        const assert = require('node:assert/strict');
+        const { readFileSync } = require('node:fs');
+        assert.equal(readFileSync(3, 'utf8'), 'private synthetic source');
+        const args = process.argv.slice(2);
+        assert.equal(args[args.indexOf('-i') + 1], '/proc/self/fd/3');
+        assert.equal(args[args.indexOf('-af') + 1],
+          'aresample=48000:osf=s16:ochl=mono,asetnsamples=n=480:p=0,asettb=1/48000,ashowinfo');
+        assert.equal(args[args.indexOf('-frames:a') + 1], '8');
+        const mode = ${JSON.stringify(mode)};
+        if (mode === 'timeout') {
+          setTimeout(() => {}, 10000);
+        } else {
+          for (let index = 0; index < 8; index++) {
+            const pts = mode !== 'continuous' && index === 7 ? 2801 : index * 480;
+            const fields = mode === 'ambiguous' && index === 7 ? 'missing data'
+              : 'n:' + index + ' pts:' + pts + ' pts_time:0 pos:99 fmt:s16 channels:1 chlayout:mono rate:48000 nb_samples:480';
+            process.stderr.write('[Parsed_ashowinfo_3 @ 0x1] [info] ' + fields + '\\n');
+          }
+          if (mode === 'overlap') {
+            process.stderr.write('[s16le @ 0x1] [error] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 2880 >= 2801\\n');
+          }
+          process.stdout.write(Buffer.alloc(mode === 'short read' ? 7679 : 7680));
+        }
+      `, { mode: 0o700 });
+      const native = openingMedia();
+      let job, preparations = 0;
+      let closureVisible = false;
+      t.after(() => { closureVisible = true; });
+      const r = await setupOpening(t, { media: {
+        prepare(request) {
+          preparations++;
+          const controller = new AbortController();
+          const { path: mediaPath, duration } = request.source;
+          const currentJob = job = startRtcProfile({
+            input: { mediaPath, sourceIdentity: openingSourceIdentity(mediaPath), signal: controller.signal },
+            records, profile, duration,
+            artifacts: { 'profile.mjs': profileModule, 'raw-profile.json': rawProfile }, audioDecoder: decoder,
+          });
+          const id = randomUUID();
+          let publication, closed = false;
+          const prepared = currentJob.result.then(() => {
+            publication = native.prepare(request, id);
+          });
+          return {
+            id, prepared,
+            bind: (role, current) => publication.bind(role, current),
+            verify: (role, binding, proof) => publication.verify(role, binding, proof),
+            release: (current, dispatch) => publication.release(current, dispatch),
+            async retire() {
+              controller.abort();
+              closed = await currentJob.close();
+              return closed && (mode === 'overlap' || mode === 'continuous');
+            },
+            async reconcileClose() {
+              closed = await currentJob.close();
+              return closed && closureVisible;
+            },
+            resourcesClosed: () => closed,
+          };
+        },
+      } });
+      await r.command('host', 'confirm');
+      await r.command('guest', 'confirm');
+      await r.importSource();
+      const settle = async (role, condition) => {
+        for (let tries = 0; tries < 100; tries++) {
+          const view = await r.observe(role);
+          if (condition(view.playback)) return view;
+          await setTimeout(20);
+        }
+        assert.fail('Room did not settle for ' + mode);
+      };
+      if (mode === 'continuous') {
+        const hostView = await settle('host', state => state.phase === 'receiving');
+        const guestView = await r.observe('guest');
+        assert.equal(native.publications.length, 1);
+        const [publication] = native.publications;
+        for (const [role, view] of [['host', hostView], ['guest', guestView]]) {
+          assert.equal((await r.command(role, 'ready', r.report(view.playback.receiver, 'ready'))).status, 200);
+        }
+        await publication.releaseEntered.promise;
+        publication.dispatchAllowed.resolve();
+        publication.receipt.resolve(true);
+        await settle('guest', state => state.phase === 'playing');
+        return;
+      }
+      await settle('host', state => state.phase !== 'preparing' && job !== undefined);
+      if (mode === 'overlap') await settle('host', state => !state.retiring);
+      for (const role of ['host', 'guest']) {
+        const view = await r.observe(role);
+        assert.equal(view.status, 'ready');
+        assert.equal(view.attempt, r.room.attempt);
+        assert.equal(view.error, null);
+        assert.equal(view.mediaUrl, null);
+        assert.equal(view.playback.unsupportedSource, mode === 'overlap');
+        assert.equal(view.playback.publication, undefined);
+        assert.equal((await r.command(role, 'confirm')).status, 409);
+      }
+      assert.equal(native.publications.length, 0);
+      if (mode !== 'overlap') {
+        await settle('host', state => state.retiring && state.failure === 'cleanup');
+        closureVisible = true;
+        await settle('host', state => !state.retiring && state.failure === 'unavailable');
+        assert.equal((await r.command('host', 'confirm')).status, 200);
+        assert.equal(preparations, 2);
+        await job.result.catch(() => {});
+      }
+    });
+  }
+});
 
 test('RTC retirement fence clears only for late exact evidence for the retired publication', async t => {
   const r = await setupOpening(t, { retireExactly: false });
