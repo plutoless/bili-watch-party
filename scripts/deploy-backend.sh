@@ -22,7 +22,7 @@ COMPOSE_PROJECT_NAME=$(<"$config/compose-project")
 [[ $COMPOSE_PROJECT_NAME =~ ^[a-z0-9][a-z0-9_-]*$ ]] || fail 'Compose 项目名无效。'
 export COMPOSE_PROJECT_NAME
 cd "$release"
-compose=(docker compose --project-name "$COMPOSE_PROJECT_NAME" --env-file "$config/compose.env")
+compose=(docker compose --project-name "$COMPOSE_PROJECT_NAME")
 if [[ -n $r2_file || -n $rtc_approval ]]; then
   # Compose prefers the process environment over the retained env files.
   unset MEDIA_ORIGIN R2_ACCOUNT_ID R2_BUCKET R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY
@@ -33,9 +33,7 @@ if [[ -e .ci-r2 || -n $r2_file ]]; then
      $(private_mode "$r2_file") == 600 && -d $r2_dir && ! -L $r2_dir &&
      -O $r2_dir && $(private_mode "$r2_dir") == 700 ]] ||
     fail '后台 CI R2 配置缺失、归属错误或权限不安全。'
-  compose+=(--env-file "$r2_file")
 fi
-compose+=(-f compose.yaml -f compose.release.yaml)
 if [[ -n $rtc_approval ]]; then
   rtc_prior=${7:-}
   [[ $rtc_prior =~ ^dpl_[A-Za-z0-9]+$ ]] &&
@@ -45,7 +43,11 @@ if [[ -n $rtc_approval ]]; then
   exec 8<&-
   source scripts/deploy-rtc-gate.sh
   prepare_rtc_release
+else
+  compose+=(--env-file "$config/compose.env")
+  if [[ -n $r2_file ]]; then compose+=(--env-file "$r2_file"); fi
 fi
+compose+=(-f compose.yaml -f compose.release.yaml)
 
 compose_without_signer() {
   if [[ -n ${BILI_RTC_APP_IMAGE:-} ]]; then
@@ -73,7 +75,7 @@ if [[ -n $rtc_approval ]]; then check_rtc_candidate; fi
 printf '%s\n' '后台更新与 Compose 健康检查'
 update=(up -d --no-build --pull never --force-recreate --wait --wait-timeout 60)
 if [[ -n $rtc_approval ]]; then
-  AGORA_APP_ID=$rtc_app AGORA_APP_CERTIFICATE=$rtc_certificate "${compose[@]}" "${update[@]}" >/dev/null 2>&1 ||
+  compose_with_rtc_media "${update[@]}" >/dev/null 2>&1 ||
     fail 'Compose 启动或健康检查失败，请在后台主机检查服务。'
   verify_running_rtc_release
 elif ! "${compose[@]}" "${update[@]}" >/dev/null 2>&1; then
