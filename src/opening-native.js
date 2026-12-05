@@ -224,6 +224,7 @@ export function createNativeOpening({ spawnPublisher, sample, controlReplyFd, la
         });
         if (!stop) throw new Error('Opening reader did not register its reaper');
         const readerStream = ownReaderStream(reader, signal);
+        if (input.onReaderClose) reader.once('close', input.onReaderClose);
         let records = [], origin;
         if (input.target) ({ records, origin } = await readTargetOpening(reader, signal, openingTarget(input.target)));
         for (let i = records.length; i < initialRecordCount; i++) {

@@ -29,6 +29,7 @@ export function createRtcPublisher({ root, acquire, cleanupWaitMs = 15_000 }) {
       let mayOwnChild = false;
       let retirement, reconciling, reconciliation, descriptorClose;
       let closed = false;
+      let parking = false;
       const prepared = (async () => {
         const mediaPath = source;
         if (!isCurrent()) throw new Error('Retired RTC preparation');
@@ -80,6 +81,9 @@ export function createRtcPublisher({ root, acquire, cleanupWaitMs = 15_000 }) {
           roomId: scope.roomId, attempt: scope.attempt, mediaPath,
           sourceIdentity: identity, sourceFd: descriptor.fd, inputDir, signal,
           ownCursor(stop) { readerStop = stop; },
+          onReaderClose() {
+            if (parking) void reconcileOnClosure().catch(() => {});
+          },
         });
         if (!isCurrent()) throw new Error('Retired RTC preparation');
         const request = {
@@ -148,13 +152,14 @@ export function createRtcPublisher({ root, acquire, cleanupWaitMs = 15_000 }) {
 
       function retire(savePosition) {
         return retirement ??= (async () => {
+          parking = savePosition;
           await prepared.catch(() => {});
           let result;
           if (savePosition) {
             await confirmStop().catch(() => {});
             // Match late native evidence even after the outward waits expire.
             // The same reconciliation owns all remaining resource closure.
-            void owner?.retirementEvidence?.then(exact => { if (exact) return reconcile(); }).catch(() => {});
+            void owner?.retirementEvidence?.then(exact => { if (exact) return reconcileOnClosure(); }).catch(() => {});
           }
           try {
             result = await owner?.request({
@@ -174,6 +179,12 @@ export function createRtcPublisher({ root, acquire, cleanupWaitMs = 15_000 }) {
 
       function reconcile() {
         return reconciliation ??= reconcileClose().then(confirmRetirement).finally(() => { reconciliation = undefined; });
+      }
+
+      async function reconcileOnClosure() {
+        // An in-flight check may have already sampled a resource before its
+        // close notification. Recheck the same retirement if that check fails.
+        if (!await reconciliation) await reconcile();
       }
 
       async function boundedCleanup(attempt) {

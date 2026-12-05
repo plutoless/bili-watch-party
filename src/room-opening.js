@@ -107,18 +107,16 @@ export function createRoomOpening(id, {
     saveTerminal(outcome);
   }
 
-  function exactStop(opening, result) {
-    return opening.parking && result?.publication === opening.publication.id &&
-      Number.isFinite(result.position) && result.position >= 0 && result.position < room()?.duration &&
+  function usableStop(result) {
+    return Number.isFinite(result.position) && result.position >= 0 && result.position < room()?.duration &&
       Number.isSafeInteger(result.stoppedAt) && result.stoppedAt >= 0;
   }
 
   function commitRetirement(opening, result) {
     if (retiring !== opening) return true;
-    const stopped = exactStop(opening, result);
-    if (result !== true && !stopped) return false;
+    if (result !== true && result?.publication !== opening.publication.id) return false;
     if (opening.parking && !terminal) {
-      if (stopped) {
+      if (usableStop(result)) {
         saveParked(result.position, result.stoppedAt);
         parked = { position: result.position, stoppedAt: result.stoppedAt };
       } else {

@@ -625,7 +625,10 @@ test('RTC shutdown saves a late exact stop when the publication resources are al
   let retries = 0;
   let exact = false;
   r.pub.reconcile = () => {
-    if (++retries === 3) tried.resolve();
+    if (++retries === 3) {
+      tried.resolve();
+      return { publication: randomUUID(), position: 5, stoppedAt };
+    }
     return exact ? { publication: r.pub.id, position: 9, stoppedAt } : false;
   };
   r.advance(68_000);

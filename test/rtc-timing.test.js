@@ -313,7 +313,7 @@ function fd6Transport({ replyToRelease = true, onRetire, exitBeforeReceipts = fa
 }
 
 async function fd6Room(t, { playbackReceipts = true, closeProfile = () => true, savedPosition, onReconcile,
-  onRetire, exitBeforeReceipts, exactRetire } = {}) {
+  onRetire, exitBeforeReceipts, exactRetire, deferReaderClose = false } = {}) {
   const root = await temporaryDirectory(t);
   const path = join(root, 'source');
   await writeFile(path, 'synthetic private source');
@@ -326,7 +326,7 @@ async function fd6Room(t, { playbackReceipts = true, closeProfile = () => true, 
   const acknowledged = [];
   const targets = [];
   const launched = Promise.withResolvers();
-  let publication;
+  let publication, closeReader;
   const publisher = createRtcPublisher({
     root, cleanupWaitMs: 60,
     acquire: () => ({
@@ -347,8 +347,19 @@ async function fd6Room(t, { playbackReceipts = true, closeProfile = () => true, 
           frame[0] = kind.charCodeAt(0);
           stdout.write(Buffer.from(frame));
         }
-        ownCursor(() => { stdout.end(); return true; });
-        return Object.assign(new EventEmitter(), { pid: 123, stdout, stdin: new PassThrough() });
+        const reader = Object.assign(new EventEmitter(), { pid: 123, stdout, stdin: new PassThrough() });
+        let readerClosed = !deferReaderClose;
+        closeReader = () => {
+          readerClosed = true;
+          stdout.end();
+          reader.emit('close', 0, null);
+        };
+        ownCursor(() => {
+          if (!readerClosed) return false;
+          stdout.end();
+          return true;
+        });
+        return reader;
       },
       launchPublisher() { launched.resolve(); return child; },
     }),
@@ -419,6 +430,8 @@ async function fd6Room(t, { playbackReceipts = true, closeProfile = () => true, 
   };
   return {
     ...transport, release: await transport.releaseWritten.promise, publication, terminalStates, parkedWrites, parkedSaved: parkedSaved.promise, acknowledged, observe, control, targets,
+    closeReader,
+    close: () => room.close(),
     emptyRoom() {
       time = 68_000;
       deadline();
@@ -660,6 +673,54 @@ test('FD6 parks exactly once when cleanup confirms after all bounded retries', {
   assert.deepEqual(r.parkedWrites.map(write => write.position), [3.25]);
   assert.equal(r.wire.filter(command => command.op === 'retire').length, 1);
 });
+
+test('FD6 late reader close completes an already confirmed native Retire', { timeout: 3000 }, async t => {
+  const exhausted = Promise.withResolvers();
+  let retries = 0;
+  const r = await fd6Room(t, {
+    deferReaderClose: true,
+    onReconcile(result) {
+      assert.equal(result, false);
+      if (++retries === 3) exhausted.resolve();
+    },
+  });
+  let wall = 1_000;
+  t.mock.method(Date, 'now', () => wall);
+  r.emptyRoom();
+  await turn();
+  const pause = r.wire.at(-1);
+  r.send(r.controlled(pause, { playing: false, pts: 3_250_000, cursorId: r.release.id }));
+  await exhausted.promise;
+  await turn();
+  assert.deepEqual(r.parkedWrites, []);
+  assert.equal(r.publication.resourcesClosed(), false);
+  wall += 10_000;
+  r.closeReader();
+  await r.parkedSaved;
+  assert.equal(await r.close(), true);
+  assert.deepEqual(r.parkedWrites, [{ position: 3.25, stoppedAt: 1_000 }]);
+  assert.equal(r.wire.filter(command => command.op === 'retire').length, 1);
+  assert.equal(retries, 3);
+});
+
+for (const invalid of ['position', 'time']) {
+  test('FD6 exact closure with unusable stop ' + invalid + ' fails without saving', async t => {
+    const r = await fd6Room(t);
+    if (invalid === 'time') t.mock.method(Date, 'now', () => -1);
+    r.emptyRoom();
+    await turn();
+    const pause = r.wire.at(-1);
+    r.send(r.controlled(pause, {
+      playing: false, pts: invalid === 'position' ? 30_000_000 : 3_250_000, cursorId: r.release.id,
+    }));
+    const closure = await r.publication.retirementConfirmed;
+    assert.equal(closure.publication, r.publication.id);
+    assert.deepEqual(r.terminalStates, ['failed']);
+    assert.equal(await r.close(), true);
+    assert.deepEqual(r.parkedWrites, []);
+    assert.equal(r.wire.filter(command => command.op === 'retire').length, 1);
+  });
+}
 
 test('FD6 End fences buffered receipts for an accepted pending operation', { timeout: 5000 }, async t => {
   const r = await fd6Room(t);
