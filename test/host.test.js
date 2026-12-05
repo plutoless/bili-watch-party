@@ -766,8 +766,10 @@ test('RTC decoded AAC overlap reaches both Room seats through profile custody', 
     { kind: 'V', key: true, pts: 0, payload: Buffer.from('synthetic video') },
     { kind: 'A', pts: 0, aux: 0, payload: Buffer.alloc(960) },
   ];
-  for (const mode of ['overlap', 'continuous', 'timeout', 'short read', 'ambiguous']) {
+  for (const mode of ['overlap', 'overlap with buffered tail', 'continuous', 'timeout', 'short read', 'ambiguous',
+    'fractional PTS', 'fractional count', 'late inconsistency', 'corrupt frame warning']) {
     await t.test(mode, async t => {
+      const unsupported = mode === 'overlap' || mode === 'overlap with buffered tail';
       const decoder = join(directory, 'decode-' + mode);
       await writeFile(decoder, `#!${process.execPath}
         const assert = require('node:assert/strict');
@@ -775,23 +777,34 @@ test('RTC decoded AAC overlap reaches both Room seats through profile custody', 
         assert.equal(readFileSync(3, 'utf8'), 'private synthetic source');
         const args = process.argv.slice(2);
         assert.equal(args[args.indexOf('-i') + 1], '/proc/self/fd/3');
-        assert.equal(args[args.indexOf('-af') + 1],
-          'aresample=48000:osf=s16:ochl=mono,asetnsamples=n=480:p=0,asettb=1/48000,ashowinfo');
-        assert.equal(args[args.indexOf('-frames:a') + 1], '8');
+        const filter = args[args.indexOf('-af') + 1];
+        assert.match(filter, /^aresample=48000:osf=s16:ochl=mono,asetnsamples=n=480:p=0,asettb=1\/48000,.*ashowinfo$/);
+        const muxLimit = Number(args[args.indexOf('-frames:a') + 1]);
+        assert.equal(muxLimit, 8);
         const mode = ${JSON.stringify(mode)};
         if (mode === 'timeout') {
           setTimeout(() => {}, 10000);
         } else {
-          for (let index = 0; index < 8; index++) {
-            const pts = mode !== 'continuous' && index === 7 ? 2801 : index * 480;
+          const trim = /,atrim=end_sample=(\d+),ashowinfo$/.exec(filter);
+          const incoming = mode === 'overlap with buffered tail' ? 9 : 8;
+          const accounted = trim ? Math.min(incoming, Number(trim[1]) / 480) : incoming;
+          for (let index = 0; index < accounted; index++) {
+            const regular = index * 480;
+            const pts = mode === 'late inconsistency' && index === 5 ? 2310
+              : mode !== 'continuous' && index === 7 ? (mode === 'fractional PTS' ? '2801.5' : 2801) : regular;
+            const count = mode === 'fractional count' && index === 7 ? '480.5' : 480;
             const fields = mode === 'ambiguous' && index === 7 ? 'missing data'
-              : 'n:' + index + ' pts:' + pts + ' pts_time:0 pos:99 fmt:s16 channels:1 chlayout:mono rate:48000 nb_samples:480';
-            process.stderr.write('[Parsed_ashowinfo_3 @ 0x1] [info] ' + fields + '\\n');
+              : 'n:' + index + ' pts:' + pts + ' pts_time:0 pos:99 fmt:s16 channels:1 chlayout:mono rate:48000 nb_samples:' + count;
+            process.stderr.write('[Parsed_ashowinfo_' + (trim ? 4 : 3) + ' @ 0x1] [info] ' + fields + '\\n');
           }
-          if (mode === 'overlap') {
+          if (mode === 'overlap' || mode === 'overlap with buffered tail') {
             process.stderr.write('[s16le @ 0x1] [error] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 2880 >= 2801\\n');
           }
-          process.stdout.write(Buffer.alloc(mode === 'short read' ? 7679 : 7680));
+          if (mode === 'corrupt frame warning') {
+            process.stderr.write('[aac @ 0x1] [warning] corrupt decoded frame\\n');
+          }
+          const bytes = Math.min(accounted, muxLimit) * 960;
+          process.stdout.write(Buffer.alloc(mode === 'short read' ? bytes - 1 : bytes));
         }
       `, { mode: 0o700 });
       const native = openingMedia();
@@ -821,7 +834,7 @@ test('RTC decoded AAC overlap reaches both Room seats through profile custody', 
             async retire() {
               controller.abort();
               closed = await currentJob.close();
-              return closed && (mode === 'overlap' || mode === 'continuous');
+              return closed && (unsupported || mode === 'continuous');
             },
             async reconcileClose() {
               closed = await currentJob.close();
@@ -857,19 +870,19 @@ test('RTC decoded AAC overlap reaches both Room seats through profile custody', 
         return;
       }
       await settle('host', state => state.phase !== 'preparing' && job !== undefined);
-      if (mode === 'overlap') await settle('host', state => !state.retiring);
+      if (unsupported) await settle('host', state => !state.retiring);
       for (const role of ['host', 'guest']) {
         const view = await r.observe(role);
         assert.equal(view.status, 'ready');
         assert.equal(view.attempt, r.room.attempt);
         assert.equal(view.error, null);
         assert.equal(view.mediaUrl, null);
-        assert.equal(view.playback.unsupportedSource, mode === 'overlap');
+        assert.equal(view.playback.unsupportedSource, unsupported);
         assert.equal(view.playback.publication, undefined);
         assert.equal((await r.command(role, 'confirm')).status, 409);
       }
       assert.equal(native.publications.length, 0);
-      if (mode !== 'overlap') {
+      if (!unsupported) {
         await settle('host', state => state.retiring && state.failure === 'cleanup');
         closureVisible = true;
         await settle('host', state => !state.retiring && state.failure === 'unavailable');
