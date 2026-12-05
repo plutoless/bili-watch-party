@@ -20,7 +20,7 @@ export async function readLoopbackTls(directory) {
   };
 }
 
-export async function startSplitFixture(directory, { mediaOrigin = '', tls, hostReleaseSha } = {}) {
+export async function startSplitFixture(directory, { mediaOrigin = '', tls, hostReleaseSha, beforeApiHeaders } = {}) {
   const webOutput = join(directory, 'web');
   await mkdir(webOutput);
   const checkout = fileURLToPath(new URL('../', import.meta.url));
@@ -65,7 +65,15 @@ export async function startSplitFixture(directory, { mediaOrigin = '', tls, host
   });
   let backend;
   const api = createServer(tls, (req, res) => {
-    const upstream = request(backend + req.url, { method: req.method, headers: req.headers }, received => {
+    const upstream = request(backend + req.url, { method: req.method, headers: req.headers }, async received => {
+      if (beforeApiHeaders) {
+        try {
+          await beforeApiHeaders(req, received.headers);
+        } catch {
+          return res.destroy();
+        }
+      }
+      if (res.destroyed) return;
       res.writeHead(received.statusCode, received.headers);
       received.pipe(res);
     });
