@@ -1,4 +1,4 @@
-import type { FormEvent, Ref } from 'react';
+import type { FormEvent, ReactNode, Ref } from 'react';
 import { Button } from './components/ui/button';
 import './room-presentation.css';
 
@@ -33,8 +33,8 @@ export type RoomView = (RoomCopy & RoomPhase & RoomAccess)
   | { phase: 'terminal'; status: TerminalStatus; label: string; title: string; role?: Role; error?: string }
   | { phase: 'loading'; error?: string };
 
-function Preview({ active, videoRef }: {
-  active?: RoomCopy; videoRef: Ref<HTMLVideoElement>;
+function Preview({ active, videoRef, receiverFeedback }: {
+  active?: RoomCopy; videoRef: Ref<HTMLVideoElement>; receiverFeedback?: ReactNode;
 }) {
   const seconds = active?.duration === undefined ? undefined : Math.floor(active.duration);
   return (
@@ -42,7 +42,7 @@ function Preview({ active, videoRef }: {
       role="region" aria-label="房间视频">
       <video id="rtc-video" ref={videoRef} hidden={!active?.hasVideo} playsInline
         disablePictureInPicture disableRemotePlayback aria-label="房间视频" />
-      <p id="presence-status" role="status">{active?.feedback}</p>
+      <p id="presence-status" role="status">{receiverFeedback ?? active?.feedback}</p>
       {seconds !== undefined && (
         <span id="room-duration">{Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}</span>
       )}
@@ -50,8 +50,9 @@ function Preview({ active, videoRef }: {
   );
 }
 
-export function RoomPresentation({ view, videoRef, onAction }: {
+export function RoomPresentation({ view, videoRef, onAction, receiverFeedback }: {
   view: RoomView; videoRef: Ref<HTMLVideoElement>; onAction: (action: RoomAction, position?: number) => void;
+  receiverFeedback?: ReactNode;
 }) {
   const active = view.phase === 'opening' || view.phase === 'viewing' ? view : undefined;
   const { role, title = '观影房间', status, label = '正在连接服务…' } = view.phase === 'loading' ? {} : view;
@@ -61,7 +62,7 @@ export function RoomPresentation({ view, videoRef, onAction }: {
   const toggle = actions?.play ? 'play' : 'pause';
   const toggleState = actions?.[toggle];
   // Keep the same video node across opening, playback and rejoin.
-  const preview = <Preview key="preview" active={active} videoRef={videoRef} />;
+  const preview = <Preview key="preview" active={active} videoRef={videoRef} receiverFeedback={receiverFeedback} />;
   const heading = (
     <div key="heading" className="room-heading">
       <h1 id="title">{title}</h1>

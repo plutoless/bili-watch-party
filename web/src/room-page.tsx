@@ -6,7 +6,8 @@ import type { IAgoraRTCClient } from 'agora-rtc-react';
 
 type ReceiverContext = {
   client: IAgoraRTCClient;
-  Provider: typeof import('./room-rtc')['ReceiverProvider'];
+  Feedback: typeof import('./room-rtc')['ReceiverFeedback'];
+  sequence: number;
 };
 
 export async function prepareRoomPage() {
@@ -22,6 +23,7 @@ type RoomPageProps = Awaited<ReturnType<typeof prepareRoomPage>>;
 
 export function RoomPage({ workflow, legacy, player, header, mount }: RoomPageProps) {
   const video = useRef<HTMLVideoElement>(null);
+  const receiverSequence = useRef(0);
   const [view, setView] = useState<RoomView>({ phase: 'loading' });
   const [context, setContext] = useState<ReceiverContext>();
 
@@ -56,17 +58,18 @@ export function RoomPage({ workflow, legacy, player, header, mount }: RoomPagePr
       },
       hide,
       async loadSdk() {
-        const { AgoraRTC, ReceiverProvider } = await import('./room-rtc');
+        const { AgoraRTC, ReceiverFeedback } = await import('./room-rtc');
         return {
           disableLogUpload: () => AgoraRTC.disableLogUpload(),
           createClient: options => AgoraRTC.createClient(options),
           onClient(client, selected) {
-            if (selected && !mounted) return;
-            // The receiver owns this client before we publish it to React.
-            setContext(current => {
-              if (selected) return { Provider: ReceiverProvider, client };
-              return current?.client === client ? undefined : current;
-            });
+            if (selected) {
+              if (!mounted) return;
+              // Keep hook state scoped to the exact adapter-owned client.
+              setContext({ Feedback: ReceiverFeedback, client, sequence: ++receiverSequence.current });
+            } else {
+              setContext(current => current?.client === client ? undefined : current);
+            }
           },
         };
       },
@@ -78,10 +81,9 @@ export function RoomPage({ workflow, legacy, player, header, mount }: RoomPagePr
     };
   }, [workflow, legacy, player, header, mount]);
 
-  return (
-    <>
-      <RoomPresentation view={view} videoRef={video} onAction={workflow.performRoomAction} />
-      {context && <context.Provider client={context.client} />}
-    </>
-  );
+  const receiverFeedback = context && view.phase === 'viewing' && view.hasVideo && !view.actions.allow
+    ? <context.Feedback key={context.sequence} client={context.client} feedback={view.feedback} />
+    : undefined;
+  return <RoomPresentation view={view} videoRef={video} onAction={workflow.performRoomAction}
+    receiverFeedback={receiverFeedback} />;
 }
