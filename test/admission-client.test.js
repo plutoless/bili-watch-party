@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -9,12 +10,14 @@ import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { startServer } from '../src/server.js';
 
-const source = (await readFile(new URL('../public/app.js', import.meta.url), 'utf8')).replace(/^import .*\n/, '');
+const source = (await readFile(new URL('../public/app.js', import.meta.url), 'utf8')).replace(/^import .*\n/gm, '');
 const pending = requestId => ({ state: 'pending', requestId });
 const importing = { state: 'approved', room: { status: 'preparing', attempt: 1, mediaUrl: null } };
 const ready = { state: 'approved', room: { status: 'ready', mediaUrl: '/media/synthetic.mp4' } };
 
-function visitorPage(transport, { path = '/invite/synthetic', hash = 'initial', transportClock = AbortSignal } = {}) {
+function visitorPage(transport, {
+  path = '/invite/synthetic', hash = 'initial', transportClock = AbortSignal, createRtcReceiver,
+} = {}) {
   const elements = new Map();
   const timers = new Map();
   const requests = [];
@@ -24,13 +27,16 @@ function visitorPage(transport, { path = '/invite/synthetic', hash = 'initial', 
   let now = 0;
   let historyWrites = 0;
   const element = id => {
-    if (!elements.has(id)) elements.set(id, Object.assign(new EventTarget(), { dataset: {} }));
+    if (!elements.has(id)) elements.set(id, Object.assign(new EventTarget(), {
+      dataset: {}, classList: { add() {}, remove() {} },
+    }));
     return elements.get(id);
   };
   runInNewContext(source, {
     window, location, navigator: {}, document: { getElementById: element, querySelector() {} },
     history: { replaceState() { historyWrites++; location.hash = ''; } },
     performance: { now: () => now }, AbortController, AbortSignal: transportClock,
+    crypto: { randomUUID }, createRtcReceiver,
     createPageFullscreen() { return {}; },
     createPlayer() { return { stop() {}, load: url => loads.push(url) }; },
     setTimeout(fn, delay) {
@@ -67,6 +73,74 @@ function visitorPage(transport, { path = '/invite/synthetic', hash = 'initial', 
     },
   };
 }
+
+test('paired opening keeps the local permission action through a replacement publication', async () => {
+  function page(role, blocked) {
+    const gestures = [];
+    const client = visitorPage(undefined, {
+      path: '/rooms/synthetic',
+      createRtcReceiver: () => ({
+        attach() {
+          return {
+            tracksReady: Promise.resolve(),
+            tracksPresent: () => true,
+            async authorize({ gesture }) {
+              gestures.push(gesture);
+              if (blocked && !gesture) throw new DOMException('Playback gesture required', 'NotAllowedError');
+            },
+            detach() {},
+          };
+        },
+      }),
+    });
+    const room = { id: randomUUID(), role, attempt: 1, status: 'ready',
+      presence: { host: true, guest: true }, binding: randomUUID() };
+    const revision = randomUUID();
+    const seats = { host: 'confirmed', guest: 'confirmed' };
+    function receiving() {
+      const publication = randomUUID();
+      const scope = { roomId: room.id, attempt: room.attempt, epoch: revision, version: 0, generation: publication };
+      return { ...room, playback: { revision, phase: 'receiving', publication, seats,
+        receiver: { scope, proof: randomUUID() } } };
+    }
+    return { client, gestures, room, revision, seats, receiving };
+  }
+  const host = page('host', false);
+  const guest = page('guest', true);
+  await host.client.reply(0, host.receiving());
+  const first = guest.receiving();
+  await guest.client.reply(0, first);
+  assert.equal(host.client.element('allow-opening').hidden, true);
+  assert.equal(guest.client.element('allow-opening').hidden, false);
+  await host.client.tick();
+  assert.equal(JSON.parse(host.client.requests[1].options.body).action, 'ready');
+  await guest.client.tick();
+  const pending = JSON.parse(guest.client.requests[1].options.body);
+  assert.equal(pending.action, 'permission-pending');
+  assert.equal(pending.publication, first.playback.publication);
+  await guest.client.reply(1, { ...guest.room, playback: {
+    revision: guest.revision, phase: 'waiting', failure: 'window', retiring: true, seats: guest.seats,
+  } });
+  assert.equal(guest.client.element('allow-opening').hidden, false);
+  assert.equal(guest.client.element('allow-opening').disabled, true);
+  await guest.client.tick();
+  const replacement = guest.receiving();
+  await guest.client.reply(2, replacement);
+  assert.equal(guest.client.element('confirm-opening').hidden, true);
+  assert.equal(guest.client.element('allow-opening').disabled, false);
+  await guest.client.tick();
+  const renewedWait = JSON.parse(guest.client.requests[3].options.body);
+  assert.equal(renewedWait.action, 'permission-pending');
+  assert.equal(renewedWait.publication, replacement.playback.publication);
+  guest.client.element('allow-opening').dispatchEvent(new Event('click'));
+  await turn();
+  await guest.client.tick();
+  assert.deepEqual(guest.gestures, [false, true]);
+  assert.equal(guest.client.element('allow-opening').hidden, true);
+  const report = JSON.parse(guest.client.requests[4].options.body);
+  assert.equal(report.action, 'ready');
+  assert.equal(report.publication, replacement.playback.publication);
+});
 
 test('a stalled old join cannot delay the new invitation or render on late success', async () => {
   const page = visitorPage();

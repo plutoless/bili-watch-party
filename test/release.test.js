@@ -88,7 +88,7 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   chmodSync(fixture, 0o700);
   for (const command of ['ssh', 'flock', 'sleep', 'docker', 'vercel', 'curl']) symlinkSync(fixture, join(bin, command));
   for (const file of ['compose.yaml', 'compose.release.yaml', 'Dockerfile', 'Caddyfile', '.dockerignore',
-    'package.json', 'package-lock.json', 'vercel.json', 'public', 'src', 'scripts']) {
+    'package.json', 'package-lock.json', 'vercel.json', 'public', 'src', 'native', 'scripts']) {
     cpSync(file, join(repo, file), { recursive: true });
   }
   writeFileSync(join(conf, 'compose-project'), 'existing-project\n');
@@ -195,6 +195,11 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   assert.equal(state.liveId, 'dpl_' + third);
   assert.equal(state.r2EnvFile, null);
   assert.match(state.pages[state.liveId], /media-src https:\/\/api\.fixture\.test https:\/\/media\.fixture\.test/);
+
+  assert.equal(release(third, 'inexact-rtc-media-csp', /Vercel 产物未允许/, { MEDIA_ORIGIN: mediaOrigin }).backend, third);
+  state = release(third, 'rtc-media-csp', undefined, { MEDIA_ORIGIN: mediaOrigin });
+  assert.equal(state.liveId, 'dpl_' + third);
+  assert.match(state.pages[state.liveId], /media\.fixture\.test blob:; worker-src/);
 
   const beforeActivation = state;
   const fourth = advance();

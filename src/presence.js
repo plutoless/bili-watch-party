@@ -30,7 +30,11 @@ export function createPresence(db, now) {
     leases.get(id)[role] = now() + leaseMs;
   }
 
+  const owns = (id, role, binding) => owner.get(id, role)?.binding === binding;
+
   return {
+    owns,
+    current: (id, role, binding) => owns(id, role, binding) && (leases.get(id)?.[role] ?? -Infinity) > now(),
     open(id, role, { tabId, pageId, generation }) {
       const previous = tab.get(id, role, tabId);
       if (previous && generation <= previous.generation) {
@@ -52,7 +56,7 @@ export function createPresence(db, now) {
       return binding;
     },
     renew(id, role, binding) {
-      if (owner.get(id, role)?.binding !== binding) return false;
+      if (!owns(id, role, binding)) return false;
       occupy(id, role);
       return true;
     },

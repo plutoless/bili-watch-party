@@ -79,7 +79,7 @@ function completeRangeSize(range) {
   return Number.isSafeInteger(size) && Number(fields[1]) === size - 1 ? size : null;
 }
 
-export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffprobe = 'ffprobe' } = {}) {
+export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffprobe = 'ffprobe', env } = {}) {
   async function upstream(url, options, signal, timeout) {
     try {
       return await request(url, {
@@ -203,11 +203,11 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
         '-nostdin', '-v', 'error', '-protocol_whitelist', 'file', '-f', 'mov', '-i', videoFile,
         '-protocol_whitelist', 'file', '-f', 'mov', '-i', audioFile,
         '-map', '0:v:0', '-map', '1:a:0', '-c', 'copy', '-movflags', '+faststart', output,
-      ], { signal, timeout: 120_000 });
+      ], { env, signal, timeout: 120_000 });
       const { stdout } = await run(ffprobe, [
         '-v', 'error', '-protocol_whitelist', 'file',
         '-show_entries', 'stream=codec_name,codec_type,duration:format=duration', '-of', 'json', output,
-      ], { signal, timeout: 30_000 });
+      ], { env, signal, timeout: 30_000 });
       const media = JSON.parse(stdout);
       const types = [['video', 'h264'], ['audio', 'aac']];
       for (const [type, codec] of types) {

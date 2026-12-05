@@ -164,6 +164,7 @@ html.room-fullscreen { overflow: hidden; }
 }
 .paired-room #status { margin-bottom: .25rem; }
 #room-preview {
+  position: relative;
   display: flex;
   justify-content: space-between;
   align-items: end;
@@ -175,6 +176,11 @@ html.room-fullscreen { overflow: hidden; }
   color: #c5d5e0;
   font-size: .875rem;
 }
+#room-preview.has-video { aspect-ratio: 16 / 9; background: #080c10; }
+#rtc-video { position: absolute; inset: 0; width: 100%; height: 100%; border-radius: inherit; object-fit: contain; }
+#room-preview.has-video > p, #room-duration { position: relative; }
+#room-opening-actions { margin-top: .75rem; }
+#room-opening-actions button { flex: 1; }
 #presence-status { margin: 0; }
 #room-duration { padding: .125rem .4rem; border-radius: .25rem; background: #0e1923; font-variant-numeric: tabular-nums; }
 .paired-room #retry { width: 100%; }
