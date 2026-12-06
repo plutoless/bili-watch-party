@@ -25,6 +25,11 @@ on:
         type: boolean
         default: false
 
+      cached_loader_first_start_diagnostic:
+        description: Observe the first cached loader start without qualifying the image
+        type: boolean
+        default: false
+
 permissions:
   contents: read
 
@@ -32,7 +37,7 @@ jobs:
   verify:
     # Fork PR closures use this trusted workflow. Never check out the PR head.
     if: >-
-      (!inputs.pull_preflight && !inputs.pull_cache_observation && !inputs.cached_loader_preflight) && (
+      (!inputs.pull_preflight && !inputs.pull_cache_observation && !inputs.cached_loader_preflight && !inputs.cached_loader_first_start_diagnostic) && (
       (github.event_name == 'pull_request_target' &&
        github.event.pull_request.merged == true &&
        github.event.pull_request.base.ref == 'main') ||
@@ -89,7 +94,7 @@ jobs:
 
   deploy:
     needs: verify
-    if: ${{ !inputs.pull_preflight && !inputs.pull_cache_observation && !inputs.cached_loader_preflight && needs.verify.result == 'success' && needs.verify.outputs.docs_only != 'true' }}
+    if: ${{ !inputs.pull_preflight && !inputs.pull_cache_observation && !inputs.cached_loader_preflight && !inputs.cached_loader_first_start_diagnostic && needs.verify.result == 'success' && needs.verify.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: production
@@ -141,6 +146,7 @@ jobs:
       github.event_name == 'workflow_dispatch' &&
       (inputs.pull_preflight != (inputs.pull_cache_observation || inputs.cached_loader_preflight)) &&
       !(inputs.pull_cache_observation && inputs.cached_loader_preflight) && !inputs.reuse_ghcr_publish_token &&
+      (!inputs.cached_loader_first_start_diagnostic || inputs.cached_loader_preflight) &&
       github.repository == 'plutoless/bili-watch-party' && github.ref == 'refs/heads/main' &&
       github.actor == 'plutoless' && github.triggering_actor == 'plutoless' && github.run_attempt == 1 &&
       vars.BILI_RTC_RELEASE_APPROVAL_SHA256 == ''
@@ -161,7 +167,7 @@ jobs:
       - name: Verify the exact image on the pinned production daemon
         run: bash scripts/release.sh "$PLACEMENT_OPERATION"
         env:
-          PLACEMENT_OPERATION: ${{ inputs.cached_loader_preflight && '--cached-loader-preflight' || inputs.pull_cache_observation && '--pull-cache-observation' || '--pull-preflight' }}
+          PLACEMENT_OPERATION: ${{ inputs.cached_loader_first_start_diagnostic && '--cached-loader-first-start' || inputs.cached_loader_preflight && '--cached-loader-preflight' || inputs.pull_cache_observation && '--pull-cache-observation' || '--pull-preflight' }}
           RELEASE_SHA: c4ff7814f81980a7d24726d079626f07addb9b5f
           RTC_REUSE_GHCR_PUBLISH_TOKEN: 'true'
           RTC_APPROVAL_CONFIGURED: ${{ vars.BILI_RTC_RELEASE_APPROVAL_SHA256 != '' }}
