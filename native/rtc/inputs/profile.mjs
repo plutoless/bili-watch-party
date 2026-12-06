@@ -38,7 +38,7 @@ export function verifyRuntime({ artifacts, profile, target }) {
   if (!readFileSync(artifacts.publisher).includes(bytes) ||
       sha(readFileSync(artifacts.reader)) !== approved.readerSha256 ||
       run('/usr/bin/getconf', ['GNU_LIBC_VERSION']).trim() !== 'glibc 2.36' ||
-      !/^ffmpeg version 5\.1\.9-0\+deb12u1\b/m.test(run('/usr/bin/ffmpeg', ['-version'])) ||
+      !/^ffmpeg version 5\.1\.9-0\+deb12u1\b/m.test(run('/usr/bin/ffmpeg', ['-version'], { timeout: 3000 })) ||
       !/^ffprobe version 5\.1\.9-0\+deb12u1\b/m.test(run('/usr/bin/ffprobe', ['-version']))) return false;
   const directory = dirname(artifacts.publisher);
   for (const entry of ['publisher', 'reader', 'clock-binding.node', ...vendor]) {
