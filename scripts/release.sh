@@ -187,13 +187,44 @@ cache_rollback_selectors() {
 
 # Sent as code over pinned SSH. Its only inputs are the fixed publication pins.
 observe_placed_candidate() {
-  local daemon platform resolved links present status
+  local daemon platform image_format resolved links present status observation engine_info version store
   daemon=$(docker info --format '{{.ID}}') && [[ $daemon == "$cache_daemon" ]] || return 1
   platform=$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}') &&
     [[ $platform == linux/amd64 ]] || return 1
-  if resolved=$(docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}}' "$5"); then
-    if [[ $resolved != "linux/amd64 $6" ]]; then
-      status=identity-mismatch
+  printf -v image_format '[{{json .Os}},{{json .Architecture}},{{json .Id}},
+    {{ $match := false }}{{ range .RepoDigests }}{{ if eq . "%s" }}{{ $match = true }}{{ end }}{{ end }}
+    {{ json $match }}]' "$5"
+  if resolved=$(docker image inspect --format "$image_format" "$5"); then
+    observation=$(printf '%s\n' "$resolved" | jq -ers --arg config "$6" --arg manifest "${5##*@}" '
+      select(length == 1 and (.[0] | type == "array" and length == 4)) | .[0] |
+      [
+        (if .[0:2] == ["linux","amd64"] then "linux/amd64"
+         elif .[0:2] == ["linux","arm64"] then "linux/arm64"
+         elif all(.[0:2][]; type == "string" and length > 0) then "other" else "unknown" end),
+        (.[2] | if . == $config then "config" elif . == $manifest then "manifest"
+         elif type == "string" and test("\\Asha256:[0-9a-f]{64}\\z") then "other" else "unknown" end),
+        (.[3] | if . == true then "match" elif . == false then "absent" else "unknown" end)
+      ] | join(":")
+    ') || return 1
+    if [[ $observation != linux/amd64:config:* ]]; then
+      # Keep a digest-class mismatch diagnostic separate from the exact-cache verdict.
+      engine_info=$(docker info --format \
+        '{{.ID}} {{.ServerVersion}} {{range .DriverStatus}}{{if and (eq (index . 0) "driver-type") (eq (index . 1) "io.containerd.snapshotter.v1")}}containerd{{end}}{{end}}') ||
+        return 1
+      IFS=' ' read -r daemon version store <<<"$engine_info"
+      [[ $daemon == "$cache_daemon" ]] || return 1
+      if [[ $version =~ ^([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})([^0-9]|$) ]]; then
+        version=${BASH_REMATCH[1]}
+      else
+        version=unknown
+      fi
+      case "$store" in
+        containerd) ;;
+        '') store=not-reported ;;
+        *) store=unknown ;;
+      esac
+      printf 'rtc-cache-identity-v1:%s:%s:%s:%s\n' "$platform" "$observation" "$store" "$version"
+      return
     else
       links=$(docker image inspect --format '{{json .RepoDigests}}' "$6") || return 1
       if printf '%s\n' "$links" | jq -es --arg ref "$5" \
@@ -279,13 +310,16 @@ pull_preflight() {
   if [[ $rtc_cache_observation == true ]]; then
     receipt=$(timeout -k 10s 260s "${ssh_command[@]}" "$command" </dev/null 2>/dev/null |
       read_placement_receipt) || fail 'RTC cache observation unverified.'
+    local identity_receipt='^rtc-cache-identity-v1:linux/amd64:(linux/(amd64|arm64)|other|unknown):'
+    identity_receipt+='(config|manifest|other|unknown):(match|absent|unknown):'
+    identity_receipt+='(containerd|not-reported|unknown):([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|unknown)'$'\n''\.$'
     case "$receipt" in
       $'rtc-cache-observation-v1:exact-image-cached\n.'|$'rtc-cache-observation-v1:image-id-absent\n.'|\
-      $'rtc-cache-observation-v1:digest-unverified\n.'|$'rtc-cache-observation-v1:identity-mismatch\n.')
-        current_main
-        printf '%s\n' "${receipt%$'\n.'}" ;;
-      *) fail 'RTC cache observation receipt unverified.' ;;
+      $'rtc-cache-observation-v1:digest-unverified\n.') ;;
+      *) [[ $receipt =~ $identity_receipt ]] || fail 'RTC cache observation receipt unverified.' ;;
     esac
+    current_main
+    printf '%s\n' "${receipt%$'\n.'}"
     return
   fi
 
