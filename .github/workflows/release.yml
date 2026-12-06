@@ -168,7 +168,7 @@ jobs:
         run: bash scripts/release.sh "$PLACEMENT_OPERATION"
         env:
           PLACEMENT_OPERATION: ${{ inputs.cached_loader_first_start_diagnostic && '--cached-loader-first-start' || inputs.cached_loader_preflight && '--cached-loader-preflight' || inputs.pull_cache_observation && '--pull-cache-observation' || '--pull-preflight' }}
-          RELEASE_SHA: c4ff7814f81980a7d24726d079626f07addb9b5f
+          RELEASE_SHA: ${{ inputs.pull_preflight && '1ca1d5d51b844999d0be62986e5b000e7071e46c' || 'c4ff7814f81980a7d24726d079626f07addb9b5f' }}
           RTC_REUSE_GHCR_PUBLISH_TOKEN: 'true'
           RTC_APPROVAL_CONFIGURED: ${{ vars.BILI_RTC_RELEASE_APPROVAL_SHA256 != '' }}
           GHCR_OWNER_PULL_TOKEN: ${{ inputs.pull_preflight && vars.BILI_RTC_RELEASE_APPROVAL_SHA256 == '' && secrets.GHCR_PUBLISH_TOKEN || '' }}
