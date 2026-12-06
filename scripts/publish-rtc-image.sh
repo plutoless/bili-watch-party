@@ -50,14 +50,13 @@ main_current() {
     [[ $(git ls-remote --exit-code "https://github.com/$repository.git" refs/heads/main | cut -f1) == "$GITHUB_SHA" ]]
 }
 check_owner() {
-  local status scopes
+  local status
   status=$(owner_api https://api.github.com/user) || return 1
   [[ $status == 200 ]] && jq -e --arg owner "$owner" '.login == $owner and .type == "User"' "$work/response.json" >/dev/null || return 1
-  scopes=$(awk 'tolower($0) ~ /^x-oauth-scopes:/ { sub(/^[^:]*:/, ""); gsub(/[[:space:]]/, ""); print }' "$work/headers")
-  case "$scopes" in
-    write:packages|write:packages,read:packages|read:packages,write:packages) return 0 ;;
-    *) return 1 ;;
-  esac
+  awk 'tolower($0) ~ /^x-oauth-scopes:/ {
+    sub(/^[^:]*:/, "")
+    if ($0 ~ /(^|,)[[:space:]]*write:packages[[:space:]]*(,|$)/) found = 1
+  } END { exit !found }' "$work/headers"
 }
 
 # Accept only the same authenticated endpoint and filters on a linked page.
