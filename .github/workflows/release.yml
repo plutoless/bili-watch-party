@@ -5,6 +5,11 @@ on:
     branches: [main]
     types: [closed]
   workflow_dispatch:
+    inputs:
+      reuse_ghcr_publish_token:
+        description: Deploy the qualified Item 116 image using the owner PAT on Vultr
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -16,13 +21,15 @@ jobs:
       (github.event_name == 'pull_request_target' &&
        github.event.pull_request.merged == true &&
        github.event.pull_request.base.ref == 'main') ||
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+       (!inputs.reuse_ghcr_publish_token || (github.repository == 'plutoless/bili-watch-party' &&
+        github.actor == 'plutoless' && github.triggering_actor == 'plutoless')))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
       docs_only: ${{ steps.classify.outputs.docs_only }}
     env:
-      RELEASE_SHA: ${{ github.event_name == 'workflow_dispatch' && github.sha || github.event.pull_request.merge_commit_sha }}
+      RELEASE_SHA: ${{ github.event_name == 'workflow_dispatch' && (inputs.reuse_ghcr_publish_token && 'c4ff7814f81980a7d24726d079626f07addb9b5f' || github.sha) || github.event.pull_request.merge_commit_sha }}
       API_ORIGIN: https://api-watch.example.org
     steps:
       - uses: actions/setup-node@v6
@@ -88,7 +95,7 @@ jobs:
       - name: Release backend then web
         run: bash scripts/release.sh
         env:
-          RELEASE_SHA: ${{ github.event_name == 'workflow_dispatch' && github.sha || github.event.pull_request.merge_commit_sha }}
+          RELEASE_SHA: ${{ github.event_name == 'workflow_dispatch' && (inputs.reuse_ghcr_publish_token && 'c4ff7814f81980a7d24726d079626f07addb9b5f' || github.sha) || github.event.pull_request.merge_commit_sha }}
           DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
           DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
@@ -96,7 +103,9 @@ jobs:
           DEPLOY_SSH_PORT: ${{ vars.DEPLOY_SSH_PORT }}
           BILI_RTC_RELEASE_APPROVAL_SHA256: ${{ vars.BILI_RTC_RELEASE_APPROVAL_SHA256 }}
           GHCR_PULL_USERNAME: ${{ vars.BILI_RTC_RELEASE_APPROVAL_SHA256 != '' && vars.GHCR_PULL_USERNAME || '' }}
-          GHCR_PULL_TOKEN: ${{ vars.BILI_RTC_RELEASE_APPROVAL_SHA256 != '' && secrets.GHCR_PULL_TOKEN || '' }}
+          GHCR_PULL_TOKEN: ${{ vars.BILI_RTC_RELEASE_APPROVAL_SHA256 != '' && !inputs.reuse_ghcr_publish_token && secrets.GHCR_PULL_TOKEN || '' }}
+          RTC_REUSE_GHCR_PUBLISH_TOKEN: ${{ inputs.reuse_ghcr_publish_token || 'false' }}
+          GHCR_OWNER_PULL_TOKEN: ${{ github.event_name == 'workflow_dispatch' && inputs.reuse_ghcr_publish_token && vars.BILI_RTC_RELEASE_APPROVAL_SHA256 != '' && secrets.GHCR_PUBLISH_TOKEN || '' }}
           AGORA_APP_ID: ${{ vars.BILI_RTC_RELEASE_APPROVAL_SHA256 != '' && secrets.AGORA_APP_ID || '' }}
           AGORA_APP_CERTIFICATE: ${{ vars.BILI_RTC_RELEASE_APPROVAL_SHA256 != '' && secrets.AGORA_APP_CERTIFICATE || '' }}
           API_ORIGIN: ${{ vars.API_ORIGIN }}
