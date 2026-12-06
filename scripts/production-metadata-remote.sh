@@ -4,6 +4,11 @@ set +x
 set -euo pipefail
 export LC_ALL=C
 exec 2>/dev/null
+printf '%s\n' metadata-entry-v1
+
+# The runner maps the first failing phase to a fixed public code.
+phase=30
+trap 'exit "$phase"' ERR
 
 # Coordinate with the release writer through the existing lock, opened read-only.
 lock="$HOME/.local/share/bili-watch-party-deploy/deploy.lock"
@@ -11,6 +16,7 @@ lock="$HOME/.local/share/bili-watch-party-deploy/deploy.lock"
 exec 9<"$lock"
 flock -sn 9
 
+phase=31
 project_file="$HOME/.config/bili-watch-party/compose-project"
 [[ -f $project_file && ! -L $project_file ]]
 (( $(stat -c %s -- "$project_file") <= 128 ))
@@ -28,6 +34,7 @@ identity() {
   docker container inspect --format '{{if eq .State.Status "running"}}{{.Image}} {{if .State.Health}}{{.State.Health.Status}}{{else}}no-check-configured{{end}}{{end}}' "$1"
 }
 
+phase=32
 app=$(container app)
 caddy=$(container caddy)
 app_identity=$(identity "$app")
@@ -44,6 +51,7 @@ image_platform=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$app
 
 # Run a fixed probe as the image user with a clean environment. Hash only the
 # named loader source and emit a comparison status. The loader is never run.
+phase=33
 abi=$(docker exec "$app" /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin LC_ALL=C /usr/local/bin/node -e '
   const { spawnSync } = require("node:child_process");
   const fs = require("node:fs");
@@ -89,12 +97,14 @@ abi=$(docker exec "$app" /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin LC_AL
     libav_sonames: libraries ? Object.fromEntries(sonames.map(name => [name, cache.has(name)])) : null,
     item114_app_loader: loaderIdentity()
   }));
-') || abi='{}'
+')
 
 # Confirm that the sampled containers are still current and available.
+phase=32
 [[ $(container app) == "$app" && $(container caddy) == "$caddy" &&
    $(identity "$app") == "$app_identity" && $(identity "$caddy") == "$caddy_identity" ]]
 
+phase=34
 printf '%s\n' "$abi" | jq -ce --arg host "$host_platform" --arg platform "$image_platform" \
   --arg app "$app_image" --arg caddy "$caddy_image" --arg health "$caddy_health" --arg release "$release" '
     {
