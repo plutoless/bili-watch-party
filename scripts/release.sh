@@ -298,22 +298,134 @@ process.once("uncaughtExceptionMonitor", error => {
 process.once("exit", status => {
   const result = status === 0 ? ["replay-passed", "none", "none"] :
     finalCause ?? ["node-unclassified", "none", "none"];
-  try { writeSync(3, "rtc-probe-node-v1:" + result.join(":") + "\n"); } catch {}
+  const receipt = result[0] === "profile-verify" && profileFailure ?
+    "rtc-probe-profile-v1:" + profileFailure.join(":") : "rtc-probe-node-v1:" + result.join(":");
+  try { writeSync(3, receipt + "\n"); } catch {}
 });
 
+const profileDigest = "ca587806ff003fff128662428d0f40e74b8e7675ae2580bd28bf9a80984b1e68";
+const profileSourceEvent = "rtc-cached-profile-source-v1";
+const profileFailureEvent = "rtc-cached-profile-failure-v1";
+let profileUrl, profileFailure;
+process.once(profileSourceEvent, url => { profileUrl = url; });
+process.once(profileFailureEvent, (...detail) => { profileFailure = detail; });
+
+function instrumentProfile(replace) {
+  const helpers = `
+const rtcProfileMembers = new Map([
+  ["publisher", "publisher"], ["reader", "reader"], ["clock-binding.node", "clock"],
+  ["libagora_rtc_sdk.so", "agora-sdk"], ["libagora-fdkaac.so", "fdkaac"],
+  ["libagora-ffmpeg.so", "agora-ffmpeg"], ["libagora-soundtouch.so", "soundtouch"], ["libaosl.so", "aosl"],
+  ["libavformat.so.59", "avformat"], ["libavcodec.so.59", "avcodec"],
+  ["libavutil.so.57", "avutil"], ["libswresample.so.4", "swresample"],
+]);
+function rtcProfileNote(reason, command = "none", member = "none", dependency = "none") {
+  process.emit("rtc-cached-profile-failure-v1", reason, command, member, dependency);
+}
+function rtcProfileReject(reason, rejected, command, member, dependency) {
+  if (rejected) rtcProfileNote(reason, command, member, dependency);
+  return rejected;
+}
+function rtcProfileRead(reason, operation) {
+  try { return operation(); } catch (error) {
+    rtcProfileNote(reason);
+    throw error;
+  }
+}
+function rtcProfileSpawn(spawn, file, args, options) {
+  const command = file === "/usr/bin/getconf" ? "getconf" :
+    file === "/usr/bin/ffmpeg" ? "ffmpeg" : file === "/usr/bin/ffprobe" ? "ffprobe" : "linker";
+  const member = command === "linker" ? rtcProfileMembers.get(basename(args[3])) ?? "none" : "none";
+  let result;
+  try { result = spawn(file, args, options); } catch (error) {
+    rtcProfileNote("spawn-exception", command, member);
+    throw error;
+  }
+  if (result.error) {
+    const reason = result.error.code === "ETIMEDOUT" ? "timeout" :
+      result.error.code === "ENOBUFS" ? "output-limit" : "spawn-error";
+    rtcProfileNote(reason, command, member);
+  } else if (result.status !== 0) {
+    rtcProfileNote(result.signal ? "child-signal" : "child-exit", command, member);
+  } else if (result.stderr !== "") {
+    rtcProfileNote("child-stderr", command, member);
+  }
+  return result;
+}
+`;
+  replace("function run(file", helpers + "\nfunction run(file");
+  replace("spawnSync(file, args,", "rtcProfileSpawn(spawnSync, file, args,");
+  const checks = [
+    ["process.platform !== \x27linux\x27", "platform"],
+    ["process.arch !== \x27x64\x27", "arch"],
+    ["process.version !== \x27v24.23.0\x27", "node-version"],
+    ["process.versions.modules !== \x27137\x27", "node-modules"],
+    ["process.versions.napi !== \x2710\x27", "node-napi"],
+    ["process.getuid() !== 1000", "uid"],
+    ["target.abi !== abi", "target-abi"],
+    ["sha(bytes) !== profileId", "contract-digest"],
+    ["!readFileSync(artifacts.publisher).includes(bytes)", "embedded-profile"],
+    ["sha(readFileSync(artifacts.reader)) !== approved.readerSha256", "reader-digest"],
+    ["run(\x27/usr/bin/getconf\x27, [\x27GNU_LIBC_VERSION\x27]).trim() !== \x27glibc 2.36\x27", "libc-version"],
+    ["!/^ffmpeg version 5\\.1\\.9-0\\+deb12u1\\b/m.test(run(\x27/usr/bin/ffmpeg\x27, [\x27-version\x27]))", "ffmpeg-version"],
+    ["!/^ffprobe version 5\\.1\\.9-0\\+deb12u1\\b/m.test(run(\x27/usr/bin/ffprobe\x27, [\x27-version\x27]))", "ffprobe-version"],
+  ];
+  for (const [predicate, reason] of checks) {
+    replace(predicate, "rtcProfileReject(" + JSON.stringify(reason) + ", " + predicate + ")");
+  }
+  replace("approved.version !== 1 ||", "rtcProfileReject(\"contract-fields\", approved.version !== 1 ||");
+  replace("profile.audioSampleRate !== 48000) refuse();", "profile.audioSampleRate !== 48000)) refuse();");
+  for (const [expression, reason] of [
+    ["readFileSync(artifacts[\x27raw-profile.json\x27])", "contract-read"],
+    ["JSON.parse(bytes)", "contract-json"],
+    ["readFileSync(artifacts.publisher)", "publisher-read"],
+    ["readFileSync(artifacts.reader)", "reader-read"],
+  ]) {
+    replace(expression, "rtcProfileRead(" + JSON.stringify(reason) + ", () => " + expression + ")");
+  }
+  const vendorLink = "links.has(name) && links.get(name) !== artifacts[name]";
+  replace(vendorLink, "rtcProfileReject(\"vendor-link\", " + vendorLink +
+    ", \"linker\", rtcProfileMembers.get(entry), rtcProfileMembers.get(name))");
+  const publisherLink = "links.get(\x27libagora_rtc_sdk.so\x27) !== artifacts[\x27libagora_rtc_sdk.so\x27]";
+  replace(publisherLink, "rtcProfileReject(\"publisher-link\", " + publisherLink +
+    ", \"linker\", \"publisher\", \"agora-sdk\")");
+  const readerLink = "basename(links.get(name) ?? \x27\x27) === name";
+  replace(readerLink, "!rtcProfileReject(\"reader-link\", !(" + readerLink +
+    "), \"linker\", \"reader\", rtcProfileMembers.get(name))");
+}
+
 registerHooks({
+  resolve(specifier, context, nextResolve) {
+    const result = nextResolve(specifier, context);
+    if (specifier === profileUrl) profileUrl = result.url;
+    return result;
+  },
   load(url, context, nextLoad) {
     const result = nextLoad(url, context);
-    if (url !== loader) return result;
+    if (url !== loader && url !== profileUrl) return result;
     hookUnverified = true;
     let source = Buffer.from(result.source).toString("utf8");
-    if (createHash("sha256").update(source).digest("hex") !== digest) {
+    const actualDigest = createHash("sha256").update(source).digest("hex");
+    if (url === profileUrl && actualDigest !== profileDigest) {
+      hookUnverified = false;
+      return result;
+    }
+    if (url === loader && actualDigest !== digest) {
       throw new Error("Unexpected diagnostic loader source");
     }
     const replace = (before, after) => {
       if (source.split(before).length !== 2) throw new Error("Unexpected diagnostic boundary");
       source = source.replace(before, after);
     };
+    if (url === profileUrl) {
+      instrumentProfile(replace);
+      hookUnverified = false;
+      return { ...result, source };
+    }
+    const profilePath = "pathToFileURL(artifacts[\x27profile.mjs\x27]).href";
+    replace("await import(" + profilePath + ")",
+      "await import(((url) => { process.emit(" + JSON.stringify(profileSourceEvent) +
+      ", url); return url; })(" + profilePath + "))");
     replace("  let snapshot, closing;", "  let snapshot, closing, phase = \"bundle-metadata\";");
     for (const [statement, phase] of phases) {
       replace(statement, statement.match(/^ +/)[0] + "phase = " + JSON.stringify(phase) + ";\n" + statement);
@@ -331,6 +443,16 @@ registerHooks({
 }
 
 cached_loader_detail() {
+  if [[ $1 == rtc-probe-profile-v1:* ]]; then
+    local members="publisher|reader|clock|agora-sdk|fdkaac|agora-ffmpeg|soundtouch|aosl"
+    local checks="platform|arch|node-version|node-modules|node-napi|uid|target-abi|contract-read|contract-json|contract-digest|contract-fields|publisher-read|embedded-profile|reader-read|reader-digest|libc-version|ffmpeg-version|ffprobe-version"
+    local child="spawn-exception|timeout|output-limit|spawn-error|child-signal|child-exit|child-stderr"
+    local detail="($checks):none:none:none|($child):((getconf|ffmpeg|ffprobe):none|linker:($members)):none"
+    detail+="|vendor-link:linker:($members):(agora-sdk|fdkaac|agora-ffmpeg|soundtouch|aosl)"
+    detail+="|publisher-link:linker:publisher:agora-sdk|reader-link:linker:reader:(avformat|avcodec|avutil|swresample)"
+    [[ $1 =~ ^rtc-probe-profile-v1:($detail)$ ]]
+    return
+  fi
   local pattern='^rtc-probe-node-v1:(bundle-metadata|scratch-create|bundle-member|scratch-copy|snapshot-digest|snapshot-mode|clock-load|clock-sample|profile-import|profile-verify|playback-receipt|bundle-unclassified|startup-or-check|hook-unverified|node-unclassified|replay-passed)'
   pattern+=':(Error|TypeError|RangeError|SyntaxError|ReferenceError|other|none):(EACCES|EPERM|EROFS|ENOSPC|ENOENT|EIO|ERR_DLOPEN_FAILED|ERR_MODULE_NOT_FOUND|ETIMEDOUT|other|none)$'
   [[ $1 =~ $pattern ]]
