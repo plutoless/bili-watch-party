@@ -7,6 +7,12 @@ unset R2_ACCOUNT_ID R2_BUCKET R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY
 unset rtc_app rtc_certificate
 rtc_approval=${BILI_RTC_RELEASE_APPROVAL_SHA256:-}
 rtc_owner_pull=${RTC_REUSE_GHCR_PUBLISH_TOKEN:-false}
+rtc_pull_preflight=false
+case ${1:-} in
+  '') ;;
+  --pull-preflight) rtc_pull_preflight=true ;;
+  *) exit 2 ;;
+esac
 export -n GHCR_PULL_USERNAME GHCR_PULL_TOKEN GHCR_OWNER_PULL_TOKEN
 if [[ $rtc_owner_pull == true ]]; then
   GHCR_PULL_USERNAME=plutoless
@@ -16,7 +22,7 @@ unset GHCR_OWNER_PULL_TOKEN
 if [[ -n $rtc_approval ]]; then
   rtc_app=${AGORA_APP_ID:-}
   rtc_certificate=${AGORA_APP_CERTIFICATE:-}
-else
+elif [[ $rtc_pull_preflight == false ]]; then
   unset GHCR_PULL_USERNAME GHCR_PULL_TOKEN
 fi
 unset AGORA_APP_ID AGORA_APP_CERTIFICATE
@@ -30,18 +36,25 @@ checkout_sha=$(git rev-parse HEAD)
 [[ ${RELEASE_SHA:-} =~ ^[0-9a-f]{40}$ ]] ||
   fail '发布提交与验证的 SHA 不一致。'
 if [[ $rtc_owner_pull == true ]]; then
-  [[ -n $rtc_approval && ${GHCR_PULL_TOKEN:-} =~ ^ghp_[A-Za-z0-9]{1,100}$ &&
+  [[ ${GHCR_PULL_TOKEN:-} =~ ^ghp_[A-Za-z0-9]{1,100}$ &&
      ${GITHUB_EVENT_NAME:-} == workflow_dispatch && ${GITHUB_REF:-} == refs/heads/main &&
      ${GITHUB_REPOSITORY:-} == plutoless/bili-watch-party && ${GITHUB_ACTOR:-} == plutoless &&
      ${GITHUB_TRIGGERING_ACTOR:-} == plutoless && ${GITHUB_SHA:-} == "$checkout_sha" ]] ||
     fail 'Item 116 owner pull is unavailable for this dispatch.'
+  if [[ $rtc_pull_preflight == true ]]; then
+    [[ -z $rtc_approval && ${RTC_APPROVAL_CONFIGURED:-} == false && ${GITHUB_RUN_ATTEMPT:-} == 1 &&
+       $RELEASE_SHA == c4ff7814f81980a7d24726d079626f07addb9b5f ]] ||
+      fail 'Item 116 preflight requires the first attempt, the pinned release and no activation approval.'
+  else
+    [[ -n $rtc_approval ]] || fail 'Item 116 owner pull is unavailable for this dispatch.'
+  fi
   # Archive the qualified image's original source and use current main only for transport.
   git merge-base --is-ancestor "$RELEASE_SHA" "$checkout_sha" &&
     git diff --quiet --no-ext-diff --no-textconv "$RELEASE_SHA" "$checkout_sha" -- \
       ':(exclude).github/workflows/release.yml' ':(exclude)scripts/release.sh' ||
     fail 'Item 116 source differs from the qualified release outside transport files.'
 else
-  [[ $rtc_owner_pull == false && $checkout_sha == "$RELEASE_SHA" ]] ||
+  [[ $rtc_owner_pull == false && $rtc_pull_preflight == false && $checkout_sha == "$RELEASE_SHA" ]] ||
     fail '发布提交与验证的 SHA 不一致。'
 fi
 current_main() {
@@ -63,7 +76,152 @@ current_main() {
   [[ $result == 0 ]] || fail '无法核对 main 的变更。'
   printf 'main 只新增已核验的文档变更，继续发布 %s。\n' "$RELEASE_SHA"
 }
+check_ssh_settings() {
+  for name in DEPLOY_SSH_HOST DEPLOY_SSH_USER DEPLOY_SSH_KEY DEPLOY_SSH_KNOWN_HOSTS; do
+    [[ -n ${!name:-} ]] || fail "缺少生产发布配置 $name。"
+  done
+  port=${DEPLOY_SSH_PORT:-22}
+  [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 )) || fail 'SSH 端口无效。'
+  [[ $DEPLOY_SSH_HOST =~ ^[a-zA-Z0-9][a-zA-Z0-9.:-]*$ &&
+     $DEPLOY_SSH_USER =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]] || fail 'SSH 地址或账号无效。'
+}
+
+prepare_ssh() {
+  work=$(mktemp -d)
+  trap 'rm -rf "$work"' EXIT
+
+  printf '%s\n' "$DEPLOY_SSH_KEY" >"$work/key"
+  printf '%s\n' "$DEPLOY_SSH_KNOWN_HOSTS" >"$work/known_hosts"
+  unset DEPLOY_SSH_KEY DEPLOY_SSH_KNOWN_HOSTS
+  known_host=$DEPLOY_SSH_HOST
+  if [[ $port != 22 ]]; then known_host="[$DEPLOY_SSH_HOST]:$port"; fi
+  ssh-keygen -F "$known_host" -f "$work/known_hosts" >/dev/null 2>&1 ||
+    fail 'SSH 主机密钥配置缺少该地址与端口的记录。'
+  ssh_command=(ssh -F /dev/null -p "$port" -i "$work/key"
+    -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes
+    -o "UserKnownHostsFile=$work/known_hosts" -o GlobalKnownHostsFile=/dev/null
+    -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3
+    "$DEPLOY_SSH_USER@$DEPLOY_SSH_HOST")
+
+  printf '%s\n' 'SSH 连接与主机身份检查'
+  if ! "${ssh_command[@]}" true </dev/null >/dev/null 2>"$work/ssh-error"; then
+    if grep -Eqi 'host key verification failed|host identification has changed|no matching host key type' "$work/ssh-error"; then
+      fail 'SSH 主机密钥校验失败。'
+    elif grep -Eqi 'permission denied|invalid format|load key' "$work/ssh-error"; then
+      fail 'SSH 专用密钥或账号认证失败。'
+    fi
+    fail 'SSH 不可达，请检查地址、端口及 runner 网络。'
+  fi
+  printf '%s\n' 'SSH 检查通过'
+}
+
+curl_request() {
+  curl --disable --silent --show-error --connect-timeout 10 --max-time 20 "$@" 2>/dev/null
+}
+
+validate_ghcr_reader() (
+  [[ ${GHCR_PULL_USERNAME:-} =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}$ &&
+     ${GHCR_PULL_TOKEN:-} =~ ^ghp_[A-Za-z0-9]{1,100}$ ]] || return 1
+  local headers="$work/ghcr-reader-headers" account="$work/ghcr-reader-account" http
+  trap 'rm -f -- "$headers" "$account" 2>/dev/null' EXIT
+  http=$(printf 'header = "Authorization: Bearer %s"\n' "$GHCR_PULL_TOKEN" |
+    curl_request --config - --proto '=https' --fail --dump-header "$headers" --output "$account" \
+      --write-out '%{http_code}' https://api.github.com/user) &&
+    [[ $http == 200 ]] &&
+    jq -es --arg login "$GHCR_PULL_USERNAME" 'length == 1 and (.[0].login == $login)' "$account" >/dev/null 2>&1 &&
+    awk -v owner_pull="$rtc_owner_pull" 'tolower($0) ~ /^x-oauth-scopes:/ {
+      count++
+      sub(/^[^:]+:[[:space:]]*/, "")
+      sub(/[[:space:]]+$/, "")
+      scope = $0
+    }
+    END {
+      if (owner_pull == "true") {
+        exit !(count == 1 && scope ~ /^(repo,[[:space:]]*write:packages|write:packages,[[:space:]]*repo)$/)
+      }
+      exit !(count == 1 && scope == "read:packages")
+    }' "$headers" >/dev/null 2>&1
+)
+
+# Sent as code over pinned SSH. Its only inputs are the fixed publication pins.
+verify_placed_candidate() {
+  umask 077
+  [[ -d $config && ! -L $config && -O $config && $(private_mode "$config") == 700 ]]
+  [[ $(docker version --format '{{.Server.Os}}/{{.Server.Arch}}') == linux/amd64 ]]
+  rtc_image_ref=$5 rtc_image_id=$6
+  export BILI_RTC_RUNTIME_SHA256=$7
+  exec 7<&0 </dev/null
+  pull_rtc_candidate
+  exec 7<&-
+  docker run --rm --pull=never --network none --read-only --user 1000:1000 --tmpfs "$rtc_scratch" \
+    --cap-drop ALL --security-opt no-new-privileges \
+    -e BILI_RTC_RUNTIME=owned -e BILI_RTC_RUNTIME_SHA256 \
+    -e "AGORA_APP_ID=$rtc_probe_key" -e "AGORA_APP_CERTIFICATE=$rtc_probe_key" \
+    --entrypoint /bin/sh "$rtc_image_id" -ec '
+      test "$RELEASE_SHA" = "$1"
+      printf "%s  /app/src/server.js\n%s  /app/src/rtc-runtime.js\n" "$2" "$3" | sha256sum -c -
+      exec node /app/src/server.js --check-rtc-runtime --require-playback-receipts
+    ' sh "$4" "$8" "$9" >/dev/null 2>&1
+  printf '%s\n' rtc-image-cached-v1
+}
+
+pull_preflight() {
+  local entrypoint loader program command marker='' receipt pid ssh_status=0 sent=false
+  local -a pins=(
+    2aaa2d844a6ea3dd9ef0b74e088acf85c7c2dedc
+    sha256:2fcc3accde8f94dc831360711211bee2f9e711adc352a99dbd5f1c25e4cbe51c
+    sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    "$RELEASE_SHA"
+    ghcr.io/plutoless/bili-watch-party@sha256:af95caaf29a1afb5348344bd87c2567119263ee4f596e4f655b2c9943c9cbeec
+    sha256:bac668607961802359c24550c78a433a71b9c5cdc836283e84ed01fdff991c95
+    97bb51f83e7ae520f3868075a474f5325480eecdbd23fe3a10cdae73fc0c3c3b
+  )
+  entrypoint=$(git show "$RELEASE_SHA:src/server.js" | sha256sum)
+  loader=$(git show "$RELEASE_SHA:src/rtc-runtime.js" | sha256sum)
+  entrypoint=${entrypoint%% *} loader=${loader%% *}
+  [[ $entrypoint =~ ^[0-9a-f]{64}$ && $loader =~ ^[0-9a-f]{64}$ ]] || fail 'RTC preflight source digest unavailable.'
+  pins+=("$entrypoint" "$loader")
+
+  # Reuse the pinned rollback selectors, existing shared-lock acquisition and
+  # RTC-off check. Stop before reading media settings or invoking Compose.
+  git show "$RELEASE_SHA:scripts/production-rollback-remote.sh" >"$work/rollback.sh"
+  grep -Fxq 'host_env="$config/compose.env"' "$work/rollback.sh" || fail 'RTC preflight rollback boundary unavailable.'
+  program=$(
+    sed '/^host_env=/,$d' "$work/rollback.sh" &&
+    git show "$RELEASE_SHA:scripts/deploy-rtc-gate.sh" &&
+    printf '%s\n' 'private_mode() { stat -c "%a" -- "$1"; }' 'fail() { exit 1; }' &&
+    declare -f verify_placed_candidate &&
+    printf '%s\n' 'verify_placed_candidate "$@"'
+  ) || fail 'RTC preflight source unavailable.'
+  printf -v command "timeout -k 10s 240s env -u BASH_ENV bash --noprofile --norc -c '%s' bash" "${program//\'/\'\\\'\'}"
+  printf -v command '%s %s' "$command" "${pins[*]}"
+
+  mkfifo "$work/pull-in" "$work/pull-out"
+  timeout -k 10s 260s "${ssh_command[@]}" "$command" <"$work/pull-in" >"$work/pull-out" 2>/dev/null &
+  pid=$!
+  exec 7>"$work/pull-in" 6<"$work/pull-out"
+  if IFS= read -r -n 64 marker <&6 && [[ $marker == rtc-ghcr-reader-v1 ]] &&
+    (current_main) && validate_ghcr_reader && (current_main); then
+    if (printf '%s\n' "$GHCR_PULL_USERNAME" "$GHCR_PULL_TOKEN" >&7); then sent=true; fi
+  fi
+  unset GHCR_PULL_USERNAME GHCR_PULL_TOKEN
+  exec 7>&-
+  receipt=$(head -c 128 <&6 && printf '.')
+  exec 6<&-
+  wait "$pid" || ssh_status=$?
+  [[ $sent == true ]] || fail 'RTC preflight refused before credential transfer.'
+  [[ $ssh_status == 0 && $receipt == $'rtc-image-cached-v1\n.' ]] ||
+    fail 'RTC preflight did not verify the pinned image and loader.'
+  printf '%s\n' 'RTC preflight verified the pinned Linux AMD64 image and loader.'
+}
+
 current_main
+if [[ $rtc_pull_preflight == true ]]; then
+  check_ssh_settings
+  prepare_ssh
+  pull_preflight
+  exit
+fi
 printf '生产发布目标 %s\n' "$RELEASE_SHA"
 if [[ -n $rtc_approval ]]; then
   [[ $rtc_approval =~ ^[0-9a-f]{64}$ ]] || fail 'Invalid RTC release approval digest.'
@@ -71,14 +229,10 @@ if [[ -n $rtc_approval ]]; then
     fail 'Missing or invalid RTC signing configuration.'
 fi
 
-for name in DEPLOY_SSH_HOST DEPLOY_SSH_USER DEPLOY_SSH_KEY DEPLOY_SSH_KNOWN_HOSTS \
-    API_ORIGIN WEB_ORIGIN VERCEL_ORG_ID VERCEL_PROJECT_ID VERCEL_TOKEN; do
+for name in API_ORIGIN WEB_ORIGIN VERCEL_ORG_ID VERCEL_PROJECT_ID VERCEL_TOKEN; do
   [[ -n ${!name:-} ]] || fail "缺少生产发布配置 $name。"
 done
-port=${DEPLOY_SSH_PORT:-22}
-[[ $port =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 )) || fail 'SSH 端口无效。'
-[[ $DEPLOY_SSH_HOST =~ ^[a-zA-Z0-9][a-zA-Z0-9.:-]*$ &&
-   $DEPLOY_SSH_USER =~ ^[a-zA-Z_][a-zA-Z0-9_-]*$ ]] || fail 'SSH 地址或账号无效。'
+check_ssh_settings
 [[ $VERCEL_ORG_ID =~ ^[a-zA-Z0-9_]+$ && $VERCEL_PROJECT_ID =~ ^prj_[a-zA-Z0-9]+$ ]] ||
   fail 'Vercel 项目标识无效。'
 if ! node -e '
@@ -105,32 +259,7 @@ if [[ -n ${r2_values[0]}${r2_values[1]}${r2_values[2]}${r2_values[3]} ]]; then
   ci_r2=1
 fi
 web_host=${WEB_ORIGIN#https://}
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
-
-printf '%s\n' "$DEPLOY_SSH_KEY" >"$work/key"
-printf '%s\n' "$DEPLOY_SSH_KNOWN_HOSTS" >"$work/known_hosts"
-unset DEPLOY_SSH_KEY DEPLOY_SSH_KNOWN_HOSTS
-known_host=$DEPLOY_SSH_HOST
-if [[ $port != 22 ]]; then known_host="[$DEPLOY_SSH_HOST]:$port"; fi
-ssh-keygen -F "$known_host" -f "$work/known_hosts" >/dev/null 2>&1 ||
-  fail 'SSH 主机密钥配置缺少该地址与端口的记录。'
-ssh_command=(ssh -F /dev/null -p "$port" -i "$work/key"
-  -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes
-  -o "UserKnownHostsFile=$work/known_hosts" -o GlobalKnownHostsFile=/dev/null
-  -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=3
-  "$DEPLOY_SSH_USER@$DEPLOY_SSH_HOST")
-
-printf '%s\n' 'SSH 连接与主机身份检查'
-if ! "${ssh_command[@]}" true </dev/null >/dev/null 2>"$work/ssh-error"; then
-  if grep -Eqi 'host key verification failed|host identification has changed|no matching host key type' "$work/ssh-error"; then
-    fail 'SSH 主机密钥校验失败。'
-  elif grep -Eqi 'permission denied|invalid format|load key' "$work/ssh-error"; then
-    fail 'SSH 专用密钥或账号认证失败。'
-  fi
-  fail 'SSH 不可达，请检查地址、端口及 runner 网络。'
-fi
-printf '%s\n' 'SSH 检查通过'
+prepare_ssh
 
 git archive --format=tar --output="$work/backend.tar" "$RELEASE_SHA" \
   Dockerfile .dockerignore compose.yaml compose.release.yaml compose.rtc.yaml compose.rtc.registry.yaml compose.rtc.release.yaml compose.rtc.rollback.yaml \
@@ -178,10 +307,6 @@ media_origin_allowed() {
 if [[ -n ${MEDIA_ORIGIN:-} ]]; then
   media_origin_allowed "$index" || fail 'Vercel 产物未允许配置的 R2 媒体源。'
 fi
-
-curl_request() {
-  curl --disable --silent --show-error --connect-timeout 10 --max-time 20 "$@" 2>/dev/null
-}
 
 vercel_team_query=''
 if [[ $VERCEL_ORG_ID == team_* ]]; then vercel_team_query="?teamId=$VERCEL_ORG_ID"; fi
@@ -258,30 +383,6 @@ if [[ -n $rtc_approval ]]; then
       '.id == $id and .projectId == $project and .target == "production" and .readyState == "READY"' \
       "$work/vercel-response" >/dev/null 2>&1 || fail 'RTC web rollback deployment is unavailable.'
 fi
-
-validate_ghcr_reader() (
-  [[ ${GHCR_PULL_USERNAME:-} =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}$ &&
-     ${GHCR_PULL_TOKEN:-} =~ ^ghp_[A-Za-z0-9]{1,100}$ ]] || return 1
-  local headers="$work/ghcr-reader-headers" account="$work/ghcr-reader-account" http
-  trap 'rm -f -- "$headers" "$account" 2>/dev/null' EXIT
-  http=$(printf 'header = "Authorization: Bearer %s"\n' "$GHCR_PULL_TOKEN" |
-    curl_request --config - --proto '=https' --fail --dump-header "$headers" --output "$account" \
-      --write-out '%{http_code}' https://api.github.com/user) &&
-    [[ $http == 200 ]] &&
-    jq -es --arg login "$GHCR_PULL_USERNAME" 'length == 1 and (.[0].login == $login)' "$account" >/dev/null 2>&1 &&
-    awk -v owner_pull="$rtc_owner_pull" 'tolower($0) ~ /^x-oauth-scopes:/ {
-      count++
-      sub(/^[^:]+:[[:space:]]*/, "")
-      sub(/[[:space:]]+$/, "")
-      scope = $0
-    }
-    END {
-      if (owner_pull == "true") {
-        exit !(count == 1 && scope ~ /^(repo,[[:space:]]*write:packages|write:packages,[[:space:]]*repo)$/)
-      }
-      exit !(count == 1 && scope == "read:packages")
-    }' "$headers" >/dev/null 2>&1
-)
 
 remote_command='set +x
   set -euo pipefail
