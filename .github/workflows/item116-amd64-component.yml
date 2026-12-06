@@ -1,0 +1,68 @@
+name: Observe the published AMD64 RTC component
+
+on:
+  workflow_dispatch:
+    inputs:
+      proof_revision:
+        description: Exact reviewed witness commit on current main
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: item-116-amd64-component
+  cancel-in-progress: false
+
+jobs:
+  witness:
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+      github.repository == 'plutoless/bili-watch-party' && github.actor == 'plutoless' &&
+      github.triggering_actor == 'plutoless' && github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    environment:
+      name: production
+      deployment: false
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Check the reviewed current main revision
+        shell: bash
+        env:
+          REVIEWED_SHA: ${{ inputs.proof_revision }}
+        run: |
+          set -euo pipefail
+          test "$REVIEWED_SHA" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git ls-remote --exit-code https://github.com/plutoless/bili-watch-party.git refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+      - name: Pull only the published digest
+        shell: bash
+        env:
+          GHCR_PUBLISH_TOKEN: ${{ secrets.GHCR_PUBLISH_TOKEN }}
+        run: |
+          set +x
+          set -euo pipefail
+          unset DOCKER_HOST DOCKER_CONTEXT
+          umask 077
+          config=$(mktemp -d)
+          trap 'rm -rf -- "$config"' EXIT
+          docker=(docker --config "$config" --host unix:///var/run/docker.sock)
+          log="$RUNNER_TEMP/item116-ghcr-pull.log"
+          if ! {
+            printf '%s\n' "$GHCR_PUBLISH_TOKEN" | "${docker[@]}" login ghcr.io --username plutoless --password-stdin &&
+            "${docker[@]}" pull --platform linux/amd64 ghcr.io/plutoless/bili-watch-party@sha256:f51b6d7ba8cefd19d43b912a8d651d908a2363932562d5d3e30d5e956e57c19d
+          } >"$log" 2>&1; then
+            printf '%s\n' 'item116: exact GHCR pull failed' >&2
+            exit 1
+          fi
+      - name: Observe the fixed pair once
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash native/rtc/witness-116/run.sh "$GITHUB_WORKSPACE" "$RUNNER_TEMP/item116-amd64" | tee -a "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,102 @@
+//go:build bili_amd64_witness && bili_decoded_production && raw_opening_trial && agora_native && linux && amd64 && cgo
+
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"strconv"
+	"strings"
+)
+
+func offlineNetwork() bool {
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		return false
+	}
+	loopback := false
+	for _, device := range interfaces {
+		flags := device.Flags & (net.FlagUp | net.FlagLoopback)
+		if device.Name == "lo" {
+			loopback = flags == net.FlagUp|net.FlagLoopback
+		} else if flags&net.FlagUp != 0 {
+			return false
+		}
+	}
+	return loopback
+}
+
+func init() {
+	real := openLocalNativeService
+	openLocalNativeService = func(ctx context.Context, scope nativeConnectionScope, input localNativeInput) (func() (nativeConnectionOps, error), func() error, error) {
+		if !offlineNetwork() ||
+			input.AppID != "11111111111111111111111111111111" ||
+			input.Token != "offline-constructor-only" {
+			return nil, nil, errors.New("offline proof requires loopback and inert app identity")
+		}
+		build, closeService, err := real(ctx, scope, input)
+		if err != nil {
+			return nil, closeService, err
+		}
+		return func() (nativeConnectionOps, error) {
+				ops, err := build()
+				if err != nil {
+					return ops, err
+				}
+				maps, err := os.ReadFile("/proc/self/maps")
+				if err != nil || !strings.Contains(string(maps), " /opt/bili-rtc/libagora_rtc_sdk.so\n") {
+					return ops, errors.New("proof did not map the pinned App SDK library")
+				}
+				fmt.Fprintln(os.Stderr, `{"kind":"proof-sdk-mapped","member":"libagora_rtc_sdk.so"}`)
+				var emit func(nativeConnectionScope, nativeConnectionEvent)
+				ops.register = func(callback func(nativeConnectionScope, nativeConnectionEvent)) error {
+					emit = callback
+					return nil
+				}
+				ops.registerLocal = nil
+				event := func(value nativeConnectionEvent) func() int {
+					return func() int { emit(scope, value); return 0 }
+				}
+				ops.connect = event(nativeConnected)
+				ops.publishVideo = event(nativeVideoPublished)
+				ops.publishAudio = event(nativeAudioPublished)
+				ops.calls.disconnect = event(nativeDisconnected)
+				video, audio := ops.calls.video, ops.calls.audio
+				var source bool
+				log := func(f frame, code int, hash string) int {
+					d := message{"kind": "real-local-sdk", "phase": "hold", "track": string(f.kind),
+						"hash": hash, "bytes": len(f.payload), "pts": f.pts, "sample": f.aux,
+						"code": code, "generation": scope.generation, "sdkTimestamp": f.sdkTimestamp}
+					if source {
+						d["phase"] = "source"
+						if now, err := diagnosticBoottime(); err == nil {
+							d["atNs"] = strconv.FormatUint(now, 10)
+						}
+					}
+					if f.color != nil {
+						d["width"], d["height"], d["matrix"], d["level"] = rawWidth, rawHeight, f.color.matrix, f.color.level
+					}
+					data, _ := json.Marshal(d)
+					fmt.Fprintln(os.Stderr, string(data))
+					return code
+				}
+				ops.calls.video = func(f frame) int {
+					if f.kind == 'V' {
+						source = true
+					}
+					return log(f, video(f), digest(f.payload))
+				}
+				ops.calls.audio = func(f frame) int { return log(f, audio(f), digest(f.payload)) }
+				return ops, nil
+			}, func() error {
+				err := closeService()
+				data, _ := json.Marshal(message{"kind": "proof-service-close", "generation": scope.generation, "ok": err == nil})
+				fmt.Fprintln(os.Stderr, string(data))
+				return err
+			}, nil
+	}
+}
