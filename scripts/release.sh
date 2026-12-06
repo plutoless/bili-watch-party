@@ -250,9 +250,96 @@ observe_placed_candidate() {
   printf 'rtc-cache-observation-v1:%s\n' "$status"
 }
 
+cached_loader_diagnostic() {
+  # Sent as static source. Replay only after the official uninstrumented command fails.
+  printf '%s\n' 'import { createHash } from "node:crypto";
+import { writeSync } from "node:fs";
+import { registerHooks } from "node:module";
+import { pathToFileURL } from "node:url";
+
+const loader = new URL("rtc-runtime.js", pathToFileURL(process.argv[1])).href;
+const digest = "8a8305454cf3684dbb9c7109cb8c242c67969bd720d7086589f9880966add74e";
+const collapsed = "Owned RTC runtime is unavailable or does not match the approved bundle";
+const names = new Set(["Error", "TypeError", "RangeError", "SyntaxError", "ReferenceError"]);
+const codes = new Set(["EACCES", "EPERM", "EROFS", "ENOSPC", "ENOENT", "EIO",
+  "ERR_DLOPEN_FAILED", "ERR_MODULE_NOT_FOUND", "ETIMEDOUT"]);
+const reportCause = "rtc-cached-loader-cause-v1";
+const phases = [
+  ["    snapshot = await mkdtemp", "scratch-create"],
+  ["      const { file, stat } = await openApproved", "bundle-member"],
+  ["        await pipeline(", "scratch-copy"],
+  ["      if (await digest(path)", "snapshot-digest"],
+  ["      await chmod(path", "snapshot-mode"],
+  ["    await access(artifacts.reader", "snapshot-mode"],
+  ["    const { sample, clockNow, domain }", "clock-load"],
+  ["    const { verifyRuntime", "profile-import"],
+  ["    if (typeof prepareProfile", "profile-verify"],
+];
+const summary = (error, phase) => {
+  const name = names.has(error?.name) ? error.name : "other";
+  const code = codes.has(error?.code) ? error.code : (error?.code === undefined ? "none" : "other");
+  return [phase, name, code];
+};
+let hookUnverified = false;
+let originalCause;
+let finalCause;
+process.once(reportCause, (error, phase) => { originalCause = summary(error, phase); });
+process.once("uncaughtExceptionMonitor", error => {
+  if (hookUnverified) {
+    finalCause = summary(error, "hook-unverified");
+  } else if (error?.message === collapsed) {
+    finalCause = originalCause ?? summary(error, "bundle-unclassified");
+  } else if (error?.message === "Owned RTC runtime lacks approved playback receipts") {
+    finalCause = summary(error, "playback-receipt");
+  } else {
+    finalCause = summary(error, "startup-or-check");
+  }
+});
+process.once("exit", status => {
+  const result = status === 0 ? ["replay-passed", "none", "none"] :
+    finalCause ?? ["node-unclassified", "none", "none"];
+  try { writeSync(3, "rtc-probe-node-v1:" + result.join(":") + "\n"); } catch {}
+});
+
+registerHooks({
+  load(url, context, nextLoad) {
+    const result = nextLoad(url, context);
+    if (url !== loader) return result;
+    hookUnverified = true;
+    let source = Buffer.from(result.source).toString("utf8");
+    if (createHash("sha256").update(source).digest("hex") !== digest) {
+      throw new Error("Unexpected diagnostic loader source");
+    }
+    const replace = (before, after) => {
+      if (source.split(before).length !== 2) throw new Error("Unexpected diagnostic boundary");
+      source = source.replace(before, after);
+    };
+    replace("  let snapshot, closing;", "  let snapshot, closing, phase = \"bundle-metadata\";");
+    for (const [statement, phase] of phases) {
+      replace(statement, statement.match(/^ +/)[0] + "phase = " + JSON.stringify(phase) + ";\n" + statement);
+    }
+    const clock = "loadClock(artifacts[\x27clock-binding.node\x27])";
+    replace("verifiedOpeningClock(" + clock + ".sample)",
+      "verifiedOpeningClock((() => { const binding = " + clock +
+      "; phase = \"clock-sample\"; return binding.sample; })())");
+    replace("  } catch {\n    await close().catch", "  } catch (error) {\n    process.emit(" +
+      JSON.stringify(reportCause) + ", error, phase);\n    await close().catch");
+    hookUnverified = false;
+    return { ...result, source };
+  },
+});'
+}
+
+cached_loader_detail() {
+  local pattern='^rtc-probe-node-v1:(bundle-metadata|scratch-create|bundle-member|scratch-copy|snapshot-digest|snapshot-mode|clock-load|clock-sample|profile-import|profile-verify|playback-receipt|bundle-unclassified|startup-or-check|hook-unverified|node-unclassified|replay-passed)'
+  pattern+=':(Error|TypeError|RangeError|SyntaxError|ReferenceError|other|none):(EACCES|EPERM|EROFS|ENOSPC|ENOENT|EIO|ERR_DLOPEN_FAILED|ERR_MODULE_NOT_FOUND|ETIMEDOUT|other|none)$'
+  [[ $1 =~ $pattern ]]
+}
+
 run_placed_loader() {
-  local candidate=$1 source=$2 entrypoint=$3 loader=$4 probe_mode=$5
+  local candidate=$1 source=$2 entrypoint=$3 loader=$4 probe_mode=$5 diagnostic=''
   shift 5
+  if [[ $probe_mode == diagnose ]]; then diagnostic=$(cached_loader_diagnostic); fi
   docker run --rm --pull=never --network none --read-only --user 1000:1000 --tmpfs "$rtc_scratch" \
     --cap-drop ALL --security-opt no-new-privileges "$@" \
     -e BILI_RTC_RUNTIME=owned -e BILI_RTC_RUNTIME_SHA256 \
@@ -266,13 +353,52 @@ run_placed_loader() {
         printf "%s  /opt/bili-rtc/runtime.json\n" "$BILI_RTC_RUNTIME_SHA256" |
           sha256sum -c - >/dev/null || exit 72
         printf "%s\n" rtc-probe-loader-v1
+        loader_pid=
+        launching=false
+        stopping=false
+        stop_loader() {
+          stopping=true
+          # A signal between the launch and assignment is handled once $! is known.
+          if [ "$launching" = true ]; then return; fi
+          trap "" TERM
+          if [ -n "$loader_pid" ]; then
+            if kill -TERM "$loader_pid" 2>/dev/null; then
+              sleep 1
+              kill -KILL "$loader_pid" 2>/dev/null || :
+            fi
+            wait "$loader_pid" 2>/dev/null || :
+          fi
+          exit 143
+        }
+        trap stop_loader TERM
+        run_loader() {
+          launching=true
+          "$@" &
+          loader_pid=$!
+          launching=false
+          if [ "$stopping" = true ]; then stop_loader; fi
+          loader_status=0
+          wait "$loader_pid" || loader_status=$?
+          loader_pid=
+          return "$loader_status"
+        }
+        if run_loader node /app/src/server.js --check-rtc-runtime --require-playback-receipts >/dev/null; then
+          exit 0
+        else
+          official_status=$?
+        fi
+        if preload=$(printf "%s" "$5" | base64 -w0); then
+          run_loader node --import "data:text/javascript;base64,$preload" \
+            /app/src/server.js --check-rtc-runtime --require-playback-receipts 3>&1 >/dev/null || :
+        fi
+        exit "$official_status"
       fi
       exec node /app/src/server.js --check-rtc-runtime --require-playback-receipts >/dev/null
-    ' sh "$source" "$entrypoint" "$loader" "$probe_mode" 2>/dev/null
+    ' sh "$source" "$entrypoint" "$loader" "$probe_mode" "$diagnostic" 2>/dev/null
 }
 
 verify_cached_candidate() {
-  local ref=$5 config_id=$6 store expected_id snapshot platform resolved current probe_receipt probe_status=0
+  local ref=$5 config_id=$6 store expected_id snapshot platform resolved current detail probe_receipt probe_status=0
   local info_format='{{.ID}}|{{.Driver}}|{{range .DriverStatus}}{{if eq (index . 0) "driver-type"}}{{index . 1}}{{end}}{{end}}'
   platform=$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}') &&
     [[ $platform == linux/amd64 ]] || return 44
@@ -300,7 +426,14 @@ verify_cached_candidate() {
     $'rtc-probe-shell-v1\n./71') return 49 ;;
     $'rtc-probe-shell-v1\n./72') return 50 ;;
     $'rtc-probe-shell-v1\nrtc-probe-loader-v1\n./0') ;;
-    $'rtc-probe-shell-v1\nrtc-probe-loader-v1\n./'*) return 45 ;;
+    $'rtc-probe-shell-v1\nrtc-probe-loader-v1\n'*/[1-9]*)
+      detail=${probe_receipt#*$'\nrtc-probe-loader-v1\n'}
+      if [[ $detail == *$'\n.' ]] && cached_loader_detail "${detail%$'\n.'}"; then
+        printf '%s\n' "${detail%$'\n.'}"
+        return 52
+      fi
+      [[ $detail == . ]] && return 45
+      return 51 ;;
     *) return 51 ;;
   esac
   current=$(docker info --format "$info_format") && [[ $current == "$snapshot" ]] || return 46
@@ -353,7 +486,7 @@ pull_preflight() {
       cache_rollback_selectors "$selectors" && declare -f inspect_placed_image || exit 1
       if [[ $rtc_cached_loader == true ]]; then
         git show "$RELEASE_SHA:scripts/deploy-rtc-gate.sh" | sed -n '/^rtc_scratch=/p; /^rtc_probe_key=/p' &&
-        declare -f read_placement_receipt run_placed_loader verify_cached_candidate &&
+        declare -f read_placement_receipt cached_loader_diagnostic cached_loader_detail run_placed_loader verify_cached_candidate &&
         printf '%s\n' 'verify_cached_candidate "$@"'
       else
         declare -f observe_placed_candidate && printf '%s\n' 'observe_placed_candidate "$@"'
@@ -384,6 +517,11 @@ pull_preflight() {
         49) fail 'RTC cached loader source hash is unverified.' ;;
         50) fail 'RTC cached loader runtime manifest is unverified.' ;;
         51) fail 'RTC cached loader failure stage is unverified.' ;;
+        52)
+          [[ $receipt == *$'\n.' ]] && cached_loader_detail "${receipt%$'\n.'}" ||
+            fail 'RTC cached loader diagnostic receipt is unverified.'
+          current_main
+          fail "RTC cached loader diagnostic replay: ${receipt%$'\n.'}" ;;
         *) fail 'RTC cached loader preflight is unverified.' ;;
       esac
       case "$receipt" in
