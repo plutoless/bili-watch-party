@@ -1,0 +1,50 @@
+FROM docker.io/library/node@sha256:8e12e31d005d7c14673383bdc64449a483168ec397230792c493fce5c28013e8 AS runtime
+COPY ca-certificates.deb /tmp/bootstrap-ca.deb
+RUN set -eu; \
+    printf '%s  %s\n' b9f76b5271a7ac373fd5e7e1b5b826a71ddd702b42a0d104955ecb1acfffc94b /tmp/bootstrap-ca.deb | sha256sum -c -; \
+    dpkg-deb -x /tmp/bootstrap-ca.deb /tmp/bootstrap-ca; \
+    mkdir -p /etc/ssl/certs; \
+    cat /tmp/bootstrap-ca/usr/share/ca-certificates/mozilla/*.crt > /etc/ssl/certs/ca-certificates.crt; \
+    rm -rf /tmp/bootstrap-ca /tmp/bootstrap-ca.deb; \
+    rm /etc/apt/sources.list.d/debian.sources; \
+    printf '%s\n' \
+      'deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/20261206T033000Z/ bookworm main' \
+      'deb [check-valid-until=no] https://snapshot.debian.org/archive/debian/20261206T033000Z/ bookworm-updates main' \
+      'deb [check-valid-until=no] https://snapshot.debian.org/archive/debian-security/20261206T033000Z/ bookworm-security main' \
+      > /etc/apt/sources.list.d/pinned.list; \
+    printf '%s\n' \
+      '77737fa4b34f2693e982cc9ee35736816c35a7778fc2d326cc1bbf5b301fe1aa bookworm' \
+      '37ab80881ca5fa9f5f7c865d74ae02d76c06b642cee1c7b315435a227c31d9a9 bookworm-updates' \
+      'c8d8695b7519a3eb4926a7e60ce0ddbb5fe449d6b4f97a88f0eec9c06e47889b bookworm-security' \
+      > /etc/apt/bwp-snapshot.sha256; \
+    apt-get -o APT::Update::Error-Mode=any update; \
+    while read -r hash suite; do \
+      set -- /var/lib/apt/lists/*_dists_"$suite"_InRelease; \
+      test "$#" -eq 1; \
+      printf '%s  %s\n' "$hash" "$1" | sha256sum -c -; \
+    done < /etc/apt/bwp-snapshot.sha256; \
+    apt-get install -y --no-install-recommends ca-certificates=20250419~deb12u2 \
+      ffmpeg=7:5.1.9-0+deb12u1 libavformat59=7:5.1.9-0+deb12u1 \
+      libavcodec59=7:5.1.9-0+deb12u1 libavutil57=7:5.1.9-0+deb12u1 libswresample4=7:5.1.9-0+deb12u1; \
+    test "$(dpkg-query -W -f='${Version}' libc6)" = 2.36-9+deb12u14; \
+    install -d -m 0700 -o node -g node /data
+
+FROM runtime AS toolchain
+RUN set -eu; \
+    apt-get install -y --no-install-recommends gcc-12=12.2.0-14+deb12u1 libc6-dev=2.36-9+deb12u14 \
+      pkg-config=1.8.1-1 libavformat-dev=7:5.1.9-0+deb12u1 libavcodec-dev=7:5.1.9-0+deb12u1 \
+      libavutil-dev=7:5.1.9-0+deb12u1 libswresample-dev=7:5.1.9-0+deb12u1 git binutils ripgrep xz-utils; \
+    rm -rf /var/lib/apt/lists/*; \
+    install -d -m 0700 -o node -g node /output; \
+    install -m 0600 -o node -g node /dev/null /output/.volume-seed
+COPY go.tar.gz zig.tar.xz /toolchain/
+RUN set -eu; \
+    cd /toolchain; \
+    printf '%s\n' \
+      '7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840  go.tar.gz' \
+      '02aa270f183da276e5b5920b1dac44a63f1a49e55050ebde3aecc9eb82f93239  zig.tar.xz' | sha256sum -c -; \
+    tar -xzf go.tar.gz -C /opt; \
+    mkdir /opt/zig; tar -xJf zig.tar.xz -C /opt/zig --strip-components=1; \
+    rm -r /toolchain
+ENV PATH=/opt/go/bin:/opt/zig:$PATH
+USER node

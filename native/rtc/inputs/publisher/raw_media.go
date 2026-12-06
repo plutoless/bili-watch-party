@@ -1,0 +1,599 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	_ "embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"os"
+	"os/exec"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+//go:embed raw-profile.json
+var rawProfileManifest []byte
+
+type decodedSourceProfile struct {
+	SampleAspects        []string
+	PublisherInput       string
+	WindowMS             uint64
+	RoomPlaybackControls bool
+}
+
+func (p decodedSourceProfile) usesGenerationLifetime() bool {
+	return p.PublisherInput == "decoded-fd" && p.WindowMS == 0
+}
+
+var rawProfile = func() decodedSourceProfile {
+	var profile decodedSourceProfile
+	if json.Unmarshal(rawProfileManifest, &profile) != nil {
+		return decodedSourceProfile{}
+	}
+	return profile
+}()
+
+func rawAspectForID(id string) string {
+	for _, aspect := range rawProfile.SampleAspects {
+		if digest([]byte(digest(rawProfileManifest)+"\n"+aspect)) == id {
+			return aspect
+		}
+	}
+	return ""
+}
+
+type rawRecovery struct {
+	PTS    int64 `json:"pts"`
+	Sample int64 `json:"sample"`
+}
+
+func rawRecoveryAspect(id, identity string, target rawRecovery) string {
+	pts, ok := pcmPTS(target.Sample)
+	if !ok || target.Sample <= 0 || pts <= 0 || pts != target.PTS || identity == "" {
+		return ""
+	}
+	for _, aspect := range rawProfile.SampleAspects {
+		binding := fmt.Sprintf("%s\n%s\nrecovery\n%s\n%d\n%d", digest(rawProfileManifest), aspect, identity, target.PTS, target.Sample)
+		if digest([]byte(binding)) == id {
+			return aspect
+		}
+	}
+	return ""
+}
+
+func verifiedRawPlan(id string) (string, *rawRecovery) {
+	value, present := os.LookupEnv("BILI_RAW_RECOVERY")
+	if !present {
+		return rawAspectForID(id), nil
+	}
+	var target rawRecovery
+	decoder := json.NewDecoder(strings.NewReader(value))
+	decoder.DisallowUnknownFields()
+	if len(value) > 128 || decoder.Decode(&target) != nil || decoder.Decode(new(any)) != io.EOF {
+		return "", nil
+	}
+	return rawRecoveryAspect(id, rawSourceIdentity(rawSourceFD), target), &target
+}
+
+const (
+	rawSourceFD = 9
+	rawWidth    = 852
+	rawHeight   = 480
+	// The SDK takes an integer encoder setting. Presentation is paced from
+	// each source record's timestamp, independent of this nominal rate.
+	rawFPS        = 30
+	rawFrameBytes = rawWidth * rawHeight * 3 / 2
+	rawWindow     = 8 * time.Second
+)
+
+var invalidRaw = errors.New("raw opening media refused")
+var rawCloseUnconfirmed = errors.New("raw decoder closure unconfirmed")
+
+type rawColor struct{ primaries, transfer, matrix, level int }
+
+type rawPartial struct {
+	sample int64
+	count  int
+	hash   string
+}
+
+// The producer records termination before closing frames, which publishes
+// err and partial to this cursor. Only the consumer sets eof.
+type rawLane struct {
+	frames  <-chan frame
+	err     error
+	partial *rawPartial
+	eof     bool
+}
+
+type rawMedia struct {
+	cancel               context.CancelFunc
+	done                 chan struct{}
+	ctx                  context.Context
+	video, audio         rawLane
+	failure              error
+	lastPicturePTS       int64
+	pictureInterval      int64
+	nextVideo, nextAudio frame
+	staged               [4]frame
+	color                rawColor
+	position             *rawRecovery
+	authoredPacing       bool
+	source               *os.File
+}
+
+func rawDecoder(ctx context.Context, source *os.File, seekPTS int64, args ...string) *exec.Cmd {
+	input := []string{"-nostdin", "-hide_banner", "-nostats", "-xerror", "-threads", "1",
+		"-filter_threads", "1", "-copyts", "-protocol_whitelist", "file", "-noautorotate",
+		"-f", "mov", "-enable_drefs", "0", "-probesize", "262144", "-analyzeduration", "1000000"}
+	if seekPTS > 0 {
+		// Use the MOV index in source time and keep frames decoded before
+		// the target so they can establish the authored covering interval.
+		seconds := fmt.Sprintf("%d.%06d", seekPTS/1_000_000, seekPTS%1_000_000)
+		input = append(input, "-seek_timestamp", "1", "-ss", seconds, "-noaccurate_seek")
+	}
+	input = append(input, "-i", "/proc/self/fd/3")
+	cmd := exec.CommandContext(ctx, "/usr/bin/ffmpeg", append(input, args...)...)
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "LC_ALL=C"}
+	cmd.ExtraFiles = []*os.File{source}
+	rawDecoderLifetime(cmd)
+	return cmd
+}
+
+func putRaw(ctx context.Context, output chan<- frame, f frame) bool {
+	select {
+	case output <- f:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+var videoInfo = regexp.MustCompile(`n:\s*(\d+)\s+pts:\s*(-?\d+).*\bfmt:(\S+)\s+sar:(\S+)\s+s:(\S+)`)
+var colorInfo = regexp.MustCompile(`color_range:(\S+) color_space:(\S+) color_primaries:(\S+) color_trc:(\S+)`)
+
+// Clean pipe exhaustion requires the reader to validate the whole stream
+// and the owned decoder to exit successfully. Every other path reaps it.
+func runRawDecoder(ctx context.Context, cmd *exec.Cmd, read func(io.Reader, io.Reader) error) (terminal error) {
+	started, waited := false, false
+	defer func() {
+		if started {
+			terminal = rawDecoderTerminal(ctx, terminal)
+		}
+		if started && !waited {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	}()
+
+	data, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	log, err := cmd.StderrPipe()
+	if err != nil {
+		_ = data.Close()
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		_ = data.Close()
+		_ = log.Close()
+		return err
+	}
+	started = true
+	if err := read(data, log); err != nil {
+		return err
+	}
+	var extra [1]byte
+	n, err := io.ReadFull(data, extra[:])
+	if n != 0 {
+		return fmt.Errorf("%w: unexpected data after raw decoder records", invalidRaw)
+	}
+	if err != io.EOF {
+		return err
+	}
+	terminal = cmd.Wait()
+	waited = true
+	return terminal
+}
+
+func rawDecoderTerminal(ctx context.Context, err error) error {
+	if errors.Is(err, invalidRaw) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	var exit *exec.ExitError
+	if errors.As(err, &exit) {
+		if status, ok := exit.Sys().(syscall.WaitStatus); ok &&
+			(!status.Signaled() || status.Signal() != syscall.SIGKILL) {
+			return err
+		}
+	}
+	// A read/scan error or SIGKILL after cancellation may be the effect
+	// of CommandContext closing the decoder, not an independent fault.
+	if stopped := ctx.Err(); stopped != nil {
+		return stopped
+	}
+	return err
+}
+
+func readRawVideo(ctx context.Context, source *os.File, output chan<- frame, sampleAspect string, target, seekPTS int64) error {
+	const name = "showinfo@raw"
+	cmd := rawDecoder(ctx, source, seekPTS, "-an", "-sn", "-dn", "-map", "0:v:0",
+		"-vf", "settb=AVTB,"+name, "-c:v", "rawvideo", "-pix_fmt", "+yuv420p",
+		"-fps_mode", "passthrough", "-threads:v", "1", "-f", "rawvideo", "pipe:1")
+	return runRawDecoder(ctx, cmd, func(data, log io.Reader) error {
+		return decodeRawVideo(ctx, data, log, output, sampleAspect, target, seekPTS)
+	})
+}
+
+func decodeRawVideo(ctx context.Context, data, log io.Reader, output chan<- frame, sampleAspect string, target, seekPTS int64) error {
+	const name = "showinfo@raw"
+	lines := bufio.NewScanner(log)
+	var parsed []string
+	var count int64
+	var previous int64 = -1
+	var covering frame
+	var started bool
+	wantSAR := strings.Replace(sampleAspect, ":", "/", 1)
+	for lines.Scan() {
+		line := lines.Text()
+		if !strings.Contains(line, name) {
+			continue
+		}
+		if info := videoInfo.FindStringSubmatch(line); info != nil {
+			if parsed != nil {
+				return invalidRaw
+			}
+			parsed = info
+			continue
+		}
+		if strings.Contains(line, "color_range:") && parsed != nil {
+			color, ok := parseRawColor(colorInfo.FindStringSubmatch(line))
+			index, indexErr := strconv.ParseInt(parsed[1], 10, 64)
+			pts, ptsErr := strconv.ParseInt(parsed[2], 10, 64)
+			if !ok || indexErr != nil || ptsErr != nil || index != count ||
+				pts <= previous || count == 0 && (seekPTS == 0 && pts != 0 || pts > target) ||
+				parsed[3] != "yuv420p" || (parsed[4] != wantSAR && !(wantSAR == "1/1" && parsed[4] == "0/1")) ||
+				parsed[5] != "852x480" {
+				return invalidRaw
+			}
+			parsed = nil
+			pixels := covering.payload
+			holding := target > 0 && pts <= target
+			if !holding || pixels == nil {
+				pixels = make([]byte, rawFrameBytes)
+			}
+			if _, err := io.ReadFull(data, pixels); err != nil {
+				return err
+			}
+			count++
+			previous = pts
+			current := frame{kind: 'V', pts: pts, aux: pts, payload: pixels, color: &color}
+			if holding {
+				covering = current
+				continue
+			}
+			if !started && target > 0 {
+				// Successive presentation timestamps give the covering
+				// interval. Neither decoder preroll nor a guessed period is sent.
+				covering.key = true
+				if covering.payload == nil {
+					return invalidRaw
+				}
+				if !putRaw(ctx, output, covering) {
+					return ctx.Err()
+				}
+				covering = frame{}
+				started = true
+			}
+			current.key = !started
+			if !putRaw(ctx, output, current) {
+				return ctx.Err()
+			}
+			started = true
+		}
+	}
+	if err := lines.Err(); err != nil {
+		return err
+	}
+	if parsed != nil || !started {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+
+func parseRawColor(fields []string) (rawColor, bool) {
+	if len(fields) != 5 {
+		return rawColor{}, false
+	}
+	rangeID, levelOK := map[string]int{"unknown": 0, "tv": 1, "pc": 2}[fields[1]]
+	matrix, matrixOK := map[string]int{"unknown": 2, "bt709": 1, "fcc": 4, "bt470bg": 5, "smpte170m": 6, "smpte240m": 7, "bt2020nc": 9, "bt2020c": 10}[fields[2]]
+	primaries, primariesOK := map[string]int{"unknown": 2, "bt709": 1, "bt470m": 4, "bt470bg": 5, "smpte170m": 6, "smpte240m": 7, "film": 8, "bt2020": 9}[fields[3]]
+	transfer, transferOK := map[string]int{"unknown": 2, "bt709": 1, "gamma22": 4, "gamma28": 5, "smpte170m": 6, "smpte240m": 7, "linear": 8, "iec61966-2-1": 13, "bt2020-10": 14, "bt2020-12": 15, "smpte2084": 16, "arib-std-b67": 18}[fields[4]]
+	return rawColor{primaries, transfer, matrix, rangeID}, levelOK && matrixOK && primariesOK && transferOK
+}
+
+var audioInfo = regexp.MustCompile(`n:\s*(\d+)\s+pts:\s*(-?\d+).*\bfmt:s16\s+channels:1\s+chlayout:mono\s+rate:48000\s+nb_samples:(\d+)`)
+
+func readRawAudio(ctx context.Context, source *os.File, output chan<- frame) (*rawPartial, error) {
+	cmd := rawDecoder(ctx, source, 0, "-vn", "-sn", "-dn", "-map", "0:a:0", "-af",
+		"aresample=48000:osf=s16:ochl=mono,asetnsamples=n=480:p=0,asettb=1/48000,ashowinfo",
+		"-c:a", "pcm_s16le", "-f", "s16le", "pipe:1")
+	var partial *rawPartial
+	err := runRawDecoder(ctx, cmd, func(data, log io.Reader) error {
+		var err error
+		partial, err = decodeRawAudio(ctx, data, log, output)
+		return err
+	})
+	return partial, err
+}
+
+func decodeRawAudio(ctx context.Context, data, log io.Reader, output chan<- frame) (*rawPartial, error) {
+	lines := bufio.NewScanner(log)
+	var sample int64
+	var partial *rawPartial
+	for lines.Scan() {
+		line := lines.Text()
+		if !strings.Contains(line, "Parsed_ashowinfo_3") {
+			continue
+		}
+		fields := audioInfo.FindStringSubmatch(line)
+		if partial != nil || len(fields) != 4 || fields[1] != strconv.FormatInt(sample/480, 10) ||
+			fields[2] != strconv.FormatInt(sample, 10) {
+			return nil, invalidRaw
+		}
+		size, err := strconv.Atoi(fields[3])
+		if err != nil || size <= 0 || size > nativeSamples || fields[3] != strconv.Itoa(size) {
+			return nil, invalidRaw
+		}
+		if size < nativeSamples {
+			var tail [nativePCMBytes]byte
+			if _, err := io.ReadFull(data, tail[:size*2]); err != nil {
+				return nil, err
+			}
+			partial = &rawPartial{sample, size, digest(tail[:size*2])}
+			continue
+		}
+		pcm := make([]byte, nativePCMBytes)
+		if _, err := io.ReadFull(data, pcm); err != nil {
+			return nil, err
+		}
+		if !putRaw(ctx, output, frame{kind: 'A', pts: sample * 1_000_000 / 48_000, aux: sample, payload: pcm}) {
+			return nil, ctx.Err()
+		}
+		sample += nativeSamples
+	}
+	return partial, lines.Err()
+}
+
+// Only exact, bound intermediates cross the existing encoded transport. The
+// read-only source stays with this process and its two direct decoder children.
+func openRawMedia(parent, startup context.Context, sampleAspect string, position *rawRecovery) (*rawMedia, error) {
+	if sampleAspect == "" {
+		return nil, invalidRaw
+	}
+	var stat syscall.Stat_t
+	flags, _, flagErr := syscall.Syscall(syscall.SYS_FCNTL, rawSourceFD, syscall.F_GETFL, 0)
+	if syscall.Fstat(rawSourceFD, &stat) != nil || stat.Mode&syscall.S_IFMT != syscall.S_IFREG ||
+		stat.Size <= 0 || flagErr != 0 || flags&syscall.O_ACCMODE != syscall.O_RDONLY {
+		return nil, invalidRaw
+	}
+	syscall.CloseOnExec(rawSourceFD)
+	source := os.NewFile(rawSourceFD, "admitted raw source")
+	media, err := prepareRawMedia(parent, startup, source, sampleAspect, position)
+	if err != nil {
+		_ = source.Close()
+	} else {
+		media.source = source
+	}
+	return media, err
+}
+
+// The peer owns the admitted descriptor. Replacing a decoder never replaces
+// the file or closes the descriptor used by the next decoder.
+func prepareRawMedia(parent, startup context.Context, source *os.File, sampleAspect string, position *rawRecovery) (*rawMedia, error) {
+	ctx, cancel := context.WithCancel(parent)
+	video, audio := make(chan frame, 1), make(chan frame, 1)
+	media := &rawMedia{cancel: cancel, done: make(chan struct{}), ctx: ctx, video: rawLane{frames: video}, audio: rawLane{frames: audio},
+		position: position, authoredPacing: rawProfile.usesGenerationLifetime()}
+	var audioStart, targetPTS, videoSeekPTS int64
+	if position != nil {
+		targetPTS, audioStart = position.PTS, position.Sample
+		if rawProfile.usesGenerationLifetime() {
+			// Seek before the desired picture: H.264 packets can be
+			// indexed in decode order ahead of their presentation time.
+			const videoPreroll = int64(time.Second / time.Microsecond)
+			videoSeekPTS = max(0, targetPTS-videoPreroll)
+		}
+	}
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		defer close(video)
+		media.video.err = readRawVideo(ctx, source, video, sampleAspect, targetPTS, videoSeekPTS)
+	}()
+	go func() {
+		defer wg.Done()
+		defer close(audio)
+		if position == nil {
+			media.audio.partial, media.audio.err = readRawAudio(ctx, source, audio)
+		} else {
+			media.audio.partial, media.audio.err = readRecoveryAudio(ctx, source, audio, audioStart)
+		}
+	}()
+	go func() { wg.Wait(); close(media.done) }()
+	preparation, stop := context.WithTimeout(startup, 2*time.Second)
+	defer stop()
+	for i, lane := range []<-chan frame{video, audio, audio, video} {
+		select {
+		case f, ok := <-lane:
+			if ok {
+				media.staged[i] = f
+				continue
+			}
+		case <-preparation.Done():
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if !media.close(ctx) {
+			return nil, rawCloseUnconfirmed
+		}
+		return nil, invalidRaw
+	}
+	first, next := media.staged[0], media.staged[3]
+	if first.color == nil || next.color == nil || *first.color != *next.color ||
+		first.pts > targetPTS || targetPTS >= next.pts ||
+		media.staged[1].aux != audioStart || media.staged[2].aux != audioStart+nativeSamples {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if !media.close(ctx) {
+			return nil, rawCloseUnconfirmed
+		}
+		return nil, invalidRaw
+	}
+	media.color = *first.color
+	media.lastPicturePTS = first.pts
+	media.pictureInterval = next.pts - first.pts
+	media.nextAudio, media.nextVideo = media.staged[2], media.staged[3]
+	return media, nil
+}
+
+func (m *rawMedia) next(index int) (frame, bool) {
+	if index <= 2 {
+		f := m.staged[index-1]
+		m.staged[index-1] = frame{}
+		if index == 2 {
+			m.staged[2], m.staged[3] = frame{}, frame{}
+		}
+		return f, true
+	}
+	if !m.fillHead(&m.video, &m.nextVideo, true) || !m.fillHead(&m.audio, &m.nextAudio, false) {
+		return frame{}, false
+	}
+	if m.video.eof && m.audio.eof {
+		return frame{kind: 'E'}, true
+	}
+	if m.audio.eof || !m.video.eof && m.nextVideo.pts <= m.nextAudio.pts {
+		f := m.nextVideo
+		m.nextVideo = frame{}
+		return f, true
+	}
+	f := m.nextAudio
+	m.nextAudio = frame{}
+	return f, true
+}
+
+func (m *rawMedia) fillHead(lane *rawLane, head *frame, picture bool) bool {
+	if lane.eof || head.payload != nil {
+		return true
+	}
+	select {
+	case <-m.ctx.Done():
+		return false
+	case f, open := <-lane.frames:
+		if !open {
+			if lane.err != nil {
+				m.failure = lane.err
+				return false
+			}
+			if m.ctx.Err() != nil {
+				return false
+			}
+			lane.eof = true
+			return true
+		}
+		if picture && (f.color == nil || *f.color != m.color) {
+			m.failure = invalidRaw
+			return false
+		}
+		*head = f
+		return true
+	}
+}
+
+// Preserve the existing next-picture deadline. At clean picture EOF, use
+// the last observed picture interval when no later picture can bound the slot.
+func (m *rawMedia) paceEndPTS(f frame) (int64, bool) {
+	if f.kind == 'V' {
+		if f.pts > m.lastPicturePTS {
+			m.pictureInterval = f.pts - m.lastPicturePTS
+		}
+		m.lastPicturePTS = f.pts
+		if !m.fillHead(&m.video, &m.nextVideo, true) {
+			return 0, false
+		}
+		if !m.video.eof {
+			return m.nextVideo.pts, true
+		}
+		if m.pictureInterval <= 0 || f.pts > math.MaxInt64-m.pictureInterval {
+			return 0, false
+		}
+		return f.pts + m.pictureInterval, true
+	}
+	return pcmBlockEndPTS(f)
+}
+
+func pcmBlockEndPTS(f frame) (int64, bool) {
+	samples := int64(len(f.payload) / 2)
+	if f.kind != 'A' || samples == 0 || f.aux < 0 || f.aux > math.MaxInt64-samples {
+		return 0, false
+	}
+	return pcmPTS(f.aux + samples)
+}
+
+func rawHold(marked bool) []byte {
+	luma := byte(16)
+	pixels := bytes.Repeat([]byte{128}, rawFrameBytes)
+	for i := 0; i < rawWidth*rawHeight; i++ {
+		pixels[i] = luma
+	}
+	if marked {
+		for row := 110; row < 130; row++ {
+			for x := 40; x < 72; x++ {
+				pixels[row*rawWidth+x] = 92
+			}
+		}
+	}
+	return pixels
+}
+
+func (m *rawMedia) close(ctx context.Context) bool {
+	m.cancel()
+	select {
+	case <-m.done:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func rawProbe(sampleAspect string) int {
+	media, err := openRawMedia(context.Background(), context.Background(), sampleAspect, nil)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	defer media.source.Close()
+	defer media.source.Close()
+	fmt.Printf("raw source %dx%d pts %d,%d frame %s,%s pcm %d,%d %s,%s color %+v\n",
+		rawWidth, rawHeight, media.staged[0].pts, media.staged[3].pts,
+		digest(media.staged[0].payload), digest(media.staged[3].payload),
+		media.staged[1].aux, media.staged[2].aux, digest(media.staged[1].payload),
+		digest(media.staged[2].payload), media.color)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if !media.close(ctx) {
+		return 1
+	}
+	return 0
+}
