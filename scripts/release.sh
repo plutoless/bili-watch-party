@@ -8,17 +8,20 @@ unset rtc_app rtc_certificate
 rtc_approval=${BILI_RTC_RELEASE_APPROVAL_SHA256:-}
 rtc_owner_pull=${RTC_REUSE_GHCR_PUBLISH_TOKEN:-false}
 rtc_pull_preflight=false
+rtc_cache_observation=false
 case ${1:-} in
   '') ;;
   --pull-preflight) rtc_pull_preflight=true ;;
+  --pull-cache-observation) rtc_pull_preflight=true; rtc_cache_observation=true ;;
   *) exit 2 ;;
 esac
 export -n GHCR_PULL_USERNAME GHCR_PULL_TOKEN GHCR_OWNER_PULL_TOKEN
-if [[ $rtc_owner_pull == true ]]; then
+if [[ $rtc_owner_pull == true && $rtc_cache_observation == false ]]; then
   GHCR_PULL_USERNAME=plutoless
   GHCR_PULL_TOKEN=${GHCR_OWNER_PULL_TOKEN:-}
 fi
 unset GHCR_OWNER_PULL_TOKEN
+if [[ $rtc_cache_observation == true ]]; then unset GHCR_PULL_USERNAME GHCR_PULL_TOKEN; fi
 if [[ -n $rtc_approval ]]; then
   rtc_app=${AGORA_APP_ID:-}
   rtc_certificate=${AGORA_APP_CERTIFICATE:-}
@@ -36,7 +39,7 @@ checkout_sha=$(git rev-parse HEAD)
 [[ ${RELEASE_SHA:-} =~ ^[0-9a-f]{40}$ ]] ||
   fail '发布提交与验证的 SHA 不一致。'
 if [[ $rtc_owner_pull == true ]]; then
-  [[ ${GHCR_PULL_TOKEN:-} =~ ^ghp_[A-Za-z0-9]{1,100}$ &&
+  [[ ( $rtc_cache_observation == true || ${GHCR_PULL_TOKEN:-} =~ ^ghp_[A-Za-z0-9]{1,100}$ ) &&
      ${GITHUB_EVENT_NAME:-} == workflow_dispatch && ${GITHUB_REF:-} == refs/heads/main &&
      ${GITHUB_REPOSITORY:-} == plutoless/bili-watch-party && ${GITHUB_ACTOR:-} == plutoless &&
      ${GITHUB_TRIGGERING_ACTOR:-} == plutoless && ${GITHUB_SHA:-} == "$checkout_sha" ]] ||
@@ -143,7 +146,72 @@ validate_ghcr_reader() (
     }' "$headers" >/dev/null 2>&1
 )
 
+# Used only with the exact pinned deploy-rtc-gate.sh in the placement probe.
+placement_pull_failure() {
+  case "$1" in
+    'Private GHCR reader credential is unavailable.') exit 40 ;;
+    'Private GHCR login failed.') exit 41 ;;
+    'Cannot create private GHCR pull configuration.'|'Private GHCR pull configuration is unavailable.') exit 42 ;;
+    'Approved RTC image pull failed.') exit 43 ;;
+    'Pulled RTC image does not match the approved digest, image ID or Linux AMD64 platform.') exit 44 ;;
+    *) exit 1 ;;
+  esac
+}
+
+# Cache-only selector reads just the configured marker from the selected App.
+configured_release_marker() {
+  local marker
+  marker=$(docker container inspect --format \
+    '{{range .Config.Env}}{{if eq (index (split . "=") 0) "RELEASE_SHA"}}{{println (json .)}}{{end}}{{end}}' "$app") ||
+    return 1
+  [[ $marker == "\"RELEASE_SHA=$RELEASE_SHA\"" ]] || return 1
+  printf '%s\n' "$RELEASE_SHA"
+}
+
+# Amend only the exact pinned rollback prefix in cache-only mode.
+cache_rollback_selectors() {
+  local selectors=$1 lock_line=$'\nflock -sn 9\n'
+  local marker_line=$'\n''marker() { docker exec "$app" /usr/bin/printenv RELEASE_SHA; }'$'\n'
+  # Running App and Caddy inspection already binds both retained image IDs.
+  local retained_image_lines=$'
+[[ $(docker image inspect --format \'{{.Id}}\' "$app_image") == "$app_image" &&
+   $(docker image inspect --format \'{{.Id}}\' "$caddy_image") == "$caddy_image" ]]
+'
+  [[ $selectors == *"$lock_line"* && $selectors == *"$marker_line"* &&
+     $selectors == *"$retained_image_lines"* ]] || return 1
+  selectors=${selectors/"$retained_image_lines"/$'\n'}
+  selectors=${selectors/"$lock_line"/"$lock_line"$'cache_daemon=$(docker info --format "{{.ID}}")\n[[ -n $cache_daemon ]]\n'}
+  selectors=${selectors/"$marker_line"/$'\nmarker() { configured_release_marker; }\n'}
+  declare -f configured_release_marker && printf '%s\n' "$selectors"
+}
+
 # Sent as code over pinned SSH. Its only inputs are the fixed publication pins.
+observe_placed_candidate() {
+  local daemon platform resolved links present status
+  daemon=$(docker info --format '{{.ID}}') && [[ $daemon == "$cache_daemon" ]] || return 1
+  platform=$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}') &&
+    [[ $platform == linux/amd64 ]] || return 1
+  if resolved=$(docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}}' "$5"); then
+    if [[ $resolved != "linux/amd64 $6" ]]; then
+      status=identity-mismatch
+    else
+      links=$(docker image inspect --format '{{json .RepoDigests}}' "$6") || return 1
+      if printf '%s\n' "$links" | jq -es --arg ref "$5" \
+        'length == 1 and (.[0] | type == "array" and index($ref) != null)' >/dev/null; then
+        status=exact-image-cached
+      else
+        status=digest-unverified
+      fi
+    fi
+  else
+    present=$(docker image ls --all --no-trunc --format '{{.ID}}' |
+      awk -v id="$6" '$0 == id { found = 1 } END { print found ? "yes" : "no" }') || return 1
+    if [[ $present == yes ]]; then status=digest-unverified; else status=image-id-absent; fi
+  fi
+  daemon=$(docker info --format '{{.ID}}') && [[ $daemon == "$cache_daemon" ]] || return 1
+  printf 'rtc-cache-observation-v1:%s\n' "$status"
+}
+
 verify_placed_candidate() {
   umask 077
   [[ -d $config && ! -L $config && -O $config && $(private_mode "$config") == 700 ]]
@@ -161,12 +229,18 @@ verify_placed_candidate() {
       test "$RELEASE_SHA" = "$1"
       printf "%s  /app/src/server.js\n%s  /app/src/rtc-runtime.js\n" "$2" "$3" | sha256sum -c -
       exec node /app/src/server.js --check-rtc-runtime --require-playback-receipts
-    ' sh "$4" "$8" "$9" >/dev/null 2>&1
+    ' sh "$4" "$8" "$9" >/dev/null 2>&1 || return 45
   printf '%s\n' rtc-image-cached-v1
 }
 
+read_placement_receipt() {
+  head -c 128 | tr -c '[:print:]\n' '?' || return
+  # Do not close the pipe before SSH exits. A burst must not replace its status.
+  cat >/dev/null && printf '.'
+}
+
 pull_preflight() {
-  local entrypoint loader program command marker='' receipt pid ssh_status=0 sent=false
+  local entrypoint loader selectors program command marker='' receipt pid phase ssh_status=0 sent=false
   local -a pins=(
     2aaa2d844a6ea3dd9ef0b74e088acf85c7c2dedc
     sha256:2fcc3accde8f94dc831360711211bee2f9e711adc352a99dbd5f1c25e4cbe51c
@@ -186,15 +260,34 @@ pull_preflight() {
   # RTC-off check. Stop before reading media settings or invoking Compose.
   git show "$RELEASE_SHA:scripts/production-rollback-remote.sh" >"$work/rollback.sh"
   grep -Fxq 'host_env="$config/compose.env"' "$work/rollback.sh" || fail 'RTC preflight rollback boundary unavailable.'
+  selectors=$(sed '/^host_env=/,$d' "$work/rollback.sh")
   program=$(
-    sed '/^host_env=/,$d' "$work/rollback.sh" &&
-    git show "$RELEASE_SHA:scripts/deploy-rtc-gate.sh" &&
-    printf '%s\n' 'private_mode() { stat -c "%a" -- "$1"; }' 'fail() { exit 1; }' &&
-    declare -f verify_placed_candidate &&
-    printf '%s\n' 'verify_placed_candidate "$@"'
+    if [[ $rtc_cache_observation == true ]]; then
+      cache_rollback_selectors "$selectors" &&
+      declare -f observe_placed_candidate && printf '%s\n' 'observe_placed_candidate "$@"'
+    else
+      printf '%s\n' "$selectors" &&
+      git show "$RELEASE_SHA:scripts/deploy-rtc-gate.sh" &&
+      printf '%s\n' 'private_mode() { stat -c "%a" -- "$1"; }' 'fail() { placement_pull_failure "$@"; }' &&
+      declare -f placement_pull_failure verify_placed_candidate &&
+      printf '%s\n' 'verify_placed_candidate "$@"'
+    fi
   ) || fail 'RTC preflight source unavailable.'
   printf -v command "timeout -k 10s 240s env -u BASH_ENV bash --noprofile --norc -c '%s' bash" "${program//\'/\'\\\'\'}"
   printf -v command '%s %s' "$command" "${pins[*]}"
+
+  if [[ $rtc_cache_observation == true ]]; then
+    receipt=$(timeout -k 10s 260s "${ssh_command[@]}" "$command" </dev/null 2>/dev/null |
+      read_placement_receipt) || fail 'RTC cache observation unverified.'
+    case "$receipt" in
+      $'rtc-cache-observation-v1:exact-image-cached\n.'|$'rtc-cache-observation-v1:image-id-absent\n.'|\
+      $'rtc-cache-observation-v1:digest-unverified\n.'|$'rtc-cache-observation-v1:identity-mismatch\n.')
+        current_main
+        printf '%s\n' "${receipt%$'\n.'}" ;;
+      *) fail 'RTC cache observation receipt unverified.' ;;
+    esac
+    return
+  fi
 
   mkfifo "$work/pull-in" "$work/pull-out"
   timeout -k 10s 260s "${ssh_command[@]}" "$command" <"$work/pull-in" >"$work/pull-out" 2>/dev/null &
@@ -206,12 +299,31 @@ pull_preflight() {
   fi
   unset GHCR_PULL_USERNAME GHCR_PULL_TOKEN
   exec 7>&-
-  receipt=$(head -c 128 <&6 && printf '.')
+  receipt=$(read_placement_receipt <&6)
   exec 6<&-
   wait "$pid" || ssh_status=$?
   [[ $sent == true ]] || fail 'RTC preflight refused before credential transfer.'
-  [[ $ssh_status == 0 && $receipt == $'rtc-image-cached-v1\n.' ]] ||
-    fail 'RTC preflight did not verify the pinned image and loader.'
+  if [[ $ssh_status != 0 || $receipt != $'rtc-image-cached-v1\n.' ]]; then
+    if [[ $receipt != . && $receipt != $'Cannot remove private GHCR pull configuration.\n.' ]]; then
+      fail 'rtc-placement:receipt-unverified'
+    fi
+    case "$ssh_status" in
+      40) phase=credential-reply ;;
+      41) phase=private-login ;;
+      42) phase=private-config ;;
+      43) phase=registry-pull ;;
+      44) phase=image-identity ;;
+      45) phase=isolated-loader ;;
+      124|137) phase=timeout-or-kill-origin-unverified ;;
+      255) phase=ssh-session ;;
+      0) phase=receipt-unverified ;;
+      *) phase=remote-unclassified ;;
+    esac
+    if [[ $receipt != . ]]; then
+      if [[ $ssh_status == 1 ]]; then phase=private-cleanup; else phase+=+private-cleanup; fi
+    fi
+    fail "rtc-placement:$phase"
+  fi
   printf '%s\n' 'RTC preflight verified the pinned Linux AMD64 image and loader.'
 }
 

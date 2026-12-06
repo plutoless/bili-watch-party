@@ -15,6 +15,11 @@ on:
         type: boolean
         default: false
 
+      pull_cache_observation:
+        description: Observe only the exact Item 116 image on the pinned daemon
+        type: boolean
+        default: false
+
 permissions:
   contents: read
 
@@ -22,7 +27,7 @@ jobs:
   verify:
     # Fork PR closures use this trusted workflow. Never check out the PR head.
     if: >-
-      (!inputs.pull_preflight) && (
+      (!inputs.pull_preflight && !inputs.pull_cache_observation) && (
       (github.event_name == 'pull_request_target' &&
        github.event.pull_request.merged == true &&
        github.event.pull_request.base.ref == 'main') ||
@@ -79,7 +84,7 @@ jobs:
 
   deploy:
     needs: verify
-    if: ${{ !inputs.pull_preflight && needs.verify.result == 'success' && needs.verify.outputs.docs_only != 'true' }}
+    if: ${{ !inputs.pull_preflight && !inputs.pull_cache_observation && needs.verify.result == 'success' && needs.verify.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: production
@@ -128,7 +133,8 @@ jobs:
 
   pull_preflight:
     if: >-
-      github.event_name == 'workflow_dispatch' && inputs.pull_preflight && !inputs.reuse_ghcr_publish_token &&
+      github.event_name == 'workflow_dispatch' && (inputs.pull_preflight != inputs.pull_cache_observation) &&
+      !inputs.reuse_ghcr_publish_token &&
       github.repository == 'plutoless/bili-watch-party' && github.ref == 'refs/heads/main' &&
       github.actor == 'plutoless' && github.triggering_actor == 'plutoless' && github.run_attempt == 1 &&
       vars.BILI_RTC_RELEASE_APPROVAL_SHA256 == ''
@@ -147,12 +153,13 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Verify the exact image on the pinned production daemon
-        run: bash scripts/release.sh --pull-preflight
+        run: bash scripts/release.sh "$PLACEMENT_OPERATION"
         env:
+          PLACEMENT_OPERATION: ${{ inputs.pull_cache_observation && '--pull-cache-observation' || '--pull-preflight' }}
           RELEASE_SHA: c4ff7814f81980a7d24726d079626f07addb9b5f
           RTC_REUSE_GHCR_PUBLISH_TOKEN: 'true'
           RTC_APPROVAL_CONFIGURED: ${{ vars.BILI_RTC_RELEASE_APPROVAL_SHA256 != '' }}
-          GHCR_OWNER_PULL_TOKEN: ${{ vars.BILI_RTC_RELEASE_APPROVAL_SHA256 == '' && secrets.GHCR_PUBLISH_TOKEN || '' }}
+          GHCR_OWNER_PULL_TOKEN: ${{ inputs.pull_preflight && vars.BILI_RTC_RELEASE_APPROVAL_SHA256 == '' && secrets.GHCR_PUBLISH_TOKEN || '' }}
           DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
           DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
