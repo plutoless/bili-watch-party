@@ -69,8 +69,6 @@ case "$read_status" in
   0) ;;
   30) fail remote-lock ;;
   31) fail remote-config ;;
-  32) fail remote-identity ;;
-  33) fail remote-abi ;;
   34) fail remote-receipt ;;
   124) fail remote-read-timeout ;;
   137) fail remote-read-interrupted ;;
@@ -78,7 +76,7 @@ case "$read_status" in
 esac
 
 # Reconstruct the single public receipt from bounded, allowlisted fields.
-tail -n +2 "$work/receipt" 2>/dev/null | jq -es --arg signer "${SIGNER_CONFIGURED:-}" '
+public_receipt=$(tail -n +2 "$work/receipt" 2>/dev/null | jq -es --arg signer "${SIGNER_CONFIGURED:-}" '
   def value($pattern): if type == "string" and test("\\A(" + $pattern + ")\\z") then . else "unknown" end;
   def status($choices): . as $v | if $choices | index($v) then $v else "unknown" end;
   def version: value("[0-9]{1,3}(\\.[0-9]{1,3}){1,2}");
@@ -93,29 +91,51 @@ tail -n +2 "$work/receipt" 2>/dev/null | jq -es --arg signer "${SIGNER_CONFIGURE
       then $cache[$name] else "unknown" end
     )}) | from_entries;
   def matches($required): if . == "unknown" then null else . == $required end;
+  def lookup: status(["found", "missing", "multiple", "invalid", "unavailable"]);
+  def inspection: status(["healthy", "starting", "unhealthy", "no-check-configured", "not-running",
+    "not-checked", "invalid", "unavailable"]);
+  def recheck: status(["unchanged", "changed", "unverified", "not-checked"]);
   select(length == 1 and (.[0] | type == "object")) | .[0] |
   {
+    app_lookup: (.app_lookup | lookup), caddy_lookup: (.caddy_lookup | lookup),
+    app_inspect: (.app_inspect | inspection), caddy_inspect: (.caddy_inspect | inspection),
+    app_recheck: (.app_recheck | recheck), caddy_recheck: (.caddy_recheck | recheck),
+    release_marker: (.release_marker | status(["valid", "invalid", "unavailable", "not-checked"])),
+    release_recheck: (.release_recheck | recheck),
+    abi_probe: (.abi_probe | status(["sampled", "failed", "withheld", "not-checked"]))
+  } as $observed |
+  select(all($observed[]; . != "unknown")) |
+  ($observed.app_lookup == "found" and $observed.app_inspect == "healthy" and
+    $observed.app_recheck == "unchanged" and $observed.release_marker == "valid" and
+    $observed.release_recheck == "unchanged" and
+    (.app_image | image) != "unknown" and (.release | value("[0-9a-f]{40}")) != "unknown") as $app_stable |
+  ($observed.caddy_lookup == "found" and $observed.caddy_recheck == "unchanged" and
+    (.caddy_image | image) != "unknown" and
+    ($observed.caddy_inspect == "healthy" or $observed.caddy_inspect == "no-check-configured")) as $caddy_stable |
+  (if $app_stable then . else {} end) as $app |
+  (if $app_stable and $observed.abi_probe == "sampled" then . else {} end) as $abi |
+  {
     docker_host: (.docker_host | platform),
-    app_image_platform: (.app_image_platform | platform),
-    app_node_platform: (.app_node_platform | platform),
-    app_image: (.app_image | image),
-    caddy_image: (.caddy_image | image),
-    caddy_health: (.caddy_health | status(["healthy", "no-check-configured"])),
-    release: (.release | value("[0-9a-f]{40}")),
-    app_uid: (.app_uid | value("(0|[1-9][0-9]{0,9})")),
-    node: (.node | value("v[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}")),
-    node_modules_abi: (.node_modules_abi | value("[0-9]{1,3}")),
-    napi: (.napi | value("[0-9]{1,2}")),
-    glibc: (.glibc | version),
-    ffmpeg: (.ffmpeg | toolVersion),
-    ffprobe: (.ffprobe | toolVersion),
-    libav_sonames: (.libav_sonames | sonames),
-    item114_app_loader: (.item114_app_loader | status(["exact-reviewed-bytes", "released-predecessor", "other"])),
+    app_image_platform: ($app.app_image_platform | platform),
+    app_node_platform: ($abi.app_node_platform | platform),
+    app_image: ($app.app_image | image),
+    caddy_image: (if $caddy_stable then .caddy_image else "unknown" end),
+    caddy_health: (if $caddy_stable then $observed.caddy_inspect else "unknown" end),
+    release: ($app.release | value("[0-9a-f]{40}")),
+    app_uid: ($abi.app_uid | value("(0|[1-9][0-9]{0,9})")),
+    node: ($abi.node | value("v[0-9]{1,3}\\.[0-9]{1,3}\\.[0-9]{1,3}")),
+    node_modules_abi: ($abi.node_modules_abi | value("[0-9]{1,3}")),
+    napi: ($abi.napi | value("[0-9]{1,2}")),
+    glibc: ($abi.glibc | version),
+    ffmpeg: ($abi.ffmpeg | toolVersion),
+    ffprobe: ($abi.ffprobe | toolVersion),
+    libav_sonames: ($abi.libav_sonames | sonames),
+    item114_app_loader: ($abi.item114_app_loader | status(["exact-reviewed-bytes", "released-predecessor", "other"])),
     signer_configured: (if $signer == "true" then "both-present"
       elif $signer == "false" then "incomplete" else "unknown" end),
-    signer_validated: "unverified"
-  } |
-  select(all(.app_image, .caddy_image, .caddy_health, .release; . != "unknown")) |
+    signer_validated: "unverified",
+    release_gate: "not-assessed"
+  } + $observed |
   [
     ((.docker_host, .app_image_platform, .app_node_platform) | matches("linux/arm64")),
     (.app_uid | matches("1000")), (.node | matches("v24.23.0")),
@@ -123,9 +143,15 @@ tail -n +2 "$work/receipt" 2>/dev/null | jq -es --arg signer "${SIGNER_CONFIGURE
     ((.ffmpeg, .ffprobe) | matches("5.1.9-0+deb12u1")),
     (.libav_sonames[] | matches(true))
   ] as $checks |
+  .receipt_status = (
+    if $app_stable and $caddy_stable and all($checks[]; . != null) and .item114_app_loader != "unknown"
+    then "complete" else "partial" end
+  ) |
   .item114_app_abi = (
     if any($checks[]; . == false) then "mismatch"
     elif all($checks[]; . == true) then "matches-observed-requirements"
     else "unknown" end
   )
-' 2>/dev/null || fail receipt-invalid
+' 2>/dev/null) || fail receipt-invalid
+printf '%s\n' "$public_receipt"
+printf '%s\n' "$public_receipt" | jq -e '.receipt_status == "complete"' >/dev/null 2>&1 || fail receipt-partial

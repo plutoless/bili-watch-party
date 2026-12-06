@@ -23,36 +23,94 @@ project_file="$HOME/.config/bili-watch-party/compose-project"
 project=$(<"$project_file")
 [[ $project =~ ^[a-z0-9][a-z0-9_-]*$ ]]
 
-container() {
-  local id
-  id=$(docker ps -q --no-trunc --filter "label=com.docker.compose.project=$project" \
-    --filter "label=com.docker.compose.service=$1") &&
-    [[ $id =~ ^[0-9a-f]{64}$ ]] && printf '%s\n' "$id"
-}
-
-identity() {
-  docker container inspect --format '{{if eq .State.Status "running"}}{{.Image}} {{if .State.Health}}{{.State.Health.Status}}{{else}}no-check-configured{{end}}{{end}}' "$1"
-}
-
-phase=32
-app=$(container app)
-caddy=$(container caddy)
-app_identity=$(identity "$app")
-caddy_identity=$(identity "$caddy")
-[[ $app_identity =~ ^sha256:[0-9a-f]{64}\ healthy$ &&
-   $caddy_identity =~ ^sha256:[0-9a-f]{64}\ (healthy|no-check-configured)$ ]]
-app_image=${app_identity%% *}
-caddy_image=${caddy_identity%% *}
-caddy_health=${caddy_identity#* }
-release=$(docker exec "$app" /usr/bin/printenv RELEASE_SHA)
-[[ $release =~ ^[0-9a-f]{40}$ ]]
+phase=34
 host_platform=$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}' || :)
-image_platform=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$app_image" || :)
+
+# Match Compose ps without reading private Compose inputs or accepting one-offs.
+snapshot() {
+  local ids raw
+  local format='{{.Image}} {{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{else}}no-check-configured{{end}}'
+  local pattern='^(sha256:[0-9a-f]{64}) ([a-z]+) (healthy|starting|unhealthy|no-check-configured)'
+  if [[ $1 == app ]]; then
+    format+=' {{.State.StartedAt}}'
+    pattern+=' [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})'
+  fi
+  snapshot_id='' snapshot_identity='' snapshot_image=''
+  snapshot_inspect=not-checked
+  if ! ids=$(docker ps -q --no-trunc --filter "label=com.docker.compose.project=$project" \
+      --filter "label=com.docker.compose.service=$1" --filter label=com.docker.compose.config-hash \
+      --filter label=com.docker.compose.oneoff=False); then
+    snapshot_lookup=unavailable
+  elif [[ -z $ids ]]; then
+    snapshot_lookup=missing
+  elif [[ $ids == *$'\n'* ]]; then
+    snapshot_lookup=multiple
+  elif [[ ! $ids =~ ^[0-9a-f]{64}$ ]]; then
+    snapshot_lookup=invalid
+  else
+    snapshot_lookup=found snapshot_id=$ids
+    if ! raw=$(docker container inspect --format "$format" "$ids"); then
+      snapshot_inspect=unavailable
+    elif [[ ! $raw =~ $pattern$ || ($1 == app && $raw == *" 0001-"*) ]]; then
+      snapshot_inspect=invalid
+    else
+      snapshot_identity=$raw snapshot_image=${BASH_REMATCH[1]}
+      snapshot_inspect=${BASH_REMATCH[3]}
+      if [[ ${BASH_REMATCH[2]} != running ]]; then snapshot_inspect=not-running; fi
+    fi
+  fi
+}
+
+recheck() {
+  if [[ -z $2 ]]; then
+    printf 'not-checked\n'
+    return
+  fi
+  snapshot "$1"
+  if [[ -z $snapshot_id ]]; then
+    printf 'unverified\n'
+  elif [[ $snapshot_id != "$2" ]]; then
+    printf 'changed\n'
+  elif [[ -z $3 || -z $snapshot_identity ]]; then
+    printf 'unverified\n'
+  elif [[ $snapshot_identity != "$3" ]]; then
+    printf 'changed\n'
+  else
+    printf 'unchanged\n'
+  fi
+}
+
+read_release() {
+  if ! observed_release=$(docker exec "$1" /usr/bin/printenv RELEASE_SHA); then
+    marker_status=unavailable
+  elif [[ ! $observed_release =~ ^[0-9a-f]{40}$ ]]; then
+    marker_status=invalid
+  else
+    marker_status=valid
+  fi
+}
+
+snapshot app
+app=$snapshot_id app_identity=$snapshot_identity app_image=$snapshot_image
+app_lookup=$snapshot_lookup app_inspect=$snapshot_inspect
+snapshot caddy
+caddy=$snapshot_id caddy_identity=$snapshot_identity caddy_image=$snapshot_image
+caddy_lookup=$snapshot_lookup caddy_inspect=$snapshot_inspect
+
+release_marker=not-checked release='' image_platform=''
+if [[ $app_inspect == healthy ]]; then
+  read_release "$app"
+  release_marker=$marker_status
+  if [[ $marker_status == valid ]]; then
+    release=$observed_release
+    image_platform=$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$app_image" || :)
+  fi
+fi
 
 # Run a fixed probe as the image user with a clean environment. Hash only the
 # named loader source and emit a comparison status. The loader is never run.
-phase=33
-abi=$(docker exec "$app" /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin LC_ALL=C /usr/local/bin/node -e '
+read_abi() {
+  docker exec "$1" /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin LC_ALL=C /usr/local/bin/node -e '
   const { spawnSync } = require("node:child_process");
   const fs = require("node:fs");
   const { createHash } = require("node:crypto");
@@ -97,19 +155,57 @@ abi=$(docker exec "$app" /usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin LC_AL
     libav_sonames: libraries ? Object.fromEntries(sonames.map(name => [name, cache.has(name)])) : null,
     item114_app_loader: loaderIdentity()
   }));
-')
+'
+}
 
-# Confirm that the sampled containers are still current and available.
-phase=32
-[[ $(container app) == "$app" && $(container caddy) == "$caddy" &&
-   $(identity "$app") == "$app_identity" && $(identity "$caddy") == "$caddy_identity" ]]
-
-phase=34
-printf '%s\n' "$abi" | jq -ce --arg host "$host_platform" --arg platform "$image_platform" \
-  --arg app "$app_image" --arg caddy "$caddy_image" --arg health "$caddy_health" --arg release "$release" '
-    {
-      docker_host: $host, app_image_platform: $platform, app_image: $app, caddy_image: $caddy,
-      caddy_health: $health, release: $release,
+abi='{}' abi_probe=not-checked
+if [[ $release_marker == valid ]]; then
+  if abi=$(read_abi "$app" | head -c 4097 | jq -Rces '
+    select(utf8bytelength <= 4096) | fromjson | select(type == "object") | {
       app_node_platform, app_uid, node, node_modules_abi, napi, glibc, ffmpeg, ffprobe, libav_sonames,
       item114_app_loader
-    }'
+    }'); then
+    abi_probe=sampled
+  else
+    abi='{}' abi_probe=failed
+  fi
+fi
+
+# The App identity and start generation must still match after all other reads.
+caddy_recheck=$(recheck caddy "$caddy" "$caddy_identity")
+release_recheck=not-checked
+if [[ $release_marker == valid ]]; then
+  read_release "$app"
+  if [[ $marker_status != valid ]]; then
+    release_recheck=unverified
+  elif [[ $observed_release != "$release" ]]; then
+    release_recheck=changed
+  else
+    release_recheck=unchanged
+  fi
+fi
+app_recheck=$(recheck app "$app" "$app_identity")
+if [[ $app_recheck != unchanged || $release_recheck != unchanged ]]; then
+  release='' app_image='' image_platform='' abi='{}'
+  if [[ $abi_probe == sampled ]]; then abi_probe=withheld; fi
+fi
+if [[ $caddy_recheck != unchanged || ($caddy_inspect != healthy && $caddy_inspect != no-check-configured) ]]; then
+  caddy_image=''
+fi
+
+phase=34
+printf '%s\n' "$abi" | jq -c --arg host "$host_platform" --arg platform "$image_platform" \
+  --arg app "$app_image" --arg caddy "$caddy_image" --arg release "$release" \
+  --arg app_lookup "$app_lookup" --arg caddy_lookup "$caddy_lookup" \
+  --arg app_inspect "$app_inspect" --arg caddy_inspect "$caddy_inspect" \
+  --arg app_recheck "$app_recheck" --arg caddy_recheck "$caddy_recheck" \
+  --arg release_marker "$release_marker" --arg release_recheck "$release_recheck" \
+  --arg abi_probe "$abi_probe" '
+    {
+      docker_host: $host, app_image_platform: $platform, app_image: $app, caddy_image: $caddy,
+      release: $release,
+      app_lookup: $app_lookup, caddy_lookup: $caddy_lookup,
+      app_inspect: $app_inspect, caddy_inspect: $caddy_inspect,
+      app_recheck: $app_recheck, caddy_recheck: $caddy_recheck,
+      release_marker: $release_marker, release_recheck: $release_recheck, abi_probe: $abi_probe
+    } + .'
