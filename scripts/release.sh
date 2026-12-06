@@ -55,12 +55,14 @@ if [[ $rtc_owner_pull == true ]]; then
          ( $rtc_cache_only == true && $RELEASE_SHA == c4ff7814f81980a7d24726d079626f07addb9b5f ) ) ]] ||
       fail 'Item 116 preflight requires the first attempt, the pinned release and no activation approval.'
   else
-    [[ -n $rtc_approval ]] || fail 'Item 116 owner pull is unavailable for this dispatch.'
+    [[ -n $rtc_approval && $RELEASE_SHA == 1ca1d5d51b844999d0be62986e5b000e7071e46c ]] ||
+      fail 'Item 116 owner pull is unavailable for this dispatch.'
   fi
-  # Archive the qualified image's original source and use current main only for transport.
+  # Archive the qualified image's original source. Only these paths carry transport changes.
   git merge-base --is-ancestor "$RELEASE_SHA" "$checkout_sha" &&
     git diff --quiet --no-ext-diff --no-textconv "$RELEASE_SHA" "$checkout_sha" -- \
-      ':(exclude).github/workflows/release.yml' ':(exclude)scripts/release.sh' ||
+      ':(exclude).github/workflows/release.yml' ':(exclude)scripts/release.sh' \
+      ':(exclude)scripts/deploy-rtc-gate.sh' ||
     fail 'Item 116 source differs from the qualified release outside transport files.'
 else
   [[ $rtc_owner_pull == false && $rtc_pull_preflight == false && $checkout_sha == "$RELEASE_SHA" ]] ||
@@ -655,6 +657,13 @@ read_placement_receipt() {
   cat >/dev/null && printf '.'
 }
 
+item116_successor_pins() {
+  printf '%s %s %s\n' \
+    ghcr.io/plutoless/bili-watch-party@sha256:e2ba8bc786aab8fa7bd8b7f1e06f8dce0e13665c1c2973291e25d8c50ef6f09b \
+    sha256:06e50568454de4bb2a588b5e34bd2724f33d080b191e07ebafef5a6098f0f635 \
+    5fbf4e31ac6d9e57511ba8daf7bedd327a8f9631b531bd7ba91acd2dc4322437
+}
+
 pull_preflight() {
   local entrypoint loader selectors program command marker='' receipt pid phase ssh_status=0 sent=false
   local lock_line=$'\nflock -sn 9\n'
@@ -671,11 +680,10 @@ pull_preflight() {
       97bb51f83e7ae520f3868075a474f5325480eecdbd23fe3a10cdae73fc0c3c3b
     )
   else
-    pins+=(
-      ghcr.io/plutoless/bili-watch-party@sha256:e2ba8bc786aab8fa7bd8b7f1e06f8dce0e13665c1c2973291e25d8c50ef6f09b
-      sha256:06e50568454de4bb2a588b5e34bd2724f33d080b191e07ebafef5a6098f0f635
-      5fbf4e31ac6d9e57511ba8daf7bedd327a8f9631b531bd7ba91acd2dc4322437
-    )
+    local -a successor_pins
+    IFS=' ' read -r -a successor_pins < <(item116_successor_pins) &&
+      [[ ${#successor_pins[@]} == 3 ]] || fail 'RTC successor pins unavailable.'
+    pins+=("${successor_pins[@]}")
   fi
   entrypoint=$(git show "$RELEASE_SHA:src/server.js" | sha256sum)
   loader=$(git show "$RELEASE_SHA:src/rtc-runtime.js" | sha256sum)
@@ -856,6 +864,19 @@ prepare_ssh
 git archive --format=tar --output="$work/backend.tar" "$RELEASE_SHA" \
   Dockerfile .dockerignore compose.yaml compose.release.yaml compose.rtc.yaml compose.rtc.registry.yaml compose.rtc.release.yaml compose.rtc.rollback.yaml \
   Caddyfile package.json package-lock.json src public native/opening/startup-profile.mjs scripts/deploy-backend.sh scripts/deploy-rtc-gate.sh
+if [[ $rtc_owner_pull == true ]]; then
+  # Replace only the release gate with the checked-out transport revision. App and Compose
+  # inputs, the backend launcher, and the web archive still come from the qualified SHA.
+  mkdir "$work/backend-archive"
+  tar -xpf "$work/backend.tar" -C "$work/backend-archive"
+  {
+    git show "$checkout_sha:scripts/deploy-rtc-gate.sh" &&
+      printf '\n%s\n' 'rtc_owner_activation=true' &&
+      declare -f item116_successor_pins pinned_placement_docker placement_store_snapshot placement_store \
+        inspect_placed_image placement_image_matches run_placed_loader
+  } >"$work/backend-archive/scripts/deploy-rtc-gate.sh" || fail 'RTC activation transport cannot be archived.'
+  tar -cf "$work/backend.tar" -C "$work/backend-archive" .
+fi
 mkdir -p "$work/web/.vercel"
 git archive "$RELEASE_SHA" vercel.json package.json package-lock.json public scripts/build-web.js src/rtc-web.js web |
   tar -x -C "$work/web"
@@ -968,9 +989,9 @@ if [[ $ci_r2 == 1 && $(active_web) != "$prior" ]]; then
   fail '正式网页部署已变化，未启用 CI 的 R2 配置。'
 fi
 if [[ -n $rtc_approval ]]; then
-  [[ $prior =~ ^dpl_[A-Za-z0-9]+$ && $(active_web) == "$prior" ]] ||
+  [[ $prior =~ ^dpl_[A-Za-z0-9]+$ ]] && current_prior=$(active_web) && [[ $current_prior == "$prior" ]] ||
     fail 'RTC release requires a stable web rollback deployment.'
-  [[ $(vercel_api "/v13/deployments/$prior") == 200 ]] &&
+  prior_status=$(vercel_api "/v13/deployments/$prior") && [[ $prior_status == 200 ]] &&
     jq -e --arg id "$prior" --arg project "$VERCEL_PROJECT_ID" \
       '.id == $id and .projectId == $project and .target == "production" and .readyState == "READY"' \
       "$work/vercel-response" >/dev/null 2>&1 || fail 'RTC web rollback deployment is unavailable.'
@@ -981,8 +1002,10 @@ remote_command='set +x
   umask 077
   root="$HOME/.local/share/bili-watch-party-deploy"
   private_dir() {
-    [[ -d $1 && ! -L $1 && -O $1 &&
-       $(stat -c "%a" "$1" 2>/dev/null || stat -f "%Lp" "$1" 2>/dev/null) == 700 ]]
+    local mode
+    [[ -d $1 && ! -L $1 && -O $1 ]] &&
+      { mode=$(stat -c "%a" "$1" 2>/dev/null) || mode=$(stat -f "%Lp" "$1" 2>/dev/null); } &&
+      [[ $mode == 700 ]]
   }
   IFS= read -r ci_r2
   case "$ci_r2" in
@@ -1079,7 +1102,8 @@ if [[ -n $rtc_approval ]]; then
   fi
   while IFS= read -r backend_line <&6; do
     if [[ $backend_line == 'rtc-ghcr-reader-v1' ]]; then
-      if (( archive_status == 0 )) && validate_ghcr_reader; then
+      if (( archive_status == 0 )) && { [[ $rtc_owner_pull == false ]] || (current_main); } &&
+        validate_ghcr_reader && { [[ $rtc_owner_pull == false ]] || (current_main); }; then
         (printf '%s\n' "$GHCR_PULL_USERNAME" "$GHCR_PULL_TOKEN" >&7) || :
       fi
       unset GHCR_PULL_USERNAME GHCR_PULL_TOKEN
