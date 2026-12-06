@@ -1,0 +1,70 @@
+name: Qualify RTC image or prepare private package
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Exact current main SHA reviewed for this operation
+        type: string
+        required: true
+      operation:
+        description: Build and qualify locally on the runner, or prepare the GHCR namespace with an inert marker
+        type: choice
+        default: qualify
+        options:
+          - qualify
+          - prepare-package
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: publish-rtc-image
+  cancel-in-progress: false
+
+jobs:
+  qualify:
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'qualify' && github.repository == 'plutoless/bili-watch-party' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check the reviewed current main revision
+        env:
+          REVIEWED_SHA: ${{ inputs.release }}
+        run: |
+          test "$REVIEWED_SHA" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git ls-remote --exit-code https://github.com/plutoless/bili-watch-party.git refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+      - name: Native App loader checks without publication
+        run: |
+          bash scripts/build-rtc-image.sh "$GITHUB_SHA" "$RUNNER_TEMP/rtc-image-receipt.json"
+          jq -r '"Source SHA: \(.sourceSha)\nImage ID: \(.imageId)\nRTC manifest SHA-256: \(.manifestSha256)\n\(.platform), UID \(.uid). Loader positive: \(.positive). Wrong digest: \(.wrongDigest)."' \
+            "$RUNNER_TEMP/rtc-image-receipt.json" >>"$GITHUB_STEP_SUMMARY"
+
+  prepare-package:
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'prepare-package' && github.repository == 'plutoless/bili-watch-party' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Prepare the exact package with an inert marker only
+        env:
+          REVIEWED_SHA: ${{ inputs.release }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$REVIEWED_SHA" = "$GITHUB_SHA"
+          bash scripts/prepare-rtc-package.sh
