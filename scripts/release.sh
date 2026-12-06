@@ -8,20 +8,22 @@ unset rtc_app rtc_certificate
 rtc_approval=${BILI_RTC_RELEASE_APPROVAL_SHA256:-}
 rtc_owner_pull=${RTC_REUSE_GHCR_PUBLISH_TOKEN:-false}
 rtc_pull_preflight=false
-rtc_cache_observation=false
+rtc_cache_only=false
+rtc_cached_loader=false
 case ${1:-} in
   '') ;;
   --pull-preflight) rtc_pull_preflight=true ;;
-  --pull-cache-observation) rtc_pull_preflight=true; rtc_cache_observation=true ;;
+  --pull-cache-observation) rtc_pull_preflight=true; rtc_cache_only=true ;;
+  --cached-loader-preflight) rtc_pull_preflight=true; rtc_cache_only=true; rtc_cached_loader=true ;;
   *) exit 2 ;;
 esac
 export -n GHCR_PULL_USERNAME GHCR_PULL_TOKEN GHCR_OWNER_PULL_TOKEN
-if [[ $rtc_owner_pull == true && $rtc_cache_observation == false ]]; then
+if [[ $rtc_owner_pull == true && $rtc_cache_only == false ]]; then
   GHCR_PULL_USERNAME=plutoless
   GHCR_PULL_TOKEN=${GHCR_OWNER_PULL_TOKEN:-}
 fi
 unset GHCR_OWNER_PULL_TOKEN
-if [[ $rtc_cache_observation == true ]]; then unset GHCR_PULL_USERNAME GHCR_PULL_TOKEN; fi
+if [[ $rtc_cache_only == true ]]; then unset GHCR_PULL_USERNAME GHCR_PULL_TOKEN; fi
 if [[ -n $rtc_approval ]]; then
   rtc_app=${AGORA_APP_ID:-}
   rtc_certificate=${AGORA_APP_CERTIFICATE:-}
@@ -39,7 +41,7 @@ checkout_sha=$(git rev-parse HEAD)
 [[ ${RELEASE_SHA:-} =~ ^[0-9a-f]{40}$ ]] ||
   fail '发布提交与验证的 SHA 不一致。'
 if [[ $rtc_owner_pull == true ]]; then
-  [[ ( $rtc_cache_observation == true || ${GHCR_PULL_TOKEN:-} =~ ^ghp_[A-Za-z0-9]{1,100}$ ) &&
+  [[ ( $rtc_cache_only == true || ${GHCR_PULL_TOKEN:-} =~ ^ghp_[A-Za-z0-9]{1,100}$ ) &&
      ${GITHUB_EVENT_NAME:-} == workflow_dispatch && ${GITHUB_REF:-} == refs/heads/main &&
      ${GITHUB_REPOSITORY:-} == plutoless/bili-watch-party && ${GITHUB_ACTOR:-} == plutoless &&
      ${GITHUB_TRIGGERING_ACTOR:-} == plutoless && ${GITHUB_SHA:-} == "$checkout_sha" ]] ||
@@ -185,16 +187,21 @@ cache_rollback_selectors() {
   declare -f configured_release_marker && printf '%s\n' "$selectors"
 }
 
+inspect_placed_image() {
+  local image_format
+  printf -v image_format '[{{json .Os}},{{json .Architecture}},{{json .Id}},
+    {{ $match := false }}{{ range .RepoDigests }}{{ if eq . "%s" }}{{ $match = true }}{{ end }}{{ end }}
+    {{ json $match }}]' "$1"
+  docker image inspect --format "$image_format" "$1"
+}
+
 # Sent as code over pinned SSH. Its only inputs are the fixed publication pins.
 observe_placed_candidate() {
-  local daemon platform image_format resolved links present status observation engine_info version store
+  local daemon platform resolved links present status observation engine_info version store
   daemon=$(docker info --format '{{.ID}}') && [[ $daemon == "$cache_daemon" ]] || return 1
   platform=$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}') &&
     [[ $platform == linux/amd64 ]] || return 1
-  printf -v image_format '[{{json .Os}},{{json .Architecture}},{{json .Id}},
-    {{ $match := false }}{{ range .RepoDigests }}{{ if eq . "%s" }}{{ $match = true }}{{ end }}{{ end }}
-    {{ json $match }}]' "$5"
-  if resolved=$(docker image inspect --format "$image_format" "$5"); then
+  if resolved=$(inspect_placed_image "$5"); then
     observation=$(printf '%s\n' "$resolved" | jq -ers --arg config "$6" --arg manifest "${5##*@}" '
       select(length == 1 and (.[0] | type == "array" and length == 4)) | .[0] |
       [
@@ -243,6 +250,46 @@ observe_placed_candidate() {
   printf 'rtc-cache-observation-v1:%s\n' "$status"
 }
 
+run_placed_loader() {
+  local candidate=$1 source=$2 entrypoint=$3 loader=$4
+  shift 4
+  docker run --rm --pull=never --network none --read-only --user 1000:1000 --tmpfs "$rtc_scratch" \
+    --cap-drop ALL --security-opt no-new-privileges "$@" \
+    -e BILI_RTC_RUNTIME=owned -e BILI_RTC_RUNTIME_SHA256 \
+    -e "AGORA_APP_ID=$rtc_probe_key" -e "AGORA_APP_CERTIFICATE=$rtc_probe_key" \
+    --entrypoint /bin/sh "$candidate" -ec '
+      test "$RELEASE_SHA" = "$1"
+      printf "%s  /app/src/server.js\n%s  /app/src/rtc-runtime.js\n" "$2" "$3" | sha256sum -c -
+      exec node /app/src/server.js --check-rtc-runtime --require-playback-receipts
+    ' sh "$source" "$entrypoint" "$loader" >/dev/null 2>&1
+}
+
+verify_cached_candidate() {
+  local ref=$5 config_id=$6 store expected_id snapshot platform resolved current
+  local info_format='{{.ID}}|{{.Driver}}|{{range .DriverStatus}}{{if eq (index . 0) "driver-type"}}{{index . 1}}{{end}}{{end}}'
+  platform=$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}') &&
+    [[ $platform == linux/amd64 ]] || return 44
+  snapshot=$(docker info --format "$info_format") || return 46
+  # The exact published single manifest commits to the approved OCI config.
+  # Local snapshotters avoid image mounts that can fetch layers from a registry.
+  case "$snapshot" in
+    "$cache_daemon|overlayfs|io.containerd.snapshotter.v1")
+      store=containerd expected_id=${ref##*@} ;;
+    "$cache_daemon|overlay2|")
+      store=classic expected_id=$config_id ;;
+    *) return 46 ;;
+  esac
+  resolved=$(inspect_placed_image "$ref") &&
+    printf '%s\n' "$resolved" | jq -es --arg id "$expected_id" \
+      'length == 1 and .[0] == ["linux", "amd64", $id, true]' >/dev/null || return 44
+  current=$(docker info --format "$info_format") && [[ $current == "$snapshot" ]] || return 46
+  export BILI_RTC_RUNTIME_SHA256=$7
+  run_placed_loader "$ref" "$4" "$8" "$9" --platform linux/amd64 --no-healthcheck --log-driver none ||
+    return 45
+  current=$(docker info --format "$info_format") && [[ $current == "$snapshot" ]] || return 46
+  printf 'rtc-cached-loader-v1:verified:%s\n' "$store"
+}
+
 verify_placed_candidate() {
   umask 077
   [[ -d $config && ! -L $config && -O $config && $(private_mode "$config") == 700 ]]
@@ -252,15 +299,7 @@ verify_placed_candidate() {
   exec 7<&0 </dev/null
   pull_rtc_candidate
   exec 7<&-
-  docker run --rm --pull=never --network none --read-only --user 1000:1000 --tmpfs "$rtc_scratch" \
-    --cap-drop ALL --security-opt no-new-privileges \
-    -e BILI_RTC_RUNTIME=owned -e BILI_RTC_RUNTIME_SHA256 \
-    -e "AGORA_APP_ID=$rtc_probe_key" -e "AGORA_APP_CERTIFICATE=$rtc_probe_key" \
-    --entrypoint /bin/sh "$rtc_image_id" -ec '
-      test "$RELEASE_SHA" = "$1"
-      printf "%s  /app/src/server.js\n%s  /app/src/rtc-runtime.js\n" "$2" "$3" | sha256sum -c -
-      exec node /app/src/server.js --check-rtc-runtime --require-playback-receipts
-    ' sh "$4" "$8" "$9" >/dev/null 2>&1 || return 45
+  run_placed_loader "$rtc_image_id" "$4" "$8" "$9" || return 45
   printf '%s\n' rtc-image-cached-v1
 }
 
@@ -293,31 +332,53 @@ pull_preflight() {
   grep -Fxq 'host_env="$config/compose.env"' "$work/rollback.sh" || fail 'RTC preflight rollback boundary unavailable.'
   selectors=$(sed '/^host_env=/,$d' "$work/rollback.sh")
   program=$(
-    if [[ $rtc_cache_observation == true ]]; then
-      cache_rollback_selectors "$selectors" &&
-      declare -f observe_placed_candidate && printf '%s\n' 'observe_placed_candidate "$@"'
+    if [[ $rtc_cache_only == true ]]; then
+      cache_rollback_selectors "$selectors" && declare -f inspect_placed_image || exit 1
+      if [[ $rtc_cached_loader == true ]]; then
+        git show "$RELEASE_SHA:scripts/deploy-rtc-gate.sh" | sed -n '/^rtc_scratch=/p; /^rtc_probe_key=/p' &&
+        declare -f run_placed_loader verify_cached_candidate &&
+        printf '%s\n' 'verify_cached_candidate "$@"'
+      else
+        declare -f observe_placed_candidate && printf '%s\n' 'observe_placed_candidate "$@"'
+      fi
     else
       printf '%s\n' "$selectors" &&
       git show "$RELEASE_SHA:scripts/deploy-rtc-gate.sh" &&
       printf '%s\n' 'private_mode() { stat -c "%a" -- "$1"; }' 'fail() { placement_pull_failure "$@"; }' &&
-      declare -f placement_pull_failure verify_placed_candidate &&
+      declare -f placement_pull_failure run_placed_loader verify_placed_candidate &&
       printf '%s\n' 'verify_placed_candidate "$@"'
     fi
   ) || fail 'RTC preflight source unavailable.'
   printf -v command "timeout -k 10s 240s env -u BASH_ENV bash --noprofile --norc -c '%s' bash" "${program//\'/\'\\\'\'}"
   printf -v command '%s %s' "$command" "${pins[*]}"
 
-  if [[ $rtc_cache_observation == true ]]; then
+  if [[ $rtc_cache_only == true ]]; then
+    if [[ $rtc_cached_loader == true ]]; then current_main; fi
     receipt=$(timeout -k 10s 260s "${ssh_command[@]}" "$command" </dev/null 2>/dev/null |
-      read_placement_receipt) || fail 'RTC cache observation unverified.'
-    local identity_receipt='^rtc-cache-identity-v1:linux/amd64:(linux/(amd64|arm64)|other|unknown):'
-    identity_receipt+='(config|manifest|other|unknown):(match|absent|unknown):'
-    identity_receipt+='(containerd|not-reported|unknown):([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|unknown)'$'\n''\.$'
-    case "$receipt" in
-      $'rtc-cache-observation-v1:exact-image-cached\n.'|$'rtc-cache-observation-v1:image-id-absent\n.'|\
-      $'rtc-cache-observation-v1:digest-unverified\n.') ;;
-      *) [[ $receipt =~ $identity_receipt ]] || fail 'RTC cache observation receipt unverified.' ;;
-    esac
+      read_placement_receipt) || ssh_status=$?
+    if [[ $rtc_cached_loader == true ]]; then
+      case "$ssh_status" in
+        0) ;;
+        44) fail 'RTC cached image identity is unverified.' ;;
+        45) fail 'RTC cached runtime loader failed.' ;;
+        46) fail 'RTC cached loader requires the known local image store.' ;;
+        *) fail 'RTC cached loader preflight is unverified.' ;;
+      esac
+      case "$receipt" in
+        $'rtc-cached-loader-v1:verified:containerd\n.'|$'rtc-cached-loader-v1:verified:classic\n.') ;;
+        *) fail 'RTC cached loader receipt is unverified.' ;;
+      esac
+    else
+      [[ $ssh_status == 0 ]] || fail 'RTC cache observation unverified.'
+      local identity_receipt='^rtc-cache-identity-v1:linux/amd64:(linux/(amd64|arm64)|other|unknown):'
+      identity_receipt+='(config|manifest|other|unknown):(match|absent|unknown):'
+      identity_receipt+='(containerd|not-reported|unknown):([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|unknown)'$'\n''\.$'
+      case "$receipt" in
+        $'rtc-cache-observation-v1:exact-image-cached\n.'|$'rtc-cache-observation-v1:image-id-absent\n.'|\
+        $'rtc-cache-observation-v1:digest-unverified\n.') ;;
+        *) [[ $receipt =~ $identity_receipt ]] || fail 'RTC cache observation receipt unverified.' ;;
+      esac
+    fi
     current_main
     printf '%s\n' "${receipt%$'\n.'}"
     return
