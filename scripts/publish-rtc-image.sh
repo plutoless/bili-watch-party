@@ -15,6 +15,7 @@ endpoint="https://api.github.com/user/packages/container/$package"
 package_id_pattern='[1-9][0-9]{0,14}'
 expected=${1:?reviewed package ID or new required}
 receipt=${2-}
+expected_manifest=${3-}
 [[ $expected == new || $expected =~ ^$package_id_pattern$ ]] || exit 1
 [[ ${GHCR_PUBLISH_TOKEN:-} =~ ^ghp_[A-Za-z0-9]+$ && ${GHCR_REPO_TOKEN:-} =~ ^[A-Za-z0-9_.-]+$ ]] || {
   printf '%s\n' 'rtc-publish: protected package credentials unavailable' >&2
@@ -160,9 +161,11 @@ if [[ -z $receipt ]]; then
 fi
 
 phase=identity
-jq -e --arg sha "$GITHUB_SHA" '
+[[ $expected_manifest =~ ^[0-9a-f]{64}$ ]] || exit 1
+jq -e --arg sha "$GITHUB_SHA" --arg expectedManifest "$expected_manifest" '
   .sourceSha == $sha and .platform == "linux/amd64" and .uid == 1000 and
-  .positive == "accepted" and .wrongDigest == "refused" and
+  .positive == "accepted" and .wrongDigest == "refused" and .playbackReceipts == true and
+  .manifestSha256 == $expectedManifest and
   (.imageId | test("\\Asha256:[0-9a-f]{64}\\z")) and
   (.manifestSha256 | test("\\A[0-9a-f]{64}\\z"))
 ' "$receipt" >/dev/null
