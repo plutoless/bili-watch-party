@@ -49,7 +49,7 @@ jobs:
     outputs:
       docs_only: ${{ steps.classify.outputs.docs_only }}
     env:
-      RELEASE_SHA: ${{ github.event_name == 'workflow_dispatch' && (inputs.reuse_ghcr_publish_token && 'c4ff7814f81980a7d24726d079626f07addb9b5f' || github.sha) || github.event.pull_request.merge_commit_sha }}
+      RELEASE_SHA: ${{ github.event_name == 'workflow_dispatch' && (inputs.reuse_ghcr_publish_token && '1ca1d5d51b844999d0be62986e5b000e7071e46c' || github.sha) || github.event.pull_request.merge_commit_sha }}
       API_ORIGIN: https://api-watch.example.org
     steps:
       - uses: actions/setup-node@v6
@@ -115,7 +115,7 @@ jobs:
       - name: Release backend then web
         run: bash scripts/release.sh
         env:
-          RELEASE_SHA: ${{ github.event_name == 'workflow_dispatch' && (inputs.reuse_ghcr_publish_token && 'c4ff7814f81980a7d24726d079626f07addb9b5f' || github.sha) || github.event.pull_request.merge_commit_sha }}
+          RELEASE_SHA: ${{ github.event_name == 'workflow_dispatch' && (inputs.reuse_ghcr_publish_token && '1ca1d5d51b844999d0be62986e5b000e7071e46c' || github.sha) || github.event.pull_request.merge_commit_sha }}
           DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
           DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
