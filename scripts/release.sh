@@ -51,7 +51,8 @@ if [[ $rtc_owner_pull == true ]]; then
     fail 'Item 116 owner pull is unavailable for this dispatch.'
   if [[ $rtc_pull_preflight == true ]]; then
     [[ -z $rtc_approval && ${RTC_APPROVAL_CONFIGURED:-} == false && ${GITHUB_RUN_ATTEMPT:-} == 1 &&
-       $RELEASE_SHA == c4ff7814f81980a7d24726d079626f07addb9b5f ]] ||
+       ( ( $rtc_cache_only == false && $RELEASE_SHA == 1ca1d5d51b844999d0be62986e5b000e7071e46c ) ||
+         ( $rtc_cache_only == true && $RELEASE_SHA == c4ff7814f81980a7d24726d079626f07addb9b5f ) ) ]] ||
       fail 'Item 116 preflight requires the first attempt, the pinned release and no activation approval.'
   else
     [[ -n $rtc_approval ]] || fail 'Item 116 owner pull is unavailable for this dispatch.'
@@ -528,27 +529,37 @@ run_placed_loader() {
     ' sh "$source" "$entrypoint" "$loader" "$probe_mode" "$diagnostic" 2>/dev/null
 }
 
+placement_store_snapshot() {
+  docker info --format '{{.ID}}|{{.Driver}}|{{range .DriverStatus}}{{if eq (index . 0) "driver-type"}}{{index . 1}}{{end}}{{end}}'
+}
+
+placement_store() {
+  # Local snapshotters avoid image mounts that can fetch layers from a registry.
+  case "$1" in
+    "$2|overlayfs|io.containerd.snapshotter.v1") printf '%s\n' containerd ;;
+    "$2|overlay2|") printf '%s\n' classic ;;
+    *) return 46 ;;
+  esac
+}
+
+placement_image_matches() {
+  local resolved
+  resolved=$(inspect_placed_image "$1") &&
+    printf '%s\n' "$resolved" | jq -es --arg id "$2" \
+      'length == 1 and .[0] == ["linux", "amd64", $id, true]' >/dev/null
+}
+
 verify_cached_candidate() {
   local mode=$1
   shift
-  local ref=$5 config_id=$6 store expected_id snapshot platform resolved current detail probe_receipt probe_status=0
-  local info_format='{{.ID}}|{{.Driver}}|{{range .DriverStatus}}{{if eq (index . 0) "driver-type"}}{{index . 1}}{{end}}{{end}}'
+  local ref=$5 expected_id=$6 store snapshot platform current detail probe_receipt probe_status=0
   platform=$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}') &&
     [[ $platform == linux/amd64 ]] || return 44
-  snapshot=$(docker info --format "$info_format") || return 46
+  snapshot=$(placement_store_snapshot) && store=$(placement_store "$snapshot" "$cache_daemon") || return 46
   # The exact published single manifest commits to the approved OCI config.
-  # Local snapshotters avoid image mounts that can fetch layers from a registry.
-  case "$snapshot" in
-    "$cache_daemon|overlayfs|io.containerd.snapshotter.v1")
-      store=containerd expected_id=${ref##*@} ;;
-    "$cache_daemon|overlay2|")
-      store=classic expected_id=$config_id ;;
-    *) return 46 ;;
-  esac
-  resolved=$(inspect_placed_image "$ref") &&
-    printf '%s\n' "$resolved" | jq -es --arg id "$expected_id" \
-      'length == 1 and .[0] == ["linux", "amd64", $id, true]' >/dev/null || return 44
-  current=$(docker info --format "$info_format") && [[ $current == "$snapshot" ]] || return 46
+  if [[ $store == containerd ]]; then expected_id=${ref##*@}; fi
+  placement_image_matches "$ref" "$expected_id" || return 44
+  current=$(placement_store_snapshot) && [[ $current == "$snapshot" ]] || return 46
   export BILI_RTC_RUNTIME_SHA256=$7
   probe_receipt=$(run_placed_loader "$ref" "$4" "$8" "$9" "$mode" \
     --platform linux/amd64 --no-healthcheck --log-driver none | read_placement_receipt) || probe_status=$?
@@ -561,14 +572,14 @@ verify_cached_candidate() {
     $'rtc-probe-shell-v1\nrtc-probe-loader-v1\n./0') [[ $mode == diagnose ]] || return 51 ;;
     $'rtc-probe-shell-v1\nrtc-probe-loader-v1\nrtc-probe-node-v1:replay-passed:none:none\n./0')
       [[ $mode == first-start ]] || return 51
-      current=$(docker info --format "$info_format") && [[ $current == "$snapshot" ]] || return 46
+      current=$(placement_store_snapshot) && [[ $current == "$snapshot" ]] || return 46
       return 53 ;;
     $'rtc-probe-shell-v1\nrtc-probe-loader-v1\n'*/[1-9]*)
       detail=${probe_receipt#*$'\nrtc-probe-loader-v1\n'}
       if [[ $detail == *$'\n.' ]] && cached_loader_detail "${detail%$'\n.'}"; then
         if [[ $mode == first-start ]]; then
           [[ $detail != $'rtc-probe-node-v1:replay-passed:none:none\n.' ]] || return 51
-          current=$(docker info --format "$info_format") && [[ $current == "$snapshot" ]] || return 46
+          current=$(placement_store_snapshot) && [[ $current == "$snapshot" ]] || return 46
         fi
         printf '%s\n' "${detail%$'\n.'}"
         return 52
@@ -577,20 +588,64 @@ verify_cached_candidate() {
       return 51 ;;
     *) return 51 ;;
   esac
-  current=$(docker info --format "$info_format") && [[ $current == "$snapshot" ]] || return 46
+  current=$(placement_store_snapshot) && [[ $current == "$snapshot" ]] || return 46
   printf 'rtc-cached-loader-v1:verified:%s\n' "$store"
 }
 
+# Only installed in the protected pull program. Ignore ambient Docker targets.
+pinned_placement_docker() {
+  if [[ $1 == --config ]]; then
+    local daemon
+    daemon=$(command docker --host unix:///var/run/docker.sock "$1" "$2" info --format '{{.ID}}') &&
+      [[ $daemon == "$placement_daemon" ]] || return 46
+  fi
+  command docker --host unix:///var/run/docker.sock "$@"
+}
+
+# Amend only the pinned selector prefix used before requesting the owner credential.
+placement_rollback_selectors() {
+  local selectors=$1 mode_check path_check image_checks marker_check
+  mode_check=$'  [[ -f $1 && ! -L $1 && -O $1 && $(stat -c %a -- "$1") == 600 ]]'
+  path_check=$'   $(realpath -- "$directory") == "$directory" &&\n   $rooms =~ ^[A-Za-z0-9_.-]+$ && $tls =~ ^[A-Za-z0-9_.-]+$ ]]'
+  image_checks=$'[[ $(docker image inspect --format \'{{.Id}}\' "$app_image") == "$app_image" &&\n   $(docker image inspect --format \'{{.Id}}\' "$caddy_image") == "$caddy_image" ]]'
+  marker_check=$'[[ $(marker) == "$RELEASE_SHA" ]]'
+  [[ $selectors == *"$mode_check"* && $selectors == *"$path_check"* &&
+     $selectors == *"$image_checks"* && $selectors == *"$marker_check"* ]] || return 1
+  selectors=${selectors/"$mode_check"/'  [[ -f $1 && ! -L $1 && -O $1 ]] && placement_value_matches 600 stat -c %a -- "$1"'}
+  selectors=${selectors/"$path_check"/$'   $rooms =~ ^[A-Za-z0-9_.-]+$ && $tls =~ ^[A-Za-z0-9_.-]+$ ]]\nplacement_value_matches "$directory" realpath -- "$directory"'}
+  selectors=${selectors/"$image_checks"/$'placement_value_matches "$app_image" docker image inspect --format "{{.Id}}" "$app_image"\nplacement_value_matches "$caddy_image" docker image inspect --format "{{.Id}}" "$caddy_image"'}
+  selectors=${selectors/"$marker_check"/'placement_value_matches "$RELEASE_SHA" marker'}
+  printf '%s\n' "$selectors"
+}
+
+placement_value_matches() {
+  local expected=$1 observed
+  shift
+  observed=$("$@") && [[ $observed == "$expected" ]]
+}
+
 verify_placed_candidate() {
+  local ref=$5 config_id=$6 expected_id store snapshot platform current
   umask 077
-  [[ -d $config && ! -L $config && -O $config && $(private_mode "$config") == 700 ]]
-  [[ $(docker version --format '{{.Server.Os}}/{{.Server.Arch}}') == linux/amd64 ]]
-  rtc_image_ref=$5 rtc_image_id=$6
+  [[ -d $config && ! -L $config && -O $config ]]
+  placement_value_matches 700 private_mode "$config"
+  platform=$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}') &&
+    [[ $platform == linux/amd64 ]] || return 44
+  snapshot=$(placement_store_snapshot) && store=$(placement_store "$snapshot" "$placement_daemon") || return 46
+  expected_id=$config_id
+  # The single registry manifest commits to the config. Containerd names the local image by that manifest.
+  if [[ $store == containerd ]]; then expected_id=${ref##*@}; fi
+  # The pinned pull helper expects the daemon's image ID, which can differ from the OCI config digest.
+  rtc_image_ref=$ref rtc_image_id=$expected_id
   export BILI_RTC_RUNTIME_SHA256=$7
   exec 7<&0 </dev/null
   pull_rtc_candidate
   exec 7<&-
-  run_placed_loader "$rtc_image_id" "$4" "$8" "$9" standard >/dev/null || return 45
+  placement_image_matches "$ref" "$expected_id" || return 44
+  current=$(placement_store_snapshot) && [[ $current == "$snapshot" ]] || return 46
+  run_placed_loader "$ref" "$4" "$8" "$9" standard \
+    --platform linux/amd64 --no-healthcheck --log-driver none >/dev/null || return 45
+  current=$(placement_store_snapshot) && [[ $current == "$snapshot" ]] || return 46
   printf '%s\n' rtc-image-cached-v1
 }
 
@@ -602,15 +657,26 @@ read_placement_receipt() {
 
 pull_preflight() {
   local entrypoint loader selectors program command marker='' receipt pid phase ssh_status=0 sent=false
+  local lock_line=$'\nflock -sn 9\n'
   local -a pins=(
     2aaa2d844a6ea3dd9ef0b74e088acf85c7c2dedc
     sha256:2fcc3accde8f94dc831360711211bee2f9e711adc352a99dbd5f1c25e4cbe51c
     sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     "$RELEASE_SHA"
-    ghcr.io/plutoless/bili-watch-party@sha256:af95caaf29a1afb5348344bd87c2567119263ee4f596e4f655b2c9943c9cbeec
-    sha256:bac668607961802359c24550c78a433a71b9c5cdc836283e84ed01fdff991c95
-    97bb51f83e7ae520f3868075a474f5325480eecdbd23fe3a10cdae73fc0c3c3b
   )
+  if [[ $rtc_cache_only == true ]]; then
+    pins+=(
+      ghcr.io/plutoless/bili-watch-party@sha256:af95caaf29a1afb5348344bd87c2567119263ee4f596e4f655b2c9943c9cbeec
+      sha256:bac668607961802359c24550c78a433a71b9c5cdc836283e84ed01fdff991c95
+      97bb51f83e7ae520f3868075a474f5325480eecdbd23fe3a10cdae73fc0c3c3b
+    )
+  else
+    pins+=(
+      ghcr.io/plutoless/bili-watch-party@sha256:e2ba8bc786aab8fa7bd8b7f1e06f8dce0e13665c1c2973291e25d8c50ef6f09b
+      sha256:06e50568454de4bb2a588b5e34bd2724f33d080b191e07ebafef5a6098f0f635
+      5fbf4e31ac6d9e57511ba8daf7bedd327a8f9631b531bd7ba91acd2dc4322437
+    )
+  fi
   entrypoint=$(git show "$RELEASE_SHA:src/server.js" | sha256sum)
   loader=$(git show "$RELEASE_SHA:src/rtc-runtime.js" | sha256sum)
   entrypoint=${entrypoint%% *} loader=${loader%% *}
@@ -627,16 +693,22 @@ pull_preflight() {
       cache_rollback_selectors "$selectors" && declare -f inspect_placed_image || exit 1
       if [[ $rtc_cached_loader == true ]]; then
         git show "$RELEASE_SHA:scripts/deploy-rtc-gate.sh" | sed -n '/^rtc_scratch=/p; /^rtc_probe_key=/p' &&
-        declare -f read_placement_receipt cached_loader_diagnostic cached_loader_detail run_placed_loader verify_cached_candidate &&
+        declare -f read_placement_receipt cached_loader_diagnostic cached_loader_detail run_placed_loader \
+          placement_store_snapshot placement_store placement_image_matches verify_cached_candidate &&
         printf 'verify_cached_candidate %s "$@"\n' "$rtc_cached_loader_mode"
       else
         declare -f observe_placed_candidate && printf '%s\n' 'observe_placed_candidate "$@"'
       fi
     else
-      printf '%s\n' "$selectors" &&
+      [[ $selectors == *"$lock_line"* ]] || exit 1
+      selectors=${selectors/"$lock_line"/"$lock_line"$'placement_daemon=$(docker info --format "{{.ID}}")\n[[ -n $placement_daemon ]]\n'}
+      selectors=$(placement_rollback_selectors "$selectors") || exit 1
+      declare -f pinned_placement_docker placement_value_matches &&
+      printf '%s\n' 'unset DOCKER_HOST DOCKER_CONTEXT' 'docker() { pinned_placement_docker "$@"; }' "$selectors" &&
       git show "$RELEASE_SHA:scripts/deploy-rtc-gate.sh" &&
       printf '%s\n' 'private_mode() { stat -c "%a" -- "$1"; }' 'fail() { placement_pull_failure "$@"; }' &&
-      declare -f placement_pull_failure run_placed_loader verify_placed_candidate &&
+      declare -f placement_pull_failure run_placed_loader inspect_placed_image \
+        placement_store_snapshot placement_store placement_image_matches verify_placed_candidate &&
       printf '%s\n' 'verify_placed_candidate "$@"'
     fi
   ) || fail 'RTC preflight source unavailable.'
@@ -720,6 +792,7 @@ pull_preflight() {
       43) phase=registry-pull ;;
       44) phase=image-identity ;;
       45) phase=isolated-loader ;;
+      46) phase=daemon-or-store ;;
       124|137) phase=timeout-or-kill-origin-unverified ;;
       255) phase=ssh-session ;;
       0) phase=receipt-unverified ;;
@@ -730,6 +803,7 @@ pull_preflight() {
     fi
     fail "rtc-placement:$phase"
   fi
+  current_main
   printf '%s\n' 'RTC preflight verified the pinned Linux AMD64 image and loader.'
 }
 
