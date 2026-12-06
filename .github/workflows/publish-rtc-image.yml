@@ -1,4 +1,4 @@
-name: Qualify RTC image or prepare private package
+name: Qualify RTC image or publish privately
 
 on:
   workflow_dispatch:
@@ -8,12 +8,15 @@ on:
         type: string
         required: true
       operation:
-        description: Build and qualify locally on the runner, or prepare the GHCR namespace with an inert marker
+        description: Qualify without publishing, or publish the qualified image privately
         type: choice
         default: qualify
         options:
           - qualify
-          - prepare-package
+          - publish
+      package:
+        description: For approved private SDK use, new or the owner-reviewed private package ID with no Actions grants
+        type: string
 
 permissions:
   contents: read
@@ -49,22 +52,38 @@ jobs:
           jq -r '"Source SHA: \(.sourceSha)\nImage ID: \(.imageId)\nRTC manifest SHA-256: \(.manifestSha256)\n\(.platform), UID \(.uid). Loader positive: \(.positive). Wrong digest: \(.wrongDigest)."' \
             "$RUNNER_TEMP/rtc-image-receipt.json" >>"$GITHUB_STEP_SUMMARY"
 
-  prepare-package:
-    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'prepare-package' && github.repository == 'plutoless/bili-watch-party' && github.ref == 'refs/heads/main'
+  publish:
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.operation == 'publish' &&
+      github.repository == 'plutoless/bili-watch-party' && github.ref == 'refs/heads/main' &&
+      github.actor == 'plutoless' && github.triggering_actor == 'plutoless'
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 40
+    environment:
+      name: production
+      deployment: false
     permissions:
       contents: read
-      packages: write
+      packages: read
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Prepare the exact package with an inert marker only
+      - name: Check the exact main SHA and private package boundary
         env:
           REVIEWED_SHA: ${{ inputs.release }}
-          GH_TOKEN: ${{ github.token }}
+          REVIEWED_PACKAGE: ${{ inputs.package }}
+          GHCR_PUBLISH_TOKEN: ${{ secrets.GHCR_PUBLISH_TOKEN }}
+          GHCR_REPO_TOKEN: ${{ github.token }}
         run: |
           test "$REVIEWED_SHA" = "$GITHUB_SHA"
-          bash scripts/prepare-rtc-package.sh
+          bash scripts/publish-rtc-image.sh "$REVIEWED_PACKAGE"
+      - name: Build and qualify the exact App image
+        run: bash scripts/build-rtc-image.sh "$GITHUB_SHA" "$RUNNER_TEMP/rtc-image-receipt.json"
+      - name: Publish the qualified image without a repository link
+        env:
+          REVIEWED_PACKAGE: ${{ inputs.package }}
+          GHCR_PUBLISH_TOKEN: ${{ secrets.GHCR_PUBLISH_TOKEN }}
+          GHCR_REPO_TOKEN: ${{ github.token }}
+        run: bash scripts/publish-rtc-image.sh "$REVIEWED_PACKAGE" "$RUNNER_TEMP/rtc-image-receipt.json"

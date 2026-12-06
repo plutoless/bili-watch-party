@@ -10,6 +10,7 @@ web_origin=$4
 config="$HOME/.config/bili-watch-party"
 rtc_approval=${6:-}
 rtc_reuse_image=
+rtc_image_ref=
 r2_file=${5:-}
 unset rtc_app rtc_certificate AGORA_APP_ID AGORA_APP_CERTIFICATE BILI_RTC_APP_IMAGE
 
@@ -64,7 +65,7 @@ if ! compose_without_signer config --format json 2>/dev/null | jq -e \
    .services.app.environment.WEB_ORIGIN == $web' >/dev/null 2>&1; then
   fail '后台 Compose 配置无效，或 HTTPS Origin 与 Actions 不一致。'
 fi
-if [[ -z $rtc_reuse_image ]]; then
+if [[ -z $rtc_reuse_image && -z $rtc_image_ref ]]; then
   printf '后台构建 %s\n' "$RELEASE_SHA"
   compose_without_signer build app >/dev/null 2>&1 || fail '后台镜像构建或拉取失败，现有容器仍在运行。'
 fi
