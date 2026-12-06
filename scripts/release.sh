@@ -10,11 +10,14 @@ rtc_owner_pull=${RTC_REUSE_GHCR_PUBLISH_TOKEN:-false}
 rtc_pull_preflight=false
 rtc_cache_only=false
 rtc_cached_loader=false
+rtc_cached_loader_mode=diagnose
 case ${1:-} in
   '') ;;
   --pull-preflight) rtc_pull_preflight=true ;;
   --pull-cache-observation) rtc_pull_preflight=true; rtc_cache_only=true ;;
   --cached-loader-preflight) rtc_pull_preflight=true; rtc_cache_only=true; rtc_cached_loader=true ;;
+  --cached-loader-first-start)
+    rtc_pull_preflight=true; rtc_cache_only=true; rtc_cached_loader=true; rtc_cached_loader_mode=first-start ;;
   *) exit 2 ;;
 esac
 export -n GHCR_PULL_USERNAME GHCR_PULL_TOKEN GHCR_OWNER_PULL_TOKEN
@@ -461,17 +464,17 @@ cached_loader_detail() {
 run_placed_loader() {
   local candidate=$1 source=$2 entrypoint=$3 loader=$4 probe_mode=$5 diagnostic=''
   shift 5
-  if [[ $probe_mode == diagnose ]]; then diagnostic=$(cached_loader_diagnostic); fi
+  if [[ $probe_mode != standard ]]; then diagnostic=$(cached_loader_diagnostic); fi
   docker run --rm --pull=never --network none --read-only --user 1000:1000 --tmpfs "$rtc_scratch" \
     --cap-drop ALL --security-opt no-new-privileges "$@" \
     -e BILI_RTC_RUNTIME=owned -e BILI_RTC_RUNTIME_SHA256 \
     -e "AGORA_APP_ID=$rtc_probe_key" -e "AGORA_APP_CERTIFICATE=$rtc_probe_key" \
     --entrypoint /bin/sh "$candidate" -ec '
-      if [ "$4" = diagnose ]; then printf "%s\n" rtc-probe-shell-v1; fi
+      if [ "$4" != standard ]; then printf "%s\n" rtc-probe-shell-v1; fi
       test "$RELEASE_SHA" = "$1" || exit 70
       printf "%s  /app/src/server.js\n%s  /app/src/rtc-runtime.js\n" "$2" "$3" |
         sha256sum -c - >/dev/null || exit 71
-      if [ "$4" = diagnose ]; then
+      if [ "$4" != standard ]; then
         printf "%s  /opt/bili-rtc/runtime.json\n" "$BILI_RTC_RUNTIME_SHA256" |
           sha256sum -c - >/dev/null || exit 72
         printf "%s\n" rtc-probe-loader-v1
@@ -504,15 +507,21 @@ run_placed_loader() {
           loader_pid=
           return "$loader_status"
         }
+        run_loader_diagnostic() {
+          preload=$(printf "%s" "$1" | base64 -w0) || return 73
+          run_loader node --import "data:text/javascript;base64,$preload" \
+            /app/src/server.js --check-rtc-runtime --require-playback-receipts 3>&1 >/dev/null
+        }
+        if [ "$4" = first-start ]; then
+          run_loader_diagnostic "$5"
+          exit $?
+        fi
         if run_loader node /app/src/server.js --check-rtc-runtime --require-playback-receipts >/dev/null; then
           exit 0
         else
           official_status=$?
         fi
-        if preload=$(printf "%s" "$5" | base64 -w0); then
-          run_loader node --import "data:text/javascript;base64,$preload" \
-            /app/src/server.js --check-rtc-runtime --require-playback-receipts 3>&1 >/dev/null || :
-        fi
+        run_loader_diagnostic "$5" || :
         exit "$official_status"
       fi
       exec node /app/src/server.js --check-rtc-runtime --require-playback-receipts >/dev/null
@@ -520,6 +529,8 @@ run_placed_loader() {
 }
 
 verify_cached_candidate() {
+  local mode=$1
+  shift
   local ref=$5 config_id=$6 store expected_id snapshot platform resolved current detail probe_receipt probe_status=0
   local info_format='{{.ID}}|{{.Driver}}|{{range .DriverStatus}}{{if eq (index . 0) "driver-type"}}{{index . 1}}{{end}}{{end}}'
   platform=$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}') &&
@@ -539,7 +550,7 @@ verify_cached_candidate() {
       'length == 1 and .[0] == ["linux", "amd64", $id, true]' >/dev/null || return 44
   current=$(docker info --format "$info_format") && [[ $current == "$snapshot" ]] || return 46
   export BILI_RTC_RUNTIME_SHA256=$7
-  probe_receipt=$(run_placed_loader "$ref" "$4" "$8" "$9" diagnose \
+  probe_receipt=$(run_placed_loader "$ref" "$4" "$8" "$9" "$mode" \
     --platform linux/amd64 --no-healthcheck --log-driver none | read_placement_receipt) || probe_status=$?
   # Interpret process exit only alongside the matching in-container boundary.
   case "$probe_receipt/$probe_status" in
@@ -547,10 +558,18 @@ verify_cached_candidate() {
     $'rtc-probe-shell-v1\n./70') return 48 ;;
     $'rtc-probe-shell-v1\n./71') return 49 ;;
     $'rtc-probe-shell-v1\n./72') return 50 ;;
-    $'rtc-probe-shell-v1\nrtc-probe-loader-v1\n./0') ;;
+    $'rtc-probe-shell-v1\nrtc-probe-loader-v1\n./0') [[ $mode == diagnose ]] || return 51 ;;
+    $'rtc-probe-shell-v1\nrtc-probe-loader-v1\nrtc-probe-node-v1:replay-passed:none:none\n./0')
+      [[ $mode == first-start ]] || return 51
+      current=$(docker info --format "$info_format") && [[ $current == "$snapshot" ]] || return 46
+      return 53 ;;
     $'rtc-probe-shell-v1\nrtc-probe-loader-v1\n'*/[1-9]*)
       detail=${probe_receipt#*$'\nrtc-probe-loader-v1\n'}
       if [[ $detail == *$'\n.' ]] && cached_loader_detail "${detail%$'\n.'}"; then
+        if [[ $mode == first-start ]]; then
+          [[ $detail != $'rtc-probe-node-v1:replay-passed:none:none\n.' ]] || return 51
+          current=$(docker info --format "$info_format") && [[ $current == "$snapshot" ]] || return 46
+        fi
         printf '%s\n' "${detail%$'\n.'}"
         return 52
       fi
@@ -609,7 +628,7 @@ pull_preflight() {
       if [[ $rtc_cached_loader == true ]]; then
         git show "$RELEASE_SHA:scripts/deploy-rtc-gate.sh" | sed -n '/^rtc_scratch=/p; /^rtc_probe_key=/p' &&
         declare -f read_placement_receipt cached_loader_diagnostic cached_loader_detail run_placed_loader verify_cached_candidate &&
-        printf '%s\n' 'verify_cached_candidate "$@"'
+        printf 'verify_cached_candidate %s "$@"\n' "$rtc_cached_loader_mode"
       else
         declare -f observe_placed_candidate && printf '%s\n' 'observe_placed_candidate "$@"'
       fi
@@ -643,9 +662,19 @@ pull_preflight() {
           [[ $receipt == *$'\n.' ]] && cached_loader_detail "${receipt%$'\n.'}" ||
             fail 'RTC cached loader diagnostic receipt is unverified.'
           current_main
+          if [[ $rtc_cached_loader_mode == first-start ]]; then
+            fail "RTC cached loader first-start diagnostic only: ${receipt%$'\n.'}"
+          fi
           fail "RTC cached loader diagnostic replay: ${receipt%$'\n.'}" ;;
+        53)
+          [[ $rtc_cached_loader_mode == first-start && $receipt == . ]] ||
+            fail 'RTC cached loader diagnostic receipt is unverified.'
+          current_main
+          fail 'RTC cached loader instrumented first start passed. Qualification remains unverified.' ;;
         *) fail 'RTC cached loader preflight is unverified.' ;;
       esac
+      [[ $rtc_cached_loader_mode == diagnose ]] ||
+        fail 'RTC cached loader diagnostic receipt is unverified.'
       case "$receipt" in
         $'rtc-cached-loader-v1:verified:containerd\n.'|$'rtc-cached-loader-v1:verified:classic\n.') ;;
         *) fail 'RTC cached loader receipt is unverified.' ;;
