@@ -2,6 +2,23 @@ name: Read production RTC placement metadata
 
 on:
   workflow_dispatch:
+    inputs:
+      scope:
+        description: Read placement metadata or verify the retained rollback and READY web fallback
+        type: choice
+        default: placement
+        options:
+          - placement
+          - rollback
+      rollback_release:
+        description: Retained App release SHA for rollback verification
+        type: string
+      rollback_app_image:
+        description: Retained App image ID for rollback verification
+        type: string
+      rollback_caddy_image:
+        description: Retained Caddy image ID for rollback verification
+        type: string
 
 permissions:
   contents: read
@@ -28,11 +45,19 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(git ls-remote --exit-code origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
       - name: Read bounded metadata over pinned SSH
-        run: bash scripts/read-production-metadata.sh
+        run: bash scripts/read-production-metadata.sh "$METADATA_SCOPE"
         env:
+          METADATA_SCOPE: ${{ inputs.scope }}
           DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
           DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           DEPLOY_SSH_KNOWN_HOSTS: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}
           USES_DEFAULT_SSH_PORT: ${{ vars.DEPLOY_SSH_PORT == '' }}
           SIGNER_CONFIGURED: ${{ secrets.AGORA_APP_ID != '' && secrets.AGORA_APP_CERTIFICATE != '' }}
+          ROLLBACK_RELEASE: ${{ inputs.rollback_release }}
+          ROLLBACK_APP_IMAGE: ${{ inputs.rollback_app_image }}
+          ROLLBACK_CADDY_IMAGE: ${{ inputs.rollback_caddy_image }}
+          WEB_ORIGIN: ${{ inputs.scope == 'rollback' && vars.WEB_ORIGIN || '' }}
+          VERCEL_ORG_ID: ${{ inputs.scope == 'rollback' && secrets.RTC_READBACK_VERCEL_ORG_ID || '' }}
+          VERCEL_PROJECT_ID: ${{ inputs.scope == 'rollback' && secrets.RTC_READBACK_VERCEL_PROJECT_ID || '' }}
+          VERCEL_TOKEN: ${{ inputs.scope == 'rollback' && secrets.VERCEL_TOKEN || '' }}
