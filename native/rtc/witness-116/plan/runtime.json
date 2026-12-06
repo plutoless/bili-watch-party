@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "target": {
+    "platform": "linux",
+    "arch": "x64",
+    "abi": "bookworm-x64-node24.23.0-137-napi10-glibc2.36-libav59"
+  },
+  "profile": {
+    "name": "decoded-source-x64",
+    "width": 852,
+    "height": 480,
+    "initialRecordCount": 6,
+    "maxDurationMs": 997297,
+    "videoCodec": "h264",
+    "audioSampleRate": 48000,
+    "publisherInput": "decoded-fd",
+    "roomPlaybackControls": true
+  },
+  "files": {
+    "clock-binding.node": "abf9d3935d340c1c592bd56a79168d2fa85c1b30c907e6f4e4ef1f27ec2253e4",
+    "libagora-fdkaac.so": "8af7df77cb117585a70bdd4432122630bbc1fb7b00db351c7bd3a5636ca17941",
+    "libagora-ffmpeg.so": "67057bb9676d1b97a434743e357b502885c6c318181ee9149ee5a5ba92543335",
+    "libagora-soundtouch.so": "a1fff6f1c440024f860182c9e0b45de21ad36c02c43c58291500280f8cd11adb",
+    "libagora_rtc_sdk.so": "9388180ece6783208586f1bd94da58ba1a6255f8daeb02fe9e0ec6413b3403c4",
+    "libaosl.so": "aeb9f018136477ea7c00f027750bdabdc1d84d456048d6b4d5c40161560b50e2",
+    "profile.mjs": "ca587806ff003fff128662428d0f40e74b8e7675ae2580bd28bf9a80984b1e68",
+    "publisher": "89655b76770869a0a0c835ede206e5cd4c5dcb2d4c4cb696629609a78699c095",
+    "raw-profile.json": "204477bb7974be63b2ddacadca8833a714038560b967978394b7db4d85eb2e34",
+    "reader": "dff01767f23e5c9160e8567d3ba01ac1f98caae9d62981027253456ac2f7ff4b"
+  }
+}

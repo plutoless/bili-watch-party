@@ -1,0 +1,9 @@
+--- a/raw_room_playback.go
++++ b/raw_room_playback.go
+@@ -270,0 +271,6 @@
++				p.trace("proof-predecessor-closed", message{
++					"cursorId": cursor.id, "seekId": cmd.ID, "atNs": strconv.FormatUint(now, 10),
++					"retainedOrdinal": cursor.index, "track": string(cursor.next.kind),
++					"pts": cursor.next.pts, "aux": cursor.next.aux,
++					"videoFrames": cursor.submitted.video, "audioBlocks": cursor.submitted.audio,
++				})
