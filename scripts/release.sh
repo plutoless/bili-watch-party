@@ -251,21 +251,28 @@ observe_placed_candidate() {
 }
 
 run_placed_loader() {
-  local candidate=$1 source=$2 entrypoint=$3 loader=$4
-  shift 4
+  local candidate=$1 source=$2 entrypoint=$3 loader=$4 probe_mode=$5
+  shift 5
   docker run --rm --pull=never --network none --read-only --user 1000:1000 --tmpfs "$rtc_scratch" \
     --cap-drop ALL --security-opt no-new-privileges "$@" \
     -e BILI_RTC_RUNTIME=owned -e BILI_RTC_RUNTIME_SHA256 \
     -e "AGORA_APP_ID=$rtc_probe_key" -e "AGORA_APP_CERTIFICATE=$rtc_probe_key" \
     --entrypoint /bin/sh "$candidate" -ec '
-      test "$RELEASE_SHA" = "$1"
-      printf "%s  /app/src/server.js\n%s  /app/src/rtc-runtime.js\n" "$2" "$3" | sha256sum -c -
-      exec node /app/src/server.js --check-rtc-runtime --require-playback-receipts
-    ' sh "$source" "$entrypoint" "$loader" >/dev/null 2>&1
+      if [ "$4" = diagnose ]; then printf "%s\n" rtc-probe-shell-v1; fi
+      test "$RELEASE_SHA" = "$1" || exit 70
+      printf "%s  /app/src/server.js\n%s  /app/src/rtc-runtime.js\n" "$2" "$3" |
+        sha256sum -c - >/dev/null || exit 71
+      if [ "$4" = diagnose ]; then
+        printf "%s  /opt/bili-rtc/runtime.json\n" "$BILI_RTC_RUNTIME_SHA256" |
+          sha256sum -c - >/dev/null || exit 72
+        printf "%s\n" rtc-probe-loader-v1
+      fi
+      exec node /app/src/server.js --check-rtc-runtime --require-playback-receipts >/dev/null
+    ' sh "$source" "$entrypoint" "$loader" "$probe_mode" 2>/dev/null
 }
 
 verify_cached_candidate() {
-  local ref=$5 config_id=$6 store expected_id snapshot platform resolved current
+  local ref=$5 config_id=$6 store expected_id snapshot platform resolved current probe_receipt probe_status=0
   local info_format='{{.ID}}|{{.Driver}}|{{range .DriverStatus}}{{if eq (index . 0) "driver-type"}}{{index . 1}}{{end}}{{end}}'
   platform=$(docker version --format '{{.Server.Os}}/{{.Server.Arch}}') &&
     [[ $platform == linux/amd64 ]] || return 44
@@ -284,8 +291,18 @@ verify_cached_candidate() {
       'length == 1 and .[0] == ["linux", "amd64", $id, true]' >/dev/null || return 44
   current=$(docker info --format "$info_format") && [[ $current == "$snapshot" ]] || return 46
   export BILI_RTC_RUNTIME_SHA256=$7
-  run_placed_loader "$ref" "$4" "$8" "$9" --platform linux/amd64 --no-healthcheck --log-driver none ||
-    return 45
+  probe_receipt=$(run_placed_loader "$ref" "$4" "$8" "$9" diagnose \
+    --platform linux/amd64 --no-healthcheck --log-driver none | read_placement_receipt) || probe_status=$?
+  # Interpret process exit only alongside the matching in-container boundary.
+  case "$probe_receipt/$probe_status" in
+    ./125|./126|./127) return 47 ;;
+    $'rtc-probe-shell-v1\n./70') return 48 ;;
+    $'rtc-probe-shell-v1\n./71') return 49 ;;
+    $'rtc-probe-shell-v1\n./72') return 50 ;;
+    $'rtc-probe-shell-v1\nrtc-probe-loader-v1\n./0') ;;
+    $'rtc-probe-shell-v1\nrtc-probe-loader-v1\n./'*) return 45 ;;
+    *) return 51 ;;
+  esac
   current=$(docker info --format "$info_format") && [[ $current == "$snapshot" ]] || return 46
   printf 'rtc-cached-loader-v1:verified:%s\n' "$store"
 }
@@ -299,7 +316,7 @@ verify_placed_candidate() {
   exec 7<&0 </dev/null
   pull_rtc_candidate
   exec 7<&-
-  run_placed_loader "$rtc_image_id" "$4" "$8" "$9" || return 45
+  run_placed_loader "$rtc_image_id" "$4" "$8" "$9" standard >/dev/null || return 45
   printf '%s\n' rtc-image-cached-v1
 }
 
@@ -336,7 +353,7 @@ pull_preflight() {
       cache_rollback_selectors "$selectors" && declare -f inspect_placed_image || exit 1
       if [[ $rtc_cached_loader == true ]]; then
         git show "$RELEASE_SHA:scripts/deploy-rtc-gate.sh" | sed -n '/^rtc_scratch=/p; /^rtc_probe_key=/p' &&
-        declare -f run_placed_loader verify_cached_candidate &&
+        declare -f read_placement_receipt run_placed_loader verify_cached_candidate &&
         printf '%s\n' 'verify_cached_candidate "$@"'
       else
         declare -f observe_placed_candidate && printf '%s\n' 'observe_placed_candidate "$@"'
@@ -360,8 +377,13 @@ pull_preflight() {
       case "$ssh_status" in
         0) ;;
         44) fail 'RTC cached image identity is unverified.' ;;
-        45) fail 'RTC cached runtime loader failed.' ;;
+        45) fail 'RTC cached runtime manifest verified and loader outcome unverified.' ;;
         46) fail 'RTC cached loader requires the known local image store.' ;;
+        47) fail 'RTC cached loader Docker launch or command start is unverified.' ;;
+        48) fail 'RTC cached loader release marker is unverified.' ;;
+        49) fail 'RTC cached loader source hash is unverified.' ;;
+        50) fail 'RTC cached loader runtime manifest is unverified.' ;;
+        51) fail 'RTC cached loader failure stage is unverified.' ;;
         *) fail 'RTC cached loader preflight is unverified.' ;;
       esac
       case "$receipt" in
