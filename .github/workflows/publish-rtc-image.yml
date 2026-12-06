@@ -66,8 +66,8 @@ jobs:
       contents: read
       packages: read
     env:
-      # Item 116 native witness, Actions 47637282468 attempt 1.
-      EXPECTED_PLAYBACK_MANIFEST: 97bb51f83e7ae520f3868075a474f5325480eecdbd23fe3a10cdae73fc0c3c3b
+      # Startup-only successor to the manifest witnessed in Actions 47637282468 attempt 1.
+      EXPECTED_PLAYBACK_MANIFEST: 5fbf4e31ac6d9e57511ba8daf7bedd327a8f9631b531bd7ba91acd2dc4322437
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
