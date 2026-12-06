@@ -6,7 +6,13 @@ r2_values=("${R2_ACCOUNT_ID:-}" "${R2_BUCKET:-}" "${R2_ACCESS_KEY_ID:-}" "${R2_S
 unset R2_ACCOUNT_ID R2_BUCKET R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY
 unset rtc_app rtc_certificate
 rtc_approval=${BILI_RTC_RELEASE_APPROVAL_SHA256:-}
-export -n GHCR_PULL_USERNAME GHCR_PULL_TOKEN
+rtc_owner_pull=${RTC_REUSE_GHCR_PUBLISH_TOKEN:-false}
+export -n GHCR_PULL_USERNAME GHCR_PULL_TOKEN GHCR_OWNER_PULL_TOKEN
+if [[ $rtc_owner_pull == true ]]; then
+  GHCR_PULL_USERNAME=plutoless
+  GHCR_PULL_TOKEN=${GHCR_OWNER_PULL_TOKEN:-}
+fi
+unset GHCR_OWNER_PULL_TOKEN
 if [[ -n $rtc_approval ]]; then
   rtc_app=${AGORA_APP_ID:-}
   rtc_certificate=${AGORA_APP_CERTIFICATE:-}
@@ -20,11 +26,31 @@ export LC_ALL=C
 fail() { printf '%s\n' "$1" >&2; exit 1; }
 
 # Rechecking inside the production concurrency group covers queued runs and old retries.
-[[ ${RELEASE_SHA:-} =~ ^[0-9a-f]{40}$ && $(git rev-parse HEAD) == "$RELEASE_SHA" ]] ||
+checkout_sha=$(git rev-parse HEAD)
+[[ ${RELEASE_SHA:-} =~ ^[0-9a-f]{40}$ ]] ||
   fail '发布提交与验证的 SHA 不一致。'
+if [[ $rtc_owner_pull == true ]]; then
+  [[ -n $rtc_approval && ${GHCR_PULL_TOKEN:-} =~ ^ghp_[A-Za-z0-9]{1,100}$ &&
+     ${GITHUB_EVENT_NAME:-} == workflow_dispatch && ${GITHUB_REF:-} == refs/heads/main &&
+     ${GITHUB_REPOSITORY:-} == plutoless/bili-watch-party && ${GITHUB_ACTOR:-} == plutoless &&
+     ${GITHUB_TRIGGERING_ACTOR:-} == plutoless && ${GITHUB_SHA:-} == "$checkout_sha" ]] ||
+    fail 'Item 116 owner pull is unavailable for this dispatch.'
+  # Archive the qualified image's original source and use current main only for transport.
+  git merge-base --is-ancestor "$RELEASE_SHA" "$checkout_sha" &&
+    git diff --quiet --no-ext-diff --no-textconv "$RELEASE_SHA" "$checkout_sha" -- \
+      ':(exclude).github/workflows/release.yml' ':(exclude)scripts/release.sh' ||
+    fail 'Item 116 source differs from the qualified release outside transport files.'
+else
+  [[ $rtc_owner_pull == false && $checkout_sha == "$RELEASE_SHA" ]] ||
+    fail '发布提交与验证的 SHA 不一致。'
+fi
 current_main() {
   local head result=0
   head=$(git ls-remote --exit-code origin refs/heads/main 2>/dev/null) || fail '无法核对远端 main。'
+  if [[ $rtc_owner_pull == true ]]; then
+    [[ ${head%%$'\t'*} == "$checkout_sha" ]] || fail 'Item 116 transport is no longer current main.'
+    return
+  fi
   if [[ ${head%%$'\t'*} == "$RELEASE_SHA" ]]; then return; fi
   # Fetch without moving HEAD. Keep releasing the exact SHA already verified.
   git fetch --quiet --no-tags origin refs/heads/main 2>/dev/null || fail '无法获取远端 main 以核对变更。'
@@ -243,13 +269,18 @@ validate_ghcr_reader() (
       --write-out '%{http_code}' https://api.github.com/user) &&
     [[ $http == 200 ]] &&
     jq -es --arg login "$GHCR_PULL_USERNAME" 'length == 1 and (.[0].login == $login)' "$account" >/dev/null 2>&1 &&
-    awk 'tolower($0) ~ /^x-oauth-scopes:/ {
+    awk -v owner_pull="$rtc_owner_pull" 'tolower($0) ~ /^x-oauth-scopes:/ {
       count++
       sub(/^[^:]+:[[:space:]]*/, "")
       sub(/[[:space:]]+$/, "")
       scope = $0
     }
-    END { exit !(count == 1 && scope == "read:packages") }' "$headers" >/dev/null 2>&1
+    END {
+      if (owner_pull == "true") {
+        exit !(count == 1 && scope ~ /^(repo,[[:space:]]*write:packages|write:packages,[[:space:]]*repo)$/)
+      }
+      exit !(count == 1 && scope == "read:packages")
+    }' "$headers" >/dev/null 2>&1
 )
 
 remote_command='set +x
