@@ -6,6 +6,20 @@ export LC_ALL=C
 
 fail() { printf 'metadata:%s\n' "$1" >&2; exit 1; }
 
+scope=${1:-placement}
+unset metadata_vercel_token
+case "$scope" in
+  placement) ;;
+  rollback)
+    [[ ${ROLLBACK_RELEASE:-} =~ ^[0-9a-f]{40}$ &&
+       ${ROLLBACK_APP_IMAGE:-} =~ ^sha256:[0-9a-f]{64}$ &&
+       ${ROLLBACK_CADDY_IMAGE:-} =~ ^sha256:[0-9a-f]{64}$ ]] || fail rollback-selectors
+    metadata_vercel_token=${VERCEL_TOKEN:-}
+    ;;
+  *) fail scope ;;
+esac
+unset VERCEL_TOKEN
+
 # Production currently uses the default port. Fail closed if the setting
 # changes, so the port value itself never has to enter the Actions step log.
 [[ ${USES_DEFAULT_SSH_PORT:-} == true &&
@@ -55,6 +69,11 @@ case "$auth_status" in
   255) fail "$auth_reason" ;;
   *) fail ssh-preflight-unclassified ;;
 esac
+
+if [[ $scope == rollback ]]; then
+  VERCEL_TOKEN=$metadata_vercel_token python3 scripts/read-production-rollback.py "${ssh_command[@]}"
+  exit
+fi
 
 read_status=0
 timeout -k 5s 90s "${ssh_command[@]}" 'timeout -k 5s 65s env -u BASH_ENV bash --noprofile --norc -s' \
