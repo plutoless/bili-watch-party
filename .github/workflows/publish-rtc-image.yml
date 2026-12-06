@@ -65,6 +65,9 @@ jobs:
     permissions:
       contents: read
       packages: read
+    env:
+      # Item 116 native witness, Actions 47637282468 attempt 1.
+      EXPECTED_PLAYBACK_MANIFEST: 97bb51f83e7ae520f3868075a474f5325480eecdbd23fe3a10cdae73fc0c3c3b
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -80,10 +83,15 @@ jobs:
           test "$REVIEWED_SHA" = "$GITHUB_SHA"
           bash scripts/publish-rtc-image.sh "$REVIEWED_PACKAGE"
       - name: Build and qualify the exact App image
-        run: bash scripts/build-rtc-image.sh "$GITHUB_SHA" "$RUNNER_TEMP/rtc-image-receipt.json"
+        run: |
+          receipt="$RUNNER_TEMP/rtc-image-receipt.json"
+          bash scripts/build-rtc-image.sh "$GITHUB_SHA" "$receipt" "$EXPECTED_PLAYBACK_MANIFEST"
+          jq -r '"Image ID: \(.imageId)\nRTC manifest SHA-256: \(.manifestSha256)\nPlayback receipts: \(.playbackReceipts). Wrong digest: \(.wrongDigest)."' \
+            "$receipt" >>"$GITHUB_STEP_SUMMARY"
       - name: Publish the qualified image without a repository link
         env:
           REVIEWED_PACKAGE: ${{ inputs.package }}
           GHCR_PUBLISH_TOKEN: ${{ secrets.GHCR_PUBLISH_TOKEN }}
           GHCR_REPO_TOKEN: ${{ github.token }}
-        run: bash scripts/publish-rtc-image.sh "$REVIEWED_PACKAGE" "$RUNNER_TEMP/rtc-image-receipt.json"
+        run: |
+          bash scripts/publish-rtc-image.sh "$REVIEWED_PACKAGE" "$RUNNER_TEMP/rtc-image-receipt.json" "$EXPECTED_PLAYBACK_MANIFEST"
