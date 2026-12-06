@@ -14,6 +14,7 @@ prepare_rtc_release() {
   local approval="$config/rtc-release.json" root="${release%/*}" rollback_dir rollback_sha rollback_image
   local approval_bytes approval_digest approval_fields
   local app_id caddy_id rollback_caddy_image rollback_r2 rollback_env_digest rollback_r2_digest
+  local platform=linux/arm64 platform_label=ARM64
   [[ $rtc_approval =~ ^[0-9a-f]{64}$ && -d $config && ! -L $config && -O $config &&
      $(private_mode "$config") == 700 && -f $approval && ! -L $approval && -O $approval &&
      $(private_mode "$approval") == 600 ]] ||
@@ -26,8 +27,15 @@ prepare_rtc_release() {
   approval_fields=$(printf '%s' "$approval_bytes" | jq -ers --arg sha "$RELEASE_SHA" --arg project "$COMPOSE_PROJECT_NAME" \
     --arg manifest "$rtc_manifest" --arg web "$rtc_prior" '
       select(length == 1) | .[0] | select(
-      .release == $sha and .project == $project and .manifestSha256 == $manifest and
-      (.bundleDir | test("\\A/[A-Za-z0-9._/-]+\\z")) and
+      .release == $sha and .project == $project and
+      (if has("imageRef") or has("imageId") then
+         (has("bundleDir") | not) and
+         (.imageRef | test("\\Aghcr[.]io/plutoless/bili-watch-party@sha256:[0-9a-f]{64}\\z")) and
+         (.imageId | test("\\Asha256:[0-9a-f]{64}\\z")) and
+         (.manifestSha256 | test("\\A[0-9a-f]{64}\\z"))
+       else
+         .manifestSha256 == $manifest and (.bundleDir | test("\\A/[A-Za-z0-9._/-]+\\z"))
+       end) and
       .rollback.webDeployment == $web and
       (.rollback.directory | length > 0 and (test("[[:cntrl:]]") | not)) and
       (.rollback.release | test("\\A[0-9a-f]{40}\\z")) and
@@ -37,16 +45,27 @@ prepare_rtc_release() {
       (.rollback.tlsVolume | test("\\A[A-Za-z0-9_.-]+\\z")) and
       (.rollback.composeEnvSha256 | test("\\A[0-9a-f]{64}\\z")) and
       (.rollback.r2EnvSha256 == null or (.rollback.r2EnvSha256 | test("\\A[0-9a-f]{64}\\z")))) |
-      [.bundleDir, .rollback.directory, .rollback.release, .rollback.image, .rollback.caddyImage, .rollback.roomsVolume,
+      [(.imageRef // "-"), (.imageId // "-"), .manifestSha256, (.bundleDir // "-"),
+       .rollback.directory, .rollback.release, .rollback.image, .rollback.caddyImage, .rollback.roomsVolume,
        .rollback.tlsVolume, .rollback.composeEnvSha256, (.rollback.r2EnvSha256 // "null")] | join("\t")
     ' 2>/dev/null) || fail 'RTC release approval does not match this release or rollback.'
-  IFS=$'\t' read -r BILI_RTC_BUNDLE_HOST_DIR rollback_dir rollback_sha rollback_image rollback_caddy_image rtc_rooms_volume \
+  IFS=$'\t' read -r rtc_image_ref rtc_image_id rtc_manifest BILI_RTC_BUNDLE_HOST_DIR \
+    rollback_dir rollback_sha rollback_image rollback_caddy_image rtc_rooms_volume \
     rtc_tls_volume rollback_env_digest rollback_r2_digest < <(printf '%s\n' "$approval_fields")
-  [[ -d $BILI_RTC_BUNDLE_HOST_DIR && $(realpath -- "$BILI_RTC_BUNDLE_HOST_DIR" 2>/dev/null) == "$BILI_RTC_BUNDLE_HOST_DIR" ]] ||
-    fail 'Approved RTC bundle directory is unavailable.'
-  export BILI_RTC_BUNDLE_HOST_DIR BILI_RTC_RUNTIME_SHA256=$rtc_manifest
-  [[ $(docker version --format '{{.Server.Os}}/{{.Server.Arch}}' 2>/dev/null) == linux/arm64 ]] ||
-    fail 'RTC bundle requires a Linux ARM64 deployment host.'
+  if [[ $rtc_image_ref == - ]]; then
+    rtc_image_ref=
+    exec 7<&-
+    [[ -d $BILI_RTC_BUNDLE_HOST_DIR && $(realpath -- "$BILI_RTC_BUNDLE_HOST_DIR" 2>/dev/null) == "$BILI_RTC_BUNDLE_HOST_DIR" ]] ||
+      fail 'Approved RTC bundle directory is unavailable.'
+    export BILI_RTC_BUNDLE_HOST_DIR
+  else
+    unset BILI_RTC_BUNDLE_HOST_DIR
+    platform=linux/amd64
+    platform_label=AMD64
+  fi
+  export BILI_RTC_RUNTIME_SHA256=$rtc_manifest
+  [[ $(docker version --format '{{.Server.Os}}/{{.Server.Arch}}' 2>/dev/null) == "$platform" ]] ||
+    fail "RTC bundle requires a Linux $platform_label deployment host."
 
   [[ $rollback_dir == "$root/$rollback_sha."* && -d $rollback_dir &&
      ${rollback_dir#"$root/"} != */* && $(realpath -- "$rollback_dir" 2>/dev/null) == "$rollback_dir" &&
@@ -116,25 +135,78 @@ prepare_rtc_release() {
   compose+=("${rtc_env_files[@]}")
   # The default-off release may already be running at this SHA. Preserve its
   # retained rollback tag by probing and reusing that exact image in this case.
-  if [[ $rollback_sha == "$RELEASE_SHA" ]]; then rtc_reuse_image=$rollback_image; fi
+  if [[ -z $rtc_image_ref && $rollback_sha == "$RELEASE_SHA" ]]; then rtc_reuse_image=$rollback_image; fi
 }
 
+pull_rtc_candidate() (
+  local RTC_GHCR_DOCKER_CONFIG auth_file daemon reader_user reader_token cleanup_status
+  export -n RTC_GHCR_DOCKER_CONFIG reader_user reader_token
+  RTC_GHCR_DOCKER_CONFIG=$(mktemp -d "$config/.rtc-ghcr.XXXXXXXX" 2>/dev/null) ||
+    fail 'Cannot create private GHCR pull configuration.'
+  trap 'cleanup_status=$?
+    if ! rm -rf -- "$RTC_GHCR_DOCKER_CONFIG" 2>/dev/null; then
+      printf "%s\n" "Cannot remove private GHCR pull configuration."
+      if (( cleanup_status == 0 )); then cleanup_status=1; fi
+    fi
+    exit "$cleanup_status"' EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  auth_file=$RTC_GHCR_DOCKER_CONFIG/config.json
+  # An inline auth entry prevents Docker from selecting a default credential helper.
+  printf '%s\n' '{"auths":{"ghcr.io":{}}}' >"$auth_file" ||
+    fail 'Cannot create private GHCR pull configuration.'
+  daemon=$(docker info --format '{{.ID}}' 2>/dev/null) &&
+    [[ -n $daemon && $(docker --config "$RTC_GHCR_DOCKER_CONFIG" info --format '{{.ID}}' 2>/dev/null) == "$daemon" ]] ||
+    fail 'GHCR pull does not target the deployment daemon.'
+  printf '%s\n' 'rtc-ghcr-reader-v1'
+  { IFS= read -r reader_user && IFS= read -r reader_token; } 2>/dev/null <&7 &&
+    [[ $reader_user =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}$ && $reader_token =~ ^ghp_[A-Za-z0-9]{1,100}$ ]] ||
+    fail 'Private GHCR reader credential is unavailable.'
+  exec 7<&-
+  printf '%s\n' "$reader_token" |
+    docker --config "$RTC_GHCR_DOCKER_CONFIG" login ghcr.io --username "$reader_user" --password-stdin >/dev/null 2>&1 ||
+    fail 'Private GHCR login failed.'
+  unset reader_user reader_token
+  [[ -d $RTC_GHCR_DOCKER_CONFIG && ! -L $RTC_GHCR_DOCKER_CONFIG && -O $RTC_GHCR_DOCKER_CONFIG &&
+     $(private_mode "$RTC_GHCR_DOCKER_CONFIG") == 700 &&
+     $(realpath -- "$RTC_GHCR_DOCKER_CONFIG" 2>/dev/null) == "$RTC_GHCR_DOCKER_CONFIG" &&
+     -f $auth_file && ! -L $auth_file && -O $auth_file && $(private_mode "$auth_file") == 600 ]] &&
+    jq -es 'length == 1 and (.[0] | keys == ["auths"] and (.auths | keys == ["ghcr.io"] and
+      (."ghcr.io".auth | type == "string" and length > 0)))' "$auth_file" >/dev/null 2>&1 ||
+    fail 'Private GHCR pull configuration is unavailable.'
+  docker --config "$RTC_GHCR_DOCKER_CONFIG" pull --platform linux/amd64 "$rtc_image_ref" >/dev/null 2>&1 ||
+    fail 'Approved RTC image pull failed.'
+  [[ $(docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}}' "$rtc_image_ref" 2>/dev/null) == "linux/amd64 $rtc_image_id" ]] &&
+    docker image inspect --format '{{json .RepoDigests}}' "$rtc_image_id" 2>/dev/null |
+      jq -e --arg ref "$rtc_image_ref" 'type == "array" and index($ref) != null' >/dev/null 2>&1 ||
+    fail 'Pulled RTC image does not match the approved digest, image ID or Linux AMD64 platform.'
+)
+
 check_rtc_candidate() {
-  local candidate entrypoint loader
-  candidate=$(docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}}' "$COMPOSE_PROJECT_NAME-app:$RELEASE_SHA" 2>/dev/null) ||
-    fail 'RTC candidate App image is unavailable.'
-  [[ $candidate =~ ^linux/arm64\ (sha256:[0-9a-f]{64})$ ]] ||
-    fail 'RTC candidate is not an exact Linux ARM64 App image.'
-  candidate=${BASH_REMATCH[1]}
-  [[ -z $rtc_reuse_image || $candidate == "$rtc_reuse_image" ]] || fail 'RTC rollback image tag changed.'
+  local candidate entrypoint loader overlay=compose.rtc.yaml
+  local -a probe_options=(--security-opt no-new-privileges)
+  if [[ -n $rtc_image_ref ]]; then
+    pull_rtc_candidate
+    exec 7<&-
+    candidate=$rtc_image_id
+    overlay=compose.rtc.registry.yaml
+  else
+    candidate=$(docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}}' "$COMPOSE_PROJECT_NAME-app:$RELEASE_SHA" 2>/dev/null) ||
+      fail 'RTC candidate App image is unavailable.'
+    [[ $candidate =~ ^linux/arm64\ (sha256:[0-9a-f]{64})$ ]] ||
+      fail 'RTC candidate is not an exact Linux ARM64 App image.'
+    candidate=${BASH_REMATCH[1]}
+    [[ -z $rtc_reuse_image || $candidate == "$rtc_reuse_image" ]] || fail 'RTC rollback image tag changed.'
+    probe_options+=(--mount "type=bind,src=$BILI_RTC_BUNDLE_HOST_DIR,dst=/opt/bili-rtc,readonly")
+  fi
   entrypoint=$(file_digest "$release/src/server.js" 2>/dev/null) &&
     loader=$(file_digest "$release/src/rtc-runtime.js" 2>/dev/null) ||
     fail 'RTC release source files are unavailable.'
   # The shipped runtime probe checks the manifest and members, the real ABI,
   # and loader resolution without launching a publisher or using real signing input.
   docker run --rm --pull=never --network none --read-only --user 1000:1000 --tmpfs "$rtc_scratch" \
-    --cap-drop ALL --security-opt no-new-privileges \
-    --mount "type=bind,src=$BILI_RTC_BUNDLE_HOST_DIR,dst=/opt/bili-rtc,readonly" \
+    --cap-drop ALL "${probe_options[@]}" \
     -e BILI_RTC_RUNTIME=owned -e BILI_RTC_RUNTIME_SHA256 \
     -e "AGORA_APP_ID=$rtc_probe_key" -e "AGORA_APP_CERTIFICATE=$rtc_probe_key" \
     --entrypoint /bin/sh "$candidate" -ec '
@@ -144,18 +216,23 @@ check_rtc_candidate() {
     ' sh "$RELEASE_SHA" "$entrypoint" "$loader" >/dev/null 2>&1 ||
     fail 'RTC candidate release, entrypoint, loader, bundle or ABI verification failed.'
   export BILI_RTC_APP_IMAGE=$candidate
-  compose+=(-f compose.rtc.yaml -f compose.rtc.release.yaml)
+  compose+=(-f "$overlay" -f compose.rtc.release.yaml)
   compose_with_rtc_media config --format json 2>/dev/null |
     jq -e --arg rooms "$rtc_rooms_volume" --arg tls "$rtc_tls_volume" --arg image "$candidate" \
-      --arg manifest "$rtc_manifest" --arg bundle "$BILI_RTC_BUNDLE_HOST_DIR" --arg api "$api_origin" --arg web "$web_origin" '
+      --arg manifest "$rtc_manifest" --arg bundle "${BILI_RTC_BUNDLE_HOST_DIR:-}" --arg api "$api_origin" --arg web "$web_origin" '
       .volumes.rooms.name == $rooms and .volumes.tls.name == $tls and
       .services.app.image == $image and .services.app.entrypoint == ["node", "/app/src/server.js"] and
       .services.app.environment.PUBLIC_ORIGIN == $api and .services.caddy.environment.PUBLIC_ORIGIN == $api and
       .services.app.environment.WEB_ORIGIN == $web and
       .services.app.environment.BILI_RTC_RUNTIME == "owned" and
       .services.app.environment.BILI_RTC_RUNTIME_SHA256 == $manifest and
-      ([.services.app.volumes[] | select(.target == "/opt/bili-rtc")] |
-       length == 1 and (.[0] | .type == "bind" and .source == $bundle and .read_only == true)) and
+      (if $bundle == "" then
+         all(.services.app.volumes[]?.target;
+           . != "/" and . != "/opt" and . != "/opt/bili-rtc" and (startswith("/opt/bili-rtc/") | not))
+       else
+         ([.services.app.volumes[] | select(.target == "/opt/bili-rtc")] |
+          length == 1 and (.[0] | .type == "bind" and .source == $bundle and .read_only == true))
+       end) and
       (.services.caddy.environment | has("AGORA_APP_ID") or has("AGORA_APP_CERTIFICATE") | not)
     ' >/dev/null 2>&1 || fail 'RTC Compose image, entrypoint, bundle, rollback volumes or signing boundary do not match.'
 }
@@ -181,19 +258,25 @@ compose_with_rtc_media() {
 }
 
 verify_running_rtc_release() {
-  local app_id status
+  local app_id status expected_mount=
   app_id=$(compose_without_signer ps -q --no-trunc app 2>/dev/null) &&
     [[ $app_id =~ ^[0-9a-f]{64}$ ]] || fail 'Enabled RTC App container is unavailable.'
   # App starts its release endpoint only after verifying the owned runtime and
   # signing config. The probe qualified receipts for this exact image and manifest.
+  if [[ -z $rtc_image_ref ]]; then
+    expected_mount=$'\n'"bind false $BILI_RTC_BUNDLE_HOST_DIR"
+  else
+    docker inspect --format '{{range .Mounts}}{{println (json .Destination)}}{{end}}' "$app_id" 2>/dev/null |
+      jq -se 'all(.[]; . != "/" and . != "/opt" and . != "/opt/bili-rtc" and (startswith("/opt/bili-rtc/") | not))' >/dev/null 2>&1 ||
+      fail 'Running App does not match the verified owned RTC release.'
+  fi
   status=$(docker inspect --format '{{.Image}} {{.State.Running}} {{.State.Health.Status}} {{.Path}} {{json .Args}}
 {{range .Config.Env}}{{if eq . "BILI_RTC_RUNTIME=owned"}}owned{{end}}{{end}}
 {{range .Config.Env}}{{if eq (index (split . "=") 0) "BILI_RTC_RUNTIME_SHA256"}}{{.}}{{end}}{{end}}
 {{range .Mounts}}{{if eq .Destination "/opt/bili-rtc"}}{{.Type}} {{.RW}} {{.Source}}{{end}}{{end}}' "$app_id" 2>/dev/null) &&
     [[ $status == "$BILI_RTC_APP_IMAGE true healthy node [\"/app/src/server.js\"]
 owned
-BILI_RTC_RUNTIME_SHA256=$rtc_manifest
-bind false $BILI_RTC_BUNDLE_HOST_DIR" ]] ||
+BILI_RTC_RUNTIME_SHA256=$rtc_manifest$expected_mount" ]] ||
     fail 'Running App does not match the verified owned RTC release.'
   printf 'Owned RTC verified for App image %s and manifest %s\n' "$BILI_RTC_APP_IMAGE" "$rtc_manifest"
 }

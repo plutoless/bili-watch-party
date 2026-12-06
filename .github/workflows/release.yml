@@ -95,6 +95,8 @@ jobs:
           DEPLOY_SSH_KNOWN_HOSTS: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}
           DEPLOY_SSH_PORT: ${{ vars.DEPLOY_SSH_PORT }}
           BILI_RTC_RELEASE_APPROVAL_SHA256: ${{ vars.BILI_RTC_RELEASE_APPROVAL_SHA256 }}
+          GHCR_PULL_USERNAME: ${{ vars.BILI_RTC_RELEASE_APPROVAL_SHA256 != '' && vars.GHCR_PULL_USERNAME || '' }}
+          GHCR_PULL_TOKEN: ${{ vars.BILI_RTC_RELEASE_APPROVAL_SHA256 != '' && secrets.GHCR_PULL_TOKEN || '' }}
           AGORA_APP_ID: ${{ vars.BILI_RTC_RELEASE_APPROVAL_SHA256 != '' && secrets.AGORA_APP_ID || '' }}
           AGORA_APP_CERTIFICATE: ${{ vars.BILI_RTC_RELEASE_APPROVAL_SHA256 != '' && secrets.AGORA_APP_CERTIFICATE || '' }}
           API_ORIGIN: ${{ vars.API_ORIGIN }}
