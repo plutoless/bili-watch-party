@@ -6,6 +6,7 @@ import { cpSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, write
 import { basename, dirname, join } from 'node:path';
 
 const [command, ...args] = [basename(process.argv[1]), ...process.argv.slice(2)];
+const registryConfig = command === 'docker' && args[0] === '--config' ? args.splice(0, 2)[1] : undefined;
 const stateFile = process.env.FIXTURE_STATE;
 const state = JSON.parse(readFileSync(stateFile, 'utf8'));
 const value = flag => args[args.indexOf(flag) + 1];
@@ -18,6 +19,18 @@ function stage(name) {
 }
 const fail = () => process.exit(1);
 const home = process.env.FIXTURE_REMOTE_HOME;
+const configDir = join(home, '.config/bili-watch-party');
+const readerToken = 'ghp_FixtureReaderToken0123456789';
+const readerAuth = Buffer.from('fixture-reader:' + readerToken).toString('base64');
+assert.ok(args.every(arg => !arg.includes(readerToken) && !arg.includes(readerAuth)));
+assert.ok(Object.values(process.env).every(value => !value.includes(readerToken) && !value.includes(readerAuth)));
+if (registryConfig) {
+  assert.equal(dirname(registryConfig), configDir);
+  assert.match(basename(registryConfig), /^\.rtc-ghcr\./);
+  assert.equal(statSync(registryConfig).mode & 0o777, 0o700);
+  assert.equal(statSync(join(registryConfig, 'config.json')).mode & 0o777, 0o600);
+  assert.ok(['info', 'login', 'pull'].includes(args[0]), 'Registry config must stay scoped to login and pull');
+}
 
 // CI R2 enters the host over SSH. The verified media values reach only the
 // final enabled Compose projection and recreation through its environment.
@@ -31,7 +44,9 @@ function mediaSettings(envFiles) {
     })));
   return Object.fromEntries(mediaKeys.map(key => [key, process.env[key] ?? environment[key] ?? '']));
 }
-const rtcMedia = command === 'docker' && has('compose.rtc.yaml') && (has('config') || has('up'));
+const registryOverlay = has('compose.rtc.registry.yaml');
+const rtcOverlay = registryOverlay ? 'compose.rtc.registry.yaml' : 'compose.rtc.yaml';
+const rtcMedia = command === 'docker' && has(rtcOverlay) && (has('config') || has('up'));
 assert.ok(r2Keys.every(key => (process.env[key] !== undefined) === rtcMedia), 'Unexpected R2 child environment');
 assert.ok(!process.env.rtc_verified_media?.includes('synthetic-r2-'), 'Verified media must stay in shell scope');
 assert.ok(args.every(arg => !arg.includes('synthetic-r2-')), 'Unexpected R2 command argument');
@@ -40,6 +55,8 @@ const probeSigner = ['0'.repeat(32), '0'.repeat(32)];
 const rollbackImage = 'sha256:' + '3'.repeat(64);
 const candidateImage = 'sha256:' + '4'.repeat(64);
 const caddyImage = 'sha256:' + '5'.repeat(64);
+const registryRef = process.env.FIXTURE_GHCR_REF;
+const registryImage = 'sha256:' + '8'.repeat(64);
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const signingValues = /a{32}|b{32}/;
 assert.ok(args.every(arg => !signingValues.test(arg)), 'Unexpected RTC signing value in command argument');
@@ -85,7 +102,27 @@ switch (command) {
     if (!has('compose')) {
       assert.deepEqual(signer, [undefined, undefined]);
       if (has('version')) {
-        console.log(state.failure === 'rtc-abi' ? 'linux/amd64' : 'linux/arm64');
+        console.log(registryRef || state.failure === 'rtc-abi' ? 'linux/amd64' : 'linux/arm64');
+      } else if (has('info')) {
+        console.log(registryConfig && state.failure === 'rtc-registry-daemon' ? 'different-daemon' : 'deployment-daemon');
+      } else if (has('login')) {
+        assert.ok(registryConfig);
+        assert.deepEqual(args, ['login', 'ghcr.io', '--username', 'fixture-reader', '--password-stdin']);
+        assert.equal(readFileSync(0, 'utf8'), readerToken + '\n');
+        const authFile = join(registryConfig, 'config.json');
+        assert.deepEqual(JSON.parse(readFileSync(authFile, 'utf8')), { auths: { 'ghcr.io': {} } });
+        writeFileSync(authFile, JSON.stringify({ auths: { 'ghcr.io': { auth: readerAuth } } }));
+        if (stage('rtc-registry-login')) {
+          console.log(readerAuth);
+          console.error(readerToken);
+          fail();
+        }
+      } else if (has('pull')) {
+        assert.ok(registryConfig);
+        assert.deepEqual(JSON.parse(readFileSync(join(registryConfig, 'config.json'), 'utf8')),
+          { auths: { 'ghcr.io': { auth: readerAuth } } });
+        assert.deepEqual(args, ['pull', '--platform', 'linux/amd64', registryRef]);
+        if (stage('rtc-registry-pull')) fail();
       } else if (has('image')) {
         const candidate = state.backend === process.env.RELEASE_SHA ? rollbackImage : candidateImage;
         if (value('--format') === '{{.Id}}') {
@@ -93,6 +130,16 @@ switch (command) {
           assert.ok([rollbackImage, caddyImage].includes(ref), 'Rollback must inspect the exact image ID');
           if (state.failure === 'rtc-rollback-missing' && ref === caddyImage) fail();
           console.log(ref);
+        } else if (value('--format') === '{{json .RepoDigests}}') {
+          assert.equal(args.at(-1), registryImage);
+          const digests = state.failure === 'rtc-registry-digest' ?
+            [registryRef.replace(/7{64}$/, '0'.repeat(64))] : [registryRef];
+          console.log(JSON.stringify(state.failure === 'rtc-registry-digest-missing' ? [] : digests));
+        } else if (args.at(-1) === registryRef) {
+          assert.ok(state.stages.includes('rtc-registry-pull'));
+          if (state.failure === 'rtc-registry-image-missing') fail();
+          const platform = state.failure === 'rtc-registry-platform' ? 'linux/arm64' : 'linux/amd64';
+          console.log(platform + ' ' + (state.failure === 'rtc-registry-image' ? rollbackImage : registryImage));
         } else {
           console.log('linux/arm64 ' + candidate);
         }
@@ -105,8 +152,11 @@ switch (command) {
           console.log(running + ' true healthy node ["/app/src/server.js"]');
           if (state.failure !== 'rtc-running-dormant') {
             console.log('owned\nBILI_RTC_RUNTIME_SHA256=' + process.env.BILI_RTC_RUNTIME_SHA256);
-            console.log('bind false ' + process.env.BILI_RTC_BUNDLE_HOST_DIR);
+            if (!registryRef) console.log('bind false ' + process.env.BILI_RTC_BUNDLE_HOST_DIR);
           }
+        } else if (format.includes('json .Destination')) {
+          assert.equal(args.at(-1), '1'.repeat(64));
+          console.log(JSON.stringify('/data'));
         } else if (format.includes('MEDIA_ORIGIN')) {
           assert.equal(args.at(-1), '1'.repeat(64));
           const media = { ...state.runningMedia };
@@ -123,10 +173,16 @@ switch (command) {
           console.log(args.at(-1) === '1'.repeat(64) ? 'fixture-rooms' : 'fixture-tls');
         }
       } else {
-        const image = state.backend === process.env.RELEASE_SHA ? rollbackImage : candidateImage;
+        assert.ok(!readdirSync(configDir).some(name => name.startsWith('.rtc-ghcr.')));
+        const image = registryRef ? registryImage : state.backend === process.env.RELEASE_SHA ? rollbackImage : candidateImage;
         assert.ok(has('run') && has('none') && has('--read-only') && has(image));
         assert.equal(value('--entrypoint'), '/bin/sh');
-        assert.ok(value('--mount').endsWith(',dst=/opt/bili-rtc,readonly'));
+        if (registryRef) {
+          assert.ok(!has('--mount'));
+          assert.equal(process.env.BILI_RTC_BUNDLE_HOST_DIR, undefined);
+        } else {
+          assert.ok(value('--mount').endsWith(',dst=/opt/bili-rtc,readonly'));
+        }
         assert.equal(value('--tmpfs'), '/tmp:rw,exec,nosuid,nodev,size=192m,mode=1777');
         const probe = value('-ec');
         const execute = 'exec node /app/src/server.js --check-rtc-runtime --require-playback-receipts';
@@ -152,7 +208,8 @@ switch (command) {
       break;
     }
     assert.equal(value('--project-name'), 'existing-project');
-    const owned = has('compose.rtc.yaml');
+    assert.ok(!readdirSync(configDir).some(name => name.startsWith('.rtc-ghcr.')));
+    const owned = has(rtcOverlay);
     const rollback = args.some(arg => basename(arg) === 'compose.rtc.rollback.yaml');
     if (rollback) {
       assert.ok(!owned);
@@ -162,7 +219,7 @@ switch (command) {
     }
     assert.equal(has('compose.rtc.release.yaml'), owned, 'Only guarded production uses the release pin overlay');
     if (owned) {
-      assert.ok(args.indexOf('compose.rtc.yaml') < args.indexOf('compose.rtc.release.yaml'));
+      assert.ok(args.indexOf(rtcOverlay) < args.indexOf('compose.rtc.release.yaml'));
       assert.equal(process.env.BILI_RTC_APP_IMAGE, state.probedImage);
       assert.match(readFileSync('compose.rtc.release.yaml', 'utf8'), /BILI_RTC_APP_IMAGE:\?/);
     }
@@ -210,7 +267,9 @@ switch (command) {
         app.entrypoint = ['node', '/app/src/server.js'];
         app.environment.BILI_RTC_RUNTIME = 'owned';
         app.environment.BILI_RTC_RUNTIME_SHA256 = process.env.BILI_RTC_RUNTIME_SHA256;
-        app.volumes = [{ type: 'bind', source: process.env.BILI_RTC_BUNDLE_HOST_DIR, target: '/opt/bili-rtc', read_only: true }];
+        app.volumes = registryOverlay ?
+          [{ type: 'volume', target: state.failure === 'rtc-registry-overlay' ? '/opt' : '/data' }] :
+          [{ type: 'bind', source: process.env.BILI_RTC_BUNDLE_HOST_DIR, target: '/opt/bili-rtc', read_only: true }];
       }
       console.log(JSON.stringify({ services: { app, caddy },
         volumes: { rooms: { name: 'fixture-rooms' }, tls: { name: 'fixture-tls' } } }));
@@ -287,6 +346,25 @@ switch (command) {
   }
   case 'curl': {
     const url = new URL(args.at(-1));
+    if (url.hostname === 'api.github.com') {
+      assert.equal(url.href, 'https://api.github.com/user');
+      assert.equal(value('--config'), '-');
+      assert.equal(value('--proto'), '=https');
+      assert.ok(has('--fail') && has('--disable') && !has('--location'));
+      assert.equal(readFileSync(0, 'utf8'), `header = "Authorization: Bearer ${readerToken}"\n`);
+      stage('rtc-registry-reader-validation');
+      const scope = state.failure === 'rtc-registry-reader-repo' ? 'read:packages, repo' :
+        state.failure === 'rtc-registry-reader-write' ? 'write:packages, read:packages' : 'read:packages';
+      const header = `x-OAuth-Scopes: ${scope}\r\n`;
+      const scopeHeaders = state.failure === 'rtc-registry-reader-missing-scope' ? '' :
+        state.failure === 'rtc-registry-reader-dupe-scope' ? header + header : header;
+      writeFileSync(value('--dump-header'), 'HTTP/1.1 200 OK\r\n' + scopeHeaders + '\r\n');
+      writeFileSync(value('--output'), JSON.stringify({
+        login: state.failure === 'rtc-registry-reader-account' ? 'wrong-reader' : 'fixture-reader',
+      }));
+      console.log(state.failure === 'rtc-registry-reader-status' ? '302' : '200');
+      break;
+    }
     let body = '';
     let status = 200;
     if (url.hostname === 'api.vercel.com') {

@@ -6,9 +6,12 @@ r2_values=("${R2_ACCOUNT_ID:-}" "${R2_BUCKET:-}" "${R2_ACCESS_KEY_ID:-}" "${R2_S
 unset R2_ACCOUNT_ID R2_BUCKET R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY
 unset rtc_app rtc_certificate
 rtc_approval=${BILI_RTC_RELEASE_APPROVAL_SHA256:-}
+export -n GHCR_PULL_USERNAME GHCR_PULL_TOKEN
 if [[ -n $rtc_approval ]]; then
   rtc_app=${AGORA_APP_ID:-}
   rtc_certificate=${AGORA_APP_CERTIFICATE:-}
+else
+  unset GHCR_PULL_USERNAME GHCR_PULL_TOKEN
 fi
 unset AGORA_APP_ID AGORA_APP_CERTIFICATE
 umask 077
@@ -104,7 +107,7 @@ fi
 printf '%s\n' 'SSH 检查通过'
 
 git archive --format=tar --output="$work/backend.tar" "$RELEASE_SHA" \
-  Dockerfile .dockerignore compose.yaml compose.release.yaml compose.rtc.yaml compose.rtc.release.yaml compose.rtc.rollback.yaml \
+  Dockerfile .dockerignore compose.yaml compose.release.yaml compose.rtc.yaml compose.rtc.registry.yaml compose.rtc.release.yaml compose.rtc.rollback.yaml \
   Caddyfile package.json package-lock.json src public native/opening/startup-profile.mjs scripts/deploy-backend.sh scripts/deploy-rtc-gate.sh
 mkdir -p "$work/web/.vercel"
 git archive "$RELEASE_SHA" vercel.json package.json package-lock.json public scripts/build-web.js src/rtc-web.js web |
@@ -229,8 +232,28 @@ if [[ -n $rtc_approval ]]; then
       '.id == $id and .projectId == $project and .target == "production" and .readyState == "READY"' \
       "$work/vercel-response" >/dev/null 2>&1 || fail 'RTC web rollback deployment is unavailable.'
 fi
+
+validate_ghcr_reader() (
+  [[ ${GHCR_PULL_USERNAME:-} =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}$ &&
+     ${GHCR_PULL_TOKEN:-} =~ ^ghp_[A-Za-z0-9]{1,100}$ ]] || return 1
+  local headers="$work/ghcr-reader-headers" account="$work/ghcr-reader-account" http
+  trap 'rm -f -- "$headers" "$account" 2>/dev/null' EXIT
+  http=$(printf 'header = "Authorization: Bearer %s"\n' "$GHCR_PULL_TOKEN" |
+    curl_request --config - --proto '=https' --fail --dump-header "$headers" --output "$account" \
+      --write-out '%{http_code}' https://api.github.com/user) &&
+    [[ $http == 200 ]] &&
+    jq -es --arg login "$GHCR_PULL_USERNAME" 'length == 1 and (.[0].login == $login)' "$account" >/dev/null 2>&1 &&
+    awk 'tolower($0) ~ /^x-oauth-scopes:/ {
+      count++
+      sub(/^[^:]+:[[:space:]]*/, "")
+      sub(/[[:space:]]+$/, "")
+      scope = $0
+    }
+    END { exit !(count == 1 && scope == "read:packages") }' "$headers" >/dev/null 2>&1
+)
+
 remote_command='set +x
-  set -eu
+  set -euo pipefail
   umask 077
   root="$HOME/.local/share/bili-watch-party-deploy"
   private_dir() {
@@ -256,6 +279,8 @@ remote_command='set +x
     IFS= read -r rtc_prior
     IFS= read -r rtc_app
     IFS= read -r rtc_certificate
+    IFS= read -r archive_size
+    [[ $archive_size =~ ^[1-9][0-9]{0,11}$ ]]
   fi
   if [[ $ci_r2 == 1 || -n $rtc_approval ]]; then
     mkdir -p "$root"
@@ -270,9 +295,24 @@ remote_command='set +x
   fi
   exec 9>"$root/deploy.lock"
   flock -w 120 9 || { echo "后台发布锁超时。"; exit 1; }
+  if [[ -n $rtc_approval ]]; then
+    frame=$(mktemp "$root/.rtc-archive.XXXXXXXX")
+    cleanup_frame() { rm -f -- "$frame" 2>/dev/null || :; }
+    trap cleanup_frame EXIT
+    head -c "$archive_size" >"$frame" &&
+      frame_size=$(wc -c <"$frame") &&
+      [[ ${frame_size//[[:space:]]/} == "$archive_size" ]] ||
+      { echo "RTC release source archive is incomplete."; exit 1; }
+  fi
   dir=$(mktemp -d "$root/releases/$1.XXXXXXXX")
   # Keep tracked source readable by the image user inside the private host directory.
-  tar -xpf - -C "$dir"
+  if [[ -n $rtc_approval ]]; then
+    tar -xpf "$frame" -C "$dir"
+    rm -f -- "$frame"
+    trap - EXIT
+  else
+    tar -xpf - -C "$dir"
+  fi
   r2_file=
   if [[ $ci_r2 == 1 ]]; then
     r2_file="$root/r2-config/${dir##*/}.env"
@@ -283,22 +323,56 @@ remote_command='set +x
   fi
   if [[ -n $rtc_approval ]]; then
     bash "$dir/scripts/deploy-backend.sh" "$dir" "$@" "$r2_file" "$rtc_approval" "$rtc_prior" \
-      8< <(printf "%s\n" "$rtc_app" "$rtc_certificate")
+      7<&0 8< <(printf "%s\n" "$rtc_app" "$rtc_certificate") </dev/null
   else
     bash "$dir/scripts/deploy-backend.sh" "$dir" "$@" "$r2_file"
   fi'
-{
-  printf '%s\n' "$ci_r2"
+write_backend_archive() {
+  printf '%s\n' "$ci_r2" || return
   if [[ $ci_r2 == 1 ]]; then
-    printf '%s\n' "$MEDIA_ORIGIN" "${r2_values[@]}"
+    printf '%s\n' "$MEDIA_ORIGIN" "${r2_values[@]}" || return
   fi
-  printf '%s\n' "$rtc_approval"
+  printf '%s\n' "$rtc_approval" || return
   if [[ -n $rtc_approval ]]; then
-    printf '%s\n' "$prior" "$rtc_app" "$rtc_certificate"
+    printf '%s\n' "$prior" "$rtc_app" "$rtc_certificate" "$archive_size" || return
   fi
   cat "$work/backend.tar"
-} | "${ssh_command[@]}" "bash -c '$remote_command' bash $RELEASE_SHA $API_ORIGIN $WEB_ORIGIN" \
-  2>"$work/ssh-error" || fail '后台部署失败，正式网页未切换。'
+}
+backend_command="bash -c '$remote_command' bash $RELEASE_SHA $API_ORIGIN $WEB_ORIGIN"
+if [[ -n $rtc_approval ]]; then
+  archive_size=$(wc -c <"$work/backend.tar")
+  archive_size=${archive_size//[[:space:]]/}
+  mkfifo "$work/backend-in" "$work/backend-out"
+  "${ssh_command[@]}" "$backend_command" <"$work/backend-in" >"$work/backend-out" 2>"$work/ssh-error" &
+  backend_pid=$!
+  exec 7>"$work/backend-in" 6<"$work/backend-out"
+  # The receipt-required registry branch asks once over the authenticated
+  # connection. Legacy approvals never request or receive these credentials.
+  archive_status=0
+  (write_backend_archive) >&7 || archive_status=$?
+  if (( archive_status != 0 )); then
+    exec 7>&-
+  fi
+  while IFS= read -r backend_line <&6; do
+    if [[ $backend_line == 'rtc-ghcr-reader-v1' ]]; then
+      if (( archive_status == 0 )) && validate_ghcr_reader; then
+        (printf '%s\n' "$GHCR_PULL_USERNAME" "$GHCR_PULL_TOKEN" >&7) || :
+      fi
+      unset GHCR_PULL_USERNAME GHCR_PULL_TOKEN
+      exec 7>&-
+    else
+      printf '%s\n' "$backend_line"
+    fi
+  done
+  exec 6<&- 7>&-
+  unset GHCR_PULL_USERNAME GHCR_PULL_TOKEN
+  ssh_status=0
+  wait "$backend_pid" || ssh_status=$?
+  (( archive_status == 0 && ssh_status == 0 )) || fail '后台部署失败，正式网页未切换。'
+else
+  write_backend_archive | "${ssh_command[@]}" "$backend_command" 2>"$work/ssh-error" ||
+    fail '后台部署失败，正式网页未切换。'
+fi
 
 check_backend() {
   local status

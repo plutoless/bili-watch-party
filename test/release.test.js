@@ -89,7 +89,7 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   copyFileSync('test/release-command-fixture.js', fixture);
   chmodSync(fixture, 0o700);
   for (const command of ['ssh', 'flock', 'sleep', 'docker', 'vercel', 'curl', 'sha256sum']) symlinkSync(fixture, join(bin, command));
-  for (const file of ['compose.yaml', 'compose.release.yaml', 'compose.rtc.yaml', 'compose.rtc.release.yaml',
+  for (const file of ['compose.yaml', 'compose.release.yaml', 'compose.rtc.yaml', 'compose.rtc.registry.yaml', 'compose.rtc.release.yaml',
     'compose.rtc.rollback.yaml', 'Dockerfile', 'Caddyfile', '.dockerignore',
     'package.json', 'package-lock.json', 'vercel.json', 'public', 'src', 'native', 'scripts', 'web']) {
     cpSync(file, join(repo, file), { recursive: true });
@@ -131,19 +131,25 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   };
   writeFileSync(stateFile, JSON.stringify({ pages: {}, players: {} }));
   const readState = () => JSON.parse(readFileSync(stateFile, 'utf8'));
+  const reader = { GHCR_PULL_USERNAME: 'fixture-reader', GHCR_PULL_TOKEN: 'ghp_FixtureReaderToken0123456789' };
   function release(sha, failure, expected, variables = {}) {
     writeFileSync(stateFile, JSON.stringify({ ...readState(), snapshotDir: undefined, stages: [], failure }));
     const result = spawnSync('bash', ['-x', 'scripts/release.sh'], {
       cwd: repo, env: { ...env, RELEASE_SHA: sha, ...variables }, encoding: 'utf8',
     });
     const output = result.stdout + result.stderr;
-    assert.equal(/synthetic-ssh-key|synthetic-vercel-token|synthetic-password|synthetic-r2-|synthetic-rtc-|a{32}|b{32}/.test(output), false,
+    assert.equal(/synthetic-ssh-key|synthetic-vercel-token|synthetic-password|synthetic-r2-|synthetic-rtc-|ghp_FixtureReaderToken|a{32}|b{32}/.test(output), false,
       'Release output must exclude credential values');
+    assert.ok(!output.includes(Buffer.from('fixture-reader:ghp_FixtureReaderToken0123456789').toString('base64')));
+    assert.ok(!output.includes('rtc-ghcr-reader-v1'), 'Credential requests must not reach release logs');
     assert.equal(result.status, expected ? 1 : 0, output);
     if (expected) assert.match(output, expected);
     if (!expected) assert.equal(output.includes('Owned RTC verified'), Boolean(variables.BILI_RTC_RELEASE_APPROVAL_SHA256));
     assert.equal(readFileSync(composeEnv, 'utf8'), hostSettings);
-    assert.ok(!readdirSync(conf).some(file => file.startsWith('.rtc-inputs.')), 'Private RTC inputs must be removed');
+    assert.ok(!readdirSync(conf).some(file => /^\.rtc-(inputs|ghcr)\./.test(file)), 'Private RTC inputs must be removed');
+    const deployRoot = join(home, '.local/share/bili-watch-party-deploy');
+    assert.ok(!existsSync(deployRoot) || !readdirSync(deployRoot).some(file => file.startsWith('.rtc-archive.')),
+      'Private archive frame must be removed');
     return readState();
   }
   assert.deepEqual(release(first, '', /缺少生产发布配置 VERCEL_TOKEN/, { VERCEL_TOKEN: '' }).stages, []);
@@ -164,7 +170,8 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   assert.equal(release(first, 'candidate-project', /候选网页不属于配置的项目/).backend, undefined);
   assert.equal(release(first, 'backend-build', /镜像构建或拉取失败/).backend, undefined);
   assert.equal(release(first, 'compose-up', /Compose 启动或健康检查失败/).liveId, undefined);
-  let state = release(first, '', undefined, { AGORA_APP_ID: 'a'.repeat(32), AGORA_APP_CERTIFICATE: 'b'.repeat(32) });
+  let state = release(first, '', undefined, { ...reader, AGORA_APP_ID: 'a'.repeat(32), AGORA_APP_CERTIFICATE: 'b'.repeat(32) });
+  assert.ok(!state.stages.includes('rtc-registry-reader-validation'));
   assert.equal(state.liveId, 'dpl_' + first);
   assert.equal(state.backend, first);
   assert.equal(state.r2EnvFile, null);
@@ -236,7 +243,7 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   state = release(second, 'rtc-running-dormant', /Running App does not match the verified owned RTC release/, approvedRtc);
   assert.ok(state.stages.includes('rtc-running') && !state.stages.includes('backend-https'));
   writeFileSync(stateFile, JSON.stringify(dormantState));
-  state = release(second, 'rtc-approval-rotate', undefined, { ...approvedRtc, rtc_verified_media: 'inherited-fixture' });
+  state = release(second, 'rtc-approval-rotate', undefined, { ...approvedRtc, ...reader, rtc_verified_media: 'inherited-fixture' });
   assert.equal(state.stages.filter(stage => stage === 'rtc-approval-digest').length, 1);
   assert.ok(state.stages.includes('rtc-env-rotate'));
   assert.equal(JSON.stringify(state.runningMedia) === JSON.stringify(dormantState.runningMedia), true,
@@ -245,6 +252,71 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   assert.ok(state.stages.includes('rtc-running'), 'Same-SHA activation requires a private enabled-state readback');
   assert.ok(state.stages.indexOf('rtc-runtime') < state.stages.indexOf('compose-up'));
   assert.ok(!state.stages.includes('backend-build'), 'Same-SHA activation preserves the rollback image tag');
+  assert.ok(!state.stages.includes('rtc-registry-login'), 'Legacy approval must not use the reader credential');
+  assert.ok(!state.stages.includes('rtc-registry-reader-validation'), 'Legacy approval must not call the GitHub reader API');
+
+  const registryApproval = {
+    ...rtcApproval, bundleDir: undefined, manifestSha256: '6'.repeat(64),
+    imageRef: 'ghcr.io/plutoless/bili-watch-party@sha256:' + '7'.repeat(64),
+    imageId: 'sha256:' + '8'.repeat(64),
+  };
+  function registryRelease(failure, expected, approval = registryApproval, credentials = reader) {
+    writeFileSync(stateFile, JSON.stringify(dormantState));
+    const result = release(second, failure, expected, {
+      ...approveRtc(approval), ...credentials, FIXTURE_GHCR_REF: registryApproval.imageRef,
+    });
+    assert.ok(!result.stages.includes('backend-build'));
+    if (expected) {
+      assert.equal(result.backendDir, dormantState.backendDir);
+      assert.equal(result.runningImage, dormantState.runningImage);
+      assert.equal(result.liveId, dormantState.liveId);
+      assert.ok(!result.stages.includes('compose-up') && !result.stages.includes('promote'));
+    }
+    return result;
+  }
+  for (const approval of [
+    { ...rtcApproval, imageRef: registryApproval.imageRef },
+    { ...registryApproval, bundleDir },
+    { ...registryApproval, imageId: undefined },
+    { ...registryApproval, imageRef: undefined },
+    { ...registryApproval, imageRef: 'ghcr.io/plutoless/bili-watch-party:latest' },
+    { ...registryApproval, imageRef: registryApproval.imageRef.replace('bili-watch-party', 'another-package') },
+  ]) {
+    state = registryRelease('', /does not match this release or rollback/, approval);
+    assert.ok(!state.stages.some(stage =>
+      ['rtc-registry-reader-validation', 'rtc-registry-login', 'rtc-registry-pull', 'rtc-runtime'].includes(stage)));
+  }
+  for (const credentials of [{}, { ...reader, GHCR_PULL_TOKEN: reader.GHCR_PULL_TOKEN + '\ninvalid' }]) {
+    state = registryRelease('', /Private GHCR reader credential is unavailable/, registryApproval, credentials);
+    assert.ok(!state.stages.includes('rtc-registry-reader-validation') && !state.stages.includes('rtc-registry-login'));
+  }
+  for (const boundary of ['account', 'repo', 'write', 'missing-scope', 'dupe-scope', 'status']) {
+    state = registryRelease('rtc-registry-reader-' + boundary, /Private GHCR reader credential is unavailable/);
+    assert.ok(state.stages.includes('rtc-registry-reader-validation'));
+    assert.ok(!state.stages.includes('rtc-registry-login') && !state.stages.includes('rtc-registry-pull'));
+  }
+  state = registryRelease('rtc-registry-daemon', /GHCR pull does not target the deployment daemon/);
+  assert.ok(!state.stages.includes('rtc-registry-reader-validation') && !state.stages.includes('rtc-registry-login'));
+  state = registryRelease('rtc-registry-login', /Private GHCR login failed/);
+  assert.ok(state.stages.includes('rtc-registry-login'));
+  assert.ok(!state.stages.includes('rtc-registry-pull'));
+  for (const [failure, expected] of [
+    ['rtc-registry-pull', /Approved RTC image pull failed/],
+    ...['digest', 'digest-missing', 'image', 'image-missing', 'platform'].map(part =>
+      ['rtc-registry-' + part, /Pulled RTC image does not match the approved digest, image ID or Linux AMD64 platform/]),
+  ]) {
+    state = registryRelease(failure, expected);
+    assert.ok(state.stages.includes('rtc-registry-pull') && !state.stages.includes('rtc-runtime'));
+  }
+  state = registryRelease('rtc-runtime', /candidate release, entrypoint, loader, bundle or ABI verification failed/);
+  assert.ok(state.stages.includes('rtc-runtime'));
+  state = registryRelease('rtc-registry-overlay', /RTC Compose image, entrypoint, bundle, rollback volumes or signing boundary/);
+  assert.ok(state.stages.includes('rtc-runtime'));
+  state = registryRelease('');
+  const order = ['rtc-registry-reader-validation', 'rtc-registry-login', 'rtc-registry-pull', 'rtc-runtime', 'compose-up', 'rtc-running',
+    'backend-https', 'promote', 'backend-https'];
+  assert.deepEqual(state.stages.filter(stage => order.includes(stage)), order);
+  assert.equal(state.runningImage, registryApproval.imageId);
 
   const third = advance();
   const mediaOrigin = 'https://media.fixture.test';
