@@ -58,11 +58,27 @@ if [[ $rtc_owner_pull == true ]]; then
     [[ -n $rtc_approval && $RELEASE_SHA == 1ca1d5d51b844999d0be62986e5b000e7071e46c ]] ||
       fail 'Item 116 owner pull is unavailable for this dispatch.'
   fi
-  # Archive the qualified image's original source. Only these paths carry transport changes.
+  # Archive the qualified image's original source. The independent rollback
+  # preparation path may differ only by the exact reviewed metadata blobs.
+  rollback_metadata_paths=(
+    .github/workflows/production-metadata.yml
+    scripts/production-rollback-remote.sh
+    scripts/read-production-rollback.py
+  )
+  if ! git diff --quiet --no-ext-diff --no-textconv "$RELEASE_SHA" "$checkout_sha" -- "${rollback_metadata_paths[@]}"; then
+    rollback_metadata=$(git ls-tree "$checkout_sha" -- "${rollback_metadata_paths[@]}") &&
+      [[ $rollback_metadata == "$(printf '100644 blob %s\t%s\n' \
+        ac0baea93391990d55aa0b78ca58593c1c0b3edb .github/workflows/production-metadata.yml \
+        38e6871d2a077bc53a588dae7091a315a8bbc93c scripts/production-rollback-remote.sh \
+        39c10f4179b231d26e7d83ce22dc5f112d0228c4 scripts/read-production-rollback.py)" ]] ||
+      fail 'Item 116 rollback preparation transport is not the reviewed version.'
+  fi
   git merge-base --is-ancestor "$RELEASE_SHA" "$checkout_sha" &&
     git diff --quiet --no-ext-diff --no-textconv "$RELEASE_SHA" "$checkout_sha" -- \
       ':(exclude).github/workflows/release.yml' ':(exclude)scripts/release.sh' \
-      ':(exclude)scripts/deploy-rtc-gate.sh' ||
+      ':(exclude)scripts/deploy-rtc-gate.sh' \
+      ':(exclude).github/workflows/production-metadata.yml' \
+      ':(exclude)scripts/production-rollback-remote.sh' ':(exclude)scripts/read-production-rollback.py' ||
     fail 'Item 116 source differs from the qualified release outside transport files.'
 else
   [[ $rtc_owner_pull == false && $rtc_pull_preflight == false && $checkout_sha == "$RELEASE_SHA" ]] ||
