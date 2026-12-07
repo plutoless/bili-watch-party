@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import sys
 
@@ -32,23 +33,46 @@ def get_vercel(path, token):
         connection.close()
 
 
-def check_backend(ssh):
-    # The wrapper supplies the existing pinned SSH command. Only validated
-    # retained selectors leave the runner and Vercel input never enters SSH.
+def backend_inputs():
     selectors = [os.environ.get(key, "") for key in ("ROLLBACK_RELEASE", "ROLLBACK_APP_IMAGE", "ROLLBACK_CADDY_IMAGE")]
     require(re.fullmatch(r"[0-9a-f]{40}", selectors[0]) and
             all(re.fullmatch(r"sha256:[0-9a-f]{64}", value) for value in selectors[1:]),
             "rollback-selectors")
     env = {key: os.environ[key] for key in ("HOME", "PATH", "SSH_AUTH_SOCK") if key in os.environ}
     env["LC_ALL"] = "C"
+    return selectors, env, Path(__file__).with_name("production-rollback-remote.sh").read_bytes()
+
+
+def check_backend(ssh):
+    selectors, env, script = backend_inputs()
     remote = "timeout -k 5s 65s env -u BASH_ENV bash --noprofile --norc -s -- " + " ".join(selectors)
     result = subprocess.run(
         ["/bin/bash", "-c", 'set -o pipefail; "$@" | head -c 129', "rollback-read",
          "timeout", "-k", "5s", "90s", *ssh, remote],
-        env=env, input=Path(__file__).with_name("production-rollback-remote.sh").read_bytes(),
+        env=env, input=script,
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=95,
     )
     require(result.returncode == 0 and result.stdout == b"rollback-backend-v1\n", "backend-rollback-unverified")
+
+
+def prepare_backend(ssh, deployment, recheck_alias):
+    selectors, env, script = backend_inputs()
+    # The script is static and the selectors were checked above. The only
+    # Vercel value sent to the host is the rechecked deployment ID, via stdin.
+    remote = shlex.join([
+        "timeout", "-k", "5s", "65s", "env", "-u", "BASH_ENV", "bash", "--noprofile", "--norc",
+        "-c", script.decode("utf-8"), "rollback-prepare", *selectors, "prepare",
+    ])
+    with subprocess.Popen(
+        ["timeout", "-k", "5s", "90s", *ssh, remote], env=env,
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+    ) as session:
+        require(session.stdout.readline(129) == b"rollback-backend-v1\n", "backend-rollback-unverified")
+        recheck_alias()
+        session.stdin.write((deployment + "\n").encode("ascii"))
+        session.stdin.close()
+        receipt = session.stdout.read(129)
+        require(receipt == b"rollback-draft-v1\n" and session.wait(timeout=5) == 0, "rollback-draft-unverified")
 
 
 def readback(ssh):
@@ -67,13 +91,23 @@ def readback(ssh):
     web = get_vercel(f"/v13/deployments/{deployment}{query}", token)
     require(web.get("id") == deployment and web.get("projectId") == project and
             web.get("target") == "production" and web.get("readyState") == "READY", "web-fallback-unverified")
-    check_backend(ssh)
-    after = get_vercel(alias_path, token)
-    require(after.get("projectId") == project and after.get("deploymentId") == deployment, "web-fallback-changed")
+    def recheck_alias():
+        after = get_vercel(alias_path, token)
+        require(after.get("projectId") == project and after.get("deploymentId") == deployment, "web-fallback-changed")
+
+    prepare = os.environ.get("PREPARE_ROLLBACK") == "true"
+    if prepare:
+        prepare_backend(ssh, deployment, recheck_alias)
+    else:
+        check_backend(ssh)
+        recheck_alias()
     signer = {"true": "both-present", "false": "incomplete"}.get(os.environ.get("SIGNER_CONFIGURED"), "unknown")
-    return {"rollback_backend": "matched-retained", "effective_media": "matched-rtc-off",
-            "web_fallback": "active-ready", "signer_configured": signer,
-            "signer_format": "not-assessed", "signer_provisioning": "not-assessed"}
+    receipt = {"rollback_backend": "matched-retained", "effective_media": "matched-rtc-off",
+               "web_fallback": "active-ready", "signer_configured": signer,
+               "signer_format": "not-assessed", "signer_provisioning": "not-assessed"}
+    if prepare:
+        receipt["rollback_draft"] = "private-unapproved"
+    return receipt
 
 
 if __name__ == "__main__":

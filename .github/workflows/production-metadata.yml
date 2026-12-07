@@ -19,6 +19,10 @@ on:
       rollback_caddy_image:
         description: Retained Caddy image ID for rollback verification
         type: string
+      prepare_rollback:
+        description: Prepare private unapproved rollback values on Vultr (scope must be rollback)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -29,7 +33,11 @@ defaults:
 
 jobs:
   metadata:
-    if: github.event_name == 'workflow_dispatch' && github.repository == 'plutoless/bili-watch-party' && github.ref == 'refs/heads/main'
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.repository == 'plutoless/bili-watch-party' &&
+      github.ref == 'refs/heads/main' && (!inputs.prepare_rollback ||
+      (inputs.scope == 'rollback' && github.actor == 'plutoless' &&
+       github.triggering_actor == 'plutoless' && github.run_attempt == 1))
     runs-on: ubuntu-latest
     timeout-minutes: 4
     environment:
@@ -44,10 +52,15 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(git ls-remote --exit-code origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
+          if [[ $PREPARE_ROLLBACK == true ]]; then test "$RTC_APPROVAL_CONFIGURED" = false; fi
+        env:
+          PREPARE_ROLLBACK: ${{ inputs.prepare_rollback }}
+          RTC_APPROVAL_CONFIGURED: ${{ vars.BILI_RTC_RELEASE_APPROVAL_SHA256 != '' }}
       - name: Read bounded metadata over pinned SSH
         run: bash scripts/read-production-metadata.sh "$METADATA_SCOPE"
         env:
           METADATA_SCOPE: ${{ inputs.scope }}
+          PREPARE_ROLLBACK: ${{ inputs.prepare_rollback }}
           DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
           DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
