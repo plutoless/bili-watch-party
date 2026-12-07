@@ -1,24 +1,41 @@
 #!/usr/bin/env bash
-# Read-only under pinned SSH. Exact rollback bindings stay on the host.
+# Exact rollback bindings stay on the host under the existing deployment lock.
 set +x
 set -euo pipefail
 export LC_ALL=C
 exec 2>/dev/null
 export RELEASE_SHA=$1
 app_image=$2 caddy_image=$3
+operation=${4:-read}
 root="$HOME/.local/share/bili-watch-party-deploy"
 config="$HOME/.config/bili-watch-party"
 lock="$root/deploy.lock"
 [[ -f $lock && ! -L $lock && -O $lock ]]
 exec 9<"$lock"
-flock -sn 9
+case "$operation" in
+  read) flock -sn 9 ;;
+  prepare)
+    flock -xn 9
+    unset DOCKER_HOST DOCKER_CONTEXT
+    docker() { command docker --host unix:///var/run/docker.sock "$@"; }
+    daemon=$(docker info --format '{{.ID}}')
+    [[ -n $daemon ]]
+    ;;
+  *) exit 1 ;;
+esac
+read_matches() {
+  local expected=$1 output
+  shift
+  output=$("$@") && [[ $output == "$expected" ]]
+}
 private_file() {
-  [[ -f $1 && ! -L $1 && -O $1 && $(stat -c %a -- "$1") == 600 ]]
+  [[ -f $1 && ! -L $1 && -O $1 ]] && read_matches 600 stat -c %a -- "$1"
 }
 digest() { sha256sum <"$1" | cut -d ' ' -f1; }
-private_file "$config/compose-project"
+project_file="$config/compose-project"
+private_file "$project_file"
 private_file "$config/compose.env"
-project=$(<"$config/compose-project")
+project=$(<"$project_file")
 [[ $project =~ ^[a-z0-9][a-z0-9_-]*$ ]]
 export COMPOSE_PROJECT_NAME=$project
 select_id() {
@@ -41,19 +58,31 @@ IFS='|' read -r ci cr ch cg caddy_directory tls cm < <(printf '%s\n' "$caddy_sta
    $cr == running && -n $ag && -n $cg && -z $am && -z $cm &&
    $directory == "$root/releases/$RELEASE_SHA."* && $caddy_directory == "$directory" &&
    ${directory##*/} != "$directory" && ${directory#"$root/releases/"} != */* &&
-   $(realpath -- "$directory") == "$directory" &&
    $rooms =~ ^[A-Za-z0-9_.-]+$ && $tls =~ ^[A-Za-z0-9_.-]+$ ]]
-[[ $(docker image inspect --format '{{.Id}}' "$app_image") == "$app_image" &&
-   $(docker image inspect --format '{{.Id}}' "$caddy_image") == "$caddy_image" ]]
+read_matches "$directory" realpath -- "$directory"
+read_matches "$app_image" docker image inspect --format '{{.Id}}' "$app_image"
+read_matches "$caddy_image" docker image inspect --format '{{.Id}}' "$caddy_image"
 marker() { docker exec "$app" /usr/bin/printenv RELEASE_SHA; }
-[[ $(marker) == "$RELEASE_SHA" ]]
+read_matches "$RELEASE_SHA" marker
 rtc_marker=$(docker inspect --format '{{range .Config.Env}}{{if eq (index (split . "=") 0) "BILI_RTC_RUNTIME"}}set{{end}}{{end}}' "$app")
 [[ -z $rtc_marker ]]
 host_env="$config/compose.env"
 host_digest=$(digest "$host_env")
-r2='' r2_digest=null
+r2='' r2_digest=null r2_selector_identity=''
+r2_selector="$directory/.ci-r2"
+read_r2_selector() {
+  local found identity
+  # A successful directory scan distinguishes absence from a failed read.
+  found=$(find "$directory" -mindepth 1 -maxdepth 1 -name .ci-r2 -print) || return 1
+  [[ -n $found ]] || return 0
+  [[ $found == "$r2_selector" && -f $found && ! -L $found && -O $found ]] &&
+    identity=$(stat -c '%d:%i' -- "$found") &&
+    [[ $identity =~ ^[0-9]+:[0-9]+$ ]] && printf '%s\n' "$identity"
+}
+if [[ $operation == prepare ]]; then r2_selector_identity=$(read_r2_selector); fi
 compose=(docker compose --project-name "$project" --env-file "$host_env")
-if [[ -e $directory/.ci-r2 ]]; then
+if [[ ( $operation == read && -e $r2_selector ) ||
+      ( $operation == prepare && -n $r2_selector_identity ) ]]; then
   r2="$root/r2-config/${directory##*/}.env"
   private_file "$r2"
   r2_digest=$(digest "$r2")
@@ -76,8 +105,45 @@ cd -- "$directory"
   ($compose.services.app.environment | with_entries(select(.key | IN(
     "MEDIA_ORIGIN","R2_ACCOUNT_ID","R2_BUCKET","R2_ACCESS_KEY_ID","R2_SECRET_ACCESS_KEY")))) == $live
 ' >/dev/null
-[[ $(digest "$host_env") == "$host_digest" ]]
-if [[ -n $r2 ]]; then [[ $(digest "$r2") == "$r2_digest" ]]; fi
-[[ $(marker) == "$RELEASE_SHA" && $(select_id caddy) == "$caddy" && $(inspect "$caddy") == "$caddy_state" &&
-   $(select_id app) == "$app" && $(inspect "$app") == "$app_state" ]]
+verify_retained_digests() {
+  read_matches "$host_digest" digest "$host_env" &&
+    { [[ -z $r2 ]] || read_matches "$r2_digest" digest "$r2"; }
+}
+verify_unchanged() {
+  read_matches "$RELEASE_SHA" marker &&
+    read_matches "$caddy" select_id caddy && read_matches "$caddy_state" inspect "$caddy" &&
+    read_matches "$app" select_id app && read_matches "$app_state" inspect "$app" &&
+    read_matches '' docker inspect --format '{{range .Config.Env}}{{if eq (index (split . "=") 0) "BILI_RTC_RUNTIME"}}set{{end}}{{end}}' "$app" &&
+    { [[ $operation == read ]] || read_matches "$daemon" docker info --format '{{.ID}}'; }
+}
+verify_retained_digests
+verify_unchanged
 printf '%s\n' rollback-backend-v1
+if [[ $operation == prepare ]]; then
+  IFS= read -r -n 129 deployment
+  [[ $deployment =~ ^dpl_[A-Za-z0-9]+$ && ${#deployment} -lt 129 ]]
+  [[ -d $config && ! -L $config && -O $config ]]
+  read_matches 700 stat -c %a -- "$config"
+  umask 077
+  draft=$(mktemp -- "$config/.rtc-rollback-unapproved.XXXXXXXX")
+  trap 'rm -f -- "$draft"' EXIT
+  printf '%s\0' "$project" "$RELEASE_SHA" "$directory" "$app_image" "$caddy_image" \
+    "$host_digest" "$r2_digest" "$rooms" "$tls" "$deployment" |
+    jq -Rs '
+      split("\u0000") |
+      {status: "unapproved-rollback-draft", project: .[0],
+       rollback: {release: .[1], directory: .[2], image: .[3], caddyImage: .[4],
+         composeEnvSha256: .[5], r2EnvSha256: (.[6] | if . == "null" then null else . end),
+         roomsVolume: .[7], tlsVolume: .[8], webDeployment: .[9]}}
+    ' >"$draft"
+  verify_unchanged
+  private_file "$project_file" &&
+    read_matches "$project" cat -- "$project_file" &&
+    read_matches "$directory" realpath -- "$directory" &&
+    private_file "$host_env" &&
+    read_matches "$r2_selector_identity" read_r2_selector &&
+    { [[ -z $r2 ]] || { private_file "$r2" && read_matches "$r2" realpath -- "$r2"; }; } &&
+    verify_retained_digests || exit 1
+  mv -fT -- "$draft" "$config/rtc-rollback-unapproved.json"
+  printf '%s\n' rollback-draft-v1
+fi
