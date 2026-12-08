@@ -255,7 +255,7 @@ check_rtc_candidate() {
   if [[ $rtc_owner_activation == true ]]; then
     run_placed_loader "$candidate" "$RELEASE_SHA" "$entrypoint" "$loader" standard \
       --platform linux/amd64 --no-healthcheck --log-driver none >/dev/null ||
-      fail 'RTC candidate release, entrypoint, loader, bundle or ABI verification failed.'
+      fail "RTC candidate release, entrypoint, loader, bundle or ABI verification failed. Probe exited with status $?."
     require_owner_rtc_image
   else
     docker run --rm --pull=never --network none --read-only --user 1000:1000 --tmpfs "$rtc_scratch" \
