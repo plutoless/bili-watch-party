@@ -74,10 +74,12 @@ def check_trial_main(env):
             "trial-main-unverified")
 
 
-def prepare_backend(ssh, deployment, recheck_alias, trial_release=None):
+def prepare_backend(ssh, deployment, recheck_alias, trial_release=None, capture=False):
     selectors, env, script = backend_inputs(trial_release)
     operation = ["prepare"] if trial_release is None else ["trial-approval", trial_release]
     expected = b"rollback-draft-v1\n" if trial_release is None else b"rtc-trial-approval-v1\n"
+    if capture:
+        operation[0] = "trial-receipt"
     # The script is static and the selectors were checked above. The only
     # Vercel value sent to the host is the rechecked deployment ID, via stdin.
     remote = shlex.join([
@@ -97,16 +99,29 @@ def prepare_backend(ssh, deployment, recheck_alias, trial_release=None):
         session.stdin.write((deployment + "\n").encode("ascii"))
         session.stdin.close()
         receipt = session.stdout.read(129)
-        require(receipt == expected and session.wait(timeout=5) == 0,
-                "rollback-draft-unverified" if trial_release is None else "trial-approval-unverified")
+        if capture:
+            match = re.fullmatch(rb"rtc-trial-receipt-v1:([0-9a-f]{64})\n", receipt)
+            require(session.wait(timeout=5) == 0 and match, "trial-receipt-unverified")
+        else:
+            require(receipt == expected and session.wait(timeout=5) == 0,
+                    "rollback-draft-unverified" if trial_release is None else "trial-approval-unverified")
     if trial_release is not None:
         check_trial_main(env)
+    if capture:
+        return match[1].decode("ascii")
 
 
 def readback(ssh):
     prepare = os.environ.get("PREPARE_ROLLBACK") == "true"
     trial = os.environ.get("PREPARE_TRIAL_APPROVAL") == "true"
+    capture = os.environ.get("CAPTURE_TRIAL_RECEIPT") == "true"
     trial_release = os.environ.get("TRIAL_APPROVAL_RELEASE", "") if trial else None
+    if capture:
+        from rtc_trial_receipt import RELEASE, capture_context, seal
+
+        require(not prepare and not trial, "trial-receipt-unverified")
+        recipient, context = capture_context()
+        trial_release = RELEASE
     if trial:
         require(not prepare and re.fullmatch(r"[0-9a-f]{40}", trial_release), "trial-release-unverified")
     domain = os.environ.get("WEB_ORIGIN", "")
@@ -121,14 +136,23 @@ def readback(ssh):
     deployment = alias.get("deploymentId", "")
     require(alias.get("projectId") == project and isinstance(deployment, str) and
             re.fullmatch(r"dpl_[A-Za-z0-9]+", deployment), "web-fallback-unverified")
-    web = get_vercel(f"/v13/deployments/{deployment}{query}", token)
-    require(web.get("id") == deployment and web.get("projectId") == project and
-            web.get("target") == "production" and web.get("readyState") == "READY", "web-fallback-unverified")
+    def check_ready():
+        web = get_vercel(f"/v13/deployments/{deployment}{query}", token)
+        require(web.get("id") == deployment and web.get("projectId") == project and
+                web.get("target") == "production" and web.get("readyState") == "READY", "web-fallback-unverified")
+
+    check_ready()
+
     def recheck_alias():
         after = get_vercel(alias_path, token)
         require(after.get("projectId") == project and after.get("deploymentId") == deployment, "web-fallback-changed")
 
-    if prepare or trial:
+    if capture:
+        digest = prepare_backend(ssh, deployment, recheck_alias, trial_release, capture=True)
+        check_ready()
+        recheck_alias()
+        seal(digest, recipient, context)
+    elif prepare or trial:
         prepare_backend(ssh, deployment, recheck_alias, trial_release)
     else:
         check_backend(ssh)
@@ -141,6 +165,8 @@ def readback(ssh):
         receipt["rollback_draft"] = "private-unapproved"
     if trial:
         receipt["trial_approval_record"] = "verified-in-release-account"
+    if capture:
+        receipt["trial_receipt"] = "encrypted"
     return receipt
 
 
@@ -149,5 +175,5 @@ if __name__ == "__main__":
         print(json.dumps(readback(sys.argv[1:]), separators=(",", ":")))
     except Unverified as failure:
         sys.exit("metadata:" + str(failure))
-    except (OSError, ValueError, TypeError, AttributeError, subprocess.TimeoutExpired, http.client.HTTPException):
+    except (OSError, KeyError, ValueError, TypeError, AttributeError, subprocess.SubprocessError, http.client.HTTPException):
         sys.exit("metadata:rollback-unverified")

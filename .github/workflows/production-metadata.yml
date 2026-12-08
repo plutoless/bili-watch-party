@@ -30,6 +30,16 @@ on:
       trial_release:
         description: Exact qualified App release for trial approval preparation
         type: string
+      capture_trial_receipt:
+        description: Encrypt the verified digest of the installed trial approval for one recipient
+        type: boolean
+        default: false
+      receipt_recipient:
+        description: One-use public age recipient for receipt capture
+        type: string
+      receipt_nonce:
+        description: Local request nonce for receipt capture
+        type: string
 
 permissions:
   contents: read
@@ -43,7 +53,8 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' && github.repository == 'plutoless/bili-watch-party' &&
       github.ref == 'refs/heads/main' && !(inputs.prepare_rollback && inputs.prepare_trial_approval) &&
-      ((!inputs.prepare_rollback && !inputs.prepare_trial_approval) ||
+      !(inputs.capture_trial_receipt && (inputs.prepare_rollback || inputs.prepare_trial_approval)) &&
+      ((!inputs.prepare_rollback && !inputs.prepare_trial_approval && !inputs.capture_trial_receipt) ||
       (inputs.scope == 'rollback' && github.actor == 'plutoless' &&
        github.triggering_actor == 'plutoless' && github.run_attempt == 1))
     runs-on: ubuntu-latest
@@ -60,7 +71,7 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(git ls-remote --exit-code origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
-          if [[ $PREPARE_ROLLBACK == true || $PREPARE_TRIAL_APPROVAL == true ]]; then
+          if [[ $PREPARE_ROLLBACK == true || $PREPARE_TRIAL_APPROVAL == true || $CAPTURE_TRIAL_RECEIPT == true ]]; then
             test "$RTC_APPROVAL_CONFIGURED" = false
           fi
           if [[ $PREPARE_TRIAL_APPROVAL == true ]]; then
@@ -70,26 +81,51 @@ jobs:
         env:
           PREPARE_ROLLBACK: ${{ inputs.prepare_rollback }}
           PREPARE_TRIAL_APPROVAL: ${{ inputs.prepare_trial_approval }}
-          TRIAL_APPROVAL_RELEASE: ${{ inputs.trial_release }}
+          CAPTURE_TRIAL_RECEIPT: ${{ inputs.capture_trial_receipt }}
+          TRIAL_APPROVAL_RELEASE: ${{ !inputs.capture_trial_receipt && inputs.trial_release || '' }}
           ROLLBACK_INPUTS_EMPTY: ${{ inputs.rollback_release == '' && inputs.rollback_app_image == '' && inputs.rollback_caddy_image == '' }}
           RTC_APPROVAL_CONFIGURED: ${{ vars.BILI_RTC_RELEASE_APPROVAL_SHA256 != '' || secrets.BILI_RTC_RELEASE_APPROVAL_SHA256 != '' }}
+      - name: Install pinned age for receipt
+        if: inputs.capture_trial_receipt
+        run: python3 scripts/rtc_trial_receipt.py runner-setup
       - name: Read bounded metadata over pinned SSH
         run: bash scripts/read-production-metadata.sh "$METADATA_SCOPE"
         env:
           METADATA_SCOPE: ${{ inputs.scope }}
           PREPARE_ROLLBACK: ${{ inputs.prepare_rollback }}
           PREPARE_TRIAL_APPROVAL: ${{ inputs.prepare_trial_approval }}
-          TRIAL_APPROVAL_RELEASE: ${{ inputs.trial_release }}
+          CAPTURE_TRIAL_RECEIPT: ${{ inputs.capture_trial_receipt }}
+          TRIAL_APPROVAL_RELEASE: ${{ !inputs.capture_trial_receipt && inputs.trial_release || '' }}
           DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
           DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           DEPLOY_SSH_KNOWN_HOSTS: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}
           USES_DEFAULT_SSH_PORT: ${{ vars.DEPLOY_SSH_PORT == '' }}
           SIGNER_CONFIGURED: ${{ secrets.AGORA_APP_ID != '' && secrets.AGORA_APP_CERTIFICATE != '' }}
-          ROLLBACK_RELEASE: ${{ !inputs.prepare_trial_approval && inputs.rollback_release || '' }}
-          ROLLBACK_APP_IMAGE: ${{ !inputs.prepare_trial_approval && inputs.rollback_app_image || '' }}
-          ROLLBACK_CADDY_IMAGE: ${{ !inputs.prepare_trial_approval && inputs.rollback_caddy_image || '' }}
+          ROLLBACK_RELEASE: ${{ !inputs.prepare_trial_approval && !inputs.capture_trial_receipt && inputs.rollback_release || '' }}
+          ROLLBACK_APP_IMAGE: ${{ !inputs.prepare_trial_approval && !inputs.capture_trial_receipt && inputs.rollback_app_image || '' }}
+          ROLLBACK_CADDY_IMAGE: ${{ !inputs.prepare_trial_approval && !inputs.capture_trial_receipt && inputs.rollback_caddy_image || '' }}
           WEB_ORIGIN: ${{ inputs.scope == 'rollback' && vars.WEB_ORIGIN || '' }}
           VERCEL_ORG_ID: ${{ inputs.scope == 'rollback' && secrets.RTC_READBACK_VERCEL_ORG_ID || '' }}
           VERCEL_PROJECT_ID: ${{ inputs.scope == 'rollback' && secrets.RTC_READBACK_VERCEL_PROJECT_ID || '' }}
           VERCEL_TOKEN: ${{ inputs.scope == 'rollback' && secrets.VERCEL_TOKEN || '' }}
+      - name: Check main before uploading receipt
+        if: inputs.capture_trial_receipt
+        run: |
+          head=$(git rev-parse HEAD)
+          test "$head" = "$GITHUB_SHA"
+          set -o pipefail
+          git ls-remote --exit-code origin refs/heads/main |
+            cmp -s - <(printf '%s\trefs/heads/main\n' "$GITHUB_SHA")
+      - name: Upload encrypted trial receipt
+        if: inputs.capture_trial_receipt
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: rtc-trial-receipt-${{ github.run_id }}
+          path: ${{ runner.temp }}/rtc-trial-receipt.age
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: false
+      - name: Remove runner receipt scratch
+        if: always() && inputs.capture_trial_receipt
+        run: rm -f -- "$RUNNER_TEMP/rtc-trial-receipt.age"

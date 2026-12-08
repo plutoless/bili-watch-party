@@ -7,7 +7,7 @@ exec 2>/dev/null
 export RELEASE_SHA=$1
 app_image=$2 caddy_image=$3
 operation=${4:-read}
-if [[ $operation == trial-approval ]]; then
+if [[ $operation == trial-approval || $operation == trial-receipt ]]; then
   [[ ${5:-} == 1ca1d5d51b844999d0be62986e5b000e7071e46c ]] || exit 1
 fi
 root="$HOME/.local/share/bili-watch-party-deploy"
@@ -17,7 +17,7 @@ lock="$root/deploy.lock"
 exec 9<"$lock"
 case "$operation" in
   read) flock -sn 9 ;;
-  prepare|trial-approval)
+  prepare|trial-approval|trial-receipt)
     flock -xn 9
     unset DOCKER_HOST DOCKER_CONTEXT
     docker() { command docker --host unix:///var/run/docker.sock "$@"; }
@@ -34,7 +34,8 @@ read_matches() {
 private_file() {
   [[ -f $1 && ! -L $1 && -O $1 ]] && read_matches 600 stat -c %a -- "$1"
 }
-digest() { sha256sum <"$1" | cut -d ' ' -f1; }
+digest_stream() { sha256sum | cut -d ' ' -f1; }
+digest() { digest_stream <"$1"; }
 project_file="$config/compose-project"
 private_file "$project_file"
 private_file "$config/compose.env"
@@ -127,18 +128,28 @@ if [[ $operation != read ]]; then
   [[ $deployment =~ ^dpl_[A-Za-z0-9]+$ && ${#deployment} -lt 129 ]]
   [[ -d $config && ! -L $config && -O $config ]]
   read_matches 700 stat -c %a -- "$config"
-  umask 077
-  draft=$(mktemp -- "$config/.rtc-rollback-unapproved.XXXXXXXX")
-  trap 'rm -f -- "$draft"' EXIT
-  printf '%s\0' "$project" "$RELEASE_SHA" "$directory" "$app_image" "$caddy_image" \
-    "$host_digest" "$r2_digest" "$rooms" "$tls" "$deployment" |
-    jq -Rs '
-      split("\u0000") |
-      {status: "unapproved-rollback-draft", project: .[0],
-       rollback: {release: .[1], directory: .[2], image: .[3], caddyImage: .[4],
-         composeEnvSha256: .[5], r2EnvSha256: (.[6] | if . == "null" then null else . end),
-         roomsVolume: .[7], tlsVolume: .[8], webDeployment: .[9]}}
-    ' >"$draft"
+  render_draft() {
+    printf '%s\0' "$project" "$RELEASE_SHA" "$directory" "$app_image" "$caddy_image" \
+      "$host_digest" "$r2_digest" "$rooms" "$tls" "$deployment" |
+      jq -Rs '
+        split("\u0000") |
+        {status: "unapproved-rollback-draft", project: .[0],
+         rollback: {release: .[1], directory: .[2], image: .[3], caddyImage: .[4],
+           composeEnvSha256: .[5], r2EnvSha256: (.[6] | if . == "null" then null else . end),
+           roomsVolume: .[7], tlsVolume: .[8], webDeployment: .[9]}}
+      '
+  }
+  if [[ $operation == trial-receipt ]]; then
+    unset draft_bytes approval_bytes expected
+    # Preserve every trailing byte and propagate a serializer failure separately.
+    draft_bytes=$(render_draft && printf '\037')
+    draft_bytes=${draft_bytes%$'\037'}
+  else
+    umask 077
+    draft=$(mktemp -- "$config/.rtc-rollback-unapproved.XXXXXXXX")
+    trap 'rm -f -- "$draft"' EXIT
+    render_draft >"$draft"
+  fi
   verify_unchanged
   private_file "$project_file" &&
     read_matches "$project" cat -- "$project_file" &&
@@ -154,20 +165,35 @@ if [[ $operation != read ]]; then
     exit
   fi
 
-  private_file "$prepared" && cmp -s -- "$prepared" "$draft" || exit 1
+  render_approval() {
+    jq -ec \
+      --arg release "$1" \
+      --arg imageRef ghcr.io/plutoless/bili-watch-party@sha256:e2ba8bc786aab8fa7bd8b7f1e06f8dce0e13665c1c2973291e25d8c50ef6f09b \
+      --arg imageId sha256:06e50568454de4bb2a588b5e34bd2724f33d080b191e07ebafef5a6098f0f635 \
+      --arg manifestSha256 5fbf4e31ac6d9e57511ba8daf7bedd327a8f9631b531bd7ba91acd2dc4322437 \
+      '{ $release, project, $imageRef, $imageId, $manifestSha256, rollback }'
+  }
   approval="$config/rtc-release.json"
+  if [[ $operation == trial-receipt ]]; then
+    private_file "$prepared" && printf '%s' "$draft_bytes" | cmp -s -- "$prepared" - || exit 1
+    approval_bytes=$(printf '%s' "$draft_bytes" | render_approval "$5" && printf '\037')
+    approval_bytes=${approval_bytes%$'\037'}
+    expected=$(printf '%s' "$approval_bytes" | digest_stream)
+    [[ $expected =~ ^[0-9a-f]{64}$ ]]
+    private_file "$approval" && printf '%s' "$approval_bytes" | cmp -s -- "$approval" - &&
+      read_matches "$expected" digest "$approval" || exit 1
+    printf 'rtc-trial-receipt-v1:%s\n' "$expected"
+    exit
+  fi
+
+  private_file "$prepared" && cmp -s -- "$prepared" "$draft" || exit 1
   candidate=$(mktemp -- "$config/.rtc-release.XXXXXXXX")
   trap 'rm -f -- "$draft" "$candidate"' EXIT
-  jq -ec \
-    --arg release "$5" \
-    --arg imageRef ghcr.io/plutoless/bili-watch-party@sha256:e2ba8bc786aab8fa7bd8b7f1e06f8dce0e13665c1c2973291e25d8c50ef6f09b \
-    --arg imageId sha256:06e50568454de4bb2a588b5e34bd2724f33d080b191e07ebafef5a6098f0f635 \
-    --arg manifestSha256 5fbf4e31ac6d9e57511ba8daf7bedd327a8f9631b531bd7ba91acd2dc4322437 \
-    '{ $release, project, $imageRef, $imageId, $manifestSha256, rollback }' "$draft" >"$candidate"
+  render_approval "$5" <"$draft" >"$candidate"
   private_file "$candidate"
   expected=$(digest "$candidate")
   [[ $expected =~ ^[0-9a-f]{64}$ ]]
-  if [[ ! -e $approval && ! -L $approval ]]; then
+  if [[ $operation == trial-approval && ! -e $approval && ! -L $approval ]]; then
     ln -T -- "$candidate" "$approval"
   fi
   # Existing files, including an interrupted install, earn the same exact readback.

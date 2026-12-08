@@ -68,16 +68,18 @@ if [[ $rtc_owner_pull == true ]]; then
     scripts/production-rollback-remote.sh
     scripts/read-production-metadata.sh
     scripts/read-production-rollback.py
+    scripts/rtc_trial_receipt.py
   )
   if ! git diff --quiet --no-ext-diff --no-textconv "$RELEASE_SHA" "$checkout_sha" -- "${rtc_readiness_paths[@]}"; then
     rtc_readiness=$(git ls-tree "$checkout_sha" -- "${rtc_readiness_paths[@]}") &&
       [[ $rtc_readiness == "$(printf '100644 blob %s\t%s\n' \
-        0375db08b1aa0678c6840f207783aae99aace6cb .github/workflows/production-metadata.yml \
+        642c153b78495cac0e37036b926dba926bc4dd56 .github/workflows/production-metadata.yml \
         f073b4e2e319a1ae110517d95f3e1dbed7f66bae .github/workflows/qualify-production-rtc.yml \
         7df20b52a8146170a16fbc395cdc92b4b542f3f4 docs/production-release.md \
-        4cd014c8968e28104ceaf6917ddaa81b356666fa scripts/production-rollback-remote.sh \
-        c4d4cc325a91fa5b61d091c087f98ade1293b636 scripts/read-production-metadata.sh \
-        e714ec58ad4d697ba09befe2f8c16e8f329055a7 scripts/read-production-rollback.py)" ]] ||
+        6f0a9359935df32fa3f0c4cc797b4eeaef320a11 scripts/production-rollback-remote.sh \
+        5657d757d463fe51ebcc1036dd326857d49335ca scripts/read-production-metadata.sh \
+        c7d1a7f6568c29120a42dfdcfde4ef44ace5e556 scripts/read-production-rollback.py \
+        aa470d6fb8de09547f8fa374f97934e70dc517ac scripts/rtc_trial_receipt.py)" ]] ||
       fail 'Item 116 readiness transport is not the reviewed version.'
   fi
   git merge-base --is-ancestor "$RELEASE_SHA" "$checkout_sha" &&
@@ -87,7 +89,7 @@ if [[ $rtc_owner_pull == true ]]; then
       ':(exclude).github/workflows/production-metadata.yml' \
       ':(exclude).github/workflows/qualify-production-rtc.yml' ':(exclude)docs/production-release.md' \
       ':(exclude)scripts/production-rollback-remote.sh' ':(exclude)scripts/read-production-metadata.sh' \
-      ':(exclude)scripts/read-production-rollback.py' ||
+      ':(exclude)scripts/read-production-rollback.py' ':(exclude)scripts/rtc_trial_receipt.py' ||
     fail 'Item 116 source differs from the qualified release outside transport files.'
 else
   [[ $rtc_owner_pull == false && $rtc_pull_preflight == false && $checkout_sha == "$RELEASE_SHA" ]] ||
