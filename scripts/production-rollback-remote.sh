@@ -7,6 +7,9 @@ exec 2>/dev/null
 export RELEASE_SHA=$1
 app_image=$2 caddy_image=$3
 operation=${4:-read}
+if [[ $operation == trial-approval ]]; then
+  [[ ${5:-} == 1ca1d5d51b844999d0be62986e5b000e7071e46c ]] || exit 1
+fi
 root="$HOME/.local/share/bili-watch-party-deploy"
 config="$HOME/.config/bili-watch-party"
 lock="$root/deploy.lock"
@@ -14,7 +17,7 @@ lock="$root/deploy.lock"
 exec 9<"$lock"
 case "$operation" in
   read) flock -sn 9 ;;
-  prepare)
+  prepare|trial-approval)
     flock -xn 9
     unset DOCKER_HOST DOCKER_CONTEXT
     docker() { command docker --host unix:///var/run/docker.sock "$@"; }
@@ -79,10 +82,10 @@ read_r2_selector() {
     identity=$(stat -c '%d:%i' -- "$found") &&
     [[ $identity =~ ^[0-9]+:[0-9]+$ ]] && printf '%s\n' "$identity"
 }
-if [[ $operation == prepare ]]; then r2_selector_identity=$(read_r2_selector); fi
+if [[ $operation != read ]]; then r2_selector_identity=$(read_r2_selector); fi
 compose=(docker compose --project-name "$project" --env-file "$host_env")
 if [[ ( $operation == read && -e $r2_selector ) ||
-      ( $operation == prepare && -n $r2_selector_identity ) ]]; then
+      ( $operation != read && -n $r2_selector_identity ) ]]; then
   r2="$root/r2-config/${directory##*/}.env"
   private_file "$r2"
   r2_digest=$(digest "$r2")
@@ -119,7 +122,7 @@ verify_unchanged() {
 verify_retained_digests
 verify_unchanged
 printf '%s\n' rollback-backend-v1
-if [[ $operation == prepare ]]; then
+if [[ $operation != read ]]; then
   IFS= read -r -n 129 deployment
   [[ $deployment =~ ^dpl_[A-Za-z0-9]+$ && ${#deployment} -lt 129 ]]
   [[ -d $config && ! -L $config && -O $config ]]
@@ -144,6 +147,31 @@ if [[ $operation == prepare ]]; then
     read_matches "$r2_selector_identity" read_r2_selector &&
     { [[ -z $r2 ]] || { private_file "$r2" && read_matches "$r2" realpath -- "$r2"; }; } &&
     verify_retained_digests || exit 1
-  mv -fT -- "$draft" "$config/rtc-rollback-unapproved.json"
-  printf '%s\n' rollback-draft-v1
+  prepared="$config/rtc-rollback-unapproved.json"
+  if [[ $operation == prepare ]]; then
+    mv -fT -- "$draft" "$prepared"
+    printf '%s\n' rollback-draft-v1
+    exit
+  fi
+
+  private_file "$prepared" && cmp -s -- "$prepared" "$draft" || exit 1
+  approval="$config/rtc-release.json"
+  candidate=$(mktemp -- "$config/.rtc-release.XXXXXXXX")
+  trap 'rm -f -- "$draft" "$candidate"' EXIT
+  jq -ec \
+    --arg release "$5" \
+    --arg imageRef ghcr.io/plutoless/bili-watch-party@sha256:e2ba8bc786aab8fa7bd8b7f1e06f8dce0e13665c1c2973291e25d8c50ef6f09b \
+    --arg imageId sha256:06e50568454de4bb2a588b5e34bd2724f33d080b191e07ebafef5a6098f0f635 \
+    --arg manifestSha256 5fbf4e31ac6d9e57511ba8daf7bedd327a8f9631b531bd7ba91acd2dc4322437 \
+    '{ $release, project, $imageRef, $imageId, $manifestSha256, rollback }' "$draft" >"$candidate"
+  private_file "$candidate"
+  expected=$(digest "$candidate")
+  [[ $expected =~ ^[0-9a-f]{64}$ ]]
+  if [[ ! -e $approval && ! -L $approval ]]; then
+    ln -T -- "$candidate" "$approval"
+  fi
+  # Existing files, including an interrupted install, earn the same exact readback.
+  private_file "$approval" && cmp -s -- "$approval" "$candidate" &&
+    read_matches "$expected" digest "$approval" || exit 1
+  printf '%s\n' rtc-trial-approval-v1
 fi

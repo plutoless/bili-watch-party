@@ -63,14 +63,16 @@ if [[ $rtc_owner_pull == true ]]; then
   rollback_metadata_paths=(
     .github/workflows/production-metadata.yml
     scripts/production-rollback-remote.sh
+    scripts/read-production-metadata.sh
     scripts/read-production-rollback.py
   )
   if ! git diff --quiet --no-ext-diff --no-textconv "$RELEASE_SHA" "$checkout_sha" -- "${rollback_metadata_paths[@]}"; then
     rollback_metadata=$(git ls-tree "$checkout_sha" -- "${rollback_metadata_paths[@]}") &&
       [[ $rollback_metadata == "$(printf '100644 blob %s\t%s\n' \
-        ac0baea93391990d55aa0b78ca58593c1c0b3edb .github/workflows/production-metadata.yml \
-        38e6871d2a077bc53a588dae7091a315a8bbc93c scripts/production-rollback-remote.sh \
-        39c10f4179b231d26e7d83ce22dc5f112d0228c4 scripts/read-production-rollback.py)" ]] ||
+        ff50ad75fedf693e7afd104e9d0ab85fec1b791f .github/workflows/production-metadata.yml \
+        4cd014c8968e28104ceaf6917ddaa81b356666fa scripts/production-rollback-remote.sh \
+        c4d4cc325a91fa5b61d091c087f98ade1293b636 scripts/read-production-metadata.sh \
+        e714ec58ad4d697ba09befe2f8c16e8f329055a7 scripts/read-production-rollback.py)" ]] ||
       fail 'Item 116 rollback preparation transport is not the reviewed version.'
   fi
   git merge-base --is-ancestor "$RELEASE_SHA" "$checkout_sha" &&
@@ -78,7 +80,8 @@ if [[ $rtc_owner_pull == true ]]; then
       ':(exclude).github/workflows/release.yml' ':(exclude)scripts/release.sh' \
       ':(exclude)scripts/deploy-rtc-gate.sh' \
       ':(exclude).github/workflows/production-metadata.yml' \
-      ':(exclude)scripts/production-rollback-remote.sh' ':(exclude)scripts/read-production-rollback.py' ||
+      ':(exclude)scripts/production-rollback-remote.sh' ':(exclude)scripts/read-production-metadata.sh' \
+      ':(exclude)scripts/read-production-rollback.py' ||
     fail 'Item 116 source differs from the qualified release outside transport files.'
 else
   [[ $rtc_owner_pull == false && $rtc_pull_preflight == false && $checkout_sha == "$RELEASE_SHA" ]] ||

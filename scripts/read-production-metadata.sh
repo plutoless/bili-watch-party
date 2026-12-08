@@ -11,9 +11,11 @@ unset metadata_vercel_token
 case "$scope" in
   placement) ;;
   rollback)
-    [[ ${ROLLBACK_RELEASE:-} =~ ^[0-9a-f]{40}$ &&
-       ${ROLLBACK_APP_IMAGE:-} =~ ^sha256:[0-9a-f]{64}$ &&
-       ${ROLLBACK_CADDY_IMAGE:-} =~ ^sha256:[0-9a-f]{64}$ ]] || fail rollback-selectors
+    if [[ ${PREPARE_TRIAL_APPROVAL:-false} != true ]]; then
+      [[ ${ROLLBACK_RELEASE:-} =~ ^[0-9a-f]{40}$ &&
+         ${ROLLBACK_APP_IMAGE:-} =~ ^sha256:[0-9a-f]{64}$ &&
+         ${ROLLBACK_CADDY_IMAGE:-} =~ ^sha256:[0-9a-f]{64}$ ]] || fail rollback-selectors
+    fi
     metadata_vercel_token=${VERCEL_TOKEN:-}
     ;;
   *) fail scope ;;
