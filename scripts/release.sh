@@ -4,8 +4,9 @@ set +x
 set -euo pipefail
 r2_values=("${R2_ACCOUNT_ID:-}" "${R2_BUCKET:-}" "${R2_ACCESS_KEY_ID:-}" "${R2_SECRET_ACCESS_KEY:-}")
 unset R2_ACCOUNT_ID R2_BUCKET R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY
-unset rtc_app rtc_certificate
+unset rtc_app rtc_certificate rtc_approval
 rtc_approval=${BILI_RTC_RELEASE_APPROVAL_SHA256:-}
+unset BILI_RTC_RELEASE_APPROVAL_SHA256
 rtc_owner_pull=${RTC_REUSE_GHCR_PUBLISH_TOKEN:-false}
 rtc_pull_preflight=false
 rtc_cache_only=false
@@ -58,28 +59,33 @@ if [[ $rtc_owner_pull == true ]]; then
     [[ -n $rtc_approval && $RELEASE_SHA == 1ca1d5d51b844999d0be62986e5b000e7071e46c ]] ||
       fail 'Item 116 owner pull is unavailable for this dispatch.'
   fi
-  # Archive the qualified image's original source. The independent rollback
-  # preparation path may differ only by the exact reviewed metadata blobs.
-  rollback_metadata_paths=(
+  # Archive the qualified image's original source. Later readiness files may
+  # differ only by the exact reviewed transport and runbook blobs.
+  rtc_readiness_paths=(
     .github/workflows/production-metadata.yml
+    .github/workflows/qualify-production-rtc.yml
+    docs/production-release.md
     scripts/production-rollback-remote.sh
     scripts/read-production-metadata.sh
     scripts/read-production-rollback.py
   )
-  if ! git diff --quiet --no-ext-diff --no-textconv "$RELEASE_SHA" "$checkout_sha" -- "${rollback_metadata_paths[@]}"; then
-    rollback_metadata=$(git ls-tree "$checkout_sha" -- "${rollback_metadata_paths[@]}") &&
-      [[ $rollback_metadata == "$(printf '100644 blob %s\t%s\n' \
-        ff50ad75fedf693e7afd104e9d0ab85fec1b791f .github/workflows/production-metadata.yml \
+  if ! git diff --quiet --no-ext-diff --no-textconv "$RELEASE_SHA" "$checkout_sha" -- "${rtc_readiness_paths[@]}"; then
+    rtc_readiness=$(git ls-tree "$checkout_sha" -- "${rtc_readiness_paths[@]}") &&
+      [[ $rtc_readiness == "$(printf '100644 blob %s\t%s\n' \
+        0375db08b1aa0678c6840f207783aae99aace6cb .github/workflows/production-metadata.yml \
+        f073b4e2e319a1ae110517d95f3e1dbed7f66bae .github/workflows/qualify-production-rtc.yml \
+        7df20b52a8146170a16fbc395cdc92b4b542f3f4 docs/production-release.md \
         4cd014c8968e28104ceaf6917ddaa81b356666fa scripts/production-rollback-remote.sh \
         c4d4cc325a91fa5b61d091c087f98ade1293b636 scripts/read-production-metadata.sh \
         e714ec58ad4d697ba09befe2f8c16e8f329055a7 scripts/read-production-rollback.py)" ]] ||
-      fail 'Item 116 rollback preparation transport is not the reviewed version.'
+      fail 'Item 116 readiness transport is not the reviewed version.'
   fi
   git merge-base --is-ancestor "$RELEASE_SHA" "$checkout_sha" &&
     git diff --quiet --no-ext-diff --no-textconv "$RELEASE_SHA" "$checkout_sha" -- \
       ':(exclude).github/workflows/release.yml' ':(exclude)scripts/release.sh' \
       ':(exclude)scripts/deploy-rtc-gate.sh' \
       ':(exclude).github/workflows/production-metadata.yml' \
+      ':(exclude).github/workflows/qualify-production-rtc.yml' ':(exclude)docs/production-release.md' \
       ':(exclude)scripts/production-rollback-remote.sh' ':(exclude)scripts/read-production-metadata.sh' \
       ':(exclude)scripts/read-production-rollback.py' ||
     fail 'Item 116 source differs from the qualified release outside transport files.'

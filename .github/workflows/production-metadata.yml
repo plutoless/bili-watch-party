@@ -72,7 +72,7 @@ jobs:
           PREPARE_TRIAL_APPROVAL: ${{ inputs.prepare_trial_approval }}
           TRIAL_APPROVAL_RELEASE: ${{ inputs.trial_release }}
           ROLLBACK_INPUTS_EMPTY: ${{ inputs.rollback_release == '' && inputs.rollback_app_image == '' && inputs.rollback_caddy_image == '' }}
-          RTC_APPROVAL_CONFIGURED: ${{ vars.BILI_RTC_RELEASE_APPROVAL_SHA256 != '' }}
+          RTC_APPROVAL_CONFIGURED: ${{ vars.BILI_RTC_RELEASE_APPROVAL_SHA256 != '' || secrets.BILI_RTC_RELEASE_APPROVAL_SHA256 != '' }}
       - name: Read bounded metadata over pinned SSH
         run: bash scripts/read-production-metadata.sh "$METADATA_SCOPE"
         env:
