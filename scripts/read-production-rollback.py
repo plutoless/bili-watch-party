@@ -33,8 +33,16 @@ def get_vercel(path, token):
         connection.close()
 
 
-def backend_inputs():
-    selectors = [os.environ.get(key, "") for key in ("ROLLBACK_RELEASE", "ROLLBACK_APP_IMAGE", "ROLLBACK_CADDY_IMAGE")]
+def backend_inputs(trial_release=None):
+    if trial_release is None:
+        selectors = [os.environ.get(key, "") for key in ("ROLLBACK_RELEASE", "ROLLBACK_APP_IMAGE", "ROLLBACK_CADDY_IMAGE")]
+    else:
+        # Bind preparation to the retained target of the successful protected draft run.
+        selectors = [
+            "2aaa2d844a6ea3dd9ef0b74e088acf85c7c2dedc",
+            "sha256:2fcc3accde8f94dc831360711211bee2f9e711adc352a99dbd5f1c25e4cbe51c",
+            "sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0",
+        ]
     require(re.fullmatch(r"[0-9a-f]{40}", selectors[0]) and
             all(re.fullmatch(r"sha256:[0-9a-f]{64}", value) for value in selectors[1:]),
             "rollback-selectors")
@@ -55,27 +63,52 @@ def check_backend(ssh):
     require(result.returncode == 0 and result.stdout == b"rollback-backend-v1\n", "backend-rollback-unverified")
 
 
-def prepare_backend(ssh, deployment, recheck_alias):
-    selectors, env, script = backend_inputs()
+def check_trial_main(env):
+    checkout = os.environ.get("GITHUB_SHA", "")
+    require(re.fullmatch(r"[0-9a-f]{40}", checkout), "trial-main-unverified")
+    result = subprocess.run(
+        ["git", "ls-remote", "--exit-code", "origin", "refs/heads/main"], env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10,
+    )
+    require(result.returncode == 0 and result.stdout == f"{checkout}\trefs/heads/main\n".encode(),
+            "trial-main-unverified")
+
+
+def prepare_backend(ssh, deployment, recheck_alias, trial_release=None):
+    selectors, env, script = backend_inputs(trial_release)
+    operation = ["prepare"] if trial_release is None else ["trial-approval", trial_release]
+    expected = b"rollback-draft-v1\n" if trial_release is None else b"rtc-trial-approval-v1\n"
     # The script is static and the selectors were checked above. The only
     # Vercel value sent to the host is the rechecked deployment ID, via stdin.
     remote = shlex.join([
         "timeout", "-k", "5s", "65s", "env", "-u", "BASH_ENV", "bash", "--noprofile", "--norc",
-        "-c", script.decode("utf-8"), "rollback-prepare", *selectors, "prepare",
+        "-c", script.decode("utf-8"), "rollback-prepare", *selectors, *operation,
     ])
     with subprocess.Popen(
         ["timeout", "-k", "5s", "90s", *ssh, remote], env=env,
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     ) as session:
         require(session.stdout.readline(129) == b"rollback-backend-v1\n", "backend-rollback-unverified")
+        if trial_release is not None:
+            check_trial_main(env)
         recheck_alias()
+        if trial_release is not None:
+            check_trial_main(env)
         session.stdin.write((deployment + "\n").encode("ascii"))
         session.stdin.close()
         receipt = session.stdout.read(129)
-        require(receipt == b"rollback-draft-v1\n" and session.wait(timeout=5) == 0, "rollback-draft-unverified")
+        require(receipt == expected and session.wait(timeout=5) == 0,
+                "rollback-draft-unverified" if trial_release is None else "trial-approval-unverified")
+    if trial_release is not None:
+        check_trial_main(env)
 
 
 def readback(ssh):
+    prepare = os.environ.get("PREPARE_ROLLBACK") == "true"
+    trial = os.environ.get("PREPARE_TRIAL_APPROVAL") == "true"
+    trial_release = os.environ.get("TRIAL_APPROVAL_RELEASE", "") if trial else None
+    if trial:
+        require(not prepare and re.fullmatch(r"[0-9a-f]{40}", trial_release), "trial-release-unverified")
     domain = os.environ.get("WEB_ORIGIN", "")
     project = os.environ.get("VERCEL_PROJECT_ID", "")
     org = os.environ.get("VERCEL_ORG_ID", "")
@@ -95,9 +128,8 @@ def readback(ssh):
         after = get_vercel(alias_path, token)
         require(after.get("projectId") == project and after.get("deploymentId") == deployment, "web-fallback-changed")
 
-    prepare = os.environ.get("PREPARE_ROLLBACK") == "true"
-    if prepare:
-        prepare_backend(ssh, deployment, recheck_alias)
+    if prepare or trial:
+        prepare_backend(ssh, deployment, recheck_alias, trial_release)
     else:
         check_backend(ssh)
         recheck_alias()
@@ -107,6 +139,8 @@ def readback(ssh):
                "signer_format": "not-assessed", "signer_provisioning": "not-assessed"}
     if prepare:
         receipt["rollback_draft"] = "private-unapproved"
+    if trial:
+        receipt["trial_approval_record"] = "verified-in-release-account"
     return receipt
 
 
