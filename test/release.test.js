@@ -485,6 +485,16 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
     chmodSync(target, 0o700);
     symlinkSync(target, join(root, name));
   }
+  const hostLib = join(root, '.local/lib/bili-watch-party');
+  const approvals = join(root, '.config/bili-watch-party/rtc-pair-approvals');
+  const journalRoot = join(root, '.local/share/bili-watch-party-deploy');
+  for (const directory of [hostLib, approvals, journalRoot]) mkdirSync(directory, { recursive: true, mode: 0o700 });
+  for (const file of ['rtc_pair_host.py', 'rtc_pair_transport.py', 'rtc_pair_recovery.py']) {
+    copyFileSync('scripts/' + file, join(hostLib, file));
+  }
+  copyFileSync('test/rtc-pair-ssh-fixture.py', join(root, 'ssh'));
+  chmodSync(join(root, 'ssh'), 0o700);
+  let generation;
   const sha = digit => digit.repeat(40);
   const image = digit => 'sha256:' + digit.repeat(64);
   const manifest = '6'.repeat(64);
@@ -509,9 +519,9 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
   const file = join(root, 'state');
   const save = state => writeFileSync(file, JSON.stringify(state));
   const read = () => JSON.parse(readFileSync(file));
-  const run = (mode, gen = '9'.repeat(64)) => spawnSync('python3', ['-B', 'test/rtc-pair-driver.py', root, mode, gen],
+  const run = (mode, gen = generation || '9'.repeat(64)) => spawnSync('python3', ['-B', 'test/rtc-pair-driver.py', root, mode, gen],
     { encoding: 'utf8', env: { PATH: root + ':' + process.env.PATH, FIXTURE_REMOTE_HOME: root, FIXTURE_STATE: file,
-      RELEASE_SHA: sha('2'), WEB_ORIGIN: origin, VERCEL_PROJECT_ID: project, VERCEL_ORG_ID: 'team_fixture' } });
+      VERCEL_TOKEN: 'synthetic-vercel-token', RELEASE_SHA: sha('2'), WEB_ORIGIN: origin, VERCEL_PROJECT_ID: project, VERCEL_ORG_ID: 'team_fixture' } });
   const checked = mode => {
     const result = run(mode);
     assert.equal(result.status, 0, result.stderr);
@@ -539,10 +549,16 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
     intent[key] = { host: JSON.parse(checked('observe')), web: web(digit) };
   }
   writeFileSync(intentPath, JSON.stringify(intent));
+  generation = digest(JSON.stringify(intent));
+  writeFileSync(join(approvals, generation), JSON.stringify(intent), { mode: 0o600 });
+  // A second authorized intent still cannot operate on the active journal.
+  const otherBytes = JSON.stringify(intent, null, 2);
+  const otherGeneration = digest(otherBytes);
+  writeFileSync(join(approvals, otherGeneration), otherBytes, { mode: 0o600 });
   for (const fault of ['promotion-response-lost', 'promotion-runner-lost']) {
     save(initial);
     checked('prepare');
-    const journal = join(root, 'rtc-pair.json');
+    const journal = join(journalRoot, 'rtc-pair.json');
     assert.equal(statSync(journal).mode & 0o777, 0o600);
     save({ ...initial, backend: sha('2'), containers: next, failure: fault });
     const failed = run('promote');
@@ -551,7 +567,7 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
       const interrupted = read();
       assert.equal(interrupted.liveId, web('2').id);
       assert.equal(JSON.parse(readFileSync(journal)).phase, 'promoting');
-      assert.match(run('recover', '0'.repeat(64)).stderr, /Stale generation/);
+      assert.match(run('recover', otherGeneration).stderr, /Stale generation/);
       save({ ...interrupted, liveId: web('1').id });
       assert.match(run('recover').stderr, /Promotion outcome unresolved/);
       const foreign = structuredClone(interrupted);
@@ -564,7 +580,7 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
       save(premature);
       assert.match(run('recover').stderr, /Foreign deployment state/);
       save({ ...interrupted, failure: 'host-restore-interrupted' });
-      assert.equal(run('recover').signal, 'SIGKILL');
+      assert.notEqual(run('recover').status, 0); // Interrupted remote host returns no SSH receipt.
       const partial = read();
       assert.equal(JSON.parse(readFileSync(journal)).phase, 'restoring-host');
       assert.deepEqual(partial.containers, { app: prior.app, caddy: next.caddy });
