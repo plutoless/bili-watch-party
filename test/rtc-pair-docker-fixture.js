@@ -26,9 +26,16 @@ else {
       containers[name].Mounts = config.services[name].volumes.map(m => ({
         Destination: m.target, Type: m.type, Name: config.volumes[m.source].name, RW: !m.read_only,
       }));
-      containers[name].Config.Env = Object.entries(config.services[name].environment || {}).map(([k,v]) => k + '=' + v);
+      containers[name].Config.Env = Object.entries(config.services[name].environment || {}).map(([k,v]) => k + '=' + v.replaceAll('$$', () => '$'));
       assert.deepEqual(containers[name].Mounts, restored.Mounts);
       assert.equal(args[args.indexOf('--project-directory') + 1], restored.Config.Labels['com.docker.compose.project.working_dir']);
+    }
+    if (state.failure === 'host-restore-interrupted') {
+      state.containers.app = containers.app;
+      state.failure = '';
+      writeFileSync(file, JSON.stringify(state));
+      process.kill(process.ppid, 'SIGKILL');
+      process.exit(1);
     }
     state.containers = containers;
     state.backend = state.retained.app.Config.Env.find(x => x.startsWith('RELEASE_SHA=')).split('=')[1];

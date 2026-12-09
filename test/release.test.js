@@ -498,7 +498,7 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
         Image: ref, Path: app ? 'node' : 'caddy', Args: app ? ['/app/src/server.js'] : [],
         State: { Status: 'running', Health: { Status: 'healthy' } },
         Config: { Image: ref, Env: app ? ['RELEASE_SHA=' + revision, 'BILI_RTC_RUNTIME=owned',
-          'BILI_RTC_RUNTIME_SHA256=' + manifest] : [], Labels: {
+          'BILI_RTC_RUNTIME_SHA256=' + manifest, 'HOST_PASSWORD=a$b'] : [], Labels: {
           'com.docker.compose.project': 'existing-project', 'com.docker.compose.service': name,
           'com.docker.compose.config-hash': revision, 'com.docker.compose.project.working_dir': '/fixture/' + revision,
         } },
@@ -525,7 +525,7 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
     players: {}, candidatePlayer: '', stages: ['backend-https'], retained: prior, containers: prior };
   const config = JSON.stringify({ volumes: { rooms: { name: 'fixture-rooms' }, tls: { name: 'fixture-tls' } },
     services: { app: { image: prior.app.Image, environment: {
-      RELEASE_SHA: sha('1'), BILI_RTC_RUNTIME: 'owned', BILI_RTC_RUNTIME_SHA256: manifest,
+      RELEASE_SHA: sha('1'), BILI_RTC_RUNTIME: 'owned', BILI_RTC_RUNTIME_SHA256: manifest, HOST_PASSWORD: 'a$$b',
     }, volumes: [{ type: 'volume', source: 'rooms', target: '/data' }] },
     caddy: { image: prior.caddy.Image, volumes: [{ type: 'volume', source: 'tls', target: '/data' }] } } });
   const path = join(root, 'rollback.json');
@@ -559,7 +559,18 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
       save(foreign);
       assert.match(run('recover').stderr, /Foreign deployment state/);
       assert.deepEqual(read().stages.filter(s => s.startsWith('restore')), []);
-      save(interrupted);
+      const premature = structuredClone(interrupted);
+      premature.containers.app = prior.app;
+      save(premature);
+      assert.match(run('recover').stderr, /Foreign deployment state/);
+      save({ ...interrupted, failure: 'host-restore-interrupted' });
+      assert.equal(run('recover').signal, 'SIGKILL');
+      const partial = read();
+      assert.equal(JSON.parse(readFileSync(journal)).phase, 'restoring-host');
+      assert.deepEqual(partial.containers, { app: prior.app, caddy: next.caddy });
+      save({ ...partial, liveId: web('2').id });
+      assert.match(run('recover').stderr, /Web changed during host restoration/);
+      save(partial);
       checked('recover');
     } else {
       assert.notEqual(failed.status, 0);

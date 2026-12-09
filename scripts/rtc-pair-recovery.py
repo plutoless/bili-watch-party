@@ -140,7 +140,7 @@ class ComposePair:
             require(sorted(mounts) == prior_mounts, "Rollback mounts changed")
             defaults = json.loads(self.run("image", "inspect", "--format", "{{json .Config.Env}}", ref))
             environment = dict(entry.split("=", 1) for entry in defaults or [])
-            environment.update(service.get("environment", {}))
+            environment.update({key: value.replace("$$", "$") for key, value in service.get("environment", {}).items()})
             entries = sorted(key + "=" + val for key, val in environment.items())
             require(digest(json.dumps(entries).encode()) == prior[name]["environment"],
                     "Rollback environment changed")
@@ -180,21 +180,25 @@ def recover_locked(path, record, host, web):
     prior, candidate = record["prior"], record["candidate"]
     live, alias = host.observe(), web.observe()
     known_host = live in (prior["host"], candidate["host"])
-    if record["phase"] == "restoring":
+    if record["phase"] == "restoring-host":
+        require(alias == prior["web"], "Web changed during host restoration")
         known_host = all(value in (prior["host"][key], candidate["host"][key]) for key, value in live.items())
     require(known_host and alias in (prior["web"], candidate["web"]),
             "Foreign deployment state")
     if record["phase"] == "restored":
         require(live == prior["host"] and alias == prior["web"], "Completed generation drift")
         return
-    require(record["phase"] in ("armed", "promoting", "restoring"), "Generation is closed")
+    require(record["phase"] in ("armed", "promoting", "restoring-web", "restoring-host"), "Generation is closed")
     # Before a candidate alias is observed a timed-out promotion can still commit.
     require(record["phase"] != "promoting" or alias == candidate["web"], "Promotion outcome unresolved")
-    record["phase"] = "restoring"
-    durable(path, record)
-    if alias != prior["web"]:
-        web.promote(prior["web"])
-    require(web.observe() == prior["web"] and host.observe() == live, "Restore fence changed")
+    if record["phase"] != "restoring-host":
+        record["phase"] = "restoring-web"
+        durable(path, record)
+        if alias != prior["web"]:
+            web.promote(prior["web"])
+        require(web.observe() == prior["web"] and host.observe() == live, "Restore fence changed")
+        record["phase"] = "restoring-host"
+        durable(path, record)
     if live != prior["host"]:
         host.restore(prior["host"], record["snapshot"])
     require(host.observe() == prior["host"] and web.observe() == prior["web"], "Pair recovery unverified")
