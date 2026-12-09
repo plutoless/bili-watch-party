@@ -393,6 +393,10 @@ switch (command) {
             state.liveId = target;
             state.pages[target] = state.candidate;
             state.players[target] = state.candidatePlayer;
+            if (state.failure === 'promotion-response-lost') {
+              stage('promotion-response-lost'); // Persist the alias change before curl reports a timeout.
+              process.exit(28);
+            }
             status = 202;
           }
         } else {

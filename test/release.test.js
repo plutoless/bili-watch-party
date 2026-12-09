@@ -475,3 +475,57 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   assert.equal(state.liveId, 'dpl_' + rtcNext);
   assert.equal(readFileSync(r2Rollback.r2EnvFile, 'utf8'), overlayContents);
 });
+
+test('lost promotion response restores the exact healthy RTC-on predecessor pair', t => {
+  const directory = mkdtempSync(join(tmpdir(), 'rtc-pair-recovery-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const fixture = join(directory, 'commands.js');
+  copyFileSync('test/release-command-fixture.js', fixture);
+  chmodSync(fixture, 0o700);
+  symlinkSync(fixture, join(directory, 'curl'));
+  const predecessor = '1'.repeat(40);
+  const successor = '2'.repeat(40);
+  const prior = 'dpl_' + predecessor;
+  const staged = 'dpl_' + successor;
+  const image = n => 'sha256:' + n.repeat(64);
+  const before = {
+    backend: predecessor, backendDir: '/fixture/releases/prior', runningImage: image('3'),
+    caddyImage: image('5'), rtc: 'owned', manifest: '6'.repeat(64), health: 'healthy',
+    roomsVolume: 'fixture-rooms', tlsVolume: 'fixture-tls', liveId: prior,
+  };
+  // Start at the post-Compose, pre-alias boundary. Today's admission gate
+  // cannot install an RTC-on successor. This case isolates compensation.
+  const stateFile = join(directory, 'state.json');
+  writeFileSync(stateFile, JSON.stringify({
+    ...before, backend: successor, backendDir: '/fixture/releases/next', runningImage: image('8'),
+    candidate: 'successor page', candidatePlayer: 'successor player', pages: { [prior]: 'prior page' },
+    players: { [prior]: 'prior player' }, stages: ['backend-https'], failure: 'promotion-response-lost',
+  }));
+  const source = readFileSync('scripts/release.sh', 'utf8');
+  function shellFunction(name) {
+    const match = source.match(new RegExp('^' + name + '\\(\\) \\{[\\s\\S]*?^\\}', 'm'));
+    assert.ok(match, 'Missing release function ' + name);
+    return match[0];
+  }
+  const entry = source.indexOf("if ! promote \"$staged_id\"");
+  assert.ok(entry > 0);
+  const driver = [
+    'set -euo pipefail', 'fail() { echo "$1"; exit 1; }',
+    ...['curl_request', 'vercel_api', 'active_web', 'promote', 'retry_check', 'check_previous_web',
+      'check_promoted_web', 'check_web', 'check_backend'].map(shellFunction),
+    source.slice(entry),
+  ].join('\n');
+  const result = spawnSync('bash', ['-c', driver], { encoding: 'utf8', env: {
+    PATH: directory + ':' + process.env.PATH, FIXTURE_STATE: stateFile, FIXTURE_REMOTE_HOME: directory,
+    work: directory, prior, staged_id: staged, RELEASE_SHA: successor,
+    web_host: 'web.fixture.test', WEB_ORIGIN: 'https://web.fixture.test', API_ORIGIN: 'https://api.fixture.test',
+    VERCEL_PROJECT_ID: 'prj_fixture', VERCEL_TOKEN: 'synthetic-vercel-token', VERCEL_ORG_ID: 'team_fixture',
+    vercel_team_query: '?teamId=team_fixture',
+  } });
+  assert.equal(result.status, 1, result.stderr);
+  const state = JSON.parse(readFileSync(stateFile, 'utf8'));
+  assert.deepEqual(state.stages.slice(0, 4), ['backend-https', 'promote', 'promotion-response-lost', 'restore-web']);
+  assert.equal(state.liveId, prior, 'the previous READY deployment must be live');
+  assert.deepEqual(Object.fromEntries(Object.keys(before).map(key => [key, state[key]])), before,
+    'recover the predecessor App, Caddy, owned RTC, volumes and web together');
+});
