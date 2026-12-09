@@ -1,0 +1,247 @@
+"""RTC-on release compensation; internal primitive, with no admission or dispatch entry point.
+
+The caller supplies authenticated release commands on the same protected deployment host.
+All writers must share deploy.lock and the web alias must have a single writer.
+"""
+import fcntl
+import hashlib
+import json
+import os
+import re
+import stat
+import subprocess
+import tempfile
+from contextlib import contextmanager
+from pathlib import Path
+
+
+def require(ok, reason):
+    if not ok:
+        raise RuntimeError(reason)
+
+
+def private(path, mode):
+    info = path.lstat()
+    require(info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == mode and
+            (stat.S_ISDIR(info.st_mode) if mode == 0o700 else stat.S_ISREG(info.st_mode)),
+            "Untrusted recovery storage")
+
+
+def durable(path, data):
+    fd, temp = tempfile.mkstemp(dir=path.parent)
+    try:
+        with os.fdopen(fd, "w") as out:
+            json.dump(data, out, sort_keys=True)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(temp, path)
+        directory = os.open(path.parent, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        Path(temp).unlink(missing_ok=True)
+
+
+@contextmanager
+def locked(root):
+    private(root, 0o700)
+    fd = os.open(root / "deploy.lock", os.O_NOFOLLOW | os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield root / "rtc-pair.json"
+    finally:
+        os.close(fd)
+
+
+def read(path):
+    private(path, 0o600)
+    return json.loads(path.read_bytes())
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+class ComposePair:
+    """Inspect both live services and restore a previously captured private Compose snapshot."""
+
+    def __init__(self, project, docker):
+        self.project = project
+        # The release transport supplies the already pinned deployment daemon selector.
+        self.docker = docker
+
+    def run(self, *args):
+        return subprocess.run([*self.docker, *args], check=True, capture_output=True).stdout
+
+    def observe(self):
+        daemon = self.run("info", "--format", "{{.ID}}").decode().strip()
+        require(daemon, "Deployment daemon unavailable")
+        result = {"daemon": daemon, "project": self.project}
+        for service in ("app", "caddy"):
+            ids = self.run("ps", "--no-trunc", "-q", "--filter", "label=com.docker.compose.project=" + self.project,
+                           "--filter", "label=com.docker.compose.service=" + service).decode().split()
+            require(len(ids) == 1, "Ambiguous live service")
+            item, = json.loads(self.run("inspect", ids[0]))
+            config = item["Config"]
+            labels = config["Labels"]
+            env = dict(entry.split("=", 1) for entry in config["Env"])
+            require(item["State"]["Status"] == "running" and labels["com.docker.compose.project"] == self.project
+                    and labels["com.docker.compose.service"] == service, "Unexpected live service")
+            mounts = sorted((m["Destination"], m["Type"], m.get("Name") or m["Source"], m["RW"])
+                            for m in item["Mounts"])
+            require(any(dst == "/data" and kind == "volume" and rw for dst, kind, _, rw in mounts),
+                    "Persistent data volume unavailable")
+            identity = {"image": item["Image"], "ref": config["Image"], "mounts": [list(m) for m in mounts],
+                        "directory": labels["com.docker.compose.project.working_dir"],
+                        "config": labels["com.docker.compose.config-hash"],
+                        "environment": digest(json.dumps(sorted(config["Env"])).encode())}
+            if service == "app":
+                require(item["State"]["Health"]["Status"] == "healthy" and
+                        env.get("BILI_RTC_RUNTIME") == "owned" and
+                        re.fullmatch("[0-9a-f]{64}", env.get("BILI_RTC_RUNTIME_SHA256", "")) and
+                        item["Path"] == "node" and item["Args"] == ["/app/src/server.js"] and
+                        all(dst not in ("/", "/opt", "/opt/bili-rtc") and not dst.startswith("/opt/bili-rtc/")
+                            for dst, *_ in mounts), "Owned RTC App verification failed")
+                identity.update(release=env["RELEASE_SHA"], manifest=env["BILI_RTC_RUNTIME_SHA256"])
+            result[service] = identity
+        return result
+
+    def rollback_command(self, prior, snapshot):
+        path = Path(snapshot["path"])
+        private(path.parent, 0o700)
+        private(path, 0o600)
+        require(digest(path.read_bytes()) == snapshot["sha256"], "Retained Compose snapshot changed")
+        args = ("compose", "--project-name", self.project, "--project-directory", prior["app"]["directory"],
+                "-f", str(path))
+        # The retained fully rendered config contains immutable images and private environment values.
+        # Re-render so interpolation or a different CLI cannot silently change what will be applied.
+        rendered = self.run(*args, "config", "--format", "json")
+        effective = json.loads(rendered)
+        require(digest(rendered) == snapshot["effective"],
+                "Effective rollback configuration changed")
+        require(set(effective["services"]) == {"app", "caddy"}, "Unexpected rollback services")
+        for name in ("app", "caddy"):
+            ref = effective["services"][name]["image"]
+            require(ref == prior[name]["ref"] and
+                    self.run("image", "inspect", "--format", "{{.Id}}", ref).decode().strip() == prior[name]["image"],
+                    "Retained image changed")
+        app = effective["services"]["app"]
+        require(app["environment"]["BILI_RTC_RUNTIME"] == "owned" and
+                app["environment"]["BILI_RTC_RUNTIME_SHA256"] == prior["app"]["manifest"],
+                "Rollback RTC configuration changed")
+        return args
+
+    def restore(self, prior, snapshot):
+        args = self.rollback_command(prior, snapshot)
+        self.run(*args, "up", "-d", "--no-build", "--pull", "never", "--force-recreate", "--wait",
+                 "--wait-timeout", "60")
+
+
+def prepare(root, generation, prior, candidate, snapshot, host, web):
+    """Persist before backend cutover. The admission caller must authenticate both bound tuples."""
+    require(re.fullmatch("[0-9a-f]{64}", generation), "Invalid generation")
+    with locked(root) as path:
+        require(not path.exists(), "Existing generation requires explicit retirement")
+        require(host.observe() == prior["host"] and web.observe() == prior["web"], "Predecessor drift")
+        require(prior["host"]["daemon"] == candidate["host"]["daemon"] and
+                prior["host"]["project"] == candidate["host"]["project"], "Deployment target changed")
+        for side in (prior, candidate):
+            require(side["host"]["app"]["release"] == side["web"]["release"], "Unpaired revision")
+        require(prior["web"]["project"] == candidate["web"]["project"] and
+                prior["web"]["origin"] == candidate["web"]["origin"] and prior["web"]["id"] != candidate["web"]["id"],
+                "Web deployment target changed")
+        host.rollback_command(prior["host"], snapshot)
+        for name in ("app", "caddy"):
+            volumes = lambda service: [m for m in service["mounts"] if m[1] == "volume"]
+            require(volumes(prior["host"][name]) == volumes(candidate["host"][name]), "Volume change")
+        durable(path, dict(generation=generation, prior=prior, candidate=candidate, snapshot=snapshot, phase="armed"))
+
+
+def recover_locked(path, record, host, web):
+    prior, candidate = record["prior"], record["candidate"]
+    live, alias = host.observe(), web.observe()
+    require(live in (prior["host"], candidate["host"]) and alias in (prior["web"], candidate["web"]),
+            "Foreign deployment state")
+    if record["phase"] == "restored":
+        require(live == prior["host"] and alias == prior["web"], "Completed generation drift")
+        return
+    require(record["phase"] in ("armed", "promoting", "restoring"), "Generation is closed")
+    record["phase"] = "restoring"
+    durable(path, record)
+    if alias != prior["web"]:
+        web.promote(prior["web"])
+    require(web.observe() == prior["web"] and host.observe() == live, "Restore fence changed")
+    if live != prior["host"]:
+        host.restore(prior["host"], record["snapshot"])
+    require(host.observe() == prior["host"] and web.observe() == prior["web"], "Pair recovery unverified")
+    record["phase"] = "restored"
+    durable(path, record)
+
+
+def transition(root, generation, host, web, *, recovery):
+    with locked(root) as path:
+        record = read(path)
+        require(record["generation"] == generation, "Stale generation")
+        if recovery:
+            return recover_locked(path, record, host, web)
+        require(record["phase"] == "armed" and host.observe() == record["candidate"]["host"]
+                and web.observe() == record["prior"]["web"], "Promotion fence changed")
+        record["phase"] = "promoting"
+        durable(path, record)
+        try:
+            web.promote(record["candidate"]["web"])
+            require(web.observe() == record["candidate"]["web"] and host.observe() == record["candidate"]["host"],
+                    "Promoted pair unverified")
+        except Exception:
+            recover_locked(path, record, host, web)
+            raise
+        record["phase"] = "committed"
+        durable(path, record)
+
+
+class VercelPair:
+    """Use project-scoped READY deployment identity and the public release marker as the web fence."""
+
+    def __init__(self, project, team, origin, token):
+        from urllib.parse import urlsplit
+        site = urlsplit(origin)
+        require(site.scheme == "https" and site.hostname == site.netloc and not site.path and
+                not site.query and not site.fragment and re.fullmatch(r"[\w.-]+", site.netloc),
+                "Invalid web origin")
+        require(re.fullmatch(r"prj_[\w-]+", project) and re.fullmatch(r"team_[\w-]+", team),
+                "Invalid Vercel scope")
+        self.project, self.team, self.origin, self.domain = project, team, origin, site.netloc
+        require(token and all(c.isalnum() or c in "-_." for c in token), "Invalid bearer credential")
+        self.token = token
+
+    def request(self, path, *, promote=False):
+        args = ["curl", "--disable", "--silent", "--fail", "--proto", "=https", "--max-time", "20"]
+        if path:
+            args += ["--config", "-"]
+            url = "https://api.vercel.com" + path + "?teamId=" + self.team
+            headers = 'header = "Authorization: Bearer ' + self.token + '"\n'
+        else:
+            url, headers = self.origin + "/", ""
+            args += ["-H", "Cache-Control: no-cache"]
+        if promote:
+            args += ["-H", "Content-Type: application/json", "--data", "{}"]
+        return subprocess.run([*args, url], input=headers.encode(), check=True, capture_output=True).stdout
+
+    def observe(self):
+        alias = json.loads(self.request("/v4/aliases/" + self.domain))
+        deployment = alias["deploymentId"]
+        require(alias["projectId"] == self.project and re.fullmatch("dpl_[A-Za-z0-9]+", deployment),
+                "Unexpected alias")
+        info = json.loads(self.request("/v13/deployments/" + deployment))
+        require(info["id"] == deployment and info["projectId"] == self.project and info["readyState"] == "READY"
+                and info["target"] == "production", "Deployment unavailable")
+        markers = re.findall(rb'<meta name="watch-release" content="([0-9a-f]{40})">', self.request(""))
+        require(len(markers) == 1, "Missing web revision")
+        return dict(id=deployment, release=markers[0].decode(), project=self.project, origin=self.origin)
+
+    def promote(self, target):
+        require(target["project"] == self.project and target["origin"] == self.origin and
+                re.fullmatch("dpl_[A-Za-z0-9]+", target["id"]), "Unexpected promotion target")
+        self.request("/v10/projects/" + self.project + "/promote/" + target["id"], promote=True)

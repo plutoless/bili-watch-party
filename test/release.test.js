@@ -477,55 +477,96 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
 });
 
 test('lost promotion response restores the exact healthy RTC-on predecessor pair', t => {
-  const directory = mkdtempSync(join(tmpdir(), 'rtc-pair-recovery-'));
-  t.after(() => rmSync(directory, { recursive: true, force: true }));
-  const fixture = join(directory, 'commands.js');
-  copyFileSync('test/release-command-fixture.js', fixture);
-  chmodSync(fixture, 0o700);
-  symlinkSync(fixture, join(directory, 'curl'));
-  const predecessor = '1'.repeat(40);
-  const successor = '2'.repeat(40);
-  const prior = 'dpl_' + predecessor;
-  const staged = 'dpl_' + successor;
-  const image = n => 'sha256:' + n.repeat(64);
-  const before = {
-    backend: predecessor, backendDir: '/fixture/releases/prior', runningImage: image('3'),
-    caddyImage: image('5'), rtc: 'owned', manifest: '6'.repeat(64), health: 'healthy',
-    roomsVolume: 'fixture-rooms', tlsVolume: 'fixture-tls', liveId: prior,
-  };
-  // Start at the post-Compose, pre-alias boundary. Today's admission gate
-  // cannot install an RTC-on successor. This case isolates compensation.
-  const stateFile = join(directory, 'state.json');
-  writeFileSync(stateFile, JSON.stringify({
-    ...before, backend: successor, backendDir: '/fixture/releases/next', runningImage: image('8'),
-    candidate: 'successor page', candidatePlayer: 'successor player', pages: { [prior]: 'prior page' },
-    players: { [prior]: 'prior player' }, stages: ['backend-https'], failure: 'promotion-response-lost',
-  }));
-  const source = readFileSync('scripts/release.sh', 'utf8');
-  function shellFunction(name) {
-    const match = source.match(new RegExp('^' + name + '\\(\\) \\{[\\s\\S]*?^\\}', 'm'));
-    assert.ok(match, 'Missing release function ' + name);
-    return match[0];
+  const root = mkdtempSync(join(tmpdir(), 'rtc-pair-recovery-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const [name, file] of [['curl', 'release-command-fixture.js'], ['docker', 'rtc-pair-docker-fixture.js']]) {
+    const target = join(root, name + '.js');
+    copyFileSync('test/' + file, target);
+    chmodSync(target, 0o700);
+    symlinkSync(target, join(root, name));
   }
-  const entry = source.indexOf("if ! promote \"$staged_id\"");
-  assert.ok(entry > 0);
-  const driver = [
-    'set -euo pipefail', 'fail() { echo "$1"; exit 1; }',
-    ...['curl_request', 'vercel_api', 'active_web', 'promote', 'retry_check', 'check_previous_web',
-      'check_promoted_web', 'check_web', 'check_backend'].map(shellFunction),
-    source.slice(entry),
-  ].join('\n');
-  const result = spawnSync('bash', ['-c', driver], { encoding: 'utf8', env: {
-    PATH: directory + ':' + process.env.PATH, FIXTURE_STATE: stateFile, FIXTURE_REMOTE_HOME: directory,
-    work: directory, prior, staged_id: staged, RELEASE_SHA: successor,
-    web_host: 'web.fixture.test', WEB_ORIGIN: 'https://web.fixture.test', API_ORIGIN: 'https://api.fixture.test',
-    VERCEL_PROJECT_ID: 'prj_fixture', VERCEL_TOKEN: 'synthetic-vercel-token', VERCEL_ORG_ID: 'team_fixture',
-    vercel_team_query: '?teamId=team_fixture',
-  } });
-  assert.equal(result.status, 1, result.stderr);
-  const state = JSON.parse(readFileSync(stateFile, 'utf8'));
-  assert.deepEqual(state.stages.slice(0, 4), ['backend-https', 'promote', 'promotion-response-lost', 'restore-web']);
-  assert.equal(state.liveId, prior, 'the previous READY deployment must be live');
-  assert.deepEqual(Object.fromEntries(Object.keys(before).map(key => [key, state[key]])), before,
-    'recover the predecessor App, Caddy, owned RTC, volumes and web together');
+  const sha = digit => digit.repeat(40);
+  const image = digit => 'sha256:' + digit.repeat(64);
+  const manifest = '6'.repeat(64);
+  const project = 'prj_fixture';
+  const origin = 'https://web.fixture.test';
+  function containers(revision, appImage) {
+    return Object.fromEntries(['app', 'caddy'].map(name => {
+      const app = name === 'app';
+      const ref = app ? appImage : image('5');
+      return [name, {
+        Image: ref, Path: app ? 'node' : 'caddy', Args: app ? ['/app/src/server.js'] : [],
+        State: { Status: 'running', Health: { Status: 'healthy' } },
+        Config: { Image: ref, Env: app ? ['RELEASE_SHA=' + revision, 'BILI_RTC_RUNTIME=owned',
+          'BILI_RTC_RUNTIME_SHA256=' + manifest] : [], Labels: {
+          'com.docker.compose.project': 'existing-project', 'com.docker.compose.service': name,
+          'com.docker.compose.config-hash': revision, 'com.docker.compose.project.working_dir': '/fixture/' + revision,
+        } },
+        Mounts: [{ Destination: '/data', Type: 'volume', Name: app ? 'fixture-rooms' : 'fixture-tls', RW: true }],
+      }];
+    }));
+  }
+  const file = join(root, 'state');
+  const save = state => writeFileSync(file, JSON.stringify(state));
+  const read = () => JSON.parse(readFileSync(file));
+  const run = (mode, gen = '9'.repeat(64)) => spawnSync('python3', ['-B', 'test/rtc-pair-driver.py', root, mode, gen],
+    { encoding: 'utf8', env: { PATH: root + ':' + process.env.PATH, FIXTURE_REMOTE_HOME: root, FIXTURE_STATE: file,
+      RELEASE_SHA: sha('2'), WEB_ORIGIN: origin, VERCEL_PROJECT_ID: project, VERCEL_ORG_ID: 'team_fixture' } });
+  const checked = mode => {
+    const result = run(mode);
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout;
+  };
+  const prior = containers(sha('1'), image('3'));
+  const next = containers(sha('2'), image('8'));
+  const web = digit => ({ id: 'dpl_' + sha(digit), release: sha(digit), project, origin });
+  const page = digit => '<meta name="watch-release" content="' + sha(digit) + '">';
+  const initial = { backend: sha('1'), liveId: web('1').id, candidate: page('2'), pages: { [web('1').id]: page('1') },
+    players: {}, candidatePlayer: '', stages: ['backend-https'], retained: prior, containers: prior };
+  const config = JSON.stringify({ services: { app: { image: prior.app.Image, environment: {
+    BILI_RTC_RUNTIME: 'owned', BILI_RTC_RUNTIME_SHA256: manifest } }, caddy: { image: prior.caddy.Image } } });
+  const path = join(root, 'rollback.json');
+  writeFileSync(path, config, { mode: 0o600 });
+  const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+  const intent = { generation: '9'.repeat(64), snapshot: { path, sha256: digest(config), effective: digest(config + '\n') } };
+  const intentPath = join(root, 'fixture-intent');
+  writeFileSync(intentPath, JSON.stringify(intent));
+  for (const [key, live, digit] of [['candidate', next, '2'], ['prior', prior, '1']]) {
+    save({ ...initial, containers: live });
+    intent[key] = { host: JSON.parse(checked('observe')), web: web(digit) };
+  }
+  writeFileSync(intentPath, JSON.stringify(intent));
+  for (const fault of ['promotion-response-lost', 'promotion-runner-lost']) {
+    save(initial);
+    checked('prepare');
+    const journal = join(root, 'rtc-pair.json');
+    assert.equal(statSync(journal).mode & 0o777, 0o600);
+    save({ ...initial, backend: sha('2'), containers: next, failure: fault });
+    const failed = run('promote');
+    if (fault === 'promotion-runner-lost') {
+      assert.equal(failed.signal, 'SIGKILL');
+      const interrupted = read();
+      assert.equal(interrupted.liveId, web('2').id);
+      assert.equal(JSON.parse(readFileSync(journal)).phase, 'promoting');
+      assert.match(run('recover', '0'.repeat(64)).stderr, /Stale generation/);
+      const foreign = structuredClone(interrupted);
+      foreign.containers.caddy.Mounts[0].Name = 'other-tls';
+      save(foreign);
+      assert.match(run('recover').stderr, /Foreign deployment state/);
+      assert.deepEqual(read().stages.filter(s => s.startsWith('restore')), []);
+      save(interrupted);
+      checked('recover');
+    } else {
+      assert.notEqual(failed.status, 0);
+    }
+    const restored = read();
+    assert.equal(restored.liveId, web('1').id);
+    assert.deepEqual(restored.containers, prior);
+    assert.equal(JSON.parse(readFileSync(journal)).phase, 'restored');
+    const mutations = s => s.stages.filter(v => ['promote', 'restore-web', 'restore-owned-compose'].includes(v));
+    assert.deepEqual(mutations(restored), ['promote', 'restore-web', 'restore-owned-compose']);
+    checked('recover');
+    assert.deepEqual(mutations(read()), mutations(restored));
+    rmSync(journal); // A separate synthetic transaction for the other failure mode.
+  }
 });
