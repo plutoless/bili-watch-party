@@ -588,7 +588,9 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
       assert.match(run('recover').stderr, /Web changed during host restoration/);
       save(partial);
       writeFileSync(join(root, 'lose-ssh-completion'), '');
-      assert.match(run('recover').stderr, /Incomplete SSH frame/);
+      const unconfirmed = run('recover');
+      assert.equal(unconfirmed.status, 1);
+      assert.match(unconfirmed.stderr, /Incomplete SSH frame/);
       assert.equal(JSON.parse(readFileSync(journal)).phase, 'restored');
       checked('recover');
     } else {
