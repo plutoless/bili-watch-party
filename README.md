@@ -34,12 +34,12 @@ In a private administrator terminal, run `node src/host-enrollment.js` with the 
 | `ENDED_ROOM_RETENTION_HOURS` | 已结束房间的成品与结束记录保留小时数，默认 24 |
 | `FFMPEG_PATH` / `FFPROBE_PATH` | 可选，指定程序路径，默认从 PATH 读取 |
 
-HTTPS 模式下房主和访客 Cookie 都带 `Secure`、`HttpOnly` 和 `SameSite=Strict`。已批准访客可使用同一浏览器会话刷新和访问；房间结束时该会话失效。运行数据、配置和日志保存在仓库之外。一个数据目录由一个服务进程使用。导入按顺序执行，下载和合并的临时文件会在导入结束后删除，重启时也会清理遗留文件。
+HTTPS host and guest cookies use `Secure`, `HttpOnly` and `SameSite=Strict`. Approved guests can refresh and return in the same browser until the Room ends. Keep runtime data, configuration and logs outside the repository. Each data directory belongs to one server process. Imports run sequentially and the server removes temporary files after import and on restart.
 
 ## Linux 单机 HTTPS 部署
 
 1. 在一台可访问 B 站公开 API 和媒体 CDN 的 Linux 主机上准备 Docker Engine 和 Docker Compose v2。将部署域名解析到主机，放行 TCP 80 和 443，并确认这两个端口可用。发布 AAAA 记录前确认对应 IPv6 地址也能访问这两个端口。
-2. 在服务器上获取项目源码，以服务器实际域名替换示例。把配置写进仓库外的文件，并保持只对部署用户可读。
+2. Check out the source on the server and substitute the deployment domain below. Store the configuration outside the repository with access restricted to the deployment user.
 
    ```sh
    mkdir -p "$HOME/.config/bili-watch-party"
@@ -117,4 +117,4 @@ To reuse an approved test address, first [verify the live web and API revisions]
 
 Sign in to the app as host to create or manage the test room, using the existing browser session if it is still valid. Guests use the invite and host approval. The public web page, release marker, and public R2 reads can be checked without signing in. A provider dashboard sign-in is needed only for authorized dashboard work when an existing session or another authorized interface is unavailable. Importing a supported public Bilibili submission requires no Bilibili login.
 
-负责人明确要求本轮使用 Chromium，且能确保脚本固定片源创建新房间时，可以运行部署浏览器命令。把 `BROWSER_ORIGIN` 设为部署后的 HTTPS 源地址，并通过 `BROWSER_HOST_ENROLLMENTS` 提供由空格分隔的单次授权令牌（每个独立房主浏览器一个），运行 `npm run test:browser`。测试会提交真实导入并结束相应房间。拆分部署时设置 `BROWSER_API_ORIGIN` 指向后台。测试按房间返回的媒体来源断言访问方式。受保护模式验证已批准的会话从后台取得 `Range/206`，其他会话被拒绝。R2 模式可设置 `BROWSER_MEDIA_ORIGIN` 明确要求指定的 HTTPS 媒体域，验证播放器直接使用公开地址、匿名片段返回 `206`，房间与播放控制仍需后台授权。生产生命周期、受控删除和重导入另行验收。独立的 Compose 回环实例可设置 `WATCH_BIND_IP=127.0.0.1`、`WATCH_HTTPS_PORT=8443` 和 `PUBLIC_ORIGIN=https://localhost:8443`。如果该实例使用本地 CA，可为测试进程设 `BROWSER_LOCAL_TLS=1`，并用该 CA 单独校验 TLS。受保护模式可设置 `BROWSER_DATA_DIR` 指向部署的本地运行数据目录，供 FFprobe 和 FFmpeg 检查成品。请在仓库之外保存临时运行数据和任何测试日志。
+Run `npm run test:browser` only when the owner requests Chromium for this work and the environment can create and end Rooms for the configured public source. Set `BROWSER_ORIGIN` to the deployed HTTPS site and supply one fresh host enrollment token per host browser via the space-separated `BROWSER_HOST_ENROLLMENTS` variable. For split deployments, set `BROWSER_API_ORIGIN` to the backend. Protected-media checks verify authorized Range responses and denial for other sessions. For R2, set `BROWSER_MEDIA_ORIGIN` to verify the public media origin, anonymous 206 responses, and protected Room and playback controls. Production lifecycle, deletion and reimport have separate acceptance checks. For isolated Compose, use `WATCH_BIND_IP=127.0.0.1`, `WATCH_HTTPS_PORT=8443`, and `PUBLIC_ORIGIN=https://localhost:8443`. Set `BROWSER_LOCAL_TLS=1` for a loopback test CA and separately verify TLS against that CA. Set `BROWSER_DATA_DIR` for protected-media FFprobe and FFmpeg decode checks. Keep runtime data and logs outside the repository.

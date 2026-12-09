@@ -374,7 +374,7 @@ async function checkSessions(hostBrowser, hostProfile, visitorBrowser, visitorPr
     assert.equal((await stranger.request.head(apiOrigin + media, { headers })).status(), 401);
   }
   await strangerPage.goto(origin + hostPath);
-  await strangerPage.getByRole('heading', { name: '授权此浏览器' }).waitFor();
+  await strangerPage.locator('#signin').waitFor();
   assert.equal(await strangerPage.locator('video').getAttribute('src'), null);
 
   failurePhase = 'shared playback';

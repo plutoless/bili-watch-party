@@ -193,6 +193,10 @@ test('host candidate keeps the split HTTPS sign-in, homepage and Room handoff in
     await page.locator('.room-presentation #status[data-status="failed"]').waitFor();
     assert.equal(await page.locator('meta[name="watch-release"]').getAttribute('content'), releaseSha);
     assert.equal(await page.evaluate(() => sessionStorage.getItem('watch-party-create')), null);
+    await page.context().clearCookies({ name: 'watch_party_host' });
+    await page.reload();
+    await page.locator('.room-presentation #room-role').filter({ hasText: '房主' }).waitFor();
+    assert.ok((await page.context().cookies(apiOrigin)).some(cookie => cookie.name === 'watch_party_host'));
     await page.unroute(creationUrl);
     await page.goBack();
     assert.equal(page.url(), webOrigin + '/');

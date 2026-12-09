@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 const opaqueToken = () => randomBytes(32).toString('base64url');
-const valid = token => typeof token === 'string' && /^[\w-]{43}$/.test(token);
+const hasTokenFormat = token => typeof token === 'string' && /^[\w-]{43}$/.test(token);
 
 export function openHostEnrollment(dataDir) {
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
@@ -21,14 +21,14 @@ export function openHostEnrollment(dataDir) {
       return token;
     },
     redeem(token, now) {
-      if (!valid(token)) return null;
+      if (!hasTokenFormat(token)) return null;
       const device = opaqueToken();
       const result = db.prepare('UPDATE credentials SET digest = ?, enrollUntil = NULL WHERE digest = ? AND enrollUntil > ?')
         .run(hash(device), hash(token), now);
       return result.changes === 1 ? device : null;
     },
     enrolled(device) {
-      return valid(device) && !!db.prepare('SELECT 1 FROM credentials WHERE digest = ? AND enrollUntil IS NULL').get(hash(device));
+      return hasTokenFormat(device) && !!db.prepare('SELECT 1 FROM credentials WHERE digest = ? AND enrollUntil IS NULL').get(hash(device));
     },
     close() { db.close(); },
   };
