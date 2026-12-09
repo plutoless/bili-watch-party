@@ -1566,8 +1566,11 @@ test('Watch Room rollback rejects paired creation on the previous binary and pre
   const [, queued] = await app.create(host, source + '?p=3', requestId);
   assert.equal(queued.status, 'queued');
 
-  await app.restart(previous.startServer);
-  host = await app.login();
+  const previousPassword = 'synthetic-rollback-password';
+  await app.restart(options => previous.startServer({ ...options, password: previousPassword }));
+  const legacySession = await post(app, '/api/session', null, { password: previousPassword });
+  assert.equal(legacySession.status, 204);
+  host = legacySession.headers.get('set-cookie').split(';')[0];
   const [replayed, existing] = await app.submit(host, source + '?p=10');
   assert.equal(replayed, 200);
   assert.equal(existing.id, legacy.id);

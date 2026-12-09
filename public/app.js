@@ -965,14 +965,15 @@ async function enterPairing() {
 
 async function connect() {
   try {
-    const enrollment = new URLSearchParams(location.hash.slice(1)).get('host-enrollment');
+    const fragment = location.hash;
+    const enrollment = new URLSearchParams(fragment.slice(1)).get('host-enrollment');
     if (enrollment !== null) {
       try {
         await request('/api/session', { enrollment });
       } catch (error) {
         if (error.status !== 401) throw error;
       }
-      history.replaceState(history.state, '', location.pathname + location.search);
+      if (location.hash === fragment) history.replaceState(history.state, '', location.pathname + location.search);
     }
     await request('/api/session');
     openHostPage();

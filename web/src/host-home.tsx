@@ -38,9 +38,10 @@ export function HostHome({ pairingReturn, openPairing }: { pairingReturn: Pairin
     networkMode: 'always',
   });
   useEffect(() => {
-    function enroll() {
+    async function enroll() {
       if (location.hash.startsWith('#host-enrollment=')) {
-        void queryClient.invalidateQueries({ queryKey: hostSessionKey });
+        await queryClient.cancelQueries({ queryKey: hostSessionKey });
+        await queryClient.invalidateQueries({ queryKey: hostSessionKey });
       }
     }
     window.addEventListener('hashchange', enroll);
