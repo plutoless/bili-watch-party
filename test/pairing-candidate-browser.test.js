@@ -60,7 +60,6 @@ test('the split HTTPS candidate preserves Pairing and legacy invitations in inde
 
     const legacyApp = webOrigin + '/app.js';
     await host.route(legacyApp, route => route.abort());
-    await host.goto(webOrigin);
     await host.goto(webOrigin + '/#host-enrollment=' + issueEnrollment(join(directory, 'data')));
     const openPairing = () => host.getByRole('button', { name: '房主 · 搭档管理' }).press('Enter');
     const pairing = host.getByRole('dialog', { name: '搭档管理' });

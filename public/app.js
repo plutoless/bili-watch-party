@@ -1083,7 +1083,7 @@ function startLegacyApp() {
       byId('source').value = draft.url;
     }
     window.addEventListener('hashchange', () => {
-      if (location.hash.startsWith('#host-enrollment=')) location.reload();
+      if (location.hash.startsWith('#host-enrollment=')) void connect();
     });
     connect();
   }

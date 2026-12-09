@@ -37,6 +37,15 @@ export function HostHome({ pairingReturn, openPairing }: { pairingReturn: Pairin
     refetchOnReconnect: false,
     networkMode: 'always',
   });
+  useEffect(() => {
+    function enroll() {
+      if (location.hash.startsWith('#host-enrollment=')) {
+        void queryClient.invalidateQueries({ queryKey: hostSessionKey });
+      }
+    }
+    window.addEventListener('hashchange', enroll);
+    return () => window.removeEventListener('hashchange', enroll);
+  }, [queryClient]);
   const signedIn = session.data === true;
 
   return <>
