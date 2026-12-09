@@ -1,3 +1,4 @@
+import { issueEnrollment } from './host-enrollment-fixture.js';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -9,7 +10,6 @@ import { ImportError } from '../src/importer.js';
 import { startServer } from '../src/server.js';
 import { startSplitFixture } from './split-browser-fixture.js';
 
-const password = 'synthetic-host-test-password';
 const source = 'https://www.bilibili.com/video/BV1TDyazeEuY?p=2';
 const releaseSha = execFileSync('git', ['rev-parse', 'HEAD'], {
   cwd: new URL('../', import.meta.url), encoding: 'utf8',
@@ -44,7 +44,7 @@ test('host candidate keeps the split HTTPS sign-in, homepage and Room handoff in
     fixture = await startSplitFixture(directory, { hostReleaseSha: releaseSha });
     const { apiOrigin, webOrigin } = fixture;
     app = await startServer({
-      dataDir: join(directory, 'data'), port: 0, password,
+      dataDir: join(directory, 'data'), port: 0,
       webOrigin, publicOrigin: apiOrigin, releaseSha,
       async importVideo() { throw new ImportError('network'); },
     });
@@ -69,23 +69,22 @@ test('host candidate keeps the split HTTPS sign-in, homepage and Room handoff in
     assert.ok(policy.includes('connect-src ' + apiOrigin));
     assert.equal(await page.evaluate(() => fetch('/style.css').then(() => false, () => true)), true);
     await page.locator('script[type="module"][src^="/assets/"]').waitFor({ state: 'attached' });
-    await page.getByRole('heading', { name: '房主登录' }).waitFor();
+    await page.getByRole('heading', { name: '授权此浏览器' }).waitFor();
     await legacy.goto(webOrigin + '/index.html');
-    await legacy.getByRole('heading', { name: '房主登录' }).waitFor();
-    const loginLayout = '#site-header, #signin, #signin h1, #signin label, #password, #login-form button';
+    await legacy.getByRole('heading', { name: '授权此浏览器' }).waitFor();
+    const loginLayout = '#site-header, #signin, #signin h1, #signin p';
     assert.deepEqual(await layout(page, loginLayout), await layout(legacy, loginLayout));
 
-    await page.getByLabel('房主密码').fill('wrong-synthetic-password');
+    const enroll = (target, url, token = issueEnrollment(join(directory, 'data'))) =>
+      target.evaluate(link => location.replace(link), url + '#host-enrollment=' + token);
     const [badLogin] = await Promise.all([
-      session(page, apiOrigin, 'POST'), page.getByRole('button', { name: '登录' }).click(),
+      session(page, apiOrigin, 'POST'), enroll(page, webOrigin + '/', 'invalid'),
     ]);
     assert.equal(badLogin.status(), 401);
-    await page.getByRole('alert').filter({ hasText: '房主密码不正确。' }).waitFor();
+    await page.waitForURL(webOrigin + '/');
     assert.equal((await page.context().cookies(apiOrigin)).length, 0);
-
-    await page.getByLabel('房主密码').fill(password);
     const [goodLogin] = await Promise.all([
-      session(page, apiOrigin, 'POST'), page.getByRole('button', { name: '登录' }).click(),
+      session(page, apiOrigin, 'POST'), enroll(page, webOrigin + '/'),
     ]);
     assert.equal(goodLogin.status(), 204);
     const sessionHeaders = goodLogin.headers();
@@ -97,14 +96,13 @@ test('host candidate keeps the split HTTPS sign-in, homepage and Room handoff in
     const [restoredSession] = await Promise.all([session(page, apiOrigin, 'GET'), page.reload()]);
     assert.equal(restoredSession.status(), 204);
     await page.getByRole('heading', { name: '新建观影' }).waitFor();
-    await legacy.getByLabel('房主密码').fill(password);
-    await legacy.getByRole('button', { name: '登录' }).click();
+    await enroll(legacy, webOrigin + '/index.html');
     await legacy.getByRole('heading', { name: '新建观影' }).waitFor();
     const homeLayout = '.viewing-home, .viewing-home .viewing-banner, #open-pairing, .viewing-home h1, #source, #source-form button';
     assert.deepEqual(await layout(page, homeLayout), await layout(legacy, homeLayout));
 
     const foreign = await page.request.post(apiOrigin + '/api/session', {
-      headers: { Origin: 'https://other.example.org' }, data: { password },
+      headers: { Origin: 'https://other.example.org' }, data: { enrollment: 'invalid' },
     });
     assert.equal(foreign.status(), 403);
     assert.equal(foreign.headers()['access-control-allow-origin'], undefined);
@@ -158,8 +156,7 @@ test('host candidate keeps the split HTTPS sign-in, homepage and Room handoff in
     await page.context().clearCookies();
     const [expired] = await Promise.all([creationResponse(), create.click()]);
     assert.equal(expired.status(), 401);
-    await page.getByLabel('房主密码').fill(password);
-    await page.getByRole('button', { name: '登录' }).click();
+    await enroll(page, webOrigin + '/');
     await sourceInput.waitFor();
     assert.equal(await sourceInput.inputValue(), source);
     const committed = Promise.withResolvers();

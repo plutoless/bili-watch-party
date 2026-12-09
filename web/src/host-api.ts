@@ -54,16 +54,21 @@ export async function requestJson<T>(path: string, body?: object, signal?: Abort
 
 export async function hasSession(signal: AbortSignal) {
   try {
+    const enrollment = new URLSearchParams(location.hash.slice(1)).get('host-enrollment');
+    if (enrollment !== null) {
+      try {
+        await request('/api/session', { enrollment }, signal);
+      } catch (error) {
+        if (statusOf(error) !== 401) throw error;
+      }
+      history.replaceState(history.state, '', location.pathname + location.search);
+    }
     await request('/api/session', undefined, signal);
     return true;
   } catch (error) {
     if (statusOf(error) === 401) return false;
     throw error;
   }
-}
-
-export async function signIn(password: string) {
-  await request('/api/session', { password });
 }
 
 export type ViewingRequest = { url: string; requestId: string };

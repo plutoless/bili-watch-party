@@ -1,3 +1,4 @@
+import { issueEnrollment } from './host-enrollment-fixture.js';
 import assert from 'node:assert/strict';
 import { execFile, spawnSync } from 'node:child_process';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -45,8 +46,8 @@ if (r2Fixture && !deployedOrigin && !fixtureTlsDir) {
   }
   process.exit(exitCode);
 }
-const password = deployedOrigin ? process.env.HOST_PASSWORD : 'synthetic-browser-test-password';
 const dataDir = deployedOrigin ? null : await mkdtemp(join(tmpdir(), 'watch-party-live-'));
+const deployedEnrollments = (process.env.BROWSER_HOST_ENROLLMENTS || '').split(/\s+/).filter(Boolean);
 const mediaDir = dataDir ?? process.env.BROWSER_DATA_DIR;
 const simulateFirstFailure = process.env.SIMULATE_FIRST_FAILURE === '1';
 const synthetic = process.env.SYNTHETIC_VIDEO === '1';
@@ -163,8 +164,10 @@ async function checkSessions(hostBrowser, hostProfile, visitorBrowser, visitorPr
   }
   assert.equal((await home.allHeaders())['permissions-policy'], 'microphone=()');
   assert.equal((await stranger.request.get(apiOrigin + '/api/rooms')).status(), 401);
-  await hostPage.getByLabel('房主密码').fill(password);
-  await hostPage.getByRole('button', { name: '登录', exact: true }).tap();
+  const enrollment = dataDir ? issueEnrollment(dataDir) : deployedEnrollments.shift();
+  const login = await host.request.post(apiOrigin + '/api/session', { headers: { Origin: origin }, data: { enrollment } });
+  assert.equal(login.status(), 204);
+  await hostPage.reload();
   await sourceInput.fill(source);
   await create.tap();
   await copy.waitFor();
@@ -371,7 +374,7 @@ async function checkSessions(hostBrowser, hostProfile, visitorBrowser, visitorPr
     assert.equal((await stranger.request.head(apiOrigin + media, { headers })).status(), 401);
   }
   await strangerPage.goto(origin + hostPath);
-  await strangerPage.getByRole('heading', { name: '房主登录' }).waitFor();
+  await strangerPage.getByRole('heading', { name: '授权此浏览器' }).waitFor();
   assert.equal(await strangerPage.locator('video').getAttribute('src'), null);
 
   failurePhase = 'shared playback';
@@ -495,7 +498,7 @@ try {
           'Test trust bypass is for isolated loopback HTTPS only');
       }
     }
-    assert.ok(password, 'Set HOST_PASSWORD for the deployed browser run');
+    assert.ok(deployedEnrollments.length >= 3, 'Supply one single-use host enrollment token per browser run');
     assert.ok(!simulateFirstFailure, 'Failure injection requires the test-managed app server');
   } else {
     failurePhase = 'fixture setup';
@@ -535,7 +538,7 @@ try {
       return prepareVideo(job);
     } : prepareVideo;
     app = await startServer({
-      dataDir, password, port: 0, importVideo, now: () => Date.now() + clockOffset,
+      dataDir, port: 0, importVideo, now: () => Date.now() + clockOffset,
       webOrigin: fixture?.webOrigin, publicOrigin: fixture?.apiOrigin,
       r2Media: storage && createR2Media({ ...storage.options, webOrigin: fixture.webOrigin }),
     });

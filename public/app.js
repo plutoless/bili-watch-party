@@ -2,7 +2,6 @@ import { createPageFullscreen, createPlayer } from './player.js';
 import { createRtcReceiver } from './rtc-receiver.js';
 
 const byId = id => document.getElementById(id);
-const loginForm = byId('login-form');
 const sourceForm = byId('source-form');
 const retry = byId('retry');
 const roomError = byId('room-error');
@@ -715,22 +714,6 @@ function openHostPage() {
 
 byId('room-signin').addEventListener('click', () => show('signin'));
 
-loginForm.addEventListener('submit', async event => {
-  event.preventDefault();
-  const button = loginForm.querySelector('button');
-  button.disabled = true;
-  byId('login-error').textContent = '';
-  try {
-    await request('/api/session', { password: byId('password').value });
-    loginForm.reset();
-    openHostPage();
-  } catch (error) {
-    byId('login-error').textContent = error.message;
-  } finally {
-    button.disabled = false;
-  }
-});
-
 byId('source').addEventListener('input', () => {
   if (viewingDraft && byId('source').value.trim() !== viewingDraft.url) saveDraft(null);
 });
@@ -982,6 +965,15 @@ async function enterPairing() {
 
 async function connect() {
   try {
+    const enrollment = new URLSearchParams(location.hash.slice(1)).get('host-enrollment');
+    if (enrollment !== null) {
+      try {
+        await request('/api/session', { enrollment });
+      } catch (error) {
+        if (error.status !== 401) throw error;
+      }
+      history.replaceState(history.state, '', location.pathname + location.search);
+    }
     await request('/api/session');
     openHostPage();
   } catch (error) {
@@ -1090,6 +1082,9 @@ function startLegacyApp() {
       viewingDraft = draft;
       byId('source').value = draft.url;
     }
+    window.addEventListener('hashchange', () => {
+      if (location.hash.startsWith('#host-enrollment=')) location.reload();
+    });
     connect();
   }
 }

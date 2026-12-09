@@ -15,12 +15,11 @@ import { createImporter, ImportError } from '../src/importer.js';
 import { openingSourceIdentity } from '../src/opening-native.js';
 import { createR2Media } from '../src/r2-media.js';
 import { startRtcProfile } from '../src/rtc-profile.js';
+import { issueEnrollment } from './host-enrollment-fixture.js';
 import { startServer } from '../src/server.js';
 import { startR2Fixture } from './r2-fixture.js';
 
 const source = 'https://www.bilibili.com/video/BV1TDyazeEuY';
-const fixturePassword = 'synthetic-test-password';
-
 test('R2 retries preserve one publication across an ambiguous write and restart', async t => {
   const storage = await startR2Fixture();
   t.after(storage.close);
@@ -114,7 +113,7 @@ async function setup(t, importVideo, { prepareData, ...options } = {}) {
     await rm(dataDir, { recursive: true, force: true });
   });
   async function start(startBackend = startServer) {
-    app = await startBackend({ dataDir, password: fixturePassword, port: 0, importVideo, ...options });
+    app = await startBackend({ dataDir, port: 0, importVideo, ...options });
   }
   await prepareData?.(dataDir);
   await start();
@@ -131,7 +130,7 @@ async function setup(t, importVideo, { prepareData, ...options } = {}) {
   }
   async function login() {
     const response = await request('/api/session', {
-      method: 'POST', body: { password: fixturePassword },
+      method: 'POST', body: { enrollment: issueEnrollment(dataDir, options.now?.()) },
     });
     assert.equal(response.status, 204);
     return response.headers.get('set-cookie').split(';')[0];
@@ -1209,6 +1208,26 @@ for (const trigger of ['takeover', 'lease expiry']) {
   });
 }
 
+test('single-use host enrollment survives session expiry and backend restart', async t => {
+  let time = Date.now();
+  const app = await setup(t, undefined, { now: () => time });
+  const redeem = enrollment => post(app, '/api/session', null, { enrollment });
+  const token = issueEnrollment(app.dataDir, time);
+  time += 15 * 60_000;
+  assert.equal((await redeem(token)).status, 401);
+  const fresh = issueEnrollment(app.dataDir, time);
+  const attempts = await Promise.all([redeem(fresh), redeem(fresh)]);
+  assert.deepEqual(attempts.map(result => result.status).sort(), [204, 401]);
+  const [session, device] = attempts.find(result => result.ok).headers.getSetCookie().map(value => value.split(';')[0]);
+  time += 12 * 60 * 60_000;
+  assert.equal((await app.request('/api/session', { cookie: session })).status, 401);
+  await app.restart();
+  const recovered = await app.request('/api/session', { cookie: device });
+  assert.equal(recovered.status, 204);
+  assert.match(recovered.headers.get('set-cookie'), /^watch_party_host=/);
+  assert.equal((await app.request('/api/session')).status, 401);
+});
+
 test('anonymous requests cannot create, inspect, retry, or read media from a room', async t => {
   const app = await setup(t, async () => assert.fail('Anonymous submission started an import'));
   assert.equal((await app.create())[0], 401);
@@ -1246,7 +1265,7 @@ test('split HTTPS mode limits credentialed API and media access to the configure
   assert.equal(denied.headers.get('access-control-allow-origin'), null);
   assert.equal(denied.headers.get('vary'), 'Origin');
 
-  const loginOptions = { method: 'POST', body: { password: fixturePassword } };
+  const loginOptions = { method: 'POST', body: { enrollment: issueEnrollment(app.dataDir) } };
   assert.equal((await app.request(session, loginOptions)).status, 403);
   const login = await app.request(session, { ...loginOptions, headers: { Origin: webOrigin } });
   assert.equal(login.status, 204);

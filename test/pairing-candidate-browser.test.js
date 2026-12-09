@@ -1,3 +1,4 @@
+import { issueEnrollment } from './host-enrollment-fixture.js';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -12,7 +13,6 @@ import { startServer } from '../src/server.js';
 import { startR2Fixture } from './r2-fixture.js';
 import { createLoopbackTls, startSplitFixture } from './split-browser-fixture.js';
 
-const password = 'synthetic-pairing-test-password';
 const source = 'https://www.bilibili.com/video/BV1TDyazeEuY';
 const run = promisify(execFile);
 const releaseSha = execFileSync('git', ['rev-parse', 'HEAD'], {
@@ -38,7 +38,7 @@ test('the split HTTPS candidate preserves Pairing and legacy invitations in inde
     fixture = await startSplitFixture(directory, { hostReleaseSha: releaseSha });
     const { apiOrigin, webOrigin } = fixture;
     app = await startServer({
-      dataDir: join(directory, 'data'), port: 0, password, webOrigin, publicOrigin: apiOrigin,
+      dataDir: join(directory, 'data'), port: 0, webOrigin, publicOrigin: apiOrigin,
       async importVideo({ output, update }) {
         update({ title: 'Synthetic film' });
         await writeFile(output, 'Synthetic protected media');
@@ -61,8 +61,7 @@ test('the split HTTPS candidate preserves Pairing and legacy invitations in inde
     const legacyApp = webOrigin + '/app.js';
     await host.route(legacyApp, route => route.abort());
     await host.goto(webOrigin);
-    await host.getByLabel('房主密码').fill(password);
-    await host.getByRole('button', { name: '登录' }).click();
+    await host.goto(webOrigin + '/#host-enrollment=' + issueEnrollment(join(directory, 'data')));
     const openPairing = () => host.getByRole('button', { name: '房主 · 搭档管理' }).press('Enter');
     const pairing = host.getByRole('dialog', { name: '搭档管理' });
     const pairUrl = pairing.getByLabel('搭档链接');
@@ -198,8 +197,7 @@ test('the split HTTPS candidate preserves Pairing and legacy invitations in inde
     await closePairing();
     await host.context().clearCookies();
     await openPairing();
-    await host.getByLabel('房主密码').fill(password);
-    await host.getByRole('button', { name: '登录' }).click();
+    await host.goto(webOrigin + '/#host-enrollment=' + issueEnrollment(join(directory, 'data')));
     await openPairing();
     await expectText(host, '#pairing-status', '还没有配对的搭档');
     assert.deepEqual(pageErrors, []);
@@ -254,7 +252,7 @@ test('React invitation rotation orders redemption cookies before public media ha
     });
     const { apiOrigin, webOrigin } = fixture;
     app = await startServer({
-      dataDir: join(directory, 'data'), port: 0, password, webOrigin, publicOrigin: apiOrigin,
+      dataDir: join(directory, 'data'), port: 0, webOrigin, publicOrigin: apiOrigin,
       r2Media: createR2Media({ ...storage.options, webOrigin }),
       async importVideo({ output, signal, update }) {
         update({ title: 'Synthetic public film' });
@@ -272,7 +270,7 @@ test('React invitation rotation orders redemption cookies before public media ha
     const [host, guest] = await Promise.all([browser.newPage(options), browser.newPage(options)]);
     const apiPost = (page, path, data) =>
       page.request.post(apiOrigin + path, { headers: { Origin: webOrigin }, data });
-    assert.equal((await apiPost(host, '/api/session', { password })).status(), 204);
+    assert.equal((await apiPost(host, '/api/session', { enrollment: issueEnrollment(join(directory, 'data')) })).status(), 204);
     const created = await apiPost(host, '/api/rooms', { url: source });
     assert.equal(created.status(), 201);
     const room = await created.json();
