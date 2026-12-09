@@ -109,6 +109,7 @@ class ComposePair:
         return result
 
     def rollback_command(self, prior, snapshot):
+        require(prior["caddy"]["directory"] == prior["app"]["directory"], "Rollback service directories differ")
         path = Path(snapshot["path"])
         private(path.parent, 0o700)
         private(path, 0o600)

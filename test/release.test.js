@@ -551,6 +551,20 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
   writeFileSync(intentPath, JSON.stringify(intent));
   generation = digest(JSON.stringify(intent));
   writeFileSync(join(approvals, generation), JSON.stringify(intent), { mode: 0o600 });
+  const reused = structuredClone(prior);
+  reused.caddy.Config.Labels['com.docker.compose.project.working_dir'] = '/fixture/older-release';
+  save({ ...initial, containers: reused });
+  const mixedIntent = { ...intent, prior: { ...intent.prior, host: JSON.parse(checked('observe')) } };
+  const mixedBytes = JSON.stringify(mixedIntent);
+  const mixedGeneration = digest(mixedBytes);
+  writeFileSync(join(approvals, mixedGeneration), mixedBytes, { mode: 0o600 });
+  const refused = run('prepare', mixedGeneration);
+  assert.equal(refused.status, 1, 'prepare must reject a reused Caddy from another directory');
+  assert.match(refused.stderr, /Rollback service directories differ/);
+  assert.equal(existsSync(join(journalRoot, 'rtc-pair.json')), false);
+  assert.deepEqual(read().containers, reused);
+  assert.equal(read().liveId, initial.liveId);
+  assert.ok(!read().stages.some(s => ['promote', 'restore-web', 'restore-owned-compose'].includes(s)));
   // A second authorized intent still cannot operate on the active journal.
   const otherBytes = JSON.stringify(intent, null, 2);
   const otherGeneration = digest(otherBytes);
