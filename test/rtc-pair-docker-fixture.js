@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 const args = process.argv.slice(2);
-if (args[0] === '--host') assert.deepEqual(args.splice(0, 2), ['--host', 'unix:///var/run/docker.sock']);
+assert.deepEqual(args.splice(0, 2), ['--host', 'unix:///var/run/docker.sock']);
 assert.equal(process.env.VERCEL_TOKEN, undefined);
 const file = process.env.FIXTURE_STATE;
 const state = JSON.parse(readFileSync(file));

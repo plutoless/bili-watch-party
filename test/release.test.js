@@ -521,7 +521,7 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
   const read = () => JSON.parse(readFileSync(file));
   const run = (mode, gen = generation || '9'.repeat(64)) => spawnSync('python3', ['-B', 'test/rtc-pair-driver.py', root, mode, gen],
     { encoding: 'utf8', env: { PATH: root + ':' + process.env.PATH, FIXTURE_REMOTE_HOME: root, FIXTURE_STATE: file,
-      VERCEL_TOKEN: 'synthetic-vercel-token', RELEASE_SHA: sha('2'), WEB_ORIGIN: origin, VERCEL_PROJECT_ID: project, VERCEL_ORG_ID: 'team_fixture' } });
+      ...(mode !== 'observe' && { VERCEL_TOKEN: 'synthetic-vercel-token' }), RELEASE_SHA: sha('2'), WEB_ORIGIN: origin, VERCEL_PROJECT_ID: project, VERCEL_ORG_ID: 'team_fixture' } });
   const checked = mode => {
     const result = run(mode);
     assert.equal(result.status, 0, result.stderr);
@@ -541,7 +541,7 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
   const path = join(root, 'rollback.json');
   writeFileSync(path, config, { mode: 0o600 });
   const digest = bytes => createHash('sha256').update(bytes).digest('hex');
-  const intent = { generation: '9'.repeat(64), snapshot: { path, sha256: digest(config), effective: digest(config + '\n') } };
+  const intent = { snapshot: { path, sha256: digest(config), effective: digest(config + '\n') } };
   const intentPath = join(root, 'fixture-intent');
   writeFileSync(intentPath, JSON.stringify(intent));
   for (const [key, live, digit] of [['candidate', next, '2'], ['prior', prior, '1']]) {
@@ -587,6 +587,9 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
       save({ ...partial, liveId: web('2').id });
       assert.match(run('recover').stderr, /Web changed during host restoration/);
       save(partial);
+      writeFileSync(join(root, 'lose-ssh-completion'), '');
+      assert.match(run('recover').stderr, /Incomplete SSH frame/);
+      assert.equal(JSON.parse(readFileSync(journal)).phase, 'restored');
       checked('recover');
     } else {
       assert.notEqual(failed.status, 0);

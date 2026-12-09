@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Execute the host endpoint locally with a distinct environment and private home."""
+import json
 import os
+import subprocess
 from pathlib import Path
 import sys
 
@@ -13,5 +15,13 @@ expected = ['-T', '-F', '/dev/null', '-p', '2222', '-i', str(root / 'key'), '-o'
             'fixture@ssh.fixture.test', 'python3 -I "$HOME/.local/lib/bili-watch-party/rtc_pair_host.py"']
 assert args == expected
 assert not any(k.startswith("VERCEL") for k in os.environ)
-os.execve(sys.executable, [sys.executable, "-I", str(root / ".local/lib/bili-watch-party/rtc_pair_host.py")],
-          {"HOME": str(root), "PATH": os.environ["PATH"], "FIXTURE_STATE": str(root / "state")})
+with subprocess.Popen([sys.executable, "-I", str(root / ".local/lib/bili-watch-party/rtc_pair_host.py")],
+                      stdout=subprocess.PIPE, env={"HOME": str(root), "PATH": os.environ["PATH"],
+                      "FIXTURE_STATE": str(root / "state")}) as endpoint:
+    for frame in endpoint.stdout:
+        if json.loads(frame).get("verb") == "done" and (root / "lose-ssh-completion").exists():
+            (root / "lose-ssh-completion").unlink()
+            sys.exit(255)
+        sys.stdout.buffer.write(frame)
+        sys.stdout.buffer.flush()
+    sys.exit(endpoint.wait())
