@@ -1210,7 +1210,7 @@ for (const trigger of ['takeover', 'lease expiry']) {
 
 test('single-use host enrollment survives session expiry and backend restart', async t => {
   let time = Date.now();
-  const app = await setup(t, undefined, { now: () => time });
+  const app = await setup(t, async () => { throw new ImportError('network'); }, { now: () => time });
   const redeem = enrollment => post(app, '/api/session', null, { enrollment });
   const token = issueEnrollment(app.dataDir, time);
   time += 15 * 60_000;
@@ -1219,11 +1219,14 @@ test('single-use host enrollment survives session expiry and backend restart', a
   const attempts = await Promise.all([redeem(fresh), redeem(fresh)]);
   assert.deepEqual(attempts.map(result => result.status).sort(), [204, 401]);
   const [session, device] = attempts.find(result => result.ok).headers.getSetCookie().map(value => value.split(';')[0]);
+  const [created, room] = await app.create(session);
+  assert.equal(created, 201);
   time += 12 * 60 * 60_000;
   assert.equal((await app.request('/api/session', { cookie: session })).status, 401);
   await app.restart();
-  const recovered = await app.request('/api/session', { cookie: device });
-  assert.equal(recovered.status, 204);
+  const recovered = await app.request('/api/rooms/' + room.id, { cookie: device });
+  assert.equal(recovered.status, 200);
+  assert.equal((await recovered.json()).role, 'host');
   assert.match(recovered.headers.get('set-cookie'), /^watch_party_host=/);
   assert.equal((await app.request('/api/session')).status, 401);
 });
