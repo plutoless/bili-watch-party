@@ -523,8 +523,11 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
   const page = digit => '<meta name="watch-release" content="' + sha(digit) + '">';
   const initial = { backend: sha('1'), liveId: web('1').id, candidate: page('2'), pages: { [web('1').id]: page('1') },
     players: {}, candidatePlayer: '', stages: ['backend-https'], retained: prior, containers: prior };
-  const config = JSON.stringify({ services: { app: { image: prior.app.Image, environment: {
-    BILI_RTC_RUNTIME: 'owned', BILI_RTC_RUNTIME_SHA256: manifest } }, caddy: { image: prior.caddy.Image } } });
+  const config = JSON.stringify({ volumes: { rooms: { name: 'fixture-rooms' }, tls: { name: 'fixture-tls' } },
+    services: { app: { image: prior.app.Image, environment: {
+      RELEASE_SHA: sha('1'), BILI_RTC_RUNTIME: 'owned', BILI_RTC_RUNTIME_SHA256: manifest,
+    }, volumes: [{ type: 'volume', source: 'rooms', target: '/data' }] },
+    caddy: { image: prior.caddy.Image, volumes: [{ type: 'volume', source: 'tls', target: '/data' }] } } });
   const path = join(root, 'rollback.json');
   writeFileSync(path, config, { mode: 0o600 });
   const digest = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -549,6 +552,8 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
       assert.equal(interrupted.liveId, web('2').id);
       assert.equal(JSON.parse(readFileSync(journal)).phase, 'promoting');
       assert.match(run('recover', '0'.repeat(64)).stderr, /Stale generation/);
+      save({ ...interrupted, liveId: web('1').id });
+      assert.match(run('recover').stderr, /Promotion outcome unresolved/);
       const foreign = structuredClone(interrupted);
       foreign.containers.caddy.Mounts[0].Name = 'other-tls';
       save(foreign);

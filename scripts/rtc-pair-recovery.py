@@ -89,7 +89,7 @@ class ComposePair:
             env = dict(entry.split("=", 1) for entry in config["Env"])
             require(item["State"]["Status"] == "running" and labels["com.docker.compose.project"] == self.project
                     and labels["com.docker.compose.service"] == service, "Unexpected live service")
-            mounts = sorted((m["Destination"], m["Type"], m.get("Name") or m["Source"], m["RW"])
+            mounts = sorted((m["Destination"], m["Type"], m.get("Name") or m.get("Source", ""), m["RW"])
                             for m in item["Mounts"])
             require(any(dst == "/data" and kind == "volume" and rw for dst, kind, _, rw in mounts),
                     "Persistent data volume unavailable")
@@ -127,6 +127,23 @@ class ComposePair:
             require(ref == prior[name]["ref"] and
                     self.run("image", "inspect", "--format", "{{.Id}}", ref).decode().strip() == prior[name]["image"],
                     "Retained image changed")
+            service = effective["services"][name]
+            hashes = self.run(*args, "config", "--hash", name).decode().split()
+            require(hashes == [name, prior[name]["config"]], "Compose service configuration changed")
+            mounts = []
+            for mount in service.get("volumes", []):
+                source = mount["source"]
+                if mount["type"] == "volume":
+                    source = effective["volumes"][source]["name"]
+                mounts.append([mount["target"], mount["type"], source, not mount.get("read_only", False)])
+            prior_mounts = [m for m in prior[name]["mounts"] if m[1] != "tmpfs"]
+            require(sorted(mounts) == prior_mounts, "Rollback mounts changed")
+            defaults = json.loads(self.run("image", "inspect", "--format", "{{json .Config.Env}}", ref))
+            environment = dict(entry.split("=", 1) for entry in defaults or [])
+            environment.update(service.get("environment", {}))
+            entries = sorted(key + "=" + val for key, val in environment.items())
+            require(digest(json.dumps(entries).encode()) == prior[name]["environment"],
+                    "Rollback environment changed")
         app = effective["services"]["app"]
         require(app["environment"]["BILI_RTC_RUNTIME"] == "owned" and
                 app["environment"]["BILI_RTC_RUNTIME_SHA256"] == prior["app"]["manifest"],
@@ -162,12 +179,17 @@ def prepare(root, generation, prior, candidate, snapshot, host, web):
 def recover_locked(path, record, host, web):
     prior, candidate = record["prior"], record["candidate"]
     live, alias = host.observe(), web.observe()
-    require(live in (prior["host"], candidate["host"]) and alias in (prior["web"], candidate["web"]),
+    known_host = live in (prior["host"], candidate["host"])
+    if record["phase"] == "restoring":
+        known_host = all(value in (prior["host"][key], candidate["host"][key]) for key, value in live.items())
+    require(known_host and alias in (prior["web"], candidate["web"]),
             "Foreign deployment state")
     if record["phase"] == "restored":
         require(live == prior["host"] and alias == prior["web"], "Completed generation drift")
         return
     require(record["phase"] in ("armed", "promoting", "restoring"), "Generation is closed")
+    # Before a candidate alias is observed a timed-out promotion can still commit.
+    require(record["phase"] != "promoting" or alias == candidate["web"], "Promotion outcome unresolved")
     record["phase"] = "restoring"
     durable(path, record)
     if alias != prior["web"]:
