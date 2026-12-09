@@ -197,6 +197,7 @@ test('the split HTTPS candidate preserves Pairing and legacy invitations in inde
     await closePairing();
     await host.context().clearCookies();
     await openPairing();
+    await host.getByRole('heading', { name: '授权此浏览器' }).waitFor();
     await host.goto(webOrigin + '/#host-enrollment=' + issueEnrollment(join(directory, 'data')));
     await openPairing();
     await expectText(host, '#pairing-status', '还没有配对的搭档');
