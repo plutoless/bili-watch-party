@@ -694,7 +694,13 @@ test('an unsupported successor leaves the saved position but withdraws RTC Resum
 test('RTC controls acknowledge one current host command across refresh and rebind a paused guest', async t => {
   const r = await releaseControlledRoom(t);
   const fields = r.fields(r.playing);
-  assert.equal((await r.command('guest', 'pause', fields)).status, 403);
+  for (const action of ['pause', 'play', 'seek', 'end']) {
+    const input = action === 'seek' ? { ...fields, position: 12 } : fields;
+    assert.equal((await r.command('guest', action, input)).status, 403, action);
+    const body = { ...input, action, binding: r.current.host.binding };
+    assert.equal((await post(r.app, r.url + '/playback', null, body)).status, 401, action);
+  }
+  assert.equal(r.operations.length, 0);
   const accepted = await r.command('host', 'pause', fields);
   assert.equal(accepted.status, 200);
   const pending = (await accepted.json()).playback;
@@ -1362,6 +1368,12 @@ test('Pairing authorizes one browser, persists across restart, and revokes every
   assert.equal((await post(app, pairingPath, guest, { action: 'approve', requestId })).status, 401);
   assert.equal((await app.request(roomPath, { cookie: guest })).status, 401);
   assert.equal((await post(app, pairingPath, host, { action: 'approve', requestId })).status, 200);
+  for (const cookie of [null, guest]) {
+    const create = { url: source, requestId: randomUUID() };
+    assert.equal((await post(app, '/api/paired-rooms', cookie, create)).status, 401);
+    assert.equal((await post(app, pairingPath, cookie, { action: 'approve', requestId })).status, 401);
+    assert.equal((await post(app, pairingPath, cookie, { action: 'revoke' })).status, 401);
+  }
   assert.equal((await post(app, pairingPath, host, { action: 'invite' })).status, 409);
   assert.equal((await post(app, roomPath + '/invitation', host, { action: 'generate' })).status, 404);
 
