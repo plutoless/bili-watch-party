@@ -148,6 +148,48 @@ with TemporaryDirectory() as tmp:
     assert pair.read(root/"rtc-pair.json")["phase"]=="recreated"
 assert subprocess.run([sys.executable,"-I",str(scripts/"rtc_pair_host.py")],capture_output=True).returncode==2
 
+# Assignment and marker reads may converge on different requests in either direction.
+for reverse in (False, True):
+    with TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        phase = "promoting" if reverse else "recreated"
+        previous = {"host": prior, "web": prior_web}
+        successor = {"host": dict(prior, tag="candidate"), "web": candidate}
+        record = dict(generation=head, phase=phase, prior=previous, candidate=successor, snapshot={})
+        pair.durable(root / "rtc-pair.json", record)
+        host, web = Mock(), Mock()
+        host.observe.return_value = successor["host"]
+        host.restore.side_effect = lambda *_: setattr(host.observe, "return_value", prior)
+        target, old = (prior_web, candidate) if reverse else (candidate, prior_web)
+        web.observe.side_effect = [old, dict(target, release=old["release"]), target, target]
+        with patch("time.sleep"):
+            pair.transition(root, head, host, web, recovery=reverse)
+        web.promote.assert_called_once_with(target)
+        assert pair.read(root / "rtc-pair.json")["phase"] == ("restored" if reverse else "committed")
+
+# Resuming an ambiguous restore may only read the already requested assignment.
+for observation, stable, reads in (
+        (candidate, True, 5), (dict(prior_web, id="foreign"), True, 1),
+        (dict(prior_web, release="foreign"), True, 1), (dict(prior_web, project="foreign"), True, 1),
+        (dict(prior_web, origin="https://foreign.invalid"), True, 1), (prior_web, False, 1)):
+    with TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        pair.durable(root / "rtc-pair.json", dict(record, phase="restoring-web"))
+        host, web = Mock(), Mock()
+        host.observe.side_effect = [successor["host"]] + [successor["host"] if stable else prior] * reads
+        web.observe.return_value = observation
+        with patch("time.sleep"):
+            try:
+                pair.transition(root, head, host, web, recovery=True)
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("Unconfirmed restoration admitted")
+        assert web.observe.call_count == reads
+        web.promote.assert_not_called()
+        host.restore.assert_not_called()
+        assert pair.read(root / "rtc-pair.json")["phase"] == "restoring-web"
+
 # The direct deploy key supplies approval through the reviewed SSH command.
 # A JSON frame alone cannot select direct authority.
 with TemporaryDirectory() as tmp:

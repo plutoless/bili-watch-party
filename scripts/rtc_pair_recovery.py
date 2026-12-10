@@ -11,6 +11,7 @@ import re
 import stat
 import subprocess
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -443,6 +444,22 @@ def reconcile_replacement(path, record, host, web):
     host.run("rm", cid)  # No force, no volume removal. A fresh recovery re-inspects inventory.
 
 
+def await_alias(web, target, previous, verify_host):
+    """Poll reads only while both the assignment and marker belong to the sealed pair."""
+    for attempt in range(5):
+        observed = web.observe()
+        require(verify_host(), "Serving host changed")
+        if observed == target:
+            return
+        require(isinstance(observed, dict) and observed.get("id") in (target["id"], previous["id"])
+                and observed.get("release") in (target["release"], previous["release"])
+                and observed == dict(target, id=observed["id"], release=observed["release"]),
+                "Foreign web observation")
+        if attempt < 4:
+            time.sleep(2)
+    raise RuntimeError("Web promotion convergence unconfirmed")
+
+
 def recover_locked(path, record, host, web):
     prior, candidate = record["prior"], record["candidate"]
     unhealthy = set()
@@ -451,7 +468,12 @@ def recover_locked(path, record, host, web):
     if host.intent and record["phase"] == "recreating":
         reconcile_replacement(path, record, host, web)
     live = host.observe(unhealthy=observed_health)
-    alias = web.observe()
+    if record["phase"] == "restoring-web":
+        require(live in (prior["host"], candidate["host"]), "Foreign deployment state")
+        await_alias(web, prior["web"], candidate["web"], lambda: host.observe() == live)
+        alias = prior["web"]
+    else:
+        alias = web.observe()
     known_host = live in (prior["host"], candidate["host"])
     if record["phase"] == "armed":
         require(live == prior["host"] and alias == prior["web"], "Predecessor drift")
@@ -474,7 +496,9 @@ def recover_locked(path, record, host, web):
             durable(path, record)
         if alias != prior["web"]:
             web.promote(prior["web"])
-        require(web.observe() == prior["web"] and host.observe(unhealthy=observed_health) == live, "Restore fence changed")
+            await_alias(web, prior["web"], candidate["web"], lambda: host.observe(unhealthy=observed_health) == live)
+        else:
+            require(web.observe() == prior["web"] and host.observe(unhealthy=observed_health) == live, "Restore fence changed")
         record["phase"] = "restoring-host"
         durable(path, record)
     if unhealthy or live != prior["host"]:
@@ -507,8 +531,8 @@ def transition(root, generation, host, web, *, recovery, guard=None, window=None
                     durable(path, record)
                     raise
             web.promote(record["candidate"]["web"])
-            require(web.observe() == record["candidate"]["web"] and host.observe() == record["candidate"]["host"],
-                    "Promoted pair unverified")
+            await_alias(web, record["candidate"]["web"], record["prior"]["web"],
+                        lambda: host.observe() == record["candidate"]["host"])
             if acceptance:
                 acceptance()
                 require(web.observe() == record["candidate"]["web"] and host.observe() == record["candidate"]["host"],
