@@ -1,0 +1,155 @@
+"""Internal SSH transport for a previously approved RTC pair. No workflow dispatch entry."""
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+
+import rtc_pair_recovery as pair
+
+REMOTE = 'python3 -I "$HOME/.local/lib/bili-watch-party/rtc_pair_host.py"'
+OPERATIONS = ("compare", "prepare", "recreate", "promote", "recover")
+
+
+def send(stream, data):
+    stream.write(json.dumps(data, separators=(",", ":")).encode() + b"\n")
+    stream.flush()
+
+
+def receive(stream):
+    line = stream.readline(4097)
+    pair.require(line.endswith(b"\n") and len(line) <= 4096, "Incomplete SSH frame")
+    data = json.loads(line)
+    pair.require(isinstance(data, dict), "Invalid SSH frame")
+    return data
+
+
+class WebChannel:
+    def __init__(self, generation):
+        self.generation = generation
+
+    def request(self, verb, **fields):
+        send(sys.stdout.buffer, {"generation": self.generation, "verb": verb, **fields})
+        reply = receive(sys.stdin.buffer)
+        pair.require(set(reply) == {"generation", "result"} and reply["generation"] == self.generation,
+                     "Web reply unavailable")
+        return reply["result"]
+
+    def observe(self):
+        return self.request("observe")
+
+    def promote(self, target):
+        pair.require(self.request("promote", target=target) is True, "Web promotion unavailable")
+
+
+def private_record(directory, pin):
+    pair.require(isinstance(pin, str) and re.fullmatch("[0-9a-f]{64}", pin), "Invalid private record pin")
+    path = directory / pin
+    pair.private(path, 0o600)
+    payload = path.read_bytes()
+    pair.require(pair.digest(payload) == pin, "Private record digest mismatch")
+    return json.loads(payload)
+
+
+def verify_qualification(directory, plan):
+    """Consume the private build and publication receipts selected by the approval custodian."""
+    proof = plan["qualification"]
+    app = plan["candidate"]["host"]["app"]
+    commit = proof["commit"].encode()
+    tree = proof["tree"]
+    pair.require(re.fullmatch("[0-9a-f]{40}", tree) and commit.startswith(f"tree {tree}\n".encode()) and
+                 hashlib.sha1(f"commit {len(commit)}\0".encode() + commit).hexdigest() == app["release"],
+                 "Source tree mismatch")
+    qualified = private_record(directory, proof["qualified"])
+    config = qualified["imageId"]
+    identity = {"sourceSha": app["release"], "imageId": config, "manifestSha256": app["manifest"]}
+    expected = dict(identity, platform="linux/amd64", uid=1000, positive="accepted", wrongDigest="refused")
+    pair.require(all(qualified.get(k) == v for k, v in expected.items()) and
+                 qualified.get("playbackReceipts") is True and re.fullmatch("sha256:[0-9a-f]{64}", config)
+                 and app["image"] in (config, app["ref"].split("@")[-1])
+                 and re.fullmatch("[0-9a-f]{64}", app["manifest"]), "Qualification mismatch")
+    published = private_record(directory, proof["published"])
+    pair.require(all(published.get(k) == v for k, v in identity.items()) and published.get("imageRef") == app["ref"]
+                 and re.fullmatch(r"ghcr\.io/plutoless/bili-watch-party@sha256:[0-9a-f]{64}", app["ref"])
+                 and re.fullmatch("[1-9][0-9]{0,14}", published.get("packageId", "")), "Publication mismatch")
+    return config
+
+
+def host_session(root, approval_dir, docker, *, allowed=OPERATIONS):
+    request = receive(sys.stdin.buffer)
+    fields = {"operation", "generation", "release", "tree"} if request.get("operation") == "compare" else {"operation", "generation"}
+    pair.require(set(request) == fields and request["operation"] in allowed,
+                 "Unsupported RTC pair operation")
+    generation = request["generation"]
+    pair.require(isinstance(generation, str) and re.fullmatch("[0-9a-f]{64}", generation), "Invalid generation")
+    # Prepared separately by the admission custodian. No paths, selectors or plan supplied over SSH.
+    pair.private(approval_dir, 0o700)
+    plan = private_record(approval_dir, generation)
+    host = pair.ComposePair(plan["prior"]["host"]["project"], docker)
+    web = WebChannel(generation)
+    op = request["operation"]
+    if op == "compare":
+        pair.require(plan["candidate"]["host"]["app"]["release"] == plan["candidate"]["web"]["release"] == request["release"]
+                     and plan["qualification"]["tree"] == request["tree"], "Successor revision mismatch")
+        # Read the existing writer lock without creating a journal or a lock file.
+        with pair.locked(root, shared=True) as (path, _):
+            pair.require(not path.exists(), "Existing generation requires explicit retirement")
+            config = verify_qualification(approval_dir, plan)
+            pair.check_predecessor(plan["prior"], plan["candidate"], plan["snapshot"], host, web)
+            host.rollback_command(plan["candidate"]["host"], plan["candidateSnapshot"])
+            host.verify_placed_image(plan["candidate"]["host"], config)
+    elif op == "prepare":
+        verify_qualification(approval_dir, plan)
+        pair.prepare(root, generation, plan["prior"], plan["candidate"], plan["snapshot"], host, web)
+    elif op == "recreate":
+        pair.recreate(root, generation, plan, host, web, lambda: verify_qualification(approval_dir, plan))
+    else:
+        pair.transition(root, generation, host, web, recovery=op == "recover")
+    send(sys.stdout.buffer, {"generation": generation, "verb": "done"})
+
+
+def coordinate(operation, generation, prior_web, candidate_web, web, *, user, host, port, key, known_hosts, revision=None):
+    pair.require(operation in OPERATIONS and re.fullmatch("[0-9a-f]{64}", generation), "Invalid operation")
+    pair.require(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", user) and
+                 re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.:-]*", host) and 1 <= port <= 65535,
+                 "Invalid SSH destination")
+    args = ["ssh", "-T", "-F", "/dev/null", "-p", str(port), "-i", str(key),
+            "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes",
+            "-o", "UserKnownHostsFile=" + str(known_hosts), "-o", "GlobalKnownHostsFile=/dev/null",
+            "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes", "-o", "ConnectTimeout=10",
+            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", user + "@" + host, REMOTE]
+    # SSH receives neither deployment tokens nor arbitrary runner environment/forwarding config.
+    with subprocess.Popen(args, stderr=subprocess.DEVNULL if operation == "compare" else None, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          env={"PATH": os.environ["PATH"], "LC_ALL": "C"}) as ssh:
+        try:
+            request = {"generation": generation, "operation": operation}
+            if operation == "compare":
+                release, tree = revision
+                request.update(release=release, tree=tree)
+            send(ssh.stdin, request)
+            while True:
+                msg = receive(ssh.stdout)
+                verb = msg.get("verb")
+                pair.require(msg.get("generation") == generation and
+                             set(msg) == ({"verb", "generation", "target"} if verb == "promote" else
+                                          {"verb", "generation"}), "Unexpected SSH reply")
+                if verb == "done":
+                    break
+                if verb == "observe":
+                    result = web.observe()
+                else:
+                    targets = [prior_web, candidate_web] if operation == "promote" else [prior_web]
+                    pair.require(verb == "promote" and operation in ("recover", "promote") and msg["target"] in targets,
+                                 "Unexpected web mutation")
+                    try:
+                        web.promote(msg["target"])
+                        result = True
+                    except subprocess.CalledProcessError:
+                        result = False  # Host reconciles the observed alias under its original lock.
+                send(ssh.stdin, {"generation": generation, "result": result})
+            ssh.stdin.close()
+            pair.require(ssh.wait() == 0, "SSH operation unconfirmed")
+        finally:
+            ssh.stdin.close()
+            ssh.stdout.close()

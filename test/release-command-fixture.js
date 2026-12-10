@@ -393,6 +393,11 @@ switch (command) {
             state.liveId = target;
             state.pages[target] = state.candidate;
             state.players[target] = state.candidatePlayer;
+            if (state.failure === 'promotion-response-lost' || state.failure === 'promotion-runner-lost') {
+              stage('promotion-response-lost'); // Persist the alias change before curl reports a timeout.
+              if (state.failure === 'promotion-runner-lost') process.kill(process.ppid, 'SIGKILL');
+              process.exit(28);
+            }
             status = 202;
           }
         } else {
@@ -441,8 +446,13 @@ switch (command) {
         body = state.pages[state.liveId] ?? '';
       }
     }
-    writeFileSync(value('-o'), body);
-    process.stdout.write(String(status));
+    if (has('-o')) {
+      writeFileSync(value('-o'), body);
+      process.stdout.write(String(status));
+    } else {
+      if (status >= 400) fail();
+      process.stdout.write(body);
+    }
     break;
   }
   default:
