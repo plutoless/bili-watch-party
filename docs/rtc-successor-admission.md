@@ -4,7 +4,7 @@ Use this path when replacing a healthy RTC-on backend and its web deployment. Th
 
 ## Landing order
 
-Steps 1–2 describe initial installation of the manual deployment hold. Reassess the hold when changing deployment controls. For a routine successor, verify the installed hold and use the candidate and custody steps below.
+The six steps below document the initial manual hold and compare-only installation. For an update under that hold, follow [candidate preparation](#prepare-the-candidate-without-switching-traffic), [web staging](#web-staging-custody), [host placement](#github-hosted-cache-placement-and-terminal-acceptance) and [sealing and cutover](#install-and-use-a-sealed-successor-generation), in that order. The sealer consumes the placement and stage receipts. Reassess the hold when changing deployment controls.
 
 1. Before merging the workflow change itself, the release owner must arrange and verify an external deployment hold that covers the currently installed workflow, queued deployments and reruns. Keep the existing RTC trial approval and runtime in place. A successful draft PR rehearsal does not establish this hold. If the owner cannot hold the old writer, defer the merge.
 2. Land the reviewed controls under the hold. Verify the installed workflow revision, absence of outstanding legacy writers, and the automatic deploy job's manual-event condition before landing the application change. Recheck the final landed application SHA and tree.

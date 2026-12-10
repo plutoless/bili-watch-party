@@ -14,6 +14,8 @@ The [fixed-pair PRD](https://github.com/plutoless/bili-watch-party/issues/36) de
 | A guest's current entry and a particular viewing | The [Room store](src/rooms.js) and [Pairing module](src/admission.js) bind the guest to a seat. The web entry at `/pair` resolves the current Room. A saved Room URL still identifies its original viewing. Knowing that URL grants no seat. |
 | Playback when one participant leaves | The Room owns shared intent and seat presence. The [opening controller](src/room-opening.js) coordinates readiness with the [RTC publisher](src/rtc-publisher.js). On an RTC-enabled Room, one absent seat does not stop a healthy publication. After both seats are absent for 60 seconds the Room parks at its acknowledged position. See the [lifecycle decision and limits on crash recovery](docs/adr/0001-room-and-rtc-publication-lifecycle.md). |
 
+Both current seats can show presence while import is still running. [Issue #39](https://github.com/plutoless/bili-watch-party/issues/39) covers the journey through source readiness.
+
 ## Legacy Room behavior
 
 The per-room invitation, buffering and playback behavior below applies to legacy Rooms, including those created by the prior web revision during a backend-first update. For paired RTC first playback, use the [isolated staging guide](docs/rtc-first-playback.md).

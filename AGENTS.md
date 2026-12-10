@@ -11,7 +11,7 @@ Bili Watch Party serves a host and one paired guest watching a public BV/P in a 
 - Delivery — [choose the release path](docs/production-release.md#choose-the-release-path). For verification, use the issue's acceptance criteria, the [PR checks](.github/workflows/check.yml) and the Validation section below.
 - Resuming work — read the original Issue or Item for its owner, target revision, last verified result and remaining condition. Match evidence to its revision, environment and user entry point. Reopen a settled question when those change or evidence conflicts. A worktree can be older than the release it describes.
 
-When a confirmed product decision, state boundary, operating procedure or recurring diagnosis changes, correct its owning document and cite the dated decision, code or verified run and its scope. Keep hypotheses, outstanding actions and private evidence in the existing task record. Link to the canonical source from other roles' entry points.
+When a confirmed product decision, state boundary, operating procedure or recurring diagnosis changes, correct its owning document and cite the dated decision, code or verified run and its scope. Keep hypotheses and outstanding actions in the existing task record. Cite public-safe evidence in Issues. Keep private originals in authorized custody and credentials out of all task records. Link to the canonical source from other roles' entry points.
 
 ## Agent skills
 
