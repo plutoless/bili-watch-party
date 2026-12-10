@@ -102,3 +102,45 @@ def capture_and_place(root, config, directory, docker, web, expected_web, source
     write_private_bytes(directory / "active", json.dumps(generation).encode())
     place(root, directory, docker, dict(operation="cache", release=head, tree=tree, generation=generation, token=token), web)
     return {"generation": generation, "release": head, "tree": tree, "web": expected_web}
+
+
+def prepare_direct(home, directory, docker, web, request, *, head, tree):
+    """Bind custodian-supplied stage bytes, then prepare the writer's exact private plan."""
+    import base64
+    from functools import partial
+    from rtc_candidate_snapshot import candidate_render
+    from rtc_successor_plan import install, seal
+    from rtc_live_checks import validate_hashes
+
+    raw = base64.b64decode(request["approval"], validate=True)
+    approved = json.loads(raw)
+    stage = request["stage"]
+    prior, candidate = request["prior"], request["candidate"]
+    pair.require(stage["approvalSha256"] == pair.digest(raw) and
+                 approved["head"] == stage["head"] == candidate["release"] == head and
+                 approved["tree"] == stage["tree"] == tree and
+                 approved["prior"] == stage["prior"] == prior["id"] and stage["candidate"] == candidate["id"] and
+                 prior["id"] != candidate["id"] and approved["publicationRun"] == stage["publicationRun"] and
+                 prior["origin"] == candidate["origin"] == approved["target"]["WEB_ORIGIN"] and
+                 prior["project"] == candidate["project"] == approved["target"]["VERCEL_PROJECT_ID"] and
+                 stage["apiOrigin"] == approved["target"]["API_ORIGIN"], "Unpaired stage approval")
+    validate_hashes(stage["webHashes"])
+    for target in (candidate, prior):
+        pair.require(web.request("ready", deployment=target["id"]) == target, "Unverified READY deployment")
+    receipts = [base64.b64decode(approved[k], validate=True) for k in ("build", "publication")]
+    root = home / ".local/share/bili-watch-party-deploy"
+    config = home / ".config/bili-watch-party"
+    placement = capture_and_place(root, config, directory, docker, web, prior, request["composeHashes"],
+                                  head=head, tree=tree, commit=request["commit"], server_hashes=request["serverHashes"],
+                                  receipts=receipts, reader="plutoless", token=request.pop("token"))
+    data = json.dumps(placement, sort_keys=True, separators=(",", ":")).encode()
+    path = directory / ("cache-placement-" + placement["generation"] + ".json")
+    write_private_bytes(path, data)
+    cache = pair.read(directory / placement["generation"])
+    render = partial(candidate_render, directory, directory, cache, docker)
+    generation, payload = seal(root, directory, path, stage, raw, web, lambda d: web.request("ready", deployment=d),
+                               render, placement_sha256=pair.digest(data), exclusive_writers=True)
+    destination = config / "rtc-pair-approvals"
+    destination.mkdir(mode=0o700, exist_ok=True)
+    install(destination, directory, generation, payload)
+    return generation
