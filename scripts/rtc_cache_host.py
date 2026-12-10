@@ -38,6 +38,7 @@ def pull(host, ref, config, login, token, check_before_pull):
         auth.flush()
         (Path(directory) / "config.json").symlink_to(f"/dev/fd/{auth.fileno()}")
         def docker(*args):
+            auth.seek(0)
             return subprocess.run([*host.docker, "--config", directory, *args], check=True,
                                   env={"PATH": "/usr/bin:/bin", "HOME": directory}, capture_output=True,
                                   pass_fds=(auth.fileno(),)).stdout
@@ -71,6 +72,7 @@ def place(root, records, docker, request, web):
     pair.private(records, 0o700)
     with pair.locked(root) as (journal, _):
         pair.require(not journal.exists(), "Deployment generation active")
+        pair.require(pair.read(records / "active") == request["generation"], "Inactive placement approval")
         approval = private_record(records, request["generation"])
         head, tree = request["release"], request["tree"]
         commit = approval["commit"].encode()

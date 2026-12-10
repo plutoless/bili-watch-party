@@ -70,7 +70,7 @@ def test():
         class Web:
             def observe(self): return web
         app, caddy = [dict(Id=i,RestartCount=0,State={"StartedAt":"one"}) for i in ("app","caddy")]
-        for case in ("classic","containerd","registry-config","wrong-source","reader","alias","volume","service","preview","daemon","journal"):
+        for case in ("classic","containerd","registry-config","wrong-source","reader","alias","volume","service","preview","daemon","stale","journal"):
             snapshot = dict(store="classic", operation="cache",release=head,commit=commit,qualified=build,published=published,
                             prior=prior,snapshot={},preview={},reader="reader",web=web,serviceIds=["app","caddy"],volumes={"data":volume})
             state = dict(ref=ref,store="daemon|overlay2|",registryConfig=config,id=config)
@@ -86,6 +86,8 @@ def test():
             (root/"state").write_text(json.dumps(state))
             (root/"calls").write_text("")
             req = dict(generation=save(snapshot),release=head,tree=tree,token=token,operation="cache")
+            (records/"active").write_text(json.dumps("0"*64 if case=="stale" else req["generation"]))
+            (records/"active").chmod(0o600)
             if case == "wrong-source": req["tree"] = "b"*40
             # On macOS emulate only Linux's anonymous fd allocation; the fake CLI opens the real inherited fd.
             def memory(name):
@@ -102,7 +104,7 @@ def test():
                 else: assert case in ("classic","containerd"), case
             ops = [json.loads(line)[0] for line in (root/"calls").read_text().splitlines()]
             assert ops.count("pull") == ops.count("run") == int(case in ("classic","containerd")), case
-        print("Cache fixture passed two store paths and nine refusals before pull")
+        print("Cache fixture passed two store paths and ten refusals before pull")
 
 if __name__ == "__main__":
     test()
