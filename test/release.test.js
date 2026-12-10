@@ -514,7 +514,7 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
         Config: { Image: ref, Env: app ? ['RELEASE_SHA=' + revision, 'BILI_RTC_RUNTIME=owned',
           'BILI_RTC_RUNTIME_SHA256=' + manifest, 'HOST_PASSWORD=a$b'] : [], Labels: {
           'com.docker.compose.project': 'existing-project', 'com.docker.compose.service': name,
-          'com.docker.compose.config-hash': revision.padEnd(64, '0'),
+          'com.docker.compose.config-hash': app ? revision.padEnd(64, '0') : 'a'.repeat(64),
           'com.docker.compose.oneoff': 'False', 'com.docker.compose.container-number': '1',
           'com.docker.compose.project.config_files': '/fixture/compose.yaml', 'com.docker.compose.project.working_dir': '/fixture/' + revision,
         } },
@@ -648,6 +648,16 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
   driftedHash.caddy.Config.Labels['com.docker.compose.config-hash'] = 'e'.repeat(64);
   save({ ...initial, containers: driftedHash });
   assert.equal(run('compare').status, 1);
+  const replacement = structuredClone(prior);
+  replacement.app.Id = 'd'.repeat(64);
+  save({ ...initial, containers: replacement });
+  assert.equal(run('compare').status, 1);
+  replacement.caddy.HostConfig.NetworkMode = 'container:' + replacement.app.Id;
+  save({ ...initial, containers: replacement });
+  assert.equal(run('compare').status, 1);
+  replacement.caddy.Config.Labels['com.docker.compose.config-hash'] = replacement.app.Id;
+  save({ ...initial, containers: replacement });
+  checked('compare');
   save({ ...initial, extra: 'replica' });
   assert.equal(run('compare').status, 1);
   const disconnected = structuredClone(prior);

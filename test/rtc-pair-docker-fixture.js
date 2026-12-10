@@ -40,7 +40,10 @@ else {
   if (args.includes('--hash')) {
     const service = args.at(-1);
     if (args.includes('-')) {
-      assert.deepEqual(JSON.parse(readFileSync(0)), { services: { caddy: { network_mode: 'container:' + 'a'.repeat(64) } } });
+      const mode = JSON.parse(readFileSync(0)).services.caddy.network_mode;
+      assert.match(mode, /^container:[a-f0-9]{64}$/);
+      console.log('caddy ' + mode.slice('container:'.length));
+      process.exit(0);
     }
     const hash = service === 'caddy' && !args.includes('-') ? 'f'.repeat(64) : target[service].Config.Labels['com.docker.compose.config-hash'];
     console.log(service + ' ' + hash);

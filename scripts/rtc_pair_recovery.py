@@ -172,31 +172,35 @@ class ComposePair:
         directory = identity["directory"]
         snapshots = [snapshot for source, snapshot in self.snapshots if source == directory]
         mode = caddy["HostConfig"]["NetworkMode"]
-        if not snapshots:
-            require(not self.snapshots and not mode.startswith("container:"), "Unknown Caddy snapshot")
-            return
-        require(len(snapshots) == 1, "Ambiguous Caddy snapshot")
-        args, effective = self.render_snapshot(directory, snapshots[0])
-        logical_mode = effective["services"]["caddy"].get("network_mode", "")
-        if logical_mode != "service:app":
-            require(not logical_mode.startswith(("service:", "container:")) and not mode.startswith("container:"),
-                    "Unexpected Caddy namespace")
+        if not mode.startswith("container:"):
             return
         app_id = app["Id"]
         require(re.fullmatch("[0-9a-f]{64}", app_id) and mode == "container:" + app_id, "Foreign Caddy namespace")
         override = json.dumps({"services": {"caddy": {"network_mode": mode}}}).encode()
-        resolved = subprocess.run([*self.docker, *args, "-f", "-", "config", "--hash", "caddy"],
-                                  input=override, capture_output=True, check=True).stdout.decode().split()
-        require(resolved == ["caddy", identity["config"]], "Resolved Caddy configuration changed")
-        logical = self.run(*args, "config", "--hash", "caddy").decode().split()
-        require(len(logical) == 2 and logical[0] == "caddy" and re.fullmatch("[0-9a-f]{64}", logical[1]),
-                "Unknown logical Caddy configuration")
-        identity["config"] = logical[1]
+        matches = set()
+        for snapshot in snapshots:
+            args, effective = self.render_snapshot(directory, snapshot)
+            if effective["services"]["caddy"].get("network_mode") != "service:app":
+                continue
+            resolved = subprocess.run([*self.docker, *args, "-f", "-", "config", "--hash", "caddy"],
+                                      input=override, capture_output=True, check=True).stdout.decode().split()
+            if resolved == ["caddy", identity["config"]]:
+                logical = self.run(*args, "config", "--hash", "caddy").decode().split()
+                require(len(logical) == 2 and logical[0] == "caddy" and re.fullmatch("[0-9a-f]{64}", logical[1]),
+                        "Unknown logical Caddy configuration")
+                matches.add(logical[1])
+        require(len(matches) == 1, "Unknown or ambiguous resolved Caddy configuration")
+        identity["config"], = matches
+        identity["namespace"] = "service:app"
 
     def rollback_command(self, prior, snapshot):
         require(prior["caddy"]["directory"] == prior["app"]["directory"], "Rollback service directories differ")
         args, effective = self.render_snapshot(prior["app"]["directory"], snapshot)
         require(set(effective["services"]) == {"app", "caddy"}, "Unexpected rollback services")
+        network = effective["services"]["caddy"].get("network_mode", "")
+        require(not network.startswith(("container:", "service:")) or network == "service:app", "Unknown Caddy namespace")
+        require((network == "service:app") == (prior["caddy"].get("namespace") == "service:app"),
+                "Caddy namespace identity changed")
         for name in ("app", "caddy"):
             ref = effective["services"][name]["image"]
             require(ref == prior[name]["ref"] and

@@ -177,6 +177,8 @@ def preview_boundary(prior, candidate, rollback, forward, compose, ref):
                 break
             time.sleep(0.1)
         assert process.wait() < 0, "Missed the interrupted-recreation boundary"
+    unhealthy = set()
+    assert readback.observe(unhealthy=unhealthy) == prior["host"] and "caddy" in unhealthy
     assert preview_identity() == before
     host.restore(prior["host"], rollback)
     verify(prior)
