@@ -22,7 +22,7 @@ for mismatch in (False, True):
         with patch("rtc_publication_receipt.validated"), patch("rtc_cache_host.place") as place:
             def run():
                 return direct.capture_and_place(root,root,root,[],web,prior,{},head=head,tree=tree,commit=commit,
-                    server_hashes={},receipts=[b"qualified",b"published"],reader="fixture",token="synthetic")
+                    server_hashes={},receipts=[b"qualified",b"published"],reader="fixture",credential="reader",token="synthetic")
             if mismatch:
                 try: run()
                 except RuntimeError as exc: assert str(exc) == "Active release or alias drift"
@@ -55,7 +55,7 @@ for mismatch in (True, False):
         (home/("c"*64)).write_text("{}")
         (home/("c"*64)).chmod(0o600)
         req = dict(stage=dict(stage, candidate="dpl_wrong") if mismatch else stage, prior=prior, candidate=candidate,
-                   approval=base64.b64encode(raw).decode(), composeHashes={}, serverHashes={}, commit=commit, token="synthetic")
+                   approval=base64.b64encode(raw).decode(), composeHashes={}, serverHashes={}, commit=commit, reader="fixture", credential="reader", token="synthetic")
         web = Mock()
         web.request.side_effect = [candidate, prior]
         with patch.object(direct,"capture_and_place",return_value=dict(generation="c"*64)) as placement, \

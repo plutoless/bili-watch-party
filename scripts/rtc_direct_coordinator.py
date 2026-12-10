@@ -27,7 +27,11 @@ def prepare(env, approval, head, tree, web, current, *, key, pins):
     validated({"head": head}, [base64.b64decode(metadata[k], validate=True) for k in ("build","publication")])
     def blob_hash(revision, path):
         return hashlib.sha256(subprocess.check_output(["git","show",revision+":"+path])).hexdigest()
-    frame = dict(stage=stage, approval=base64.b64encode(raw).decode(), prior=prior, candidate=candidate,
+    credential = env["CACHE_CREDENTIAL"]
+    reader = "plutoless" if credential == "publisher" else env["GHCR_PULL_USERNAME"]
+    require(credential in ("reader", "publisher") and approval["credential"] == credential and
+            approval["reader"] == reader and env["CACHE_TOKEN"], "Unapproved package credential")
+    frame = dict(reader=reader, credential=credential, stage=stage, approval=base64.b64encode(raw).decode(), prior=prior, candidate=candidate,
                  composeHashes={k:blob_hash(prior["release"],k) for k in COMPOSE_FILES},
                  serverHashes={k:blob_hash(head,path) for k,path in (("server","src/server.js"),("loader","src/rtc-runtime.js"))},
                  commit=subprocess.check_output(["git","cat-file","commit",head]).decode(), token=env["CACHE_TOKEN"])

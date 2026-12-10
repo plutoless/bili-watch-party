@@ -111,7 +111,7 @@ def capture(root, config, directory, docker, web, expected_web, source_hashes):
 
 
 def capture_and_place(root, config, directory, docker, web, expected_web, source_hashes, *,
-                      head, tree, commit, server_hashes, receipts, reader, token):
+                      head, tree, commit, server_hashes, receipts, reader, token, credential):
     """Private per-release workspace is shared with the existing seal routine."""
     from rtc_cache_host import place
     from rtc_publication_receipt import validated
@@ -124,7 +124,7 @@ def capture_and_place(root, config, directory, docker, web, expected_web, source
                  hashlib.sha1(f"commit {len(data)}\0".encode() + data).hexdigest() == head, "Unexpected release commit")
     observed = capture(root, config, directory, docker, web, expected_web, source_hashes)
     approval = dict(observed, operation="cache", commit=commit, release=head, sourceSha256=server_hashes,
-                    qualified=pair.digest(qualified), published=pair.digest(published), reader=reader, credential="publisher")
+                    qualified=pair.digest(qualified), published=pair.digest(published), reader=reader, credential=credential)
     raw = json.dumps(approval, sort_keys=True, separators=(",", ":")).encode()
     generation = pair.digest(raw)
     for blob in (qualified, published, raw):
@@ -162,7 +162,7 @@ def prepare_direct(home, directory, docker, web, request, *, head, tree):
     config = home / ".config/bili-watch-party"
     placement = capture_and_place(root, config, directory, docker, web, prior, request["composeHashes"],
                                   head=head, tree=tree, commit=request["commit"], server_hashes=request["serverHashes"],
-                                  receipts=receipts, reader="plutoless", token=request.pop("token"))
+                                  receipts=receipts, reader=request["reader"], credential=request["credential"], token=request.pop("token"))
     data = json.dumps(placement, sort_keys=True, separators=(",", ":")).encode()
     path = directory / ("cache-placement-" + placement["generation"] + ".json")
     write_private_bytes(path, data)
