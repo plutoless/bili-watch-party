@@ -14,6 +14,12 @@ on:
         options:
           - qualify
           - publish
+      receipt_recipient:
+        description: Authorized one-use public age recipient for publication
+        type: string
+      receipt_request:
+        description: Custodian-issued one-use publication request ID
+        type: string
       package:
         description: For approved private SDK use, new or the owner-reviewed private package ID with no Actions grants
         type: string
@@ -56,7 +62,7 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' && inputs.operation == 'publish' &&
       github.repository == 'plutoless/bili-watch-party' && github.ref == 'refs/heads/main' &&
-      github.actor == 'plutoless' && github.triggering_actor == 'plutoless'
+      github.actor == 'plutoless' && github.triggering_actor == 'plutoless' && github.run_attempt == 1
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     environment:
@@ -73,6 +79,10 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Validate publication receipt custody
+        env:
+          APPROVED_REQUEST: ${{ secrets.RTC_PUBLICATION_REQUEST_SHA256 }}
+        run: python3 scripts/rtc_publication_receipt.py preflight
       - name: Check the exact main SHA and private package boundary
         env:
           REVIEWED_SHA: ${{ inputs.release }}
@@ -95,3 +105,16 @@ jobs:
           GHCR_REPO_TOKEN: ${{ github.token }}
         run: |
           bash scripts/publish-rtc-image.sh "$REVIEWED_PACKAGE" "$RUNNER_TEMP/rtc-image-receipt.json" "$EXPECTED_PLAYBACK_MANIFEST"
+
+      - name: Encrypt original publication receipts
+        env:
+          APPROVED_REQUEST: ${{ secrets.RTC_PUBLICATION_REQUEST_SHA256 }}
+        run: python3 scripts/rtc_publication_receipt.py seal
+      - name: Upload encrypted publication receipts
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: rtc-publication-${{ github.run_id }}
+          path: ${{ runner.temp }}/rtc-publication.age
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: false

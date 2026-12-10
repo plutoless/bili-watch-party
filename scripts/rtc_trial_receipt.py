@@ -129,11 +129,16 @@ def require_main(head):
     require(github_json("git/ref/heads/main")["object"]["sha"] == head)
 
 
-def verified_ciphertext(run_id, head):
-    require_main(head)
+def verified_ciphertext(run_id, head, *, workflow=WORKFLOW, workflow_id=WORKFLOW_ID, job_name="metadata",
+                        current_main=True, skipped=(), artifact_prefix="rtc-trial-receipt", member=CIPHERTEXT,
+                        steps=("Check the current main revision", "Install pinned age for receipt",
+                               "Read bounded metadata over pinned SSH", "Check main before uploading receipt",
+                               "Upload encrypted trial receipt")):
+    if current_main:
+        require_main(head)
     run = github_json(f"actions/runs/{run_id}")
     for key, expected in {
-        "id": run_id, "workflow_id": WORKFLOW_ID, "path": WORKFLOW, "head_sha": head,
+        "id": run_id, "workflow_id": workflow_id, "path": workflow, "head_sha": head,
         "head_branch": "main", "run_attempt": 1, "event": "workflow_dispatch",
         "status": "completed", "conclusion": "success",
     }.items():
@@ -143,20 +148,19 @@ def verified_ciphertext(run_id, head):
                 for key in ("repository", "head_repository")))
 
     jobs = github_json(f"actions/runs/{run_id}/attempts/1/jobs")
-    require(jobs["total_count"] == 1 and len(jobs["jobs"]) == 1)
-    job = jobs["jobs"][0]
-    require(type(job["id"]) is int and job["id"] > 0 and job["name"] == "metadata" and
+    require(jobs["total_count"] == len(jobs["jobs"]) == 1 + len(skipped))
+    require(sorted(j["name"] for j in jobs["jobs"] if j["conclusion"] == "skipped") == sorted(skipped))
+    job, = [j for j in jobs["jobs"] if j["name"] == job_name]
+    require(type(job["id"]) is int and job["id"] > 0 and job["name"] == job_name and
             job["run_id"] == run_id and job["run_attempt"] == 1 and
             job["head_sha"] == head and job["status"] == "completed" and job["conclusion"] == "success")
-    for name in ("Check the current main revision", "Install pinned age for receipt",
-                 "Read bounded metadata over pinned SSH", "Check main before uploading receipt",
-                 "Upload encrypted trial receipt"):
+    for name in steps:
         require([step["conclusion"] for step in job["steps"] if step["name"] == name] == ["success"])
 
     artifacts = github_json(f"actions/runs/{run_id}/artifacts")
     require(artifacts["total_count"] == 1 and len(artifacts["artifacts"]) == 1)
     artifact = artifacts["artifacts"][0]
-    require(artifact["name"] == f"rtc-trial-receipt-{run_id}" and artifact["expired"] is False and
+    require(artifact["name"] == f"{artifact_prefix}-{run_id}" and artifact["expired"] is False and
             0 < artifact["size_in_bytes"] <= MAX_ARTIFACT)
     created = datetime.fromisoformat(artifact["created_at"].replace("Z", "+00:00"))
     expires = datetime.fromisoformat(artifact["expires_at"].replace("Z", "+00:00"))
@@ -169,8 +173,8 @@ def verified_ciphertext(run_id, head):
     zipped = api(f"actions/artifacts/{aid}/zip")
     require(0 < len(zipped) <= MAX_ARTIFACT and artifact["digest"] == "sha256:" + sha256(zipped))
     with zipfile.ZipFile(io.BytesIO(zipped)) as archive:
-        require(archive.namelist() == [CIPHERTEXT] and 0 < archive.getinfo(CIPHERTEXT).file_size < MAX_ARTIFACT)
-        ciphertext = archive.read(CIPHERTEXT)
+        require(archive.namelist() == [member] and 0 < archive.getinfo(member).file_size < MAX_ARTIFACT)
+        ciphertext = archive.read(member)
     require(ciphertext.startswith(b"age-encryption.org/v1\n"))
     return ciphertext
 

@@ -191,4 +191,5 @@ package_id=$(package_private "$expected") && repo_pull_denied || exit 1
 ' >/dev/null
 result=$(jq -cn --arg sourceSha "$GITHUB_SHA" --arg imageId "$id" --arg manifestSha256 "$manifest" \
   --arg imageRef "$image@$digest" --arg packageId "$package_id" '{$sourceSha,$imageId,$manifestSha256,$imageRef,$packageId}')
+printf '%s\n' "$result" >"${RUNNER_TEMP:?}/rtc-publication.json"
 printf 'rtc-image-published-v1 %s\n' "$result" | tee -a "${GITHUB_STEP_SUMMARY:?}" >&3
