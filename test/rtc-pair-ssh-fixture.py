@@ -16,7 +16,8 @@ expected = ['-T', '-F', '/dev/null', '-p', '2222', '-i', str(root / 'key'), '-o'
 assert args == expected
 assert not any(k.startswith("VERCEL") for k in os.environ)
 endpoint_flags = ["--compare-only"] if (root / "read-only-key").exists() else []
-with subprocess.Popen([sys.executable, "-I", str(root / ".local/lib/bili-watch-party/rtc_pair_host.py"), *endpoint_flags],
+endpoint = "rtc_pair_host.py" if endpoint_flags else "rtc-pair-rehearsal-host.py"
+with subprocess.Popen([sys.executable, "-I", str(root / ".local/lib/bili-watch-party" / endpoint), *endpoint_flags],
                       stdout=subprocess.PIPE, env={"HOME": str(root), "PATH": os.environ["PATH"],
                       "FIXTURE_STATE": str(root / "state")}) as endpoint:
     for frame in endpoint.stdout:

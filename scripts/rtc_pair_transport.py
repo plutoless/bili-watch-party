@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 import rtc_pair_recovery as pair
 
@@ -76,9 +77,11 @@ def verify_qualification(directory, plan):
     return config
 
 
-def host_session(root, approval_dir, docker, *, allowed=OPERATIONS):
+def host_session(root, approval_dir, docker, *, allowed=OPERATIONS, writer=False):
     request = receive(sys.stdin.buffer)
     fields = {"operation", "generation", "release", "tree"} if request.get("operation") == "compare" else {"operation", "generation"}
+    if writer:
+        fields = fields | {"priorWeb", "candidateWeb"}
     pair.require(set(request) == fields and request["operation"] in allowed,
                  "Unsupported RTC pair operation")
     generation = request["generation"]
@@ -86,44 +89,79 @@ def host_session(root, approval_dir, docker, *, allowed=OPERATIONS):
     # Prepared separately by the admission custodian. No paths, selectors or plan supplied over SSH.
     pair.private(approval_dir, 0o700)
     plan = private_record(approval_dir, generation)
-    host = pair.ComposePair(plan["prior"]["host"]["project"], docker)
+    host = pair.ComposePair(plan["prior"]["host"]["project"], docker, [
+        (plan[side]["host"]["caddy"]["directory"], plan[key])
+        for side, key in (("prior", "snapshot"), ("candidate", "candidateSnapshot"))], plan.get("recoveryIntent"))
     web = WebChannel(generation)
     op = request["operation"]
+    if writer:
+        pair.require(request["priorWeb"] == plan["prior"]["web"] and request["candidateWeb"] == plan["candidate"]["web"],
+                     "Approved web pair changed")
+    def check_window():
+        window = pair.read(approval_dir / "writer-window")
+        pair.require(window["generation"] == generation and plan["recoveryIntent"]["exclusiveWriters"] is True
+                     and window["exclusiveWriter"] is True and window["idleConfirmed"] is True, "Unapproved window")
+        if op != "recover":
+            pair.require(window["start"] <= time.time() < window["end"], "Inactive cutover window")
+
+    def authorize():
+        check_window()
+        if op in ("compare", "prepare", "recreate"):
+            from rtc_cache_host import verify_prior
+            verify_prior(host, {"prior": plan["prior"]["host"], "web": plan["prior"]["web"],
+                                "volumes": plan["volumes"], "serviceIds": plan["serviceIds"]}, web)
+            pair.require(host.placement_store(plan["prior"]["host"]["daemon"]) == plan["store"], "Store changed")
+
+    guard = authorize if writer else None
+    window = check_window if writer else None
     if op == "compare":
         pair.require(plan["candidate"]["host"]["app"]["release"] == plan["candidate"]["web"]["release"] == request["release"]
                      and plan["qualification"]["tree"] == request["tree"], "Successor revision mismatch")
         # Read the existing writer lock without creating a journal or a lock file.
         with pair.locked(root, shared=True) as (path, _):
+            if guard:
+                guard()
             pair.require(not path.exists(), "Existing generation requires explicit retirement")
             config = verify_qualification(approval_dir, plan)
-            pair.check_predecessor(plan["prior"], plan["candidate"], plan["snapshot"], host, web)
+            pair.check_predecessor(plan["prior"], plan["candidate"], plan["snapshot"], host, web, compare=True)
             host.rollback_command(plan["candidate"]["host"], plan["candidateSnapshot"])
             host.verify_placed_image(plan["candidate"]["host"], config)
     elif op == "prepare":
         verify_qualification(approval_dir, plan)
-        pair.prepare(root, generation, plan["prior"], plan["candidate"], plan["snapshot"], host, web)
+        pair.prepare(root, generation, plan["prior"], plan["candidate"], plan["snapshot"], host, web, forward=plan["candidateSnapshot"], guard=guard, window=window)
     elif op == "recreate":
-        pair.recreate(root, generation, plan, host, web, lambda: verify_qualification(approval_dir, plan))
+        pair.recreate(root, generation, plan, host, web, lambda: verify_qualification(approval_dir, plan), guard=guard, window=window)
     else:
-        pair.transition(root, generation, host, web, recovery=op == "recover")
+        def accept():
+            receipt = plan["stageReceipt"]
+            checks = {key: receipt[key] for key in ("apiOrigin", "webHashes")}
+            pair.require(web.request("accept", checks=checks) is True, "Live acceptance failed")
+        pair.transition(root, generation, host, web, recovery=op == "recover", guard=guard, window=window,
+                        acceptance=accept if writer and op == "promote" else None)
     send(sys.stdout.buffer, {"generation": generation, "verb": "done"})
 
 
-def coordinate(operation, generation, prior_web, candidate_web, web, *, user, host, port, key, known_hosts, revision=None):
-    pair.require(operation in OPERATIONS and re.fullmatch("[0-9a-f]{64}", generation), "Invalid operation")
+def pinned_ssh(user, host, port, key, known_hosts, command):
     pair.require(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", user) and
                  re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.:-]*", host) and 1 <= port <= 65535,
                  "Invalid SSH destination")
-    args = ["ssh", "-T", "-F", "/dev/null", "-p", str(port), "-i", str(key),
+    return ["ssh", "-T", "-F", "/dev/null", "-p", str(port), "-i", str(key),
             "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes",
             "-o", "UserKnownHostsFile=" + str(known_hosts), "-o", "GlobalKnownHostsFile=/dev/null",
             "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes", "-o", "ConnectTimeout=10",
-            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", user + "@" + host, REMOTE]
+            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", user + "@" + host, command]
+
+
+def coordinate(operation, generation, prior_web, candidate_web, web, *, user, host, port, key, known_hosts, revision=None, writer=False, acceptance=None):
+    pair.require(operation in OPERATIONS and re.fullmatch("[0-9a-f]{64}", generation), "Invalid operation")
+    args = pinned_ssh(user, host, port, key, known_hosts, REMOTE)
     # SSH receives neither deployment tokens nor arbitrary runner environment/forwarding config.
-    with subprocess.Popen(args, stderr=subprocess.DEVNULL if operation == "compare" else None, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    with subprocess.Popen(args, stderr=subprocess.DEVNULL if writer or operation == "compare" else None, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           env={"PATH": os.environ["PATH"], "LC_ALL": "C"}) as ssh:
         try:
             request = {"generation": generation, "operation": operation}
+            if writer:
+                request.update(priorWeb=prior_web, candidateWeb=candidate_web)
             if operation == "compare":
                 release, tree = revision
                 request.update(release=release, tree=tree)
@@ -133,10 +171,17 @@ def coordinate(operation, generation, prior_web, candidate_web, web, *, user, ho
                 verb = msg.get("verb")
                 pair.require(msg.get("generation") == generation and
                              set(msg) == ({"verb", "generation", "target"} if verb == "promote" else
-                                          {"verb", "generation"}), "Unexpected SSH reply")
+                                          {"verb", "generation", "checks"} if verb == "accept" else {"verb", "generation"}), "Unexpected SSH reply")
                 if verb == "done":
                     break
-                if verb == "observe":
+                if verb == "accept":
+                    pair.require(writer and operation == "promote" and acceptance, "Unexpected acceptance callback")
+                    try:
+                        acceptance(msg["checks"])
+                        result = True
+                    except Exception:
+                        result = False
+                elif verb == "observe":
                     result = web.observe()
                 else:
                     targets = [prior_web, candidate_web] if operation == "promote" else [prior_web]

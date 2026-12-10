@@ -1,0 +1,115 @@
+"""Offline command-boundary checks for the sealed successor delivery path."""
+import importlib.util
+import json
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
+
+scripts = Path(__file__).resolve().parents[1] / "scripts"
+sys.path.insert(0, str(scripts))
+from rtc_candidate_snapshot import candidate_render
+import rtc_pair_recovery as pair
+spec = importlib.util.spec_from_file_location("writer", scripts / "write-rtc-successor.py")
+writer = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(writer)
+
+head, tree, manifest = "a"*40, "b"*40, "c"*64
+ref = "ghcr.io/plutoless/bili-watch-party@sha256:"+"d"*64
+config = "sha256:"+"e"*64
+ident = dict(image="prior-image",directory="fixture", mounts=[["/data","volume","data",True]], config="old")
+prior = dict(app=dict(ident),caddy=dict(ident),daemon="daemon",project="project")
+pub = dict(imageRef=ref,imageId=config,sourceSha=head,manifestSha256=manifest)
+model = {"services":{"app":{"entrypoint":["node","/app/src/server.js"],"image":"prior",
+                            "environment":{"BILI_RTC_RUNTIME":"owned","BILI_RTC_RUNTIME_SHA256":"old"}},
+                     "caddy":{"image":"caddy-digest"}}}
+with TemporaryDirectory() as tmp:
+    root=Path(tmp)
+    data=json.dumps(pub).encode()
+    published=pair.digest(data)
+    (root/published).write_bytes(data)
+    (root/published).chmod(0o600)
+    cache=dict(prior=prior,published=published,release=head,store="classic",snapshot={"path":"prior"})
+    calls=[]
+    def docker(*args):
+        calls.append(args)
+        if args[:2]==("image","inspect"):
+            return json.dumps({"Env":["RELEASE_SHA="+head]}).encode()
+        assert args[0]=="compose" and "config" in args and not {"up","run","create"} & set(args)
+        if "--format" in args:
+            return Path(args[args.index("-f")+1]).read_bytes()
+        return (args[-1]+" "+"0"*64).encode()
+    with patch.object(pair.ComposePair,"run",side_effect=docker), \
+         patch.object(pair.ComposePair,"verify_placed_image") as placed, \
+         patch.object(pair.ComposePair,"render_snapshot",return_value=(["compose","-f","previous"],model)), \
+         patch.object(pair.ComposePair,"rollback_command"), patch.object(pair.ComposePair,"validate_marker"):
+        host, projected, snapshot=candidate_render(root,root,cache,["docker"],"1"*64,{"nonce":"1"*64})
+        assert projected["app"]["image"]==config and projected["app"]["ref"]==ref and projected["caddy"]["image"]==prior["caddy"]["image"]
+        artifact=json.loads(Path(snapshot["path"]).read_bytes())
+        assert artifact["services"]["app"]["labels"][pair.NONCE_LABEL]=="1"*64
+        assert artifact["services"]["caddy"]==model["services"]["caddy"]
+        placed.assert_called_once()
+site=pair.VercelPair("prj_fixture","team_fixture","https://fixture.invalid","fixture-token")
+prior_web=dict(id="dpl_prior",release="1"*40,origin=site.origin,project=site.project)
+candidate=dict(prior_web,id="dpl_candidate",release=head)
+info=dict(id=candidate["id"],projectId=site.project,target="production",readyState="READY",url="fixture.vercel.app")
+marker=('<meta name="watch-release" content="'+head+'">').encode()
+with patch.object(site,"request",return_value=json.dumps(info).encode()), patch.object(subprocess,"run") as curl:
+    curl.return_value.stdout=marker+b"\n200"
+    assert site.immutable_ready(candidate["id"],"fixture-bypass")==candidate
+    args=curl.call_args.args[0]
+    assert args[-1]=="https://fixture.vercel.app/" and "fixture-token" not in str(curl.call_args)
+for delta in (dict(url="other.example.org"),dict(readyState="BUILDING"),dict(projectId="prj_other"),dict(id="dpl_other")):
+    with patch.object(site,"request",return_value=json.dumps(info|delta).encode()), patch.object(subprocess,"run") as curl:
+        try: site.immutable_ready(candidate["id"])
+        except RuntimeError: pass
+        else: raise AssertionError("Unscoped immutable read")
+        curl.assert_not_called()
+
+approval=dict(head=head,tree=tree,operation="cutover",dispatchNumber=5,generation="f"*64,prior=prior_web,candidate=candidate)
+env=dict(API_ORIGIN="https://api.fixture.invalid",GITHUB_RUN_NUMBER="5",GITHUB_RUN_ATTEMPT="1",GITHUB_SHA=head,WRITER_MODE="cutover",
+         VERCEL_PROJECT_ID=site.project,VERCEL_ORG_ID=site.team,WEB_ORIGIN=site.origin,VERCEL_TOKEN="synthetic",
+         RTC_SUCCESSOR_WRITER_KEY="synthetic",DEPLOY_SSH_KNOWN_HOSTS="synthetic",DEPLOY_SSH_USER="synthetic",
+         DEPLOY_SSH_HOST="fixture",DEPLOY_SSH_PORT="22")
+for case in ("success","lost","recover","attempt","stale","main","web"):
+    calls=[]
+    def operate(op,*args,**kwargs):
+        assert kwargs["writer"] and args[0:3]==(approval["generation"],prior_web,candidate)
+        calls.append(op)
+        if op=="recreate" and case=="lost": raise RuntimeError("Lost reply")
+    def git(args,**kwargs):
+        if args[1]=="rev-parse": return head+"\n"+tree+"\n"
+        return ("0"*40 if case=="main" else head)+"\trefs/heads/main\n"
+    def ready(deployment,*args):
+        return {} if case=="web" else (prior_web if deployment==prior_web["id"] else candidate)
+    mode="recover" if case=="recover" else "cutover"
+    settings=env|dict(WRITER_MODE=mode, WRITER_APPROVAL=json.dumps(approval|dict(operation=mode)))
+    if case=="attempt": settings["GITHUB_RUN_ATTEMPT"]="2"
+    if case=="stale": settings["GITHUB_RUN_NUMBER"]="6"
+    with patch.object(writer.rtc_live_checks,"backend"),patch.object(writer,"coordinate",side_effect=operate),patch.object(writer.subprocess,"check_output",side_effect=git), \
+         patch.object(pair.VercelPair,"immutable_ready",side_effect=ready):
+        try: writer.run(settings)
+        except RuntimeError: assert case not in ("success","recover")
+        else: assert case in ("success","recover")
+    expected={"success":["compare","prepare","recreate","promote"],"lost":["compare","prepare","recreate","recover"],"recover":["recover"]}
+    assert calls==expected.get(case,[])
+print("Offline projection, private READY identity, writer dispatch and same-generation compensation passed")
+
+# Expiry between the final readback and promotion must leave zero provider writes.
+with TemporaryDirectory() as tmp:
+    root=Path(tmp)
+    record=dict(generation="f"*64,phase="recreated",prior={"host":prior,"web":prior_web},
+                candidate={"host":dict(prior,tag="candidate"),"web":candidate})
+    pair.durable(root/"rtc-pair.json",record)
+    host,web=Mock(),Mock()
+    host.observe.return_value=record["candidate"]["host"]
+    web.observe.return_value=prior_web
+    with patch.object(pair,"recover_locked") as compensate:
+        try: pair.transition(root,"f"*64,host,web,recovery=False,window=Mock(side_effect=[None,RuntimeError("expired")]))
+        except RuntimeError: pass
+        else: raise AssertionError("Expired promotion")
+        web.promote.assert_not_called()
+        compensate.assert_called_once()
+    assert pair.read(root/"rtc-pair.json")["phase"]=="recreated"
+assert subprocess.run([sys.executable,"-I",str(scripts/"rtc_pair_host.py")],capture_output=True).returncode==2

@@ -6,12 +6,24 @@ on:
     types: [closed]
   workflow_dispatch:
     inputs:
+      cache_successor:
+        description: Cache only the approved immutable successor image for the exact main SHA
+        type: string
+        required: false
+      successor_writer:
+        description: Execute the separately approved successor cutover or journal recovery
+        type: string
+        required: false
+      stage_successor_web:
+        description: Stage only the approved successor web at the exact current main SHA
+        type: string
+        required: false
       inspect_successor:
         description: Compare an approved RTC successor at the exact current main SHA without releasing
         type: string
         required: false
       reuse_ghcr_publish_token:
-        description: Deploy the qualified Item 116 image using the owner PAT on Vultr
+        description: Select the owner PAT on Vultr for an approved successor cache pull or the qualified Item 116 deployment
         type: boolean
         default: false
       pull_preflight:
@@ -41,7 +53,7 @@ jobs:
   verify:
     # Fork PR closures use this trusted workflow. Never check out the PR head.
     if: >-
-      !inputs.inspect_successor && (!inputs.pull_preflight && !inputs.pull_cache_observation && !inputs.cached_loader_preflight && !inputs.cached_loader_first_start_diagnostic) && (
+      !inputs.cache_successor && !inputs.successor_writer && !inputs.stage_successor_web && !inputs.inspect_successor && (!inputs.pull_preflight && !inputs.pull_cache_observation && !inputs.cached_loader_preflight && !inputs.cached_loader_first_start_diagnostic) && (
       (github.event_name == 'pull_request_target' &&
        github.event.pull_request.merged == true &&
        github.event.pull_request.base.ref == 'main') ||
@@ -98,7 +110,7 @@ jobs:
 
   deploy:
     needs: verify
-    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.inspect_successor && !inputs.pull_preflight && !inputs.pull_cache_observation && !inputs.cached_loader_preflight && !inputs.cached_loader_first_start_diagnostic && needs.verify.result == 'success' && needs.verify.outputs.docs_only != 'true' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.cache_successor && !inputs.successor_writer && !inputs.stage_successor_web && !inputs.inspect_successor && !inputs.pull_preflight && !inputs.pull_cache_observation && !inputs.cached_loader_preflight && !inputs.cached_loader_first_start_diagnostic && needs.verify.result == 'success' && needs.verify.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: production
@@ -165,7 +177,7 @@ jobs:
 
   pull_preflight:
     if: >-
-      !inputs.inspect_successor && github.event_name == 'workflow_dispatch' &&
+      !inputs.cache_successor && !inputs.successor_writer && !inputs.stage_successor_web && !inputs.inspect_successor && github.event_name == 'workflow_dispatch' &&
       (inputs.pull_preflight != (inputs.pull_cache_observation || inputs.cached_loader_preflight)) &&
       !(inputs.pull_cache_observation && inputs.cached_loader_preflight) && !inputs.reuse_ghcr_publish_token &&
       (!inputs.cached_loader_first_start_diagnostic || inputs.cached_loader_preflight) &&
@@ -202,7 +214,7 @@ jobs:
 
   compare_successor:
     if: >-
-      github.event_name == 'workflow_dispatch' && inputs.inspect_successor == github.sha &&
+      !inputs.cache_successor && !inputs.successor_writer && !inputs.stage_successor_web && github.event_name == 'workflow_dispatch' && inputs.inspect_successor == github.sha &&
       github.repository == 'plutoless/bili-watch-party' && github.ref == 'refs/heads/main' &&
       github.actor == 'plutoless' && github.triggering_actor == 'plutoless' && github.run_attempt == 1 &&
       !inputs.reuse_ghcr_publish_token && !inputs.pull_preflight && !inputs.pull_cache_observation &&
@@ -234,3 +246,129 @@ jobs:
           VERCEL_ORG_ID: ${{ secrets.RTC_READBACK_VERCEL_ORG_ID }}
           VERCEL_PROJECT_ID: ${{ secrets.RTC_READBACK_VERCEL_PROJECT_ID }}
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+
+  stage_successor_web:
+    if: >-
+      !inputs.cache_successor && !inputs.successor_writer && github.event_name == 'workflow_dispatch' && inputs.stage_successor_web == github.sha &&
+      github.repository == 'plutoless/bili-watch-party' && github.ref == 'refs/heads/main' &&
+      github.actor == 'plutoless' && github.triggering_actor == 'plutoless' && github.run_attempt == 1 &&
+      !inputs.inspect_successor && !inputs.reuse_ghcr_publish_token && !inputs.pull_preflight &&
+      !inputs.pull_cache_observation && !inputs.cached_loader_preflight && !inputs.cached_loader_first_start_diagnostic
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: production
+      deployment: false
+    concurrency:
+      group: production-release
+      queue: max
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Install pinned web CLI
+        run: npm install --global --no-audit --no-fund vercel@66.6.0
+      - name: Stage approved web and seal the private receipt
+        run: python3 -B scripts/stage-successor-web.py
+        env:
+          RELEASE_SHA: ${{ inputs.stage_successor_web }}
+          STAGE_APPROVAL: ${{ secrets.RTC_SUCCESSOR_WEB_STAGE_APPROVAL }}
+          VERCEL_TOKEN: ${{ secrets.RTC_SUCCESSOR_WEB_STAGE_TOKEN }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+          VERCEL_TELEMETRY_DISABLED: '1'
+      - name: Retain encrypted staging receipt
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: rtc-web-stage-${{ github.run_id }}
+          path: ${{ runner.temp }}/rtc-web-stage.age
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: false
+
+  successor_writer:
+    if: >-
+      !inputs.cache_successor && github.event_name == 'workflow_dispatch' && (inputs.successor_writer == 'cutover' || inputs.successor_writer == 'recover') &&
+      github.repository == 'plutoless/bili-watch-party' && github.ref == 'refs/heads/main' &&
+      github.actor == 'plutoless' && github.triggering_actor == 'plutoless' && github.run_attempt == 1 &&
+      !inputs.stage_successor_web && !inputs.inspect_successor && !inputs.reuse_ghcr_publish_token && !inputs.pull_preflight &&
+      !inputs.pull_cache_observation && !inputs.cached_loader_preflight && !inputs.cached_loader_first_start_diagnostic
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment:
+      name: production
+      deployment: false
+    concurrency:
+      group: production-release
+      queue: max
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Execute approved generation
+        run: python3 -B scripts/write-rtc-successor.py
+        env:
+          API_ORIGIN: ${{ vars.API_ORIGIN }}
+          WRITER_MODE: ${{ inputs.successor_writer }}
+          WRITER_APPROVAL: ${{ secrets.RTC_SUCCESSOR_WRITER_APPROVAL }}
+          RTC_SUCCESSOR_WRITER_KEY: ${{ secrets.RTC_SUCCESSOR_WRITER_KEY }}
+          DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
+          DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
+          DEPLOY_SSH_PORT: ${{ vars.DEPLOY_SSH_PORT }}
+          DEPLOY_SSH_KNOWN_HOSTS: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}
+          WEB_ORIGIN: ${{ vars.WEB_ORIGIN }}
+          VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID }}
+          VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID }}
+          VERCEL_TOKEN: ${{ secrets.RTC_SUCCESSOR_WRITER_VERCEL_TOKEN }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+
+  cache_successor:
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.cache_successor == github.sha &&
+      github.repository == 'plutoless/bili-watch-party' && github.ref == 'refs/heads/main' &&
+      github.actor == 'plutoless' && github.triggering_actor == 'plutoless' && github.run_attempt == 1 &&
+      !inputs.successor_writer && !inputs.stage_successor_web && !inputs.inspect_successor &&
+      !inputs.pull_preflight && !inputs.pull_cache_observation &&
+      !inputs.cached_loader_preflight && !inputs.cached_loader_first_start_diagnostic
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: production
+      deployment: false
+    concurrency:
+      group: production-release
+      queue: max
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Place approved image and encrypt exact receipt
+        run: python3 -B scripts/rtc_cache_dispatch.py dispatch
+        env:
+          REVIEWED_SUCCESSOR: ${{ inputs.cache_successor }}
+          CACHE_APPROVAL: ${{ secrets.RTC_SUCCESSOR_CACHE_APPROVAL }}
+          RTC_SUCCESSOR_CACHE_KEY: ${{ secrets.RTC_SUCCESSOR_CACHE_KEY }}
+          CACHE_CREDENTIAL: ${{ inputs.reuse_ghcr_publish_token && 'publisher' || 'reader' }}
+          CACHE_TOKEN: ${{ secrets[inputs.reuse_ghcr_publish_token && 'GHCR_PUBLISH_TOKEN' || 'GHCR_PULL_TOKEN'] }}
+          GHCR_PULL_USERNAME: ${{ vars.GHCR_PULL_USERNAME }}
+          DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
+          DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
+          DEPLOY_SSH_PORT: ${{ vars.DEPLOY_SSH_PORT }}
+          DEPLOY_SSH_KNOWN_HOSTS: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}
+          WEB_ORIGIN: ${{ vars.WEB_ORIGIN }}
+          VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID }}
+          VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID }}
+          VERCEL_TOKEN: ${{ secrets.RTC_SUCCESSOR_READBACK_VERCEL_TOKEN }}
+      - name: Retain encrypted placement receipt
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f
+        with:
+          name: rtc-cache-placement-${{ github.run_id }}
+          path: ${{ runner.temp }}/rtc-cache-placement.age
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: false

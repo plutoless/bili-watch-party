@@ -178,6 +178,23 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   assert.ok(state.stages.indexOf('backend-https') < state.stages.indexOf('promote'));
 
   const second = advance();
+  for (const [failure, diagnostic] of [['', null], ['alias-drift', /Live alias changed/],
+    ['wrong-predecessor', /Approved web predecessor changed/], ['wrong-stage-marker', /候选网页 HTTPS/], ['not-ready', /未就绪/], ['candidate-project', /未就绪/]]) {
+    writeFileSync(stateFile, JSON.stringify({ ...state, stages: [], failure }));
+    const result = spawnSync('bash', ['scripts/release.sh', '--stage-web'], {
+      cwd: repo, env: { ...env, RELEASE_SHA: second, DEPLOY_SSH_KEY: '', STAGE_PREDECESSOR: failure === 'wrong-predecessor' ? 'dpl_other' : state.liveId }, encoding: 'utf8',
+    });
+    assert.equal(result.status, diagnostic ? 1 : 0, result.stderr);
+    assert.equal(result.stdout, diagnostic ? '' : 'dpl_' + second + '\n');
+    if (diagnostic) assert.match(result.stderr, diagnostic);
+    const staged = readState();
+    assert.equal(staged.backend, first);
+    assert.equal(staged.liveId, failure === 'alias-drift' ? 'dpl_foreign' : state.liveId);
+    assert.equal(staged.stages.includes('stage-web'), failure !== 'wrong-predecessor');
+    assert.ok(staged.stages.every(step => ['web-build', 'stage-web', 'stage-https', 'stage-pair',
+      'stage-player', 'candidate-project'].includes(step)), JSON.stringify(staged.stages));
+  }
+  writeFileSync(stateFile, JSON.stringify(state));
   const custom = { DEPLOY_SSH_PORT: '2222', DEPLOY_SSH_KNOWN_HOSTS: '[ssh.fixture.test]:2222 ' + hostKey };
   assert.equal(release(second, 'backend-build', /现有容器仍在运行/, custom).backend, first);
   assert.equal(release(second, 'backend-https', /后台 HTTPS.*未切换/, custom).liveId, 'dpl_' + first);
@@ -492,6 +509,7 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
   for (const file of ['rtc_pair_host.py', 'rtc_pair_transport.py', 'rtc_pair_recovery.py']) {
     copyFileSync('scripts/' + file, join(hostLib, file));
   }
+  copyFileSync('test/rtc-pair-rehearsal-host.py', join(hostLib, 'rtc-pair-rehearsal-host.py'));
   copyFileSync('test/rtc-pair-ssh-fixture.py', join(root, 'ssh'));
   chmodSync(join(root, 'ssh'), 0o700);
   let generation;
@@ -508,12 +526,15 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
       const app = name === 'app';
       const ref = app ? appImage : image('5');
       return [name, {
+        Id: app ? 'a'.repeat(64) : 'b'.repeat(64), HostConfig: { NetworkMode: app ? 'bridge' : 'container:' + 'a'.repeat(64) },
         Image: ref, Path: app ? 'node' : 'caddy', Args: app ? ['/app/src/server.js'] : [],
         State: { Status: 'running', Health: { Status: 'healthy' } },
         Config: { Image: ref, Env: app ? ['RELEASE_SHA=' + revision, 'BILI_RTC_RUNTIME=owned',
           'BILI_RTC_RUNTIME_SHA256=' + manifest, 'HOST_PASSWORD=a$b'] : [], Labels: {
           'com.docker.compose.project': 'existing-project', 'com.docker.compose.service': name,
-          'com.docker.compose.config-hash': revision, 'com.docker.compose.project.working_dir': '/fixture/' + revision,
+          'com.docker.compose.config-hash': app ? revision.padEnd(64, '0') : 'a'.repeat(64),
+          'com.docker.compose.oneoff': 'False', 'com.docker.compose.container-number': '1',
+          'com.docker.compose.project.config_files': '/fixture/compose.yaml', 'com.docker.compose.project.working_dir': '/fixture/' + revision,
         } },
         Mounts: [{ Destination: '/data', Type: 'volume', Name: app ? 'fixture-rooms' : 'fixture-tls', RW: true }],
       }];
@@ -542,7 +563,7 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
     services: { app: { image: prior.app.Image, environment: {
       RELEASE_SHA: sha('1'), BILI_RTC_RUNTIME: 'owned', BILI_RTC_RUNTIME_SHA256: manifest, HOST_PASSWORD: 'a$$b',
     }, volumes: [{ type: 'volume', source: 'rooms', target: '/data' }] },
-    caddy: { image: prior.caddy.Image, volumes: [{ type: 'volume', source: 'tls', target: '/data' }] } } });
+    caddy: { image: prior.caddy.Image, network_mode: 'service:app', volumes: [{ type: 'volume', source: 'tls', target: '/data' }] } } });
   const path = join(root, 'rollback.json');
   writeFileSync(path, config, { mode: 0o600 });
   const digest = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -600,7 +621,8 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
   const reused = structuredClone(prior);
   reused.caddy.Config.Labels['com.docker.compose.project.working_dir'] = '/fixture/older-release';
   save({ ...initial, containers: reused });
-  const mixedIntent = { ...intent, prior: { ...intent.prior, host: JSON.parse(checked('observe')) } };
+  const mixedIntent = structuredClone(intent);
+  mixedIntent.prior.host.caddy.directory = '/fixture/older-release';
   const mixedBytes = JSON.stringify(mixedIntent);
   const mixedGeneration = digest(mixedBytes);
   writeFileSync(join(approvals, mixedGeneration), mixedBytes, { mode: 0o600 });
@@ -637,6 +659,30 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
   switched.candidateSnapshot = { path: switchedPath, sha256: digest(switchedBytes), effective: digest(switchedBytes + '\n') };
   assert.equal(run('compare', receipt(switched)).status, 1);
   checked('compare');
+  save({ ...initial, extra: 'preview' });
+  checked('compare');
+  assert.equal(run('observe').status, 1);
+  const driftedHash = structuredClone(prior);
+  driftedHash.caddy.Config.Labels['com.docker.compose.config-hash'] = 'e'.repeat(64);
+  save({ ...initial, containers: driftedHash });
+  assert.equal(run('compare').status, 1);
+  const replacement = structuredClone(prior);
+  replacement.app.Id = 'd'.repeat(64);
+  save({ ...initial, containers: replacement });
+  assert.equal(run('compare').status, 1);
+  replacement.caddy.HostConfig.NetworkMode = 'container:' + replacement.app.Id;
+  save({ ...initial, containers: replacement });
+  assert.equal(run('compare').status, 1);
+  replacement.caddy.Config.Labels['com.docker.compose.config-hash'] = replacement.app.Id;
+  save({ ...initial, containers: replacement });
+  checked('compare');
+  save({ ...initial, extra: 'replica' });
+  assert.equal(run('compare').status, 1);
+  const disconnected = structuredClone(prior);
+  disconnected.caddy.HostConfig.NetworkMode = 'container:unrelated';
+  save({ ...initial, extra: 'preview', containers: disconnected });
+  assert.equal(run('compare').status, 1);
+  save(initial);
   rmSync(join(root, 'read-only-key'));
   assert.equal(existsSync(journalFile), false);
   assert.deepEqual(read().containers, prior);

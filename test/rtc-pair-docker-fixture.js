@@ -7,7 +7,20 @@ assert.equal(process.env.VERCEL_TOKEN, undefined);
 const file = process.env.FIXTURE_STATE;
 const state = JSON.parse(readFileSync(file));
 const service = args.at(-1).endsWith('app') ? 'app' : 'caddy';
-if (args[0] === 'ps') console.log(service);
+const previewLabels = { 'com.docker.compose.project': 'existing-project', 'com.docker.compose.service': 'app',
+  'com.docker.compose.version': '2.32.4' };
+if (args[0] === 'ps') console.log(service === 'app' && state.extra ? 'app\nextra' : service);
+else if (args[0] === 'inspect' && args.at(-1) === 'extra') {
+  const preview = { Config: { Labels: previewLabels }, Image: 'preview', HostConfig: { NetworkMode: 'host' },
+    Mounts: [{ Source: '/fixture/preview' }] };
+  const replica = structuredClone(state.containers.app);
+  replica.Id = 'replica-2';
+  replica.Config.Labels['com.docker.compose.container-number'] = '2';
+  console.log(JSON.stringify([state.extra === 'replica' ? replica : preview]));
+}
+else if (args[0] === 'compose' && args[1] === 'version') console.log('5.8.1');
+else if (args[0] === 'image' && args.at(-1) === 'preview') console.log(JSON.stringify(previewLabels));
+else if (args[0] === 'exec') console.log(JSON.stringify([{ address: '127.0.0.1:3000' }]));
 else if (args[0] === 'inspect') console.log(JSON.stringify([state.containers[service]]));
 else if (args[0] === 'info') console.log(args.at(-1).includes('DriverStatus')
   ? 'fixture-daemon|' + (state.containerd ? 'overlayfs|io.containerd.snapshotter.v1' : 'overlay2|') : 'fixture-daemon');
@@ -24,7 +37,17 @@ else {
   const config = JSON.parse(readFileSync(args[args.indexOf('-f') + 1]));
   const installing = config.services.app.image === state.successor.app.Config.Image;
   const target = installing ? state.successor : state.retained;
-  if (args.includes('--hash')) console.log(args.at(-1) + ' ' + target[args.at(-1)].Config.Labels['com.docker.compose.config-hash']);
+  if (args.includes('--hash')) {
+    const service = args.at(-1);
+    if (args.includes('-')) {
+      const mode = JSON.parse(readFileSync(0)).services.caddy.network_mode;
+      assert.match(mode, /^container:[a-f0-9]{64}$/);
+      console.log('caddy ' + mode.slice('container:'.length));
+      process.exit(0);
+    }
+    const hash = service === 'caddy' && !args.includes('-') ? 'f'.repeat(64) : target[service].Config.Labels['com.docker.compose.config-hash'];
+    console.log(service + ' ' + hash);
+  }
   else if (args.includes('config')) console.log(JSON.stringify(config));
   else {
     assert.deepEqual(args.slice(args.indexOf('up')), ['up', '-d', '--no-build', '--pull', 'never',
