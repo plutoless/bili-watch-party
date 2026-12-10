@@ -4,6 +4,8 @@ set -euo pipefail
 umask 077
 [[ $(uname -sm) == 'Linux x86_64' && $(readlink /proc/self/ns/net) != "$OUTER_NET_NS" ]]
 mount --make-rprivate /
+export PATH="$ENGINE_BIN:$PATH"
+[[ $(command -v dockerd) == "$ENGINE_BIN/dockerd" && $(command -v containerd) == "$ENGINE_BIN/containerd" ]]
 # Preserve the verified plugin before hiding the runner temporary directories.
 exec 8<"$COMPOSE_PLUGIN"
 mount -t tmpfs tmpfs /run
@@ -30,7 +32,7 @@ done
 docker version --format '{{.Server.Os}}/{{.Server.Arch}}' | grep -Fx linux/amd64
 docker info --format 'Rehearsal daemon {{.ID}} store {{.Driver}} {{json .DriverStatus}}'
 docker info --format '{{.Driver}}|{{range .DriverStatus}}{{if eq (index . 0) "driver-type"}}{{index . 1}}{{end}}{{end}}' | grep -Fx 'overlayfs|io.containerd.snapshotter.v1'
-docker version --format 'Rehearsal engine {{.Server.Version}}'
+docker version --format 'Rehearsal engine {{.Server.Version}}' | grep -Fx 'Rehearsal engine 29.7.2'
 ssh-keygen -q -t ed25519 -N '' -f host
 ssh-keygen -q -t ed25519 -N '' -f user
 cp user.pub /root/.ssh/authorized_keys

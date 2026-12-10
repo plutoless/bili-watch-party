@@ -475,7 +475,7 @@ def recover_locked(path, record, host, web):
     durable(path, record)
 
 
-def transition(root, generation, host, web, *, recovery, guard=None, window=None):
+def transition(root, generation, host, web, *, recovery, guard=None, window=None, acceptance=None):
     with locked(root) as (path, _):
         if guard:
             guard()
@@ -500,6 +500,10 @@ def transition(root, generation, host, web, *, recovery, guard=None, window=None
             web.promote(record["candidate"]["web"])
             require(web.observe() == record["candidate"]["web"] and host.observe() == record["candidate"]["host"],
                     "Promoted pair unverified")
+            if acceptance:
+                acceptance()
+                require(web.observe() == record["candidate"]["web"] and host.observe() == record["candidate"]["host"],
+                        "Accepted pair changed")
         except Exception:
             recover_locked(path, record, host, web)
             raise

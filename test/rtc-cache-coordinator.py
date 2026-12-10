@@ -94,8 +94,10 @@ place_and_retain(root,sys.argv[3],sys.argv[4],sys.argv[5],"ghp_fixture",web,lamb
     active.chmod(0o600)
     placed=endpoint("ok",generation)
     raw=json.dumps(dict(publicationRun=99,head=head,tree=tree,prior=prior_web["id"],build=b64,publication=p64,
-                        target={"WEB_ORIGIN":prior_web["origin"],"VERCEL_PROJECT_ID":prior_web["project"]})).encode()
+                        target={"API_ORIGIN":"https://api.fixture.invalid","WEB_ORIGIN":prior_web["origin"],"VERCEL_PROJECT_ID":prior_web["project"]})).encode()
     stage=dict(head=head,tree=tree,prior=prior_web["id"],candidate="dpl_new",approvalSha256=plans.pair.digest(raw),publicationRun=99)
+    stage.update(apiOrigin="https://api.fixture.invalid",webHashes={k:"a"*64 for k in
+                 ("index.html","xgplayer.js","assets/entry-fixture.js","assets/room-rtc-fixture.js")})
     staged_web=dict(prior_web,id="dpl_new",release=head)
     web=Mock()
     web.observe.return_value=prior_web

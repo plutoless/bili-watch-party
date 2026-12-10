@@ -70,6 +70,22 @@ jobs:
           test "$(dpkg-deb -f "$RUNNER_TEMP/$package" Version)" = 2.40.3+ds2-0ubuntu2
           test "$(dpkg-deb -f "$RUNNER_TEMP/$package" Architecture)" = amd64
           dpkg-deb -x "$RUNNER_TEMP/$package" "$RUNNER_TEMP/compose-distro"
+      - name: Extract pinned native Engine for the disposable namespace
+        run: |
+          root="$RUNNER_TEMP/rtc-engine"
+          mkdir -p "$root"
+          base='https://download.docker.com/linux/ubuntu/dists/noble/pool/stable/amd64'
+          for package in docker-ce_29.7.2-1~ubuntu.24.04~noble_amd64.deb containerd.io_2.2.4-1~ubuntu.24.04~noble_amd64.deb; do
+            curl --fail --location --connect-timeout 10 --max-time 120 --retry 1 --proto '=https' --proto-redir '=https' \
+              --output "$RUNNER_TEMP/$package" "$base/$package"
+          done
+          cd "$RUNNER_TEMP"
+          sha256sum -c <<'PINS'
+          8243f97d569a0fa33ea32417e399e9f524e7d75d3898fa9d24e0eadaa486af68  docker-ce_29.7.2-1~ubuntu.24.04~noble_amd64.deb
+          3f861bbc8b1391ddc81cc4356de9c69c5fc0febcf3857b3f81e147d43e839b00  containerd.io_2.2.4-1~ubuntu.24.04~noble_amd64.deb
+          PINS
+          dpkg-deb -x docker-ce_29.7.2-1~ubuntu.24.04~noble_amd64.deb "$root"
+          dpkg-deb -x containerd.io_2.2.4-1~ubuntu.24.04~noble_amd64.deb "$root"
       - name: Rehearse the fixed SSH command on an isolated native daemon
         env:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
@@ -78,5 +94,5 @@ jobs:
           echo "Rehearsal revision $EXPECTED_HEAD"
           docker info --format 'Runner store {{.Driver}} {{json .DriverStatus}}'
           sudo env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root \
-            COMPOSE_PLUGIN="$RUNNER_TEMP/compose-distro/usr/libexec/docker/cli-plugins/docker-compose" SOURCE="$PWD" OUTER_NET_NS="$(readlink /proc/self/ns/net)" \
+            ENGINE_BIN="$RUNNER_TEMP/rtc-engine/usr/bin" COMPOSE_PLUGIN="$RUNNER_TEMP/compose-distro/usr/libexec/docker/cli-plugins/docker-compose" SOURCE="$PWD" OUTER_NET_NS="$(readlink /proc/self/ns/net)" \
             unshare --net --mount --pid --fork --mount-proc bash test/rtc-hosted/run.sh

@@ -4,6 +4,7 @@ import json
 import secrets
 
 import rtc_pair_recovery as pair
+from rtc_live_checks import validate_hashes
 from rtc_cache_host import verify_prior
 from rtc_pair_transport import private_record, verify_qualification
 
@@ -40,6 +41,8 @@ def _seal(records, placement, stage, stage_approval, prior_web, inspect_ready, r
                  all(pair.digest(base64.b64decode(approved[field], validate=True)) == cache[key]
                      for field, key in (("build", "qualified"), ("publication", "published"))),
                  "Web stage publication binding changed")
+    pair.require(stage["apiOrigin"] == approved["target"]["API_ORIGIN"], "Backend scope changed")
+    validate_hashes(stage["webHashes"])
     candidate_web = inspect_ready(stage["candidate"])
     pair.require(candidate_web["id"] == stage["candidate"] and candidate_web["release"] == head and
                  inspect_ready(stage["prior"]) == cache["web"], "READY deployment changed")

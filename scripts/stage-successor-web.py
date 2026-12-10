@@ -33,11 +33,15 @@ def main():
     trust.install_age(tools)
     trust.age_call(tools, "age", ["-r", recipient], b"staging receipt check")
     result = subprocess.check_output(["bash", "scripts/release.sh", "--stage-web"], text=True,
-                                     env=dict(env, **approved["target"], STAGE_PREDECESSOR=approved["prior"]),
+                                     env=dict(env, **approved["target"], STAGE_PREDECESSOR=approved["prior"],
+                                              STAGE_WEB_HASHES=str(root / "stage-web.sha256")),
                                      stderr=subprocess.DEVNULL)
     trust.require(re.fullmatch(r"dpl_[A-Za-z0-9]+\n", result))
     receipt = dict(approvalSha256=trust.sha256(raw.encode()), head=head, tree=tree, prior=approved["prior"],
                    candidate=result.strip(), run=int(env["GITHUB_RUN_ID"]), publicationRun=approved["publicationRun"])
+    receipt["webHashes"] = {path: digest for digest, path in
+                            (line.split() for line in (root / "stage-web.sha256").read_text().splitlines())}
+    receipt["apiOrigin"] = approved["target"]["API_ORIGIN"]
     ciphertext = trust.age_call(tools, "age", ["-r", recipient], json.dumps(receipt).encode())
     trust.require(ciphertext.startswith(b"age-encryption.org/v1\n"))
     trust.write_private_bytes(root / "rtc-web-stage.age", ciphertext)

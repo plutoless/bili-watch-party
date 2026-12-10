@@ -39,6 +39,7 @@ for changes, environment in (({}, {}), ({"dispatchNumber": 6}, {}), ({"publicati
                 return head + "\n" + tree + "\n"
             assert args == ["bash", "scripts/release.sh", "--stage-web"]
             assert "STAGE_APPROVAL" not in kwargs["env"] and kwargs["env"]["STAGE_PREDECESSOR"] == "dpl_before"
+            Path(kwargs["env"]["STAGE_WEB_HASHES"]).write_text("a"*64 + "  index.html\n")
             calls.append(args)
             return "dpl_new\n"
 

@@ -1,5 +1,6 @@
 """Protected single-generation writer. Window custody and the journal are enforced by the forced host command."""
 import json
+import rtc_live_checks
 import os
 from pathlib import Path
 import re
@@ -35,7 +36,8 @@ def run(env):
         def invoke(operation):
             coordinate(operation,approval["generation"],prior,candidate,web,user=env["DEPLOY_SSH_USER"],
                        host=env["DEPLOY_SSH_HOST"],port=int(env["DEPLOY_SSH_PORT"] or 22),key=key,known_hosts=pins,
-                       revision=(head,tree), writer=True)
+                       revision=(head,tree), writer=True, acceptance=lambda checks: rtc_live_checks.accepted(
+                           env["API_ORIGIN"], candidate, checks))
         if mode == "recover":
             invoke("recover")
             return
@@ -46,6 +48,8 @@ def run(env):
                 for target in (prior,candidate):
                     require(web.immutable_ready(target["id"],env.get("VERCEL_AUTOMATION_BYPASS_SECRET","")) == target,
                             "Immutable web target changed")
+                if operation == "promote":
+                    rtc_live_checks.backend(env["API_ORIGIN"],candidate)
                 if operation == "prepare":
                     armed = True
                 invoke(operation)

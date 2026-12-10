@@ -68,7 +68,7 @@ for delta in (dict(url="other.example.org"),dict(readyState="BUILDING"),dict(pro
         curl.assert_not_called()
 
 approval=dict(head=head,tree=tree,operation="cutover",dispatchNumber=5,generation="f"*64,prior=prior_web,candidate=candidate)
-env=dict(GITHUB_RUN_NUMBER="5",GITHUB_RUN_ATTEMPT="1",GITHUB_SHA=head,WRITER_MODE="cutover",
+env=dict(API_ORIGIN="https://api.fixture.invalid",GITHUB_RUN_NUMBER="5",GITHUB_RUN_ATTEMPT="1",GITHUB_SHA=head,WRITER_MODE="cutover",
          VERCEL_PROJECT_ID=site.project,VERCEL_ORG_ID=site.team,WEB_ORIGIN=site.origin,VERCEL_TOKEN="synthetic",
          RTC_SUCCESSOR_WRITER_KEY="synthetic",DEPLOY_SSH_KNOWN_HOSTS="synthetic",DEPLOY_SSH_USER="synthetic",
          DEPLOY_SSH_HOST="fixture",DEPLOY_SSH_PORT="22")
@@ -87,7 +87,7 @@ for case in ("success","lost","recover","attempt","stale","main","web"):
     settings=env|dict(WRITER_MODE=mode, WRITER_APPROVAL=json.dumps(approval|dict(operation=mode)))
     if case=="attempt": settings["GITHUB_RUN_ATTEMPT"]="2"
     if case=="stale": settings["GITHUB_RUN_NUMBER"]="6"
-    with patch.object(writer,"coordinate",side_effect=operate),patch.object(writer.subprocess,"check_output",side_effect=git), \
+    with patch.object(writer.rtc_live_checks,"backend"),patch.object(writer,"coordinate",side_effect=operate),patch.object(writer.subprocess,"check_output",side_effect=git), \
          patch.object(pair.VercelPair,"immutable_ready",side_effect=ready):
         try: writer.run(settings)
         except RuntimeError: assert case not in ("success","recover")

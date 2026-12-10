@@ -1035,6 +1035,9 @@ staged_id=$(jq -er --arg project "$VERCEL_PROJECT_ID" \
 current_main
 if [[ $stage_only == true ]]; then
   [[ $staged_id != "$prior" && $(active_web) == "$prior" ]] || fail 'Live alias changed during staging.'
+  if [[ -n ${STAGE_WEB_HASHES:-} ]]; then
+    (cd "$static" && sha256sum index.html xgplayer.js "${entry_assets[0]#"$static/"}" "${rtc_assets[0]#"$static/"}") > "$STAGE_WEB_HASHES"
+  fi
   printf '%s\n' "$staged_id" >&3
   exit 0
 fi

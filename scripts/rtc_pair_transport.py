@@ -132,7 +132,12 @@ def host_session(root, approval_dir, docker, *, allowed=OPERATIONS, writer=False
     elif op == "recreate":
         pair.recreate(root, generation, plan, host, web, lambda: verify_qualification(approval_dir, plan), guard=guard, window=window)
     else:
-        pair.transition(root, generation, host, web, recovery=op == "recover", guard=guard, window=window)
+        def accept():
+            receipt = plan["stageReceipt"]
+            checks = {key: receipt[key] for key in ("apiOrigin", "webHashes")}
+            pair.require(web.request("accept", checks=checks) is True, "Live acceptance failed")
+        pair.transition(root, generation, host, web, recovery=op == "recover", guard=guard, window=window,
+                        acceptance=accept if writer and op == "promote" else None)
     send(sys.stdout.buffer, {"generation": generation, "verb": "done"})
 
 
@@ -147,7 +152,7 @@ def pinned_ssh(user, host, port, key, known_hosts, command):
             "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", user + "@" + host, command]
 
 
-def coordinate(operation, generation, prior_web, candidate_web, web, *, user, host, port, key, known_hosts, revision=None, writer=False):
+def coordinate(operation, generation, prior_web, candidate_web, web, *, user, host, port, key, known_hosts, revision=None, writer=False, acceptance=None):
     pair.require(operation in OPERATIONS and re.fullmatch("[0-9a-f]{64}", generation), "Invalid operation")
     args = pinned_ssh(user, host, port, key, known_hosts, REMOTE)
     # SSH receives neither deployment tokens nor arbitrary runner environment/forwarding config.
@@ -166,10 +171,17 @@ def coordinate(operation, generation, prior_web, candidate_web, web, *, user, ho
                 verb = msg.get("verb")
                 pair.require(msg.get("generation") == generation and
                              set(msg) == ({"verb", "generation", "target"} if verb == "promote" else
-                                          {"verb", "generation"}), "Unexpected SSH reply")
+                                          {"verb", "generation", "checks"} if verb == "accept" else {"verb", "generation"}), "Unexpected SSH reply")
                 if verb == "done":
                     break
-                if verb == "observe":
+                if verb == "accept":
+                    pair.require(writer and operation == "promote" and acceptance, "Unexpected acceptance callback")
+                    try:
+                        acceptance(msg["checks"])
+                        result = True
+                    except Exception:
+                        result = False
+                elif verb == "observe":
                     result = web.observe()
                 else:
                     targets = [prior_web, candidate_web] if operation == "promote" else [prior_web]
