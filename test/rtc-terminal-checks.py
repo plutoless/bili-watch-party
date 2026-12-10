@@ -13,11 +13,23 @@ import rtc_live_checks as live
 import rtc_pair_recovery as pair
 
 head,tree,generation="1"*40,"2"*40,"3"*64
-api,origin="https://api.fixture.invalid","https://web.fixture.invalid"
+api,origin="https://api.fixture.invalid:9443","https://web.fixture.invalid"
 prior=dict(id="dpl_prior",origin=origin,project="prj_fixture",release="0"*40)
 candidate=dict(prior,id="dpl_new",release=head)
 checks=dict(apiOrigin=api,webHashes={name:hashlib.sha256(name.encode()).hexdigest() for name in
                                     ("index.html","xgplayer.js","assets/entry-new.js","assets/room-rtc-new.js")})
+for invalid in ("http://api.example", "https://u@api.example", "https://api.example/",
+                "https://api.example?", "https://api.example#", "https://api.example:65536",
+                "https://api.example:0", "https://api.example:abc", "https://api.example:",
+                "https://api.example:09443", "https://api.example:443", "https://bad..example",
+                "https://-bad.example", "https://127.1", "https://0x7f.1", "https://api.example\n"):
+    with patch.object(live, "fetch") as request:
+        try: live.backend(invalid, candidate)
+        except RuntimeError: pass
+        else: raise AssertionError("Accepted invalid origin")
+        request.assert_not_called()
+for valid in ("https://api.example", "https://api.example.", "https://api.example.:9443", "https://127.0.0.1:9443"):
+    live.validate_api_origin(valid)
 for case in ("good","asset","deep-link","revision","cors","session"):
     def fetch(url,request_origin=None):
         if url.startswith(api):

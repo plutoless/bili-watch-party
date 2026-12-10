@@ -23,6 +23,7 @@ def run(env):
         require(subprocess.check_output(["git", "ls-remote", "--exit-code", "origin", "refs/heads/main"],
                                         text=True) == head + "\trefs/heads/main\n", "Main changed")
     if mode == "cutover":
+        rtc_live_checks.validate_api_origin(env["API_ORIGIN"])
         require(approval["head"] == candidate["release"] == head and approval["tree"] == tree, "Source changed")
     web = VercelPair(env["VERCEL_PROJECT_ID"], env["VERCEL_ORG_ID"], env["WEB_ORIGIN"], env["VERCEL_TOKEN"])
     require(prior["id"] != candidate["id"] and all(t["project"] == web.project and t["origin"] == web.origin
@@ -36,7 +37,7 @@ def run(env):
         def invoke(operation):
             coordinate(operation,approval["generation"],prior,candidate,web,user=env["DEPLOY_SSH_USER"],
                        host=env["DEPLOY_SSH_HOST"],port=int(env["DEPLOY_SSH_PORT"] or 22),key=key,known_hosts=pins,
-                       revision=(head,tree), writer=True, acceptance=lambda checks: rtc_live_checks.accepted(
+                       revision=(head,tree), writer=True, api_origin=env.get("API_ORIGIN"), acceptance=lambda checks: rtc_live_checks.accepted(
                            env["API_ORIGIN"], candidate, checks))
         if mode == "recover":
             invoke("recover")

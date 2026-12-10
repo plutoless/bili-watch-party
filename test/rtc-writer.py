@@ -1,16 +1,18 @@
 """Offline command-boundary checks for the sealed successor delivery path."""
 import importlib.util
+import io
 import json
 from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 scripts = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(scripts))
 from rtc_candidate_snapshot import candidate_render
 import rtc_pair_recovery as pair
+import rtc_pair_transport as transport
 spec = importlib.util.spec_from_file_location("writer", scripts / "write-rtc-successor.py")
 writer = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(writer)
@@ -68,14 +70,15 @@ for delta in (dict(url="other.example.org"),dict(readyState="BUILDING"),dict(pro
         curl.assert_not_called()
 
 approval=dict(head=head,tree=tree,operation="cutover",dispatchNumber=5,generation="f"*64,prior=prior_web,candidate=candidate)
-env=dict(API_ORIGIN="https://api.fixture.invalid",GITHUB_RUN_NUMBER="5",GITHUB_RUN_ATTEMPT="1",GITHUB_SHA=head,WRITER_MODE="cutover",
+env=dict(API_ORIGIN="https://api.fixture.invalid:9443",GITHUB_RUN_NUMBER="5",GITHUB_RUN_ATTEMPT="1",GITHUB_SHA=head,WRITER_MODE="cutover",
          VERCEL_PROJECT_ID=site.project,VERCEL_ORG_ID=site.team,WEB_ORIGIN=site.origin,VERCEL_TOKEN="synthetic",
          RTC_SUCCESSOR_WRITER_KEY="synthetic",DEPLOY_SSH_KNOWN_HOSTS="synthetic",DEPLOY_SSH_USER="synthetic",
          DEPLOY_SSH_HOST="fixture",DEPLOY_SSH_PORT="22")
-for case in ("success","lost","recover","attempt","stale","main","web"):
+for case in ("success","lost","recover","attempt","stale","main","web","invalid-api"):
     calls=[]
     def operate(op,*args,**kwargs):
         assert kwargs["writer"] and args[0:3]==(approval["generation"],prior_web,candidate)
+        if op == "compare": assert kwargs["api_origin"] == settings["API_ORIGIN"]
         calls.append(op)
         if op=="recreate" and case=="lost": raise RuntimeError("Lost reply")
     def git(args,**kwargs):
@@ -85,6 +88,7 @@ for case in ("success","lost","recover","attempt","stale","main","web"):
         return {} if case=="web" else (prior_web if deployment==prior_web["id"] else candidate)
     mode="recover" if case=="recover" else "cutover"
     settings=env|dict(WRITER_MODE=mode, WRITER_APPROVAL=json.dumps(approval|dict(operation=mode)))
+    if case=="invalid-api": settings["API_ORIGIN"] += "/foreign"
     if case=="attempt": settings["GITHUB_RUN_ATTEMPT"]="2"
     if case=="stale": settings["GITHUB_RUN_NUMBER"]="6"
     with patch.object(writer.rtc_live_checks,"backend"),patch.object(writer,"coordinate",side_effect=operate),patch.object(writer.subprocess,"check_output",side_effect=git), \
@@ -95,6 +99,31 @@ for case in ("success","lost","recover","attempt","stale","main","web"):
     expected={"success":["compare","prepare","recreate","promote"],"lost":["compare","prepare","recreate","recover"],"recover":["recover"]}
     assert calls==expected.get(case,[])
 print("Offline projection, private READY identity, writer dispatch and same-generation compensation passed")
+
+# Inspect the actual first SSH frame from the writer's compare operation.
+with patch.object(transport.subprocess, "Popen") as process:
+    ssh = process.return_value.__enter__.return_value
+    ssh.stdin = MagicMock()
+    ssh.stdout = io.BytesIO(json.dumps(dict(generation=approval["generation"], verb="done")).encode() + b"\n")
+    ssh.wait.return_value = 0
+    transport.coordinate("compare", approval["generation"], prior_web, candidate, site,
+                         user="fixture", host="fixture", port=22, key="key", known_hosts="pins",
+                         revision=(head, tree), writer=True, api_origin=env["API_ORIGIN"])
+    assert json.loads(ssh.stdin.write.call_args.args[0])["apiOrigin"] == env["API_ORIGIN"]
+
+# A well-formed origin with a different port must fail the sealed host comparison.
+with TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    web_pair = dict(priorWeb=prior_web, candidateWeb=candidate)
+    request = dict(operation="compare", release=head, tree=tree, generation="f"*64,
+                   apiOrigin="https://api.fixture.invalid:9444", **web_pair)
+    sealed = dict(prior=dict(host=prior, web=prior_web), candidate=dict(host=prior, web=candidate),
+                  snapshot={}, candidateSnapshot={}, stageReceipt=dict(apiOrigin=env["API_ORIGIN"]))
+    with patch.object(transport, "receive", return_value=request), patch.object(transport, "private_record", return_value=sealed), patch.object(pair, "locked") as lock:
+        try: transport.host_session(root, root, [], writer=True)
+        except RuntimeError as error: assert str(error) == "Unapproved API origin"
+        else: raise AssertionError("Accepted a different approved port")
+        lock.assert_not_called()
 
 # Expiry between the final readback and promotion must leave zero provider writes.
 with TemporaryDirectory() as tmp:
