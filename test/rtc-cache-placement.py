@@ -108,8 +108,12 @@ def test():
                               side_effect=ValueError() if case=="preview" else None), \
                  patch.object(cache.pair.ComposePair,"identify",return_value=prior):
                 try: cache.place(root,records,[str(docker),"--host","unix:///var/run/docker.sock"],req,Web())
-                except (RuntimeError, ValueError, subprocess.CalledProcessError):
+                except (RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
                     assert case not in ("classic","containerd"), case
+                    phases = {"source-file":"loader", "after-drift":"alias-readback", "volume":"volumes",
+                              "service":"services", "preview":"services"}
+                    if case in phases:
+                        assert isinstance(exc, cache.PlacementFailure) and str(exc) == phases[case], case
                 else: assert case in ("classic","containerd"), case
             ops = [json.loads(line)[0] for line in (root/"calls").read_text().splitlines()]
             assert ops.count("pull") == ops.count("run") == int(case in ("classic","containerd","source-file","after-drift")), case

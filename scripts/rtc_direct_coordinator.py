@@ -5,19 +5,32 @@ import json
 import os
 import re
 import subprocess
+import sys
 
+from rtc_cache_host import PLACEMENT_PHASES
 from rtc_direct_predecessor import COMPOSE_FILES
 from rtc_pair_recovery import require
 from rtc_pair_transport import pinned_ssh, receive, send
 from rtc_publication_receipt import validated
 
 
+def observed_prior(web, prior):
+    try:
+        result = web.observe()
+        require(result == prior, "Live predecessor changed")
+        return result
+    except Exception:
+        print("Direct preparation: official alias readback failed", file=sys.stderr)
+        raise
+
+
 def prepare(env, approval, head, tree, web, current, *, key, pins):
     prior, candidate = approval["prior"], approval["candidate"]
     run = env["GITHUB_RUN_ID"]
     require(re.fullmatch("[1-9][0-9]{0,19}", run) and re.fullmatch("[0-9a-f]{40}", prior["release"]) and
-            candidate["release"] == head and prior["release"] != head and web.observe() == prior,
+            candidate["release"] == head and prior["release"] != head,
             "Unapproved predecessor")
+    observed_prior(web, prior)
     raw = env["STAGE_APPROVAL"].encode()
     stage = approval["stage"]
     metadata = json.loads(raw)
@@ -45,9 +58,18 @@ def prepare(env, approval, head, tree, web, current, *, key, pins):
         try:
             send(ssh.stdin,frame)
             for _ in range(32):
-                reply = receive(ssh.stdout)
+                try:
+                    reply = receive(ssh.stdout)
+                except Exception:
+                    print("Direct preparation: incomplete SSH frame", file=sys.stderr)
+                    raise
                 require(reply.get("generation") == run, "Foreign direct preparation")
                 verb = reply["verb"]
+                if verb == "placement-failure":
+                    require(set(reply) == {"generation","verb","phase"} and reply["phase"] in PLACEMENT_PHASES,
+                            "Unknown placement failure")
+                    print("Direct placement check failed:", reply["phase"], file=sys.stderr)
+                    raise RuntimeError("Placement refused")
                 if verb == "sealed":
                     require(set(reply) == {"generation","verb","digest"} and re.fullmatch("[0-9a-f]{64}",reply["digest"]),
                             "Invalid direct plan")
@@ -57,13 +79,20 @@ def prepare(env, approval, head, tree, web, current, *, key, pins):
                 if verb == "ready":
                     require(set(reply) == {"generation","verb","deployment"} and
                             reply["deployment"] in (prior["id"],candidate["id"]), "Foreign web identity")
-                    result = web.immutable_ready(reply["deployment"],env["VERCEL_AUTOMATION_BYPASS_SECRET"])
-                    require(result in (prior,candidate) and result["id"] == reply["deployment"], "Web identity changed")
+                    try:
+                        result = web.immutable_ready(reply["deployment"],env["VERCEL_AUTOMATION_BYPASS_SECRET"])
+                        require(result in (prior,candidate) and result["id"] == reply["deployment"], "Web identity changed")
+                    except Exception:
+                        print("Direct preparation: immutable READY readback failed", file=sys.stderr)
+                        raise
                 else:
                     require(verb == "observe" and set(reply) == {"generation","verb"}, "Unexpected prepare callback")
-                    result = web.observe()
-                    require(result == prior, "Live predecessor changed")
-                send(ssh.stdin,dict(generation=run,result=result))
+                    result = observed_prior(web, prior)
+                try:
+                    send(ssh.stdin,dict(generation=run,result=result))
+                except OSError:
+                    print("Direct preparation: SSH callback reply failed", file=sys.stderr)
+                    raise
             raise RuntimeError("Direct callback limit exceeded")
         finally:
             ssh.stdin.close()

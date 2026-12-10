@@ -9,7 +9,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import rtc_pair_recovery as pair
-from rtc_cache_host import verify_prior
+from rtc_cache_host import PLACEMENT_PHASES, PlacementFailure, placement_check, verify_prior
 from rtc_trial_receipt import write_private_bytes
 
 
@@ -173,7 +173,8 @@ def prepare_direct(home, directory, docker, web, request, *, head, tree):
                                   receipts=receipts, reader=request["reader"], credential=request["credential"], token=request.pop("token"))
     data = json.dumps(placement, sort_keys=True, separators=(",", ":")).encode()
     path = directory / ("cache-placement-" + placement["generation"] + ".json")
-    write_private_bytes(path, data)
+    with placement_check("receipt"):
+        write_private_bytes(path, data)
     cache = pair.read(directory / placement["generation"])
     render = partial(candidate_render, directory, directory, cache, docker)
     generation, payload = seal(root, directory, path, stage, raw, web, lambda d: web.request("ready", deployment=d),
@@ -202,5 +203,9 @@ if __name__ == "__main__":
         generation = prepare_direct(home, directory, ["/usr/bin/docker", "--host", "unix:///var/run/docker.sock"],
                                     WebChannel(run), json.loads(frame), head=head, tree=tree)
         send(sys.stdout.buffer, dict(generation=run, verb="sealed", digest=generation))
+    except PlacementFailure as exc:
+        if str(exc) in PLACEMENT_PHASES:
+            send(sys.stdout.buffer, dict(generation=run, verb="placement-failure", phase=str(exc)))
+        raise SystemExit("Direct preparation incomplete") from None
     except Exception:
         raise SystemExit("Direct preparation incomplete") from None

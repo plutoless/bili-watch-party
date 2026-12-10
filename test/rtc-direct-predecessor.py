@@ -182,3 +182,45 @@ except RuntimeError as exc:
     assert str(exc) == "Approved preview changed"
 else:
     raise AssertionError("Accepted changed preview mount")
+
+# The coordinator prints only a fixed diagnostic, even for a malformed peer frame.
+import contextlib
+import io
+import rtc_direct_coordinator as coordinator
+
+def check_reply(reply, expected, *, alias_failure=False):
+    stream = io.StringIO()
+    process = Mock()
+    process.stdin = io.BytesIO()
+    process.stdout = io.BytesIO(reply)
+    web = Mock(team="team")
+    web.immutable_ready.side_effect = RuntimeError("private detail")
+    web.observe.side_effect = [prior, RuntimeError("private detail")] if alias_failure else [prior]
+    meta = dict(approved, target=dict(approved["target"], VERCEL_ORG_ID="team"))
+    approval_bytes = json.dumps(meta)
+    direct_approval = dict(prior=prior, candidate=candidate, credential="publisher", reader="plutoless",
+                           stage=dict(stage, approvalSha256=direct.pair.digest(approval_bytes.encode())))
+    env = dict(VERCEL_AUTOMATION_BYPASS_SECRET="synthetic", GITHUB_RUN_ID="76", STAGE_APPROVAL=approval_bytes, CACHE_CREDENTIAL="publisher",
+               CACHE_TOKEN="synthetic", DEPLOY_SSH_USER="fixture", DEPLOY_SSH_HOST="fixture", DEPLOY_SSH_PORT="")
+    with patch.object(coordinator, "validated"), patch.object(coordinator, "pinned_ssh"), \
+         patch.object(coordinator.subprocess, "check_output", return_value=b"fixture"), \
+         patch.object(coordinator.subprocess, "Popen") as popen, contextlib.redirect_stderr(stream):
+        popen.return_value.__enter__.return_value = process
+        try:
+            coordinator.prepare(env, direct_approval, head, tree, web, lambda: None, key=None, pins=None)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("Unexpected direct preparation success")
+    assert stream.getvalue().strip() == expected
+
+for phase in coordinator.PLACEMENT_PHASES:
+    check_reply(json.dumps(dict(generation="76", verb="placement-failure", phase=phase)).encode()+b"\n",
+                "Direct placement check failed: "+phase)
+check_reply(b'{"generation":"76","verb":"placement-failure","phase":"private detail"}\n', "")
+check_reply(b'incomplete', "Direct preparation: incomplete SSH frame")
+check_reply(b'{"generation":"76","verb":"observe"}\n', "Direct preparation: official alias readback failed",
+            alias_failure=True)
+
+check_reply(b'{"generation":"76","verb":"ready","deployment":"dpl_new"}\n',
+            "Direct preparation: immutable READY readback failed")
