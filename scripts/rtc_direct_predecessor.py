@@ -38,12 +38,36 @@ def capture(root, config, directory, docker, web, expected_web, source_hashes):
         wd = Path(labels[0][pair.PREFIX + "project.working_dir"])
         pair.require(wd == wd.resolve() and wd.parent == root / "releases", "Foreign working directory")
         files = [wd / name for name in COMPOSE_FILES]
-        pair.require(set(source_hashes) == set(COMPOSE_FILES) and all(
-            f == f.resolve() and pair.digest(f.read_bytes()) == source_hashes[f.name] for f in files),
-            "Predecessor Compose source changed")
+        provenance = labels[0][pair.PREFIX + "project.config_files"].split(",")
         pair.require(all(label[pair.PREFIX + "project.working_dir"] == str(wd) and
-                         label[pair.PREFIX + "project.config_files"].split(",") == list(map(str, files))
+                         label[pair.PREFIX + "project.config_files"].split(",") == provenance
                          for label in labels), "Different Compose provenance")
+        retained = None
+        if provenance == list(map(str, files)):
+            pair.require(set(source_hashes) == set(COMPOSE_FILES) and all(
+                f == f.resolve() and pair.digest(f.read_bytes()) == source_hashes[f.name] for f in files),
+                "Predecessor Compose source changed")
+        else:
+            pair.require(len(provenance) == 1, "Unknown Compose provenance")
+            path = Path(provenance[0])
+            pair.require(path == path.resolve() and path.parent.parent == config and
+                         path.parent.name.startswith("direct-"), "Foreign predecessor snapshot")
+            pair.private(path.parent, 0o700)
+            pair.private(path, 0o600)
+            approvals = config / "rtc-pair-approvals"
+            pair.private(approvals, 0o700)
+            from rtc_pair_transport import private_record
+            matches = set()
+            for record in approvals.iterdir():
+                if re.fullmatch("[0-9a-f]{64}", record.name):
+                    plan = private_record(approvals, record.name)
+                    for side, field in (("prior", "snapshot"), ("candidate", "candidateSnapshot")):
+                        if plan.get(side, {}).get("web") == expected_web and plan[field]["path"] == str(path):
+                            matches.add((plan[field]["sha256"], plan[field]["effective"]))
+            retained = path.read_bytes()
+            pair.require(len(matches) == 1, "Unbound predecessor snapshot")
+            retained_hash, effective_hash = matches.pop()
+            pair.require(pair.digest(retained) == retained_hash, "Predecessor snapshot changed")
         live_env = dict(value.split("=", 1) for value in app["Config"]["Env"])
         pair.require(live_env["RELEASE_SHA"] == expected_web["release"], "Unpaired predecessor")
         env = {key: live_env[key] for key in ENV_KEYS if key in live_env}
@@ -58,12 +82,14 @@ def capture(root, config, directory, docker, web, expected_web, source_hashes):
         source = [*args, "--env-file", str(envfile)]
         for f in files:
             source.extend(["-f", str(f)])
-        raw = subprocess.run([*source, "config", "--format", "json"], env=env, cwd=wd,
+        raw = retained if retained is not None else subprocess.run([*source, "config", "--format", "json"], env=env, cwd=wd,
                              capture_output=True, check=True).stdout
         path = directory / "predecessor.json"
         write_private_bytes(path, raw)
         try:
             rendered = host.run(*args[len(docker):], "-f", str(path), "config", "--format", "json")
+            if retained is not None:
+                pair.require(pair.digest(rendered) == effective_hash, "Retained predecessor render changed")
             snapshot = dict(path=str(path), sha256=pair.digest(raw), effective=pair.digest(rendered))
             host.snapshots = [(str(wd), snapshot)]
             prior = host.identify({"app": [app], "caddy": [caddy]}, None)

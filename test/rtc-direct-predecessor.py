@@ -120,4 +120,20 @@ with TemporaryDirectory() as tmp:
         except RuntimeError as exc: assert "configuration changed" in str(exc)
         else: raise AssertionError("Accepted render mismatch")
         assert not (storage/"predecessor.json").exists()
+        retained_dir = config/"direct-fixture"
+        retained_dir.mkdir(mode=0o700)
+        frozen = retained_dir/"candidate-fixture.json"
+        frozen.write_bytes(b"frozen prior")
+        frozen.chmod(0o600)
+        approvals = config/"rtc-pair-approvals"
+        approvals.mkdir(mode=0o700)
+        plan = json.dumps(dict(candidate=dict(web=prior), candidateSnapshot=dict(path=str(frozen),
+                          sha256=direct.pair.digest(frozen.read_bytes()), effective=direct.pair.digest(b"rendered")))).encode()
+        direct.write_private_bytes(approvals/direct.pair.digest(plan), plan)
+        labels[direct.pair.PREFIX+"project.config_files"] = str(frozen)
+        host.rollback_command.side_effect = None
+        render.reset_mock()
+        observed = direct.capture(root,config,storage,["docker"],web,prior,hashes)
+        assert Path(observed["snapshot"]["path"]).read_bytes() == b"frozen prior"
+        render.assert_not_called()
 print("Snapshot capture bound the service inventory and discarded a mismatched rollback render")
