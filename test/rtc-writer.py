@@ -118,6 +118,21 @@ with patch.object(transport.subprocess, "Popen") as process:
                          revision=(head, tree), writer=True, api_origin=env["API_ORIGIN"])
     assert json.loads(ssh.stdin.write.call_args.args[0])["apiOrigin"] == env["API_ORIGIN"]
 
+# A real provider scope error must reach the writer as a fence refusal.
+with patch.object(transport.subprocess, "Popen") as process, patch.object(site, "request") as request:
+    ssh = process.return_value.__enter__.return_value
+    ssh.stdin = MagicMock()
+    ssh.stdout = io.BytesIO(json.dumps(dict(generation=approval["generation"], verb="observe")).encode() + b"\n")
+    request.side_effect = [json.dumps(dict(deploymentId=candidate["id"], projectId="foreign")).encode()]
+    try:
+        transport.coordinate("promote", approval["generation"], prior_web, candidate, site,
+                             user="fixture", host="fixture", port=22, key="key", known_hosts="pins", writer=True)
+    except pair.AliasFenceRefused:
+        pass
+    else:
+        raise AssertionError("Provider scope error permitted compensation")
+    assert request.call_count == 1
+
 # A well-formed origin with a different port must fail the sealed host comparison.
 with TemporaryDirectory() as tmp:
     root = Path(tmp)
@@ -170,7 +185,8 @@ for reverse in (False, True):
         assert pair.read(root / "rtc-pair.json")["phase"] == ("restored" if reverse else "committed")
 
 # A subsequent known observation must not turn a forward fence refusal into a write.
-for observed, observed_host in ((dict(candidate, id="foreign"), successor["host"]), (candidate, prior)):
+for observed, observed_host in ((dict(candidate, id="foreign"), successor["host"]), (candidate, prior),
+                                (candidate, RuntimeError("Inventory unavailable"))):
     with TemporaryDirectory() as tmp:
         root = Path(tmp)
         pair.durable(root / "rtc-pair.json", dict(record, phase="recreated"))

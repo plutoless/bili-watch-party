@@ -212,7 +212,12 @@ def coordinate(operation, generation, prior_web, candidate_web, web, *, user, ho
                     except Exception:
                         result = False
                 elif verb == "observe":
-                    result = web.observe()
+                    try:
+                        result = web.observe()
+                    except Exception as error:
+                        if operation in ("promote", "recover"):
+                            raise pair.AliasFenceRefused("Web observation unavailable") from error
+                        raise
                 else:
                     targets = [prior_web, candidate_web] if operation == "promote" else [prior_web]
                     pair.require(verb == "promote" and operation in ("recover", "promote") and msg["target"] in targets,

@@ -451,8 +451,12 @@ class AliasFenceRefused(RuntimeError):
 def await_alias(web, target, previous, verify_host):
     """Poll reads only while both the assignment and marker belong to the sealed pair."""
     for attempt in range(5):
-        observed = web.observe()
-        if not verify_host():
+        try:
+            observed = web.observe()
+            stable = verify_host()
+        except Exception as error:
+            raise AliasFenceRefused("Pair observation unavailable") from error
+        if not stable:
             raise AliasFenceRefused("Serving host changed")
         if observed == target:
             return
@@ -462,7 +466,7 @@ def await_alias(web, target, previous, verify_host):
             raise AliasFenceRefused("Foreign web observation")
         if attempt < 4:
             time.sleep(2)
-    raise AliasFenceRefused("Web promotion convergence unconfirmed")
+    raise AliasFenceRefused("Promotion outcome unresolved")
 
 
 def recover_locked(path, record, host, web):
@@ -474,7 +478,7 @@ def recover_locked(path, record, host, web):
         reconcile_replacement(path, record, host, web)
     live = host.observe(unhealthy=observed_health)
     if record["phase"] == "promoting":
-        require(live == candidate["host"], "Promoting host changed")
+        require(live == candidate["host"], "Foreign deployment state")
         await_alias(web, candidate["web"], prior["web"], lambda: host.observe() == live)
         alias = candidate["web"]
     elif record["phase"] == "restoring-web":
