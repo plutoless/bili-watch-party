@@ -335,7 +335,7 @@ def check_predecessor(prior, candidate, snapshot, host, web, *, compare=False):
         require(volumes(prior["host"][name]) == volumes(candidate["host"][name]), "Volume change")
 
 
-def prepare(root, generation, prior, candidate, snapshot, host, web, *, forward, guard=None):
+def prepare(root, generation, prior, candidate, snapshot, host, web, *, forward, guard=None, window=None):
     """Persist before backend cutover. The admission caller must authenticate both bound tuples."""
     require(re.fullmatch("[0-9a-f]{64}", generation), "Invalid generation")
     with locked(root) as (path, _):
@@ -346,10 +346,12 @@ def prepare(root, generation, prior, candidate, snapshot, host, web, *, forward,
         host.validate_marker(candidate["host"], forward)
         if host.intent:
             require(not (root / ("used-" + host.intent["nonce"])).exists(), "Intent nonce already used")
+        if window:
+            window()
         durable(path, dict(generation=generation, prior=prior, candidate=candidate, snapshot=snapshot, phase="armed"))
 
 
-def recreate(root, generation, plan, host, web, qualification, guard=None):
+def recreate(root, generation, plan, host, web, qualification, guard=None, window=None):
     with locked(root) as (path, lock_fd):
         if guard:
             guard()
@@ -377,6 +379,8 @@ def recreate(root, generation, plan, host, web, qualification, guard=None):
         record["phase"] = "recreating"
         durable(path, record)
         try:
+            if window:
+                window()
             # Keep the lock across host endpoint loss until the in-flight Compose command exits.
             subprocess.run([*host.docker, *args, "up", "-d", "--no-build", "--pull", "never", "--force-recreate",
                             "--wait", "--wait-timeout", "60", "--no-deps", "app", "caddy"],
@@ -471,7 +475,7 @@ def recover_locked(path, record, host, web):
     durable(path, record)
 
 
-def transition(root, generation, host, web, *, recovery, guard=None):
+def transition(root, generation, host, web, *, recovery, guard=None, window=None):
     with locked(root) as (path, _):
         if guard:
             guard()
@@ -481,9 +485,18 @@ def transition(root, generation, host, web, *, recovery, guard=None):
             return recover_locked(path, record, host, web)
         require(record["phase"] == "recreated" and host.observe() == record["candidate"]["host"]
                 and web.observe() == record["prior"]["web"], "Promotion fence changed")
+        if window:
+            window()
         record["phase"] = "promoting"
         durable(path, record)
         try:
+            if window:
+                try:
+                    window()
+                except Exception:
+                    record["phase"] = "recreated"  # No provider request was sent.
+                    durable(path, record)
+                    raise
             web.promote(record["candidate"]["web"])
             require(web.observe() == record["candidate"]["web"] and host.observe() == record["candidate"]["host"],
                     "Promoted pair unverified")

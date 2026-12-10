@@ -95,3 +95,21 @@ for case in ("success","lost","recover","attempt","stale","main","web"):
     expected={"success":["compare","prepare","recreate","promote"],"lost":["compare","prepare","recreate","recover"],"recover":["recover"]}
     assert calls==expected.get(case,[])
 print("Offline projection, private READY identity, writer dispatch and same-generation compensation passed")
+
+# Expiry between the final readback and promotion must leave zero provider writes.
+with TemporaryDirectory() as tmp:
+    root=Path(tmp)
+    record=dict(generation="f"*64,phase="recreated",prior={"host":prior,"web":prior_web},
+                candidate={"host":dict(prior,tag="candidate"),"web":candidate})
+    pair.durable(root/"rtc-pair.json",record)
+    host,web=Mock(),Mock()
+    host.observe.return_value=record["candidate"]["host"]
+    web.observe.return_value=prior_web
+    with patch.object(pair,"recover_locked") as compensate:
+        try: pair.transition(root,"f"*64,host,web,recovery=False,window=Mock(side_effect=[None,RuntimeError("expired")]))
+        except RuntimeError: pass
+        else: raise AssertionError("Expired promotion")
+        web.promote.assert_not_called()
+        compensate.assert_called_once()
+    assert pair.read(root/"rtc-pair.json")["phase"]=="recreated"
+assert subprocess.run([sys.executable,"-I",str(scripts/"rtc_pair_host.py")],capture_output=True).returncode==2

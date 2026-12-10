@@ -509,6 +509,7 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
   for (const file of ['rtc_pair_host.py', 'rtc_pair_transport.py', 'rtc_pair_recovery.py']) {
     copyFileSync('scripts/' + file, join(hostLib, file));
   }
+  copyFileSync('test/rtc-pair-rehearsal-host.py', join(hostLib, 'rtc-pair-rehearsal-host.py'));
   copyFileSync('test/rtc-pair-ssh-fixture.py', join(root, 'ssh'));
   chmodSync(join(root, 'ssh'), 0o700);
   let generation;

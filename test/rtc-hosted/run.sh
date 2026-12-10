@@ -16,6 +16,7 @@ printf '%s\n' '127.0.0.1 localhost ghcr.io' >hosts
 mount --bind hosts /etc/hosts
 mkdir -p /run/sshd /root/.ssh /root/.local/lib/bili-watch-party /root/.config/bili-watch-party/rtc-pair-approvals /root/.local/share/bili-watch-party-deploy
 cp "$SOURCE"/scripts/rtc_pair_{host,recovery,transport}.py /root/.local/lib/bili-watch-party/
+cp "$SOURCE/test/rtc-pair-rehearsal-host.py" /root/.local/lib/bili-watch-party/
 mkdir -p /root/.docker/cli-plugins
 install -m 755 /proc/self/fd/8 /root/.docker/cli-plugins/docker-compose
 exec 8<&-
@@ -43,7 +44,7 @@ cat >fixed-command <<'COMMAND'
 #!/bin/sh
 [ "$SSH_ORIGINAL_COMMAND" = 'python3 -I "$HOME/.local/lib/bili-watch-party/rtc_pair_host.py"' ] || exit 64
 export PATH="$(dirname "$0")/shims:$PATH"
-exec python3 -I "$HOME/.local/lib/bili-watch-party/rtc_pair_host.py"
+exec python3 -I "$HOME/.local/lib/bili-watch-party/rtc-pair-rehearsal-host.py"
 COMMAND
 chmod 700 fixed-command
 cat >sshd.conf <<CONFIG

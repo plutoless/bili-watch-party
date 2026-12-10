@@ -7,7 +7,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from rtc_pair_transport import OPERATIONS, host_session
 
 if __name__ == "__main__":
-    if sys.argv[1:] not in ([], ["--compare-only"], ["--approved-writer"]):
+    if sys.argv[1:] not in (["--compare-only"], ["--approved-writer"]):
         raise SystemExit(2)
     allowed = ("compare",) if sys.argv[1:] == ["--compare-only"] else OPERATIONS
     home = Path.home()
