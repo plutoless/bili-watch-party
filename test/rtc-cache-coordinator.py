@@ -19,7 +19,7 @@ commit = f"tree {tree}\n\nfixture\n"
 head = hashlib.sha1(f"commit {len(commit)}\0{commit}".encode()).hexdigest()
 
 with TemporaryDirectory() as tmp:
-    root = Path(tmp)
+    root = Path(tmp).resolve()
     ssh = root/"ssh"
     ssh.write_text("#!" + sys.executable + '''
 import sys, json, os
