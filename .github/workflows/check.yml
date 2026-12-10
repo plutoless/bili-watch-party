@@ -25,6 +25,7 @@ jobs:
           python3 -B test/rtc-web-stage.py
           python3 -B test/rtc-cache-placement.py
           python3 -B test/rtc-cache-coordinator.py
+          python3 -B test/rtc-run8-lookup.py
           python3 -B test/rtc-writer.py
           python3 -B test/rtc-terminal-checks.py
       - run: npm run build:web:legacy
