@@ -48,6 +48,20 @@ class ReplacementTests(unittest.TestCase):
     def recover(self):
         pair.reconcile_replacement(self.path, self.record, self.host, SimpleNamespace(observe=lambda: "prior"))
 
+    def test_reserved_label_requires_matching_authenticated_intent(self):
+        host = pair.ComposePair("fixture", [])
+        effective = {"services": {"app": {"labels": {pair.NONCE_LABEL: self.nonce}}}}
+        host.render_snapshot = lambda *_: ([], effective)
+        host.run = lambda *_: b"2.40.3+ds2-0ubuntu2"
+        candidate = {"app": {"directory": "/candidate"}}
+        with self.assertRaisesRegex(RuntimeError, "Unclaimed"):
+            host.validate_marker(candidate, {})
+        host.intent = {"nonce": self.nonce, "exclusiveWriters": True}
+        host.validate_marker(candidate, {})
+        effective["services"]["app"]["labels"].clear()
+        with self.assertRaisesRegex(RuntimeError, "binding"):
+            host.validate_marker(candidate, {})
+
     def test_refusals_do_not_mutate(self):
         mutations = [(("Config", "Labels", pair.NONCE_LABEL), None),
                      (("Config", "Labels", pair.NONCE_LABEL), "3" * 64),
