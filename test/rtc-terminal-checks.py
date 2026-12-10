@@ -1,0 +1,79 @@
+"""Offline checks for exact placement custody and the recoverable promotion boundary."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+from unittest.mock import Mock, patch
+
+sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"scripts"))
+import rtc_cache_dispatch as cache
+import rtc_live_checks as live
+import rtc_pair_recovery as pair
+
+head,tree,generation="1"*40,"2"*40,"3"*64
+api,origin="https://api.fixture.invalid","https://web.fixture.invalid"
+prior=dict(id="dpl_prior",origin=origin,project="prj_fixture",release="0"*40)
+candidate=dict(prior,id="dpl_new",release=head)
+checks=dict(apiOrigin=api,webHashes={name:hashlib.sha256(name.encode()).hexdigest() for name in
+                                    ("index.html","xgplayer.js","assets/entry-new.js","assets/room-rtc-new.js")})
+for case in ("good","asset","deep-link","revision","cors","session"):
+    def fetch(url,request_origin=None):
+        if url.startswith(api):
+            assert request_origin==origin
+            if url.endswith("/api/session"):
+                return (200 if case=="session" else 401),[],b""
+            headers=[("access-control-allow-origin: "+origin).encode(),b"access-control-allow-credentials: true"]
+            return 200,([] if case=="cors" else headers),json.dumps({"sha":"bad" if case=="revision" else head}).encode()
+        path=url.split("?")[0].removeprefix(origin+"/")
+        if case=="deep-link" and path.startswith("rooms/"): return 404,[],b""
+        body=path if path in checks["webHashes"] else "index.html"
+        return 200,[],(b"wrong" if case=="asset" and path=="xgplayer.js" else body.encode())
+    with TemporaryDirectory() as tmp, patch.object(live,"fetch",side_effect=fetch):
+        root=Path(tmp)
+        host,web=Mock(),Mock()
+        host.observe.return_value={"image":"candidate"}
+        alias=[prior]
+        web.observe.side_effect=lambda:alias[0]
+        web.promote.side_effect=lambda target:alias.__setitem__(0,target)
+        record=dict(generation=generation,phase="recreated",prior=dict(host={"image":"old"},web=prior),
+                    candidate=dict(host=host.observe(),web=candidate))
+        pair.durable(root/"rtc-pair.json",record)
+        def verify():
+            assert pair.read(root/"rtc-pair.json")["phase"]=="promoting"
+            live.accepted(api,candidate,checks)
+        def compensate(path,record,host,web):
+            assert record["phase"]=="promoting"
+        with patch.object(pair,"recover_locked",side_effect=compensate) as recovery:
+            try: pair.transition(root,generation,host,web,recovery=False,acceptance=verify)
+            except RuntimeError: assert case!="good"
+            else: assert case=="good"
+            assert recovery.call_count == int(case!="good")
+            assert (pair.read(root/"rtc-pair.json")["phase"]=="committed")== (case=="good")
+
+approval=dict(head=head,tree=tree,dispatchNumber=7,reader="fixture",recipient="age1"+"q"*58,prior=prior,generation=generation)
+exact=(json.dumps(dict(tree=tree,generation=generation,release=head,web=prior),indent=2)+"\n").encode()
+for case in ("good","missing-reader","wrong-tree","rerun","missing-receipt"):
+    with TemporaryDirectory() as tmp:
+        env=dict(RUNNER_TEMP=tmp,GITHUB_SHA=head,REVIEWED_SUCCESSOR=head,GITHUB_RUN_ATTEMPT="1",
+                 GITHUB_RUN_NUMBER="7",GHCR_PULL_USERNAME="fixture",GHCR_PULL_TOKEN="fake",RTC_SUCCESSOR_CACHE_KEY="fake",
+                 CACHE_APPROVAL=json.dumps(approval))
+        if case=="rerun": env["GITHUB_RUN_ATTEMPT"]="2"
+        if case=="missing-reader": env["GHCR_PULL_TOKEN"]=""
+        sealed=[]
+        def place():
+            if case!="missing-receipt":
+                (Path(os.environ["CACHE_RECEIPT_DIRECTORY"])/("cache-placement-"+generation+".json")).write_bytes(exact)
+        def encrypt(tools,cmd,args,data):
+            sealed.append(data)
+            return b"age-encryption.org/v1\nsynthetic"
+        with patch.dict(os.environ,env,clear=True),patch.object(cache.subprocess,"check_output",return_value="bad" if case=="wrong-tree" else tree), \
+             patch.object(cache.trust,"install_age"),patch.object(cache.trust,"age_call",side_effect=encrypt),patch.object(cache.cache,"main",side_effect=place) as operation:
+            try: cache.dispatch()
+            except (ValueError,FileNotFoundError): assert case!="good"
+            else: assert case=="good"
+            assert operation.call_count==int(case in ("good","missing-receipt"))
+            assert (Path(tmp)/"rtc-cache-placement.age").exists()==(case=="good")
+            if case=="good": assert sealed[-1]==exact
+print("Private cache dispatch and precommit release checks passed synthetic success and refusal cases")
