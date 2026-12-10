@@ -33,24 +33,26 @@ for case in ("good","asset","deep-link","revision","cors","session"):
     with TemporaryDirectory() as tmp, patch.object(live,"fetch",side_effect=fetch):
         root=Path(tmp)
         host,web=Mock(),Mock()
-        host.observe.return_value={"image":"candidate"}
+        serving=[{"image":"candidate"}]
+        host.observe.side_effect=lambda **kwargs:serving[0]
+        host.restore.side_effect=lambda target,snapshot:serving.__setitem__(0,target)
         alias=[prior]
         web.observe.side_effect=lambda:alias[0]
         web.promote.side_effect=lambda target:alias.__setitem__(0,target)
-        record=dict(generation=generation,phase="recreated",prior=dict(host={"image":"old"},web=prior),
+        record=dict(generation=generation,phase="recreated",snapshot={},prior=dict(host={"image":"old"},web=prior),
                     candidate=dict(host=host.observe(),web=candidate))
         pair.durable(root/"rtc-pair.json",record)
         def verify():
             assert pair.read(root/"rtc-pair.json")["phase"]=="promoting"
             live.accepted(api,candidate,checks)
-        def compensate(path,record,host,web):
-            assert record["phase"]=="promoting"
-        with patch.object(pair,"recover_locked",side_effect=compensate) as recovery:
+        with patch.object(pair,"recover_locked",wraps=pair.recover_locked) as recovery:
             try: pair.transition(root,generation,host,web,recovery=False,acceptance=verify)
             except RuntimeError: assert case!="good"
             else: assert case=="good"
             assert recovery.call_count == int(case!="good")
-            assert (pair.read(root/"rtc-pair.json")["phase"]=="committed")== (case=="good")
+            assert pair.read(root/"rtc-pair.json")["phase"]==("committed" if case=="good" else "restored")
+            assert alias[0]==(candidate if case=="good" else prior)
+            assert serving[0]==record["candidate" if case=="good" else "prior"]["host"]
 
 approval=dict(head=head,tree=tree,dispatchNumber=7,reader="fixture",recipient="age1"+"q"*58,prior=prior,generation=generation)
 exact=(json.dumps(dict(tree=tree,generation=generation,release=head,web=prior),indent=2)+"\n").encode()
