@@ -631,6 +631,9 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
   assert.equal(lostRecreate.status, 1);
   assert.match(lostRecreate.stderr, /Incomplete SSH frame/);
   assert.equal(JSON.parse(readFileSync(journalFile)).phase, 'recreated');
+  const degraded = read();
+  degraded.containers.app.State.Health.Status = 'unhealthy';
+  save(degraded);
   checked('recover');
   assert.deepEqual(read().containers, prior);
   rmSync(journalFile);

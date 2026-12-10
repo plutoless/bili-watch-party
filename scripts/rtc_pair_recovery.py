@@ -225,11 +225,14 @@ def recover_locked(path, record, host, web):
     prior, candidate = record["prior"], record["candidate"]
     unhealthy = set()
     compensating = record["phase"] in ("recreating", "restoring-host")
-    live = host.observe(unhealthy=unhealthy if compensating else None)
+    observed_health = unhealthy if compensating or record["phase"] == "recreated" else None
+    live = host.observe(unhealthy=observed_health)
     alias = web.observe()
     known_host = live in (prior["host"], candidate["host"])
+    if record["phase"] == "armed":
+        require(live == prior["host"] and alias == prior["web"], "Predecessor drift")
     if record["phase"] == "recreated":
-        require(alias == prior["web"], "Web changed before promotion")
+        require(live == candidate["host"] and alias == prior["web"], "Recreated pair drift")
     if compensating:
         require(alias == prior["web"], "Web changed during host restoration")
         known_host = all(value in (prior["host"][key], candidate["host"][key]) for key, value in live.items())
@@ -242,12 +245,12 @@ def recover_locked(path, record, host, web):
     # Before a candidate alias is observed a timed-out promotion can still commit.
     require(record["phase"] != "promoting" or alias == candidate["web"], "Promotion outcome unresolved")
     if record["phase"] != "restoring-host":
-        if record["phase"] != "recreating":
+        if record["phase"] not in ("recreating", "recreated"):
             record["phase"] = "restoring-web"
             durable(path, record)
         if alias != prior["web"]:
             web.promote(prior["web"])
-        require(web.observe() == prior["web"] and host.observe(unhealthy=unhealthy if compensating else None) == live, "Restore fence changed")
+        require(web.observe() == prior["web"] and host.observe(unhealthy=observed_health) == live, "Restore fence changed")
         record["phase"] = "restoring-host"
         durable(path, record)
     if unhealthy or live != prior["host"]:
