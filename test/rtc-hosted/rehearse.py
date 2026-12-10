@@ -11,6 +11,7 @@ from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 
+from rtc_candidate_snapshot import candidate_render
 import rtc_pair_recovery as pair
 import rtc_pair_transport as transport
 
@@ -31,7 +32,7 @@ def blob(content, media):
     return {"digest": digest, "size": len(content), "mediaType": media}
 
 
-def image(side):
+def image(side, release=None):
     layer = io.BytesIO()
     with tarfile.open(fileobj=layer, mode="w") as archive:
         archive.add("node", arcname="node")
@@ -40,6 +41,8 @@ def image(side):
     layer_descriptor = blob(gzip.compress(raw), "application/vnd.docker.image.rootfs.diff.tar.gzip")
     config = {"architecture": "amd64", "os": "linux", "config": {"Env": ["PATH=/"], "Labels": {"fixture": side}},
               "rootfs": {"type": "layers", "diff_ids": ["sha256:" + pair.digest(raw)]}}
+    if release:
+        config["config"]["Env"].append("RELEASE_SHA=" + release)
     descriptor = blob(json.dumps(config).encode(), "application/vnd.docker.container.image.v1+json")
     media = "application/vnd.docker.distribution.manifest.v2+json"
     manifest = {"schemaVersion": 2, "mediaType": media, "config": descriptor, "layers": [layer_descriptor]}
@@ -204,14 +207,14 @@ def preview_boundary(prior, candidate, rollback, forward, compose, ref, nonce, p
 def main():
     registry = ThreadingHTTPServer(("127.0.0.1", 80), Registry)
     Thread(target=registry.serve_forever, daemon=True).start()
-    prior_ref, _ = image("prior")
-    candidate_ref, config_id = image("candidate")
-    # Keep both local digest references and the loopback-only source available during cutovers.
-    for side, ref in (("prior", prior_ref), ("candidate", candidate_ref)):
-        run([*docker, "tag", ref, "rtcfixture:" + side])
     tree = "7" * 40
     commit = f"tree {tree}\nauthor Fixture <f@example.org> 1 +0000\ncommitter Fixture <f@example.org> 1 +0000\n\nFixture\n"
     release = hashlib.sha1(f"commit {len(commit)}\0{commit}".encode()).hexdigest()
+    prior_ref, _ = image("prior")
+    candidate_ref, config_id = image("candidate", release)
+    # Keep both local digest references and the loopback-only source available during cutovers.
+    for side, ref in (("prior", prior_ref), ("candidate", candidate_ref)):
+        run([*docker, "tag", ref, "rtcfixture:" + side])
     manifest = "6" * 64
     nonce = os.urandom(32).hex()
     candidate, forward, _ = start("candidate", candidate_ref, prior_ref, release, manifest)
@@ -250,9 +253,14 @@ def main():
     for name in ("app", "caddy"):
         assert run([*compose, "exec", "-T", name, "/node", "read"]).strip() == name
     print("Verified exact paired recovery and both retained volume markers", flush=True)
-    marked, forward, _ = start("marked", candidate_ref, prior_ref, release, manifest, nonce)
-    marked["web"] = candidate["web"]
-    host.restore(prior["host"], rollback)
+    cache = dict(prior=prior["host"], snapshot=rollback, published=qualification["published"], release=release,
+                 store="containerd")
+    _, projection, forward = candidate_render(approvals, approvals, cache, docker, nonce,
+                                               dict(nonce=nonce, exclusiveWriters=True))
+    marked = dict(host=projection, web=candidate["web"])
+    host.snapshots = (*host.snapshots, (prior["host"]["app"]["directory"], forward))
+    assert host.observe() == prior["host"]
+    print("Projected the marked candidate without starting its App", flush=True)
     plan = {**plan, "candidate": marked, "candidateSnapshot": forward}
     preview_boundary(prior, marked, rollback, forward, compose, prior_ref, nonce, plan, enact)
     registry.shutdown()
