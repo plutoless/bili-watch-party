@@ -118,15 +118,22 @@ def test():
         print("Cache fixture passed two store paths, ten pre-pull refusals, loader rejection and post-pull alias drift")
 
 if __name__ == "__main__":
-    for scopes, login, allowed in ((["read:packages"],"reader",True), (["write:packages"],"reader",False),
-                                   (["read:packages"],"other",False), (["read:packages"]*2,"reader",False)):
+    for scopes, login, mode, allowed in (
+        (["read:packages"], "reader", "reader", True), (["write:packages"], "reader", "reader", False),
+        (["repo, write:packages, user:email"], "plutoless", "publisher", True),
+        (["write:packages"], "plutoless", "publisher", True),
+        (["write:packages"], "other", "publisher", False),
+        (["repo,,write:packages"], "plutoless", "publisher", False),
+        (["write:packages, repo extra"], "plutoless", "publisher", False),
+        ([], "plutoless", "publisher", False), (["repo"], "plutoless", "publisher", False),
+        (["read:packages"], "other", "reader", False), (["read:packages"]*2, "reader", "reader", False)):
         response = Mock(status=200, headers=Message())
         response.read.return_value = json.dumps({"login":login}).encode()
         for scope in scopes:
             response.headers["X-OAuth-Scopes"] = scope
         with patch.object(cache.http.client, "HTTPSConnection") as connection:
             connection.return_value.getresponse.return_value = response
-            try: cache.verify_reader("reader","ghp_fixture")
+            try: cache.verify_reader("plutoless" if mode == "publisher" else "reader", "ghp_fixture", mode)
             except RuntimeError: assert not allowed
             else: assert allowed
             connection.assert_called_once_with("api.github.com",timeout=15)

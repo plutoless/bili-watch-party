@@ -16,7 +16,8 @@ test('web stage dispatch cannot select any other release job', () => {
         { BILI_RTC_RELEASE_APPROVAL_SHA256: '' })).map(match => match[1]);
   }
   assert.deepEqual(selected({ cache_successor: github.sha }), ['cache_successor']);
-  for (const input of ['stage_successor_web','inspect_successor','pull_preflight','successor_writer','reuse_ghcr_publish_token'])
+  assert.deepEqual(selected({ cache_successor: github.sha, reuse_ghcr_publish_token: true }), ['cache_successor']);
+  for (const input of ['stage_successor_web','inspect_successor','pull_preflight','successor_writer'])
     assert.deepEqual(selected({ cache_successor: github.sha, [input]: true }), []);
   assert.deepEqual(selected({ cache_successor: github.sha }, {run_attempt: 2}), []);
   assert.deepEqual(selected({ cache_successor: 'wrong' }), []);

@@ -16,7 +16,7 @@ from rtc_pair_transport import private_record, receive, send, WebChannel
 import rtc_publication_receipt as publication
 
 
-def verify_reader(login, token):
+def verify_reader(login, token, credential="reader"):
     pair.require(re.fullmatch("[A-Za-z0-9][A-Za-z0-9-]{0,38}", login) and
                  re.fullmatch("ghp_[A-Za-z0-9]{1,100}", token), "Missing registry reader")
     conn = http.client.HTTPSConnection("api.github.com", timeout=15)
@@ -24,7 +24,12 @@ def verify_reader(login, token):
         conn.request("GET", "/user", headers={"Authorization": "Bearer " + token, "User-Agent": "rtc-cache-placement"})
         response = conn.getresponse()
         scopes = response.headers.get_all("X-OAuth-Scopes")
-        pair.require(response.status == 200 and scopes == ["read:packages"] and
+        pair.require(response.status == 200 and scopes and len(scopes) == 1, "Missing registry scopes")
+        values = [value.strip(" \t") for value in scopes[0].split(",")]
+        pair.require(all(re.fullmatch(r"[a-z][a-z0-9_]*(?::[a-z][a-z0-9_]*)?", value) for value in values)
+                     and len(set(values)) == len(values), "Malformed registry scopes")
+        pair.require(((credential == "reader" and values == ["read:packages"]) or
+                      (credential == "publisher" and login == "plutoless" and "write:packages" in values)) and
                      json.loads(response.read(65537))["login"] == login, "Unapproved registry reader")
     finally:
         conn.close()
@@ -99,7 +104,7 @@ def place(root, records, docker, request, web):
                      all(re.fullmatch("[0-9a-f]{64}", value) for value in source.values()), "Missing source pins")
         store = host.placement_store(prior["daemon"])
         pair.require(store == approval["store"], "Daemon store changed")
-        verify_reader(approval["reader"], request["token"])
+        verify_reader(approval["reader"], request["token"], approval.get("credential", "reader"))
         before = verify_prior(host, approval, web)
         ref, config = pub["imageRef"], pub["imageId"]
         def still_approved():

@@ -17,8 +17,10 @@ def dispatch():
     require = trust.require
     require(env["GITHUB_SHA"] == approval["head"] == env["REVIEWED_SUCCESSOR"] and
             env["GITHUB_RUN_ATTEMPT"] == "1" and int(env["GITHUB_RUN_NUMBER"]) == approval["dispatchNumber"] and
-            re.fullmatch("[0-9a-f]{64}", approval["generation"]) and env["GHCR_PULL_USERNAME"] == approval["reader"]
-            and env["GHCR_PULL_TOKEN"] and env["RTC_SUCCESSOR_CACHE_KEY"])
+            re.fullmatch("[0-9a-f]{64}", approval["generation"]) and env["CACHE_CREDENTIAL"] == approval.get("credential", "reader") and
+            ((env["CACHE_CREDENTIAL"] == "reader" and env["GHCR_PULL_USERNAME"] == approval["reader"]) or
+             (env["CACHE_CREDENTIAL"] == "publisher" and approval["reader"] == trust.OWNER))
+            and env["CACHE_TOKEN"] and env["RTC_SUCCESSOR_CACHE_KEY"])
     require(subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip() == approval["tree"])
     recipient = approval["recipient"]
     require(re.fullmatch("age1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{58}", recipient))

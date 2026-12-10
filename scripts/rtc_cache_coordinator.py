@@ -67,7 +67,7 @@ def main():
             require(env[var].strip(), "Missing SSH pin or dedicated key")
             path.write_text(env[var] + "\n")
             path.chmod(0o600)
-        place_and_retain(Path(env["CACHE_RECEIPT_DIRECTORY"]), env["CACHE_GENERATION"], head, tree, env["GHCR_PULL_TOKEN"], expected, web.observe,
+        place_and_retain(Path(env["CACHE_RECEIPT_DIRECTORY"]), env["CACHE_GENERATION"], head, tree, env["CACHE_TOKEN"], expected, web.observe,
                    user=env["DEPLOY_SSH_USER"], host=env["DEPLOY_SSH_HOST"], port=int(env["DEPLOY_SSH_PORT"] or 22),
                    key=key, known_hosts=pins)
 
