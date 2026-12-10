@@ -335,10 +335,12 @@ def check_predecessor(prior, candidate, snapshot, host, web, *, compare=False):
         require(volumes(prior["host"][name]) == volumes(candidate["host"][name]), "Volume change")
 
 
-def prepare(root, generation, prior, candidate, snapshot, host, web, *, forward):
+def prepare(root, generation, prior, candidate, snapshot, host, web, *, forward, guard=None):
     """Persist before backend cutover. The admission caller must authenticate both bound tuples."""
     require(re.fullmatch("[0-9a-f]{64}", generation), "Invalid generation")
     with locked(root) as (path, _):
+        if guard:
+            guard()
         require(not path.exists(), "Existing generation requires explicit retirement")
         check_predecessor(prior, candidate, snapshot, host, web)
         host.validate_marker(candidate["host"], forward)
@@ -347,8 +349,10 @@ def prepare(root, generation, prior, candidate, snapshot, host, web, *, forward)
         durable(path, dict(generation=generation, prior=prior, candidate=candidate, snapshot=snapshot, phase="armed"))
 
 
-def recreate(root, generation, plan, host, web, qualification):
+def recreate(root, generation, plan, host, web, qualification, guard=None):
     with locked(root) as (path, lock_fd):
+        if guard:
+            guard()
         record = read(path)
         require(record["generation"] == generation, "Stale generation")
         require(record["phase"] == "armed", "Recreate requires armed generation")
@@ -467,8 +471,10 @@ def recover_locked(path, record, host, web):
     durable(path, record)
 
 
-def transition(root, generation, host, web, *, recovery):
+def transition(root, generation, host, web, *, recovery, guard=None):
     with locked(root) as (path, _):
+        if guard:
+            guard()
         record = read(path)
         require(record["generation"] == generation, "Stale generation")
         if recovery:
@@ -526,6 +532,21 @@ class VercelPair:
                 and info["target"] == "production", "Deployment unavailable")
         markers = re.findall(rb'<meta name="watch-release" content="([0-9a-f]{40})">', self.request(""))
         require(len(markers) == 1, "Missing web revision")
+        return dict(id=deployment, release=markers[0].decode(), project=self.project, origin=self.origin)
+
+    def immutable_ready(self, deployment, bypass=""):
+        require(re.fullmatch("dpl_[A-Za-z0-9]+", deployment), "Invalid deployment ID")
+        info = json.loads(self.request("/v13/deployments/" + deployment))
+        require(info["id"] == deployment and info["projectId"] == self.project and info["readyState"] == "READY"
+                and info["target"] == "production" and re.fullmatch(r"[a-zA-Z0-9-]+\.vercel\.app", info["url"]),
+                "Immutable deployment unavailable")
+        require(re.fullmatch("[A-Za-z0-9_.-]*", bypass), "Invalid bypass credential")
+        headers = ('header = "x-vercel-protection-bypass: ' + bypass + '"\n').encode() if bypass else b""
+        body = subprocess.run(["curl", "--disable", "--silent", "--fail", "--proto", "=https", "--max-time", "20",
+                               "--config", "-", "https://" + info["url"] + "/"], input=headers,
+                              check=True, capture_output=True).stdout
+        markers = re.findall(rb'<meta name="watch-release" content="([0-9a-f]{40})">', body)
+        require(len(markers) == 1, "Missing immutable web marker")
         return dict(id=deployment, release=markers[0].decode(), project=self.project, origin=self.origin)
 
     def promote(self, target):

@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 import rtc_pair_recovery as pair
 
@@ -76,9 +77,11 @@ def verify_qualification(directory, plan):
     return config
 
 
-def host_session(root, approval_dir, docker, *, allowed=OPERATIONS):
+def host_session(root, approval_dir, docker, *, allowed=OPERATIONS, writer=False):
     request = receive(sys.stdin.buffer)
     fields = {"operation", "generation", "release", "tree"} if request.get("operation") == "compare" else {"operation", "generation"}
+    if writer:
+        fields = fields | {"priorWeb", "candidateWeb"}
     pair.require(set(request) == fields and request["operation"] in allowed,
                  "Unsupported RTC pair operation")
     generation = request["generation"]
@@ -91,11 +94,29 @@ def host_session(root, approval_dir, docker, *, allowed=OPERATIONS):
         for side, key in (("prior", "snapshot"), ("candidate", "candidateSnapshot"))], plan.get("recoveryIntent"))
     web = WebChannel(generation)
     op = request["operation"]
+    if writer:
+        pair.require(request["priorWeb"] == plan["prior"]["web"] and request["candidateWeb"] == plan["candidate"]["web"],
+                     "Approved web pair changed")
+    def authorize():
+        window = pair.read(approval_dir / "writer-window")
+        pair.require(window["generation"] == generation and plan["recoveryIntent"]["exclusiveWriters"] is True
+                     and window["exclusiveWriter"] is True and window["idleConfirmed"] is True, "Unapproved window")
+        if op != "recover":
+            pair.require(window["start"] <= time.time() < window["end"], "Inactive cutover window")
+        if op in ("compare", "prepare", "recreate"):
+            from rtc_cache_host import verify_prior
+            verify_prior(host, {"prior": plan["prior"]["host"], "web": plan["prior"]["web"],
+                                "volumes": plan["volumes"], "serviceIds": plan["serviceIds"]}, web)
+            pair.require(host.placement_store(plan["prior"]["host"]["daemon"]) == plan["store"], "Store changed")
+
+    guard = authorize if writer else None
     if op == "compare":
         pair.require(plan["candidate"]["host"]["app"]["release"] == plan["candidate"]["web"]["release"] == request["release"]
                      and plan["qualification"]["tree"] == request["tree"], "Successor revision mismatch")
         # Read the existing writer lock without creating a journal or a lock file.
         with pair.locked(root, shared=True) as (path, _):
+            if guard:
+                guard()
             pair.require(not path.exists(), "Existing generation requires explicit retirement")
             config = verify_qualification(approval_dir, plan)
             pair.check_predecessor(plan["prior"], plan["candidate"], plan["snapshot"], host, web, compare=True)
@@ -103,11 +124,11 @@ def host_session(root, approval_dir, docker, *, allowed=OPERATIONS):
             host.verify_placed_image(plan["candidate"]["host"], config)
     elif op == "prepare":
         verify_qualification(approval_dir, plan)
-        pair.prepare(root, generation, plan["prior"], plan["candidate"], plan["snapshot"], host, web, forward=plan["candidateSnapshot"])
+        pair.prepare(root, generation, plan["prior"], plan["candidate"], plan["snapshot"], host, web, forward=plan["candidateSnapshot"], guard=guard)
     elif op == "recreate":
-        pair.recreate(root, generation, plan, host, web, lambda: verify_qualification(approval_dir, plan))
+        pair.recreate(root, generation, plan, host, web, lambda: verify_qualification(approval_dir, plan), guard=guard)
     else:
-        pair.transition(root, generation, host, web, recovery=op == "recover")
+        pair.transition(root, generation, host, web, recovery=op == "recover", guard=guard)
     send(sys.stdout.buffer, {"generation": generation, "verb": "done"})
 
 
@@ -122,7 +143,7 @@ def pinned_ssh(user, host, port, key, known_hosts, command):
             "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", user + "@" + host, command]
 
 
-def coordinate(operation, generation, prior_web, candidate_web, web, *, user, host, port, key, known_hosts, revision=None):
+def coordinate(operation, generation, prior_web, candidate_web, web, *, user, host, port, key, known_hosts, revision=None, writer=False):
     pair.require(operation in OPERATIONS and re.fullmatch("[0-9a-f]{64}", generation), "Invalid operation")
     args = pinned_ssh(user, host, port, key, known_hosts, REMOTE)
     # SSH receives neither deployment tokens nor arbitrary runner environment/forwarding config.
@@ -130,6 +151,8 @@ def coordinate(operation, generation, prior_web, candidate_web, web, *, user, ho
                           env={"PATH": os.environ["PATH"], "LC_ALL": "C"}) as ssh:
         try:
             request = {"generation": generation, "operation": operation}
+            if writer:
+                request.update(priorWeb=prior_web, candidateWeb=candidate_web)
             if operation == "compare":
                 release, tree = revision
                 request.update(release=release, tree=tree)

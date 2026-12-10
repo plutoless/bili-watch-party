@@ -6,6 +6,10 @@ on:
     types: [closed]
   workflow_dispatch:
     inputs:
+      successor_writer:
+        description: Execute the separately approved successor cutover or journal recovery
+        type: string
+        required: false
       stage_successor_web:
         description: Stage only the approved successor web at the exact current main SHA
         type: string
@@ -45,7 +49,7 @@ jobs:
   verify:
     # Fork PR closures use this trusted workflow. Never check out the PR head.
     if: >-
-      !inputs.stage_successor_web && !inputs.inspect_successor && (!inputs.pull_preflight && !inputs.pull_cache_observation && !inputs.cached_loader_preflight && !inputs.cached_loader_first_start_diagnostic) && (
+      !inputs.successor_writer && !inputs.stage_successor_web && !inputs.inspect_successor && (!inputs.pull_preflight && !inputs.pull_cache_observation && !inputs.cached_loader_preflight && !inputs.cached_loader_first_start_diagnostic) && (
       (github.event_name == 'pull_request_target' &&
        github.event.pull_request.merged == true &&
        github.event.pull_request.base.ref == 'main') ||
@@ -102,7 +106,7 @@ jobs:
 
   deploy:
     needs: verify
-    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.stage_successor_web && !inputs.inspect_successor && !inputs.pull_preflight && !inputs.pull_cache_observation && !inputs.cached_loader_preflight && !inputs.cached_loader_first_start_diagnostic && needs.verify.result == 'success' && needs.verify.outputs.docs_only != 'true' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.successor_writer && !inputs.stage_successor_web && !inputs.inspect_successor && !inputs.pull_preflight && !inputs.pull_cache_observation && !inputs.cached_loader_preflight && !inputs.cached_loader_first_start_diagnostic && needs.verify.result == 'success' && needs.verify.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: production
@@ -169,7 +173,7 @@ jobs:
 
   pull_preflight:
     if: >-
-      !inputs.stage_successor_web && !inputs.inspect_successor && github.event_name == 'workflow_dispatch' &&
+      !inputs.successor_writer && !inputs.stage_successor_web && !inputs.inspect_successor && github.event_name == 'workflow_dispatch' &&
       (inputs.pull_preflight != (inputs.pull_cache_observation || inputs.cached_loader_preflight)) &&
       !(inputs.pull_cache_observation && inputs.cached_loader_preflight) && !inputs.reuse_ghcr_publish_token &&
       (!inputs.cached_loader_first_start_diagnostic || inputs.cached_loader_preflight) &&
@@ -206,7 +210,7 @@ jobs:
 
   compare_successor:
     if: >-
-      !inputs.stage_successor_web && github.event_name == 'workflow_dispatch' && inputs.inspect_successor == github.sha &&
+      !inputs.successor_writer && !inputs.stage_successor_web && github.event_name == 'workflow_dispatch' && inputs.inspect_successor == github.sha &&
       github.repository == 'plutoless/bili-watch-party' && github.ref == 'refs/heads/main' &&
       github.actor == 'plutoless' && github.triggering_actor == 'plutoless' && github.run_attempt == 1 &&
       !inputs.reuse_ghcr_publish_token && !inputs.pull_preflight && !inputs.pull_cache_observation &&
@@ -241,7 +245,7 @@ jobs:
 
   stage_successor_web:
     if: >-
-      github.event_name == 'workflow_dispatch' && inputs.stage_successor_web == github.sha &&
+      !inputs.successor_writer && github.event_name == 'workflow_dispatch' && inputs.stage_successor_web == github.sha &&
       github.repository == 'plutoless/bili-watch-party' && github.ref == 'refs/heads/main' &&
       github.actor == 'plutoless' && github.triggering_actor == 'plutoless' && github.run_attempt == 1 &&
       !inputs.inspect_successor && !inputs.reuse_ghcr_publish_token && !inputs.pull_preflight &&
@@ -280,3 +284,39 @@ jobs:
           if-no-files-found: error
           retention-days: 1
           overwrite: false
+
+  successor_writer:
+    if: >-
+      github.event_name == 'workflow_dispatch' && (inputs.successor_writer == 'cutover' || inputs.successor_writer == 'recover') &&
+      github.repository == 'plutoless/bili-watch-party' && github.ref == 'refs/heads/main' &&
+      github.actor == 'plutoless' && github.triggering_actor == 'plutoless' && github.run_attempt == 1 &&
+      !inputs.stage_successor_web && !inputs.inspect_successor && !inputs.reuse_ghcr_publish_token && !inputs.pull_preflight &&
+      !inputs.pull_cache_observation && !inputs.cached_loader_preflight && !inputs.cached_loader_first_start_diagnostic
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment:
+      name: production
+      deployment: false
+    concurrency:
+      group: production-release
+      queue: max
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Execute approved generation
+        run: python3 -B scripts/write-rtc-successor.py
+        env:
+          WRITER_MODE: ${{ inputs.successor_writer }}
+          WRITER_APPROVAL: ${{ secrets.RTC_SUCCESSOR_WRITER_APPROVAL }}
+          RTC_SUCCESSOR_WRITER_KEY: ${{ secrets.RTC_SUCCESSOR_WRITER_KEY }}
+          DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
+          DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
+          DEPLOY_SSH_PORT: ${{ vars.DEPLOY_SSH_PORT }}
+          DEPLOY_SSH_KNOWN_HOSTS: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}
+          WEB_ORIGIN: ${{ vars.WEB_ORIGIN }}
+          VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID }}
+          VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID }}
+          VERCEL_TOKEN: ${{ secrets.RTC_SUCCESSOR_WRITER_VERCEL_TOKEN }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}

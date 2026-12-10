@@ -61,3 +61,25 @@ def _seal(records, placement, stage, stage_approval, prior_web, inspect_ready, r
     host.validate_marker(projected, snapshot)
     payload = json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()
     return pair.digest(payload), payload
+
+
+def install(directory, records, generation, payload):
+    """Trusted host-side custody only. Publishing the digest file last makes partial copies inert."""
+    from rtc_trial_receipt import require_private_bytes, write_private_bytes
+    pair.private(directory, 0o700)
+    pair.private(records, 0o700)
+    pair.require(pair.digest(payload) == generation, "Generation digest changed")
+    plan = json.loads(payload)
+    pair.require(json.dumps(plan, sort_keys=True, separators=(",", ":")).encode() == payload, "Noncanonical plan")
+    verify_qualification(records, plan)
+    def retain(pin, data):
+        pair.require(pair.digest(data) == pin, "Private digest mismatch")
+        try:
+            write_private_bytes(directory / pin, data)
+        except FileExistsError:
+            require_private_bytes(directory / pin, data)
+    for key in ("qualified", "published"):
+        pin = plan["qualification"][key]
+        private_record(records, pin)
+        retain(pin, (records / pin).read_bytes())
+    retain(generation, payload)

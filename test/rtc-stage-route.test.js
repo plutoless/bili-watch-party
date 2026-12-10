@@ -5,7 +5,7 @@ import test from 'node:test';
 test('web stage dispatch cannot select any other release job', () => {
   const workflow = readFileSync('.github/workflows/release.yml', 'utf8');
   const conditions = [...workflow.matchAll(/^  (\w+):\n(?:    (?:#.*|needs: verify)\n)*    if: (?:>-\n([\s\S]*?)\n    runs-on:|\$\{\{ (.*) \}\})/gm)];
-  assert.deepEqual(conditions.map(match => match[1]), ['verify', 'deploy', 'pull_preflight', 'compare_successor', 'stage_successor_web']);
+  assert.deepEqual(conditions.map(match => match[1]), ['verify', 'deploy', 'pull_preflight', 'compare_successor', 'stage_successor_web', 'successor_writer']);
   const github = { event_name: 'workflow_dispatch', sha: 'a'.repeat(40), ref: 'refs/heads/main',
     repository: 'plutoless/bili-watch-party', actor: 'plutoless', triggering_actor: 'plutoless', run_attempt: 1,
     event: { pull_request: { merged: true, base: { ref: 'main' } } } };
@@ -15,6 +15,17 @@ test('web stage dispatch cannot select any other release job', () => {
         { ...github, ...changes }, inputs, { verify: { result: 'success', outputs: {} } },
         { BILI_RTC_RELEASE_APPROVAL_SHA256: '' })).map(match => match[1]);
   }
+  for (const mode of ['cutover', 'recover']) {
+    const writer = { successor_writer: mode };
+    assert.deepEqual(selected(writer), ['successor_writer']);
+    for (const conflict of ['stage_successor_web', 'inspect_successor', 'reuse_ghcr_publish_token', 'pull_preflight',
+      'pull_cache_observation', 'cached_loader_preflight', 'cached_loader_first_start_diagnostic']) {
+      assert.deepEqual(selected({ ...writer, [conflict]: github.sha }), []);
+    }
+    for (const changed of [{ run_attempt: 2 }, { actor: 'other' }, { event_name: 'pull_request_target' }])
+      assert.deepEqual(selected(writer, changed), []);
+  }
+  assert.deepEqual(selected({ successor_writer: 'other' }), []);
   const stage = { stage_successor_web: github.sha };
   assert.deepEqual(selected(stage), ['stage_successor_web']);
   for (const conflict of ['inspect_successor', 'reuse_ghcr_publish_token', 'pull_preflight', 'pull_cache_observation',
