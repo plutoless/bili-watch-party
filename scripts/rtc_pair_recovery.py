@@ -77,15 +77,51 @@ class ComposePair:
     def run(self, *args):
         return subprocess.run([*self.docker, *args], check=True, capture_output=True).stdout
 
+    def serving_app(self, apps, caddy):
+        # The extra instance is outside Compose only for the rehearsed CLI and label shape.
+        require(self.run("compose", "version", "--short").decode().strip().lstrip("v") == "5.8.1",
+                "Unqualified Compose preview isolation")
+        prefix = "com.docker.compose."
+
+        def owned(item, service):
+            labels = item["Config"]["Labels"]
+            return (labels.get(prefix + "project") == self.project and labels.get(prefix + "service") == service
+                    and labels.get(prefix + "oneoff") == "False" and labels.get(prefix + "container-number") == "1"
+                    and labels.get(prefix + "project.working_dir") and labels.get(prefix + "project.config_files")
+                    and re.fullmatch("[0-9a-f]{64}", labels.get(prefix + "config-hash", "")))
+
+        candidates = [item for item in apps if owned(item, "app")]
+        require(len(candidates) == 1 and owned(caddy, "caddy"), "Ambiguous Compose ownership")
+        app, = candidates
+        preview, = [item for item in apps if item is not app]
+        labels = {k: v for k, v in preview["Config"]["Labels"].items() if k.startswith(prefix)}
+        require(set(labels) == {prefix + k for k in ("project", "service", "version")}
+                and labels[prefix + "project"] == self.project and labels[prefix + "service"] == "app"
+                and preview["HostConfig"]["NetworkMode"] == "host", "Unexpected additional App")
+        inherited = json.loads(self.run("image", "inspect", "--format", "{{json .Config.Labels}}", preview["Image"]))
+        require(all(inherited.get(k) == v for k, v in labels.items()), "Additional App labels are not inherited")
+        require(not ({m["Source"] for m in preview["Mounts"] if m.get("Source")} &
+                     {m["Source"] for item in (app, caddy) for m in item["Mounts"] if m.get("Source")}),
+                "Additional App shares a deployment mount")
+        require(caddy["HostConfig"]["NetworkMode"] == "container:" + app["Id"], "Ambiguous serving namespace")
+        upstreams = json.loads(self.run("exec", caddy["Id"], "wget", "-T", "3", "-qO-",
+                                        "http://127.0.0.1:2019/reverse_proxy/upstreams"))
+        require([entry["address"] for entry in upstreams] == ["127.0.0.1:3000"], "Ambiguous serving upstream")
+        return app
+
     def observe(self, *, unhealthy=None):
         daemon = self.run("info", "--format", "{{.ID}}").decode().strip()
         require(daemon, "Deployment daemon unavailable")
         result = {"daemon": daemon, "project": self.project}
+        services = {}
         for service in ("app", "caddy"):
             ids = self.run("ps", "--all", "--no-trunc", "-q", "--filter", "label=com.docker.compose.project=" + self.project,
                            "--filter", "label=com.docker.compose.service=" + service).decode().split()
-            require(len(ids) == 1, "Ambiguous live service")
-            item, = json.loads(self.run("inspect", ids[0]))
+            require(len(ids) == 1 or (service == "app" and len(ids) == 2), "Ambiguous live service")
+            services[service] = [json.loads(self.run("inspect", cid))[0] for cid in ids]
+        if len(services["app"]) == 2:
+            services["app"] = [self.serving_app(services["app"], services["caddy"][0])]
+        for service, (item,) in services.items():
             config = item["Config"]
             labels = config["Labels"]
             env = dict(entry.split("=", 1) for entry in config["Env"])
