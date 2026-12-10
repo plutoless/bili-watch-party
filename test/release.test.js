@@ -495,7 +495,10 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
   copyFileSync('test/rtc-pair-ssh-fixture.py', join(root, 'ssh'));
   chmodSync(join(root, 'ssh'), 0o700);
   let generation;
-  const sha = digit => digit.repeat(40);
+  const tree = '7'.repeat(40);
+  const commit = `tree ${tree}\nauthor Fixture <fixture@example.org> 1 +0000\ncommitter Fixture <fixture@example.org> 1 +0000\n\nCandidate\n`;
+  const candidateSha = createHash('sha1').update('commit ' + Buffer.byteLength(commit) + '\0' + commit).digest('hex');
+  const sha = digit => digit === '2' ? candidateSha : digit.repeat(40);
   const image = digit => 'sha256:' + digit.repeat(64);
   const manifest = '6'.repeat(64);
   const project = 'prj_fixture';
@@ -529,6 +532,8 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
   };
   const prior = containers(sha('1'), image('3'));
   const next = containers(sha('2'), image('8'));
+  const registryRef = 'ghcr.io/plutoless/bili-watch-party@' + image('4');
+  next.app.Config.Image = registryRef;
   const web = digit => ({ id: 'dpl_' + sha(digit), release: sha(digit), project, origin });
   const page = digit => '<meta name="watch-release" content="' + sha(digit) + '">';
   const initial = { backend: sha('1'), liveId: web('1').id, candidate: page('2'), pages: { [web('1').id]: page('1') },
@@ -542,6 +547,17 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
   writeFileSync(path, config, { mode: 0o600 });
   const digest = bytes => createHash('sha256').update(bytes).digest('hex');
   const intent = { snapshot: { path, sha256: digest(config), effective: digest(config + '\n') } };
+  const qualified = { sourceSha: candidateSha, imageId: image('8'), manifestSha256: manifest,
+    platform: 'linux/amd64', uid: 1000, positive: 'accepted', wrongDigest: 'refused', playbackReceipts: true };
+  const published = { sourceSha: candidateSha, imageId: image('8'), manifestSha256: manifest,
+    imageRef: registryRef, packageId: '123' };
+  function receipt(data) {
+    const bytes = JSON.stringify(data);
+    const pin = digest(bytes);
+    writeFileSync(join(approvals, pin), bytes, { mode: 0o600 });
+    return pin;
+  }
+  intent.qualification = { tree, commit, qualified: receipt(qualified), published: receipt(published) };
   const intentPath = join(root, 'fixture-intent');
   writeFileSync(intentPath, JSON.stringify(intent));
   for (const [key, live, digit] of [['candidate', next, '2'], ['prior', prior, '1']]) {
@@ -551,6 +567,28 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
   writeFileSync(intentPath, JSON.stringify(intent));
   generation = digest(JSON.stringify(intent));
   writeFileSync(join(approvals, generation), JSON.stringify(intent), { mode: 0o600 });
+  function expectRefusal(approved, reason) {
+    const pin = receipt(approved);
+    const before = read();
+    const refused = run('prepare', pin);
+    assert.equal(refused.status, 1, 'prepare must reject invalid admission evidence');
+    assert.match(refused.stderr, reason);
+    assert.equal(existsSync(join(journalRoot, 'rtc-pair.json')), false);
+    assert.deepEqual(read().containers, before.containers);
+    assert.equal(read().liveId, before.liveId);
+    assert.deepEqual(read().stages.filter(s => ['promote', 'restore-web', 'restore-owned-compose'].includes(s)), []);
+  }
+  save(initial);
+  for (const [field, value] of Object.entries({ sourceSha: sha('1'), imageId: image('3'),
+    manifestSha256: '0'.repeat(64), platform: 'linux/arm64', playbackReceipts: false })) {
+    const stale = receipt({ ...qualified, [field]: value });
+    expectRefusal({ ...intent, qualification: { ...intent.qualification, qualified: stale } }, /Qualification mismatch/);
+  }
+  const wrongPublication = receipt({ ...published, imageRef: 'ghcr.io/plutoless/bili-watch-party@' + image('9') });
+  expectRefusal({ ...intent, qualification: { ...intent.qualification, published: wrongPublication } }, /Publication mismatch/);
+  expectRefusal({ ...intent, qualification: { ...intent.qualification, tree: sha('1') } }, /Source tree mismatch/);
+  save({ ...initial, containers: next });
+  expectRefusal(intent, /Predecessor drift/);
   const reused = structuredClone(prior);
   reused.caddy.Config.Labels['com.docker.compose.project.working_dir'] = '/fixture/older-release';
   save({ ...initial, containers: reused });

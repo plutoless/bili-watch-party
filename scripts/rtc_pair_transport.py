@@ -1,4 +1,5 @@
 """Internal SSH transport for a previously approved RTC pair. No workflow dispatch entry."""
+import hashlib
 import json
 import os
 import re
@@ -42,6 +43,36 @@ class WebChannel:
         pair.require(self.request("promote", target=target) is True, "Web promotion unavailable")
 
 
+def private_record(directory, pin):
+    pair.require(isinstance(pin, str) and re.fullmatch("[0-9a-f]{64}", pin), "Invalid private record pin")
+    path = directory / pin
+    pair.private(path, 0o600)
+    payload = path.read_bytes()
+    pair.require(pair.digest(payload) == pin, "Private record digest mismatch")
+    return json.loads(payload)
+
+
+def verify_qualification(directory, plan):
+    """Consume the private build and publication receipts selected by the approval custodian."""
+    proof = plan["qualification"]
+    app = plan["candidate"]["host"]["app"]
+    commit = proof["commit"].encode()
+    tree = proof["tree"]
+    pair.require(re.fullmatch("[0-9a-f]{40}", tree) and commit.startswith(f"tree {tree}\n".encode()) and
+                 hashlib.sha1(f"commit {len(commit)}\0".encode() + commit).hexdigest() == app["release"],
+                 "Source tree mismatch")
+    identity = {"sourceSha": app["release"], "imageId": app["image"], "manifestSha256": app["manifest"]}
+    qualified = private_record(directory, proof["qualified"])
+    expected = dict(identity, platform="linux/amd64", uid=1000, positive="accepted", wrongDigest="refused")
+    pair.require(all(qualified.get(k) == v for k, v in expected.items()) and
+                 qualified.get("playbackReceipts") is True and re.fullmatch("sha256:[0-9a-f]{64}", app["image"])
+                 and re.fullmatch("[0-9a-f]{64}", app["manifest"]), "Qualification mismatch")
+    published = private_record(directory, proof["published"])
+    pair.require(all(published.get(k) == v for k, v in identity.items()) and published.get("imageRef") == app["ref"]
+                 and re.fullmatch(r"ghcr\.io/plutoless/bili-watch-party@sha256:[0-9a-f]{64}", app["ref"])
+                 and re.fullmatch("[1-9][0-9]{0,14}", published.get("packageId", "")), "Publication mismatch")
+
+
 def host_session(root, approval_dir, docker):
     request = receive(sys.stdin.buffer)
     pair.require(set(request) == {"operation", "generation"} and request["operation"] in OPERATIONS,
@@ -50,15 +81,12 @@ def host_session(root, approval_dir, docker):
     pair.require(isinstance(generation, str) and re.fullmatch("[0-9a-f]{64}", generation), "Invalid generation")
     # Prepared separately by the admission custodian. No paths, selectors or plan supplied over SSH.
     pair.private(approval_dir, 0o700)
-    path = approval_dir / generation
-    pair.private(path, 0o600)
-    payload = path.read_bytes()
-    pair.require(pair.digest(payload) == generation, "Private intent digest mismatch")
-    plan = json.loads(payload)
+    plan = private_record(approval_dir, generation)
     host = pair.ComposePair(plan["prior"]["host"]["project"], docker)
     web = WebChannel(generation)
     op = request["operation"]
     if op == "prepare":
+        verify_qualification(approval_dir, plan)
         pair.prepare(root, generation, plan["prior"], plan["candidate"], plan["snapshot"], host, web)
     else:
         pair.transition(root, generation, host, web, recovery=op == "recover")
