@@ -186,8 +186,9 @@ for actor in ("foreign", "plutoless"):
         assert kwargs["direct_mode"] == "cutover" and kwargs["revision"] == (head, tree)
         assert kwargs["key"].read_text().strip() == "old-deploy-key"
         calls.append(op)
-    with patch.object(writer.subprocess, "check_output", side_effect=git), patch.object(writer, "coordinate", side_effect=direct_call), \
+    with patch.object(writer.rtc_direct_tools, "deliver") as delivery, patch.object(writer.subprocess, "check_output", side_effect=git), patch.object(writer, "coordinate", side_effect=direct_call), \
          patch.object(writer.rtc_live_checks, "backend"), patch.object(pair.VercelPair, "immutable_ready", side_effect=ready):
         try: writer.run(owner_env | dict(GITHUB_ACTOR=actor), direct=True)
         except RuntimeError: assert actor == "foreign"
     assert calls == ([] if actor == "foreign" else ["compare", "prepare", "recreate", "promote"])
+    assert delivery.call_count == int(actor == "plutoless")

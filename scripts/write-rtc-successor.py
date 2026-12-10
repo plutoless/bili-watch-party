@@ -1,5 +1,6 @@
 """Protected single-generation writer. Window custody and the journal are enforced by the forced host command."""
 import json
+import rtc_direct_tools
 import rtc_live_checks
 import os
 from pathlib import Path
@@ -38,6 +39,10 @@ def run(env, *, direct=False):
             require(env[var].strip(), "Missing writer identity")
             path.write_text(env[var]+"\n")
             path.chmod(0o600)
+        if direct and mode == "cutover":
+            current()
+            rtc_direct_tools.deliver(head, tree, user=env["DEPLOY_SSH_USER"], host=env["DEPLOY_SSH_HOST"],
+                                     port=int(env["DEPLOY_SSH_PORT"] or 22), key=key, known_hosts=pins)
         def invoke(operation):
             coordinate(operation,approval["generation"],prior,candidate,web,user=env["DEPLOY_SSH_USER"],
                        host=env["DEPLOY_SSH_HOST"],port=int(env["DEPLOY_SSH_PORT"] or 22),key=key,known_hosts=pins,
