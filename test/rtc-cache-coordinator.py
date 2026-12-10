@@ -111,6 +111,15 @@ place_and_retain(root,sys.argv[3],sys.argv[4],sys.argv[5],"ghp_fixture",web,lamb
             return plans.seal(root,records,placed,receipt,binding,web,ready,render,exclusive_writers=True)
         first, data=seal()
         assert first == plans.pair.digest(data) and first != seal()[0]
+        installed = root / "pair-approvals"
+        installed.mkdir(mode=0o700)
+        plans.install(installed, records, first, data)
+        plans.install(installed, records, first, data)
+        assert (installed / first).read_bytes() == data
+        assert set(p.name for p in installed.iterdir()) == {first,build,pub}
+        try: plans.install(installed, records, first, data + b" ")
+        except RuntimeError: pass
+        else: raise AssertionError("Changed plan installed")
         plan=json.loads(data)
         assert plan["candidateSnapshot"]["nonce"] == plan["recoveryIntent"]["nonce"] and plan["placement"]==json.loads(placed.read_bytes())
         for bad in (dict(stage,prior="dpl_foreign"),dict(stage,publicationRun=98),dict(stage,tree=head)):
