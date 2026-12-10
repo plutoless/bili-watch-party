@@ -15,6 +15,10 @@ from contextlib import contextmanager
 from pathlib import Path
 
 
+NONCE_LABEL = "org.bili-watch-party.recovery-intent"
+PREFIX = "com.docker.compose."
+
+
 def require(ok, reason):
     if not ok:
         raise RuntimeError(reason)
@@ -69,7 +73,8 @@ def digest(data):
 class ComposePair:
     """Inspect both live services and restore a previously captured private Compose snapshot."""
 
-    def __init__(self, project, docker, snapshots=()):
+    def __init__(self, project, docker, snapshots=(), intent=None):
+        self.intent = intent
         self.snapshots = snapshots
         self.project = project
         # The release transport supplies the already pinned deployment daemon selector.
@@ -80,7 +85,7 @@ class ComposePair:
 
     def serving_app(self, apps, caddy):
         # The extra instance is outside Compose only for the rehearsed CLI and label shape.
-        require(self.run("compose", "version", "--short").decode().strip().lstrip("v") == "5.8.1",
+        require(self.run("compose", "version", "--short").decode().strip().lstrip("v") in (("2.40.3+ds2-0ubuntu2",) if self.intent else ("5.8.1",)),
                 "Unqualified Compose preview isolation")
         prefix = "com.docker.compose."
 
@@ -110,48 +115,96 @@ class ComposePair:
         require([entry["address"] for entry in upstreams] == ["127.0.0.1:3000"], "Ambiguous serving upstream")
         return app
 
+    def inventory(self):
+        ids = self.run("ps", "--all", "--no-trunc", "-q", "--filter", "label=" + PREFIX + "project=" + self.project).decode().split()
+        require(2 <= len(ids) <= 4 and all(re.fullmatch("[0-9a-f]{64}", cid) for cid in ids), "Ambiguous project inventory")
+        items = json.loads(self.run("inspect", *ids))
+        require({item["Id"] for item in items} == set(ids), "Project inventory changed")
+        return {item["Id"]: item for item in items}
+
+    @staticmethod
+    def preview_pin(item):
+        state = item["State"]
+        require(state["Running"] and item["HostConfig"]["NetworkMode"] == "host", "Preview changed")
+        fields = [item[k] for k in ("Id", "Name", "Image", "Config", "HostConfig", "Mounts", "RestartCount")]
+        return digest(json.dumps([*fields, state["StartedAt"]], sort_keys=True).encode())
+
+    def original_services(self, inventory, *, healthy):
+        remaining = inventory.copy()
+        preview = None
+        if "preview" in self.intent:
+            pin = self.intent["preview"]
+            preview = remaining.pop(pin["id"], None)
+            require(preview and self.preview_pin(preview) == pin["identity"], "Approved preview changed")
+        require(len(remaining) == 2, "Ambiguous live service")
+        services = {}
+        for item in remaining.values():
+            labels = item["Config"]["Labels"]
+            service = labels.get(PREFIX + "service")
+            require(service in ("app", "caddy") and labels.get(PREFIX + "project") == self.project
+                    and item["Name"] == f"/{self.project}-{service}-1" and labels.get(PREFIX + "oneoff") == "False"
+                    and labels.get(PREFIX + "container-number") == "1", "Foreign Compose service")
+            services[service] = item
+        require(set(services) == {"app", "caddy"}, "Ambiguous live service")
+        app, caddy = services["app"], services["caddy"]
+        if preview is not None and healthy:
+            self.serving_app([app, preview], caddy)
+        return app, caddy
+
     def observe(self, *, unhealthy=None, compare=False):
+        if self.intent:
+            inventory = self.inventory()
+            app, caddy = self.original_services(inventory, healthy=unhealthy is None)
+            services = {"app": [app], "caddy": [caddy]}
+        else:
+            services = {}
+            for service in ("app", "caddy"):
+                ids = self.run("ps", "--all", "--no-trunc", "-q", "--filter", "label=com.docker.compose.project=" + self.project,
+                               "--filter", "label=com.docker.compose.service=" + service).decode().split()
+                require(len(ids) == 1 or (compare and service == "app" and len(ids) == 2), "Ambiguous live service")
+                services[service] = [json.loads(self.run("inspect", cid))[0] for cid in ids]
+            if len(services["app"]) == 2:
+                services["app"] = [self.serving_app(services["app"], services["caddy"][0])]
+        return self.identify(services, unhealthy)
+
+    def identify(self, services, unhealthy):
         daemon = self.run("info", "--format", "{{.ID}}").decode().strip()
         require(daemon, "Deployment daemon unavailable")
         result = {"daemon": daemon, "project": self.project}
-        services = {}
-        for service in ("app", "caddy"):
-            ids = self.run("ps", "--all", "--no-trunc", "-q", "--filter", "label=com.docker.compose.project=" + self.project,
-                           "--filter", "label=com.docker.compose.service=" + service).decode().split()
-            require(len(ids) == 1 or (compare and service == "app" and len(ids) == 2), "Ambiguous live service")
-            services[service] = [json.loads(self.run("inspect", cid))[0] for cid in ids]
-        if len(services["app"]) == 2:
-            services["app"] = [self.serving_app(services["app"], services["caddy"][0])]
         for service, (item,) in services.items():
-            config = item["Config"]
-            labels = config["Labels"]
-            env = dict(entry.split("=", 1) for entry in config["Env"])
-            require(labels["com.docker.compose.project"] == self.project
-                    and labels["com.docker.compose.service"] == service, "Unexpected live service")
             healthy = item["State"]["Status"] == "running" and (
                 service != "app" or item["State"].get("Health", {}).get("Status") == "healthy")
             if not healthy:
                 require(unhealthy is not None, "Deployment service unhealthy")
                 unhealthy.add(service)
-            mounts = sorted((m["Destination"], m["Type"], m.get("Name") or m.get("Source", ""), m["RW"])
-                            for m in item["Mounts"])
-            require(any(dst == "/data" and kind == "volume" and rw for dst, kind, _, rw in mounts),
-                    "Persistent data volume unavailable")
-            identity = {"image": item["Image"], "ref": config["Image"], "mounts": [list(m) for m in mounts],
-                        "directory": labels["com.docker.compose.project.working_dir"],
-                        "config": labels["com.docker.compose.config-hash"],
-                        "environment": digest(json.dumps(sorted(config["Env"])).encode())}
-            if service == "app":
-                require(env.get("BILI_RTC_RUNTIME") == "owned" and
-                        re.fullmatch("[0-9a-f]{64}", env.get("BILI_RTC_RUNTIME_SHA256", "")) and
-                        item["Path"] == "node" and item["Args"] == ["/app/src/server.js"] and
-                        all(dst not in ("/", "/opt", "/opt/bili-rtc") and not dst.startswith("/opt/bili-rtc/")
-                            for dst, *_ in mounts), "Owned RTC App verification failed")
-                identity.update(release=env["RELEASE_SHA"], manifest=env["BILI_RTC_RUNTIME_SHA256"])
-            else:
+            identity = self.service_identity(item, service)
+            if service == "caddy":
                 self.caddy_identity(services["app"][0], item, identity)
             result[service] = identity
         return result
+
+    def service_identity(self, item, service):
+        config = item["Config"]
+        labels = config["Labels"]
+        env = dict(entry.split("=", 1) for entry in config["Env"])
+        require(labels["com.docker.compose.project"] == self.project
+                and labels["com.docker.compose.service"] == service, "Unexpected live service")
+        mounts = sorted((m["Destination"], m["Type"], m.get("Name") or m.get("Source", ""), m["RW"])
+                        for m in item["Mounts"])
+        require(any(dst == "/data" and kind == "volume" and rw for dst, kind, _, rw in mounts),
+                "Persistent data volume unavailable")
+        identity = {"image": item["Image"], "ref": config["Image"], "mounts": [list(m) for m in mounts],
+                    "directory": labels["com.docker.compose.project.working_dir"],
+                    "config": labels["com.docker.compose.config-hash"],
+                    "environment": digest(json.dumps(sorted(config["Env"])).encode())}
+        if service == "app":
+            require(env.get("BILI_RTC_RUNTIME") == "owned" and
+                    re.fullmatch("[0-9a-f]{64}", env.get("BILI_RTC_RUNTIME_SHA256", "")) and
+                    item["Path"] == "node" and item["Args"] == ["/app/src/server.js"] and
+                    all(dst not in ("/", "/opt", "/opt/bili-rtc") and not dst.startswith("/opt/bili-rtc/")
+                        for dst, *_ in mounts), "Owned RTC App verification failed")
+            identity.update(release=env["RELEASE_SHA"], manifest=env["BILI_RTC_RUNTIME_SHA256"])
+        return identity
 
     def render_snapshot(self, directory, snapshot):
         path = Path(snapshot["path"])
@@ -285,6 +338,19 @@ def recreate(root, generation, plan, host, web, qualification):
         args = host.rollback_command(candidate["host"], plan["candidateSnapshot"])
         host.verify_placed_image(candidate["host"], config)
         require(host.observe() == prior["host"] and web.observe() == prior["web"], "Predecessor drift")
+        if host.intent:
+            nonce = host.intent["nonce"]
+            require(re.fullmatch("[0-9a-f]{64}", nonce), "Invalid intent nonce")
+            _, effective = host.render_snapshot(candidate["host"]["app"]["directory"], plan["candidateSnapshot"])
+            require(effective["services"]["app"].get("labels", {}).get(NONCE_LABEL) == nonce, "Missing candidate intent nonce")
+            app, caddy = host.original_services(host.inventory(), healthy=True)
+            require(host.identify({"app": [app], "caddy": [caddy]}, None) == prior["host"], "Predecessor changed")
+            require(app["Config"]["Labels"].get(NONCE_LABEL) != nonce, "Reused predecessor nonce")
+            # All writers cooperate with deploy.lock. Keep this claim across journal retirement.
+            claim = root / ("used-" + nonce)
+            require(not claim.exists(), "Intent nonce already used")
+            durable(claim, generation)
+            record["before"] = {"app": app["Id"], "caddy": caddy["Id"]}
         record["phase"] = "recreating"
         durable(path, record)
         try:
@@ -300,11 +366,50 @@ def recreate(root, generation, plan, host, web, qualification):
         durable(path, record)
 
 
+def reconcile_replacement(path, record, host, web):
+    """Only the interrupted App creation seam can authorize a non-forced removal."""
+    nonce = host.intent["nonce"]
+    require(re.fullmatch("[0-9a-f]{64}", nonce) and read(path.parent / ("used-" + nonce)) == record["generation"],
+            "Intent claim changed")
+    baseline = record["before"]
+    items = host.inventory()
+    expected = set(baseline.values())
+    if "preview" in host.intent:
+        expected.add(host.intent["preview"]["id"])
+    extra = set(items) - expected
+    if len(items) <= len(expected) and "cleanup" not in record:
+        return  # Ordinary completed or partly restored service state uses the existing fences.
+    require(expected <= set(items) and len(extra) <= 1, "Unknown replacement inventory")
+    original = {cid: items[cid] for cid in expected}
+    app, caddy = host.original_services(original, healthy=False)
+    require((app["Id"], caddy["Id"]) == (baseline["app"], baseline["caddy"])
+            and host.identify({"app": [app], "caddy": [caddy]}, set()) == record["prior"]["host"]
+            and web.observe() == record["prior"]["web"], "Replacement predecessor changed")
+    if not extra:
+        return  # The already recorded removal committed but its response was lost.
+    cid, = extra
+    item = items[cid]
+    state, labels = item["State"], item["Config"]["Labels"]
+    require(state["Status"] == "created" and state["StartedAt"] == "0001-01-01T00:00:00Z"
+            and item["RestartCount"] == 0 and labels.get(NONCE_LABEL) == nonce
+            and labels.get(PREFIX + "replace") == "app-1"
+            and labels.get(PREFIX + "oneoff") == "False" and labels.get(PREFIX + "container-number") == "1"
+            and item["Name"] == "/" + app["Id"][:12] + "_" + app["Name"].lstrip("/"), "Unowned replacement")
+    # Use the full approved App identity. Caddy still belongs to the exact original App.
+    require(host.service_identity(item, "app") == record["candidate"]["host"]["app"], "Replacement configuration changed")
+    require(record.get("cleanup", cid) == cid, "Replacement ID changed")
+    record["cleanup"] = cid
+    durable(path, record)
+    host.run("rm", cid)  # No force, no volume removal. A fresh recovery re-inspects inventory.
+
+
 def recover_locked(path, record, host, web):
     prior, candidate = record["prior"], record["candidate"]
     unhealthy = set()
     compensating = record["phase"] in ("recreating", "restoring-host")
     observed_health = unhealthy if compensating or record["phase"] == "recreated" else None
+    if host.intent and record["phase"] == "recreating":
+        reconcile_replacement(path, record, host, web)
     live = host.observe(unhealthy=observed_health)
     alias = web.observe()
     known_host = live in (prior["host"], candidate["host"])

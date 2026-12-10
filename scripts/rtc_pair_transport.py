@@ -88,7 +88,7 @@ def host_session(root, approval_dir, docker, *, allowed=OPERATIONS):
     plan = private_record(approval_dir, generation)
     host = pair.ComposePair(plan["prior"]["host"]["project"], docker, [
         (plan[side]["host"]["caddy"]["directory"], plan[key])
-        for side, key in (("prior", "snapshot"), ("candidate", "candidateSnapshot"))])
+        for side, key in (("prior", "snapshot"), ("candidate", "candidateSnapshot"))], plan.get("recoveryIntent"))
     web = WebChannel(generation)
     op = request["operation"]
     if op == "compare":

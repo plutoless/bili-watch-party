@@ -4,6 +4,10 @@
 #include <unistd.h>
 
 int main(int argc, char **argv) {
+    if (argc == 5 && strcmp(argv[4], "http://127.0.0.1:2019/reverse_proxy/upstreams") == 0) {
+        puts("[{\"address\":\"127.0.0.1:3000\"}]");
+        return 0;
+    }
     if (argc == 2 && strcmp(argv[1], "/app/src/server.js") == 0)
         for (;;) pause();
     if (argc == 3 && strcmp(argv[1], "write") == 0) {

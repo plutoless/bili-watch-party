@@ -5,9 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
-import signal
 import subprocess
-import time
 import tarfile
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -37,6 +35,7 @@ def image(side):
     layer = io.BytesIO()
     with tarfile.open(fileobj=layer, mode="w") as archive:
         archive.add("node", arcname="node")
+        archive.add("node", arcname="wget")
     raw = layer.getvalue()
     layer_descriptor = blob(gzip.compress(raw), "application/vnd.docker.image.rootfs.diff.tar.gzip")
     config = {"architecture": "amd64", "os": "linux", "config": {"Env": ["PATH=/"], "Labels": {"fixture": side}},
@@ -79,7 +78,7 @@ def receipt(data):
     return pin
 
 
-def start(side, ref, caddy, release, manifest):
+def start(side, ref, caddy, release, manifest, nonce=None):
     directory = root / side
     directory.mkdir()
     path = directory / "compose.json"
@@ -91,6 +90,8 @@ def start(side, ref, caddy, release, manifest):
     services["app"].update(environment={"RELEASE_SHA": release, "BILI_RTC_RUNTIME": "owned",
                                        "BILI_RTC_RUNTIME_SHA256": manifest},
                            healthcheck={"test": ["CMD", "/node", "healthy"], "interval": "1s"})
+    if nonce:
+        services["app"]["labels"] = {pair.NONCE_LABEL: nonce}
     path.write_text(json.dumps({"services": services, "volumes": {"app": {}, "caddy": {}}}))
     compose = [*docker, "compose", "--project-name", project, "--project-directory", str(directory), "-f", str(path)]
     run([*compose, "up", "-d", "--force-recreate", "--no-build", "--pull", "never", "--wait", "--wait-timeout", "60"])
@@ -112,7 +113,7 @@ class Alias:
         self.value = target
 
 
-def preview_boundary(prior, candidate, rollback, forward, compose, ref):
+def preview_boundary(prior, candidate, rollback, forward, compose, ref, nonce, plan, enact):
     # The production observer must still refuse duplicate matches. This fixture-only
     # readback checks canonical service identity against the pre-preview snapshots.
     class CanonicalReadback(pair.ComposePair):
@@ -123,7 +124,6 @@ def preview_boundary(prior, candidate, rollback, forward, compose, ref):
             return super().run(*args)
 
     readback = CanonicalReadback(project, docker, host.snapshots)
-    flags = ["up", "-d", "--no-build", "--pull", "never", "--force-recreate", "--wait", "--wait-timeout", "60"]
     run([*compose, "up", "-d", "--no-build", "--pull", "never", "--no-deps", "--scale", "app=2", "app"])
     try:
         readback.observe()
@@ -161,29 +161,37 @@ def preview_boundary(prior, candidate, rollback, forward, compose, ref):
         for name in ("app", "caddy"):
             assert run([*compose, "exec", "-T", name, "/node", "read"]).strip() == name
 
-    operation = [*docker, *host.rollback_command(candidate["host"], forward), *flags, "--no-deps", "app", "caddy"]
-    run(operation)
-    verify(candidate)
-    host.restore(prior["host"], rollback)
-    verify(prior)
-    # While the App is stopping, Caddy has already stopped. Interrupt the actual
-    # Compose client and prove the gap before reusing the exact retained restore.
-    caddy = run([*compose, "ps", "-q", "caddy"]).strip()
-    with subprocess.Popen(operation, start_new_session=True) as process:
-        deadline = time.monotonic() + 45
-        while process.poll() is None and time.monotonic() < deadline:
-            if run([*docker, "inspect", "-f", "{{.State.Status}}", caddy]).strip() == "exited":
-                os.killpg(process.pid, signal.SIGKILL)
-                break
-            time.sleep(0.1)
-        assert process.wait() < 0, "Missed the interrupted-recreation boundary"
-    unhealthy = set()
-    assert readback.observe(unhealthy=unhealthy) == prior["host"] and "caddy" in unhealthy
+    item, = json.loads(run([*docker, "inspect", preview]))
+    marked = {**plan, "recoveryIntent": {"nonce": nonce, "preview": {"id": preview, "identity": host.preview_pin(item)}}}
+    generation = receipt(marked)
+    journal.unlink()  # Isolated fixture retires its completed ordinary transaction.
+    operate = partial(enact, generation=generation)
+    operate("prepare")
+    (root / "interrupt-create").write_text(prior["host"]["project"])
+    def missing_reply(op):
+        try:
+            operate(op)
+        except RuntimeError as error:
+            assert str(error) == "Incomplete SSH frame"
+        else:
+            raise AssertionError("Expected lost " + op + " reply")
+    missing_reply("recreate")
+    record = json.loads(journal.read_bytes())
+    assert record["generation"] == generation and record["phase"] == "recreating"
     assert preview_identity() == before
-    host.restore(prior["host"], rollback)
+    (root / "lose-rm").touch()
+    missing_reply("recover")
+    pending = json.loads(journal.read_bytes())
+    assert pending["phase"] == "recreating" and len(pending["cleanup"]) == 64
+    assert pending["cleanup"] not in run([*docker, "ps", "-aq", "--no-trunc"]).split()
+    operate("recover")
     verify(prior)
-    print("Verified genuine replica refusal, forward recreate, interrupted Compose and exact predecessor restore; "
-          "preview ID, start, restart count, private mount and all three volume markers retained", flush=True)
+    ids = run([*compose, "ps", "-q"])
+    operate("recover")
+    verify(prior)
+    assert run([*compose, "ps", "-q"]) == ids and json.loads(journal.read_bytes())["phase"] == "restored"
+    print("Verified marked replacement cleanup after fixed SSH recreate interruption, lost removal reply, "
+          "same-generation paired restore, stable retry IDs, preview and three retained volume markers", flush=True)
 
 
 def main():
@@ -196,15 +204,16 @@ def main():
     commit = f"tree {tree}\nauthor Fixture <f@example.org> 1 +0000\ncommitter Fixture <f@example.org> 1 +0000\n\nFixture\n"
     release = hashlib.sha1(f"commit {len(commit)}\0{commit}".encode()).hexdigest()
     manifest = "6" * 64
-    candidate, forward, _ = start("candidate", candidate_ref, prior_ref, release, manifest)
+    nonce = os.urandom(32).hex()
+    candidate, forward, _ = start("candidate", candidate_ref, prior_ref, release, manifest, nonce)
     prior, rollback, compose = start("prior", prior_ref, prior_ref, "1" * 40, manifest)
     common = {"sourceSha": release, "imageId": config_id, "manifestSha256": manifest}
     qualification = {"tree": tree, "commit": commit,
                      "qualified": receipt(dict(common, platform="linux/amd64", uid=1000, positive="accepted",
                                                wrongDigest="refused", playbackReceipts=True)),
                      "published": receipt(dict(common, imageRef=candidate_ref, packageId="123"))}
-    generation = receipt(dict(prior=prior, candidate=candidate, candidateSnapshot=forward, snapshot=rollback,
-                              qualification=qualification))
+    plan = dict(prior=prior, candidate=candidate, candidateSnapshot=forward, snapshot=rollback, qualification=qualification)
+    generation = receipt(plan)
     alias = Alias(prior["web"])
     enact = partial(transport.coordinate, generation=generation, prior_web=prior["web"], candidate_web=candidate["web"],
                     web=alias, user="root", host="127.0.0.1", port=2222, key=root / "user", known_hosts=root / "known")
@@ -232,7 +241,7 @@ def main():
     for name in ("app", "caddy"):
         assert run([*compose, "exec", "-T", name, "/node", "read"]).strip() == name
     print("Verified exact paired recovery and both retained volume markers", flush=True)
-    preview_boundary(prior, candidate, rollback, forward, compose, prior_ref)
+    preview_boundary(prior, candidate, rollback, forward, compose, prior_ref, nonce, plan, enact)
 
 
 if __name__ == "__main__":

@@ -35,9 +35,14 @@ ssh-keygen -q -t ed25519 -N '' -f user
 cp user.pub /root/.ssh/authorized_keys
 chmod 600 /root/.ssh/authorized_keys
 printf '[127.0.0.1]:2222 %s\n' "$(cat host.pub)" >known
+mkdir shims
+cp "$SOURCE/test/rtc-hosted/docker-fault.py" shims/docker
+chmod 700 shims/docker
+command -v docker >docker-path
 cat >fixed-command <<'COMMAND'
 #!/bin/sh
 [ "$SSH_ORIGINAL_COMMAND" = 'python3 -I "$HOME/.local/lib/bili-watch-party/rtc_pair_host.py"' ] || exit 64
+export PATH="$(dirname "$0")/shims:$PATH"
 exec python3 -I "$HOME/.local/lib/bili-watch-party/rtc_pair_host.py"
 COMMAND
 chmod 700 fixed-command
