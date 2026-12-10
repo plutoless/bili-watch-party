@@ -13,7 +13,10 @@ if (args[0] === 'ps') console.log(service === 'app' && state.extra ? 'app\nextra
 else if (args[0] === 'inspect' && args.at(-1) === 'extra') {
   const preview = { Config: { Labels: previewLabels }, Image: 'preview', HostConfig: { NetworkMode: 'host' },
     Mounts: [{ Source: '/fixture/preview' }] };
-  console.log(JSON.stringify([state.extra === 'replica' ? state.containers.app : preview]));
+  const replica = structuredClone(state.containers.app);
+  replica.Id = 'replica-2';
+  replica.Config.Labels['com.docker.compose.container-number'] = '2';
+  console.log(JSON.stringify([state.extra === 'replica' ? replica : preview]));
 }
 else if (args[0] === 'compose' && args[1] === 'version') console.log('5.8.1');
 else if (args[0] === 'image' && args.at(-1) === 'preview') console.log(JSON.stringify(previewLabels));
