@@ -70,7 +70,7 @@ for case in ("good","asset","deep-link","revision","cors","session"):
 
 approval=dict(head=head,tree=tree,dispatchNumber=7,reader="fixture",recipient="age1"+"q"*58,candidate=candidate,prior=prior,generation=generation)
 exact=(json.dumps(dict(tree=tree,generation=generation,release=head,web=prior),indent=2)+"\n").encode()
-for case in ("good","publisher","unapproved-publisher","wrong-publisher","missing-reader","wrong-tree","rerun","missing-receipt"):
+for case in ("good","publisher","unapproved-publisher","wrong-publisher","missing-reader","wrong-tree","rerun","absent-candidate","missing-bypass","redirect","missing-receipt"):
     with TemporaryDirectory() as tmp:
         env=dict(RUNNER_TEMP=tmp,GITHUB_SHA=head,REVIEWED_SUCCESSOR=head,GITHUB_RUN_ATTEMPT="1",
                  GITHUB_RUN_ID="81", GITHUB_RUN_NUMBER="7", VERCEL_PROJECT_ID=prior["project"], VERCEL_ORG_ID="team_fixture", WEB_ORIGIN=origin, VERCEL_TOKEN="fixture", VERCEL_AUTOMATION_BYPASS_SECRET="fixture",GHCR_PULL_USERNAME="fixture",CACHE_CREDENTIAL="reader",CACHE_TOKEN="fake",RTC_SUCCESSOR_CACHE_KEY="fake",
@@ -83,6 +83,8 @@ for case in ("good","publisher","unapproved-publisher","wrong-publisher","missin
                 env["CACHE_APPROVAL"]=json.dumps(dict(approval, credential="publisher",
                     reader="fixture" if case=="wrong-publisher" else "plutoless"))
         success = case in ("good","publisher")
+        if case=="absent-candidate": env["CACHE_APPROVAL"]=json.dumps({k:v for k,v in approval.items() if k!="candidate"})
+        if case=="missing-bypass": env["VERCEL_AUTOMATION_BYPASS_SECRET"]=""
         sealed=[]
         def place():
             if case!="missing-receipt":
@@ -93,10 +95,11 @@ for case in ("good","publisher","unapproved-publisher","wrong-publisher","missin
         web = Mock(team="team_fixture")
         web.observe.return_value = prior
         web.immutable_ready.side_effect = lambda deployment, *args, **kw: dict(url="https://"+deployment.replace("_","-")+".vercel.app/", descriptor=candidate if deployment == candidate["id"] else prior)
+        if case=="redirect": web.immutable_ready.side_effect=RuntimeError("Immutable marker response unavailable")
         with patch.object(cache.cache,"VercelPair",return_value=web), patch.dict(os.environ,env,clear=True),patch.object(cache.subprocess,"check_output",return_value="bad" if case=="wrong-tree" else tree), \
              patch.object(cache.trust,"install_age"),patch.object(cache.trust,"age_call",side_effect=encrypt),patch.object(cache.cache,"main",side_effect=place) as operation:
             try: cache.dispatch()
-            except (ValueError,FileNotFoundError): assert not success
+            except (ValueError,FileNotFoundError,KeyError,RuntimeError): assert not success
             else: assert success
             assert operation.call_count==int(success or case=="missing-receipt")
             assert (Path(tmp)/"rtc-cache-placement.age").exists()==success
@@ -134,6 +137,12 @@ with TemporaryDirectory() as tmp:
         with patch("rtc_seal_coordinator.time.time", return_value=now):
             try:
                 reader = SealReadback(settings, directory, cli)
+                with patch("rtc_seal_coordinator.subprocess.run") as command:
+                    command.return_value.stdout = b"{}"
+                    reader.request("/v13/deployments/" + candidate["id"])
+                    argv = command.call_args.args[0]
+                    assert argv == [str(cli), "api", "-X", "GET", "--raw", "/v13/deployments/dpl_new?teamId=team_fixture"]
+                    assert set(command.call_args.kwargs["env"]) == {"HOME","PATH","CI","VERCEL_TELEMETRY_DISABLED"}
                 with patch.object(reader, "immutable_url", return_value=evidence["ready"][0]["url"] if case!="wrong-url" else "https://other.vercel.app/"):
                     assert reader.immutable_ready(candidate["id"]) == candidate
                 try: reader.promote(candidate)

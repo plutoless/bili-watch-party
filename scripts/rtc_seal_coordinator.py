@@ -53,7 +53,7 @@ class SealReadback(VercelPair):
         return entry["descriptor"]
 
 
-def seal_remote(generation, prior, candidate, web, bypass, *, user, host, port, key, known_hosts):
+def seal_remote(generation, prior, candidate, web, bypass, *, placement_sha256, user, host, port, key, known_hosts):
     require(re.fullmatch("[0-9a-f]{64}", generation) and prior["id"] != candidate["id"] and
             all(t["origin"] == web.origin and t["project"] == web.project for t in (prior, candidate)),
             "Invalid seal targets")
@@ -61,7 +61,7 @@ def seal_remote(generation, prior, candidate, web, bypass, *, user, host, port, 
     with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                           env={"PATH": os.environ["PATH"], "LC_ALL": "C"}) as ssh:
         try:
-            send(ssh.stdin, dict(generation=generation, operation="seal"))
+            send(ssh.stdin, dict(generation=generation, operation="seal", placementSha256=placement_sha256))
             for target in (candidate, prior):
                 require(receive(ssh.stdout) == dict(generation=generation, verb="ready", deployment=target["id"]),
                         "Unexpected READY readback")
@@ -99,7 +99,7 @@ def main():
     require_absent(target)
     web = SealReadback(plan, custody, env["VERCEL_CLI"])
     generation = seal_remote(plan["generation"], plan["prior"], plan["candidate"], web,
-                             "", user=plan["user"], host=plan["host"],
+                             "", placement_sha256=plan["placementSha256"], user=plan["user"], host=plan["host"],
                              port=plan["port"], key=key, known_hosts=pins)
     write_private_bytes(target, json.dumps({"generation": generation, "cache": plan["generation"]}).encode())
 

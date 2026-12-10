@@ -13,7 +13,7 @@ from rtc_successor_plan import install, seal
 
 def main(home):
     request = receive(sys.stdin.buffer)
-    require(set(request) == {"operation", "generation"} and request["operation"] == "seal", "Invalid seal request")
+    require(set(request) == {"operation", "generation", "placementSha256"} and request["operation"] == "seal", "Invalid seal request")
     generation = request["generation"]
     config = home / ".config/bili-watch-party"
     records = config / "rtc-cache-approvals"
@@ -30,7 +30,7 @@ def main(home):
     render = partial(candidate_render, custody, records, cache, ["/usr/bin/docker", "--host", "unix:///var/run/docker.sock"])
     pin, data = seal(root, records, custody / ("cache-placement-" + generation + ".json"), stage,
                      raw.read_bytes(), web, lambda deployment: web.request("ready", deployment=deployment),
-                     render, exclusive_writers=policy["exclusiveWriters"])
+                     render, placement_sha256=request["placementSha256"], exclusive_writers=policy["exclusiveWriters"])
     install(config / "rtc-pair-approvals", records, pin, data)
     send(sys.stdout.buffer, {"generation": generation, "verb": "sealed", "digest": pin})
 

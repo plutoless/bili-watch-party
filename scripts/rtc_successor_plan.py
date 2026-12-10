@@ -9,10 +9,13 @@ from rtc_cache_host import verify_prior
 from rtc_pair_transport import private_record, verify_qualification
 
 
-def seal(root, records, placement_path, stage, stage_approval, prior_web, inspect_ready, render, *, exclusive_writers):
+def seal(root, records, placement_path, stage, stage_approval, prior_web, inspect_ready, render, *, placement_sha256, exclusive_writers):
     pair.private(placement_path.parent, 0o700)
     pair.private(records, 0o700)
-    placement = pair.read(placement_path)
+    pair.private(placement_path, 0o600)
+    data = placement_path.read_bytes()
+    pair.require(pair.digest(data) == placement_sha256, "Placement receipt changed")
+    placement = json.loads(data)
     pair.require(placement_path.name == "cache-placement-" + placement["generation"] + ".json",
                  "Unbound placement receipt")
     with pair.locked(root) as (journal, _):

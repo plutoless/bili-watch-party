@@ -32,21 +32,23 @@ def dispatch():
     with TemporaryDirectory(dir=root) as directory:
         env.update(CACHE_PRIOR_WEB=json.dumps(approval["prior"]), CACHE_GENERATION=approval["generation"],
                    CACHE_RECEIPT_DIRECTORY=str(Path(directory).resolve()))
-        cache.main()
-        data = (Path(directory) / ("cache-placement-" + approval["generation"] + ".json")).read_bytes()
-        parsed = json.loads(data)
-        require(parsed == dict(generation=approval["generation"], release=approval["head"], tree=approval["tree"],
-                               web=approval["prior"]))
         web = cache.VercelPair(env["VERCEL_PROJECT_ID"], env["VERCEL_ORG_ID"], env["WEB_ORIGIN"], env["VERCEL_TOKEN"])
         candidate = approval["candidate"]
         prior = approval["prior"]
         require(candidate == dict(prior, id=candidate["id"], release=approval["head"]) and candidate["id"] != prior["id"])
+        require(env.get("VERCEL_AUTOMATION_BYPASS_SECRET"))
         observed = int(time.time())
         ready = []
         for target in (candidate, prior):
             entry = web.immutable_ready(target["id"], env["VERCEL_AUTOMATION_BYPASS_SECRET"], with_url=True)
             require(entry["descriptor"] == target)
             ready.append(entry)
+        require(web.observe() == prior)
+        cache.main()
+        data = (Path(directory) / ("cache-placement-" + approval["generation"] + ".json")).read_bytes()
+        parsed = json.loads(data)
+        require(parsed == dict(generation=approval["generation"], release=approval["head"], tree=approval["tree"],
+                               web=approval["prior"]))
         require(web.observe() == prior)
         data = json.dumps(dict(parsed, ready=ready, observed=observed, team=web.team,
                                cacheRun=int(env["GITHUB_RUN_ID"])), sort_keys=True).encode()
