@@ -35,4 +35,11 @@ if (root / "lose-rm").exists() and len(args) == 4 and args[2] == "rm":
     (root / "lose-rm").unlink()
     os.kill(os.getppid(), signal.SIGKILL)
     sys.exit(1)
+if args[2:4] == ["image", "inspect"]:
+    result = subprocess.run([docker, *args], stderr=subprocess.PIPE)
+    if result.returncode:
+        # This endpoint sees only synthetic images. Keep the daemon error when the
+        # protected caller deliberately suppresses subprocess stderr.
+        (root / "image-inspect-error").write_bytes(result.stderr[:2048])
+    sys.exit(result.returncode)
 os.execv(docker, [docker, *args])

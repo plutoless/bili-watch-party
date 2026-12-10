@@ -59,4 +59,5 @@ ForceCommand $work/fixed-command
 CONFIG
 /usr/sbin/sshd -f "$work/sshd.conf"
 gcc -static -Os "$SOURCE/test/rtc-hosted/node.c" -o node
+trap 'if [[ -f image-inspect-error ]]; then cat image-inspect-error >&2; fi' EXIT
 PYTHONPATH="$SOURCE/scripts" python3 -B "$SOURCE/test/rtc-hosted/rehearse.py"

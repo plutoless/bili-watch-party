@@ -206,7 +206,9 @@ def main():
     Thread(target=registry.serve_forever, daemon=True).start()
     prior_ref, _ = image("prior")
     candidate_ref, config_id = image("candidate")
-    registry.shutdown()
+    # Keep both local digest references and the loopback-only source available during cutovers.
+    for side, ref in (("prior", prior_ref), ("candidate", candidate_ref)):
+        run([*docker, "tag", ref, "rtcfixture:" + side])
     tree = "7" * 40
     commit = f"tree {tree}\nauthor Fixture <f@example.org> 1 +0000\ncommitter Fixture <f@example.org> 1 +0000\n\nFixture\n"
     release = hashlib.sha1(f"commit {len(commit)}\0{commit}".encode()).hexdigest()
@@ -253,6 +255,7 @@ def main():
     host.restore(prior["host"], rollback)
     plan = {**plan, "candidate": marked, "candidateSnapshot": forward}
     preview_boundary(prior, marked, rollback, forward, compose, prior_ref, nonce, plan, enact)
+    registry.shutdown()
 
 
 if __name__ == "__main__":
