@@ -508,7 +508,7 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
       const app = name === 'app';
       const ref = app ? appImage : image('5');
       return [name, {
-        Id: name, HostConfig: { NetworkMode: app ? 'bridge' : 'container:app' },
+        Id: app ? 'a'.repeat(64) : 'b'.repeat(64), HostConfig: { NetworkMode: app ? 'bridge' : 'container:' + 'a'.repeat(64) },
         Image: ref, Path: app ? 'node' : 'caddy', Args: app ? ['/app/src/server.js'] : [],
         State: { Status: 'running', Health: { Status: 'healthy' } },
         Config: { Image: ref, Env: app ? ['RELEASE_SHA=' + revision, 'BILI_RTC_RUNTIME=owned',
@@ -545,7 +545,7 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
     services: { app: { image: prior.app.Image, environment: {
       RELEASE_SHA: sha('1'), BILI_RTC_RUNTIME: 'owned', BILI_RTC_RUNTIME_SHA256: manifest, HOST_PASSWORD: 'a$$b',
     }, volumes: [{ type: 'volume', source: 'rooms', target: '/data' }] },
-    caddy: { image: prior.caddy.Image, volumes: [{ type: 'volume', source: 'tls', target: '/data' }] } } });
+    caddy: { image: prior.caddy.Image, network_mode: 'service:app', volumes: [{ type: 'volume', source: 'tls', target: '/data' }] } } });
   const path = join(root, 'rollback.json');
   writeFileSync(path, config, { mode: 0o600 });
   const digest = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -603,7 +603,8 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
   const reused = structuredClone(prior);
   reused.caddy.Config.Labels['com.docker.compose.project.working_dir'] = '/fixture/older-release';
   save({ ...initial, containers: reused });
-  const mixedIntent = { ...intent, prior: { ...intent.prior, host: JSON.parse(checked('observe')) } };
+  const mixedIntent = structuredClone(intent);
+  mixedIntent.prior.host.caddy.directory = '/fixture/older-release';
   const mixedBytes = JSON.stringify(mixedIntent);
   const mixedGeneration = digest(mixedBytes);
   writeFileSync(join(approvals, mixedGeneration), mixedBytes, { mode: 0o600 });
@@ -643,6 +644,10 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
   save({ ...initial, extra: 'preview' });
   checked('compare');
   assert.equal(run('observe').status, 1);
+  const driftedHash = structuredClone(prior);
+  driftedHash.caddy.Config.Labels['com.docker.compose.config-hash'] = 'e'.repeat(64);
+  save({ ...initial, containers: driftedHash });
+  assert.equal(run('compare').status, 1);
   save({ ...initial, extra: 'replica' });
   assert.equal(run('compare').status, 1);
   const disconnected = structuredClone(prior);

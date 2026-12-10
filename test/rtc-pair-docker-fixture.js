@@ -37,7 +37,14 @@ else {
   const config = JSON.parse(readFileSync(args[args.indexOf('-f') + 1]));
   const installing = config.services.app.image === state.successor.app.Config.Image;
   const target = installing ? state.successor : state.retained;
-  if (args.includes('--hash')) console.log(args.at(-1) + ' ' + target[args.at(-1)].Config.Labels['com.docker.compose.config-hash']);
+  if (args.includes('--hash')) {
+    const service = args.at(-1);
+    if (args.includes('-')) {
+      assert.deepEqual(JSON.parse(readFileSync(0)), { services: { caddy: { network_mode: 'container:' + 'a'.repeat(64) } } });
+    }
+    const hash = service === 'caddy' && !args.includes('-') ? 'f'.repeat(64) : target[service].Config.Labels['com.docker.compose.config-hash'];
+    console.log(service + ' ' + hash);
+  }
   else if (args.includes('config')) console.log(JSON.stringify(config));
   else {
     assert.deepEqual(args.slice(args.indexOf('up')), ['up', '-d', '--no-build', '--pull', 'never',

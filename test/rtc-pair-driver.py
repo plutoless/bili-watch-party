@@ -13,6 +13,9 @@ root = Path(sys.argv[1])
 intent = json.loads((root / "fixture-intent").read_text())
 if sys.argv[2] == "observe":
     host = pair.ComposePair("existing-project", ["docker", "--host", "unix:///var/run/docker.sock"])
+    state = json.loads(Path(os.environ["FIXTURE_STATE"]).read_text())
+    host.snapshots = [(state[key]["caddy"]["Config"]["Labels"]["com.docker.compose.project.working_dir"], intent[snapshot])
+                      for key, snapshot in (("retained", "snapshot"), ("successor", "candidateSnapshot"))]
     print(json.dumps(host.observe()))
 else:
     web = pair.VercelPair("prj_fixture", "team_fixture", os.environ["WEB_ORIGIN"], os.environ["VERCEL_TOKEN"])

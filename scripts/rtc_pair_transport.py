@@ -86,7 +86,9 @@ def host_session(root, approval_dir, docker, *, allowed=OPERATIONS):
     # Prepared separately by the admission custodian. No paths, selectors or plan supplied over SSH.
     pair.private(approval_dir, 0o700)
     plan = private_record(approval_dir, generation)
-    host = pair.ComposePair(plan["prior"]["host"]["project"], docker)
+    host = pair.ComposePair(plan["prior"]["host"]["project"], docker, [
+        (plan[side]["host"]["caddy"]["directory"], plan[key])
+        for side, key in (("prior", "snapshot"), ("candidate", "candidateSnapshot"))])
     web = WebChannel(generation)
     op = request["operation"]
     if op == "compare":

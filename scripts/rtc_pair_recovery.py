@@ -69,7 +69,8 @@ def digest(data):
 class ComposePair:
     """Inspect both live services and restore a previously captured private Compose snapshot."""
 
-    def __init__(self, project, docker):
+    def __init__(self, project, docker, snapshots=()):
+        self.snapshots = snapshots
         self.project = project
         # The release transport supplies the already pinned deployment daemon selector.
         self.docker = docker
@@ -147,16 +148,17 @@ class ComposePair:
                         all(dst not in ("/", "/opt", "/opt/bili-rtc") and not dst.startswith("/opt/bili-rtc/")
                             for dst, *_ in mounts), "Owned RTC App verification failed")
                 identity.update(release=env["RELEASE_SHA"], manifest=env["BILI_RTC_RUNTIME_SHA256"])
+            else:
+                self.caddy_identity(services["app"][0], item, identity)
             result[service] = identity
         return result
 
-    def rollback_command(self, prior, snapshot):
-        require(prior["caddy"]["directory"] == prior["app"]["directory"], "Rollback service directories differ")
+    def render_snapshot(self, directory, snapshot):
         path = Path(snapshot["path"])
         private(path.parent, 0o700)
         private(path, 0o600)
         require(digest(path.read_bytes()) == snapshot["sha256"], "Retained Compose snapshot changed")
-        args = ("compose", "--project-name", self.project, "--project-directory", prior["app"]["directory"],
+        args = ("compose", "--project-name", self.project, "--project-directory", directory,
                 "-f", str(path))
         # The retained fully rendered config contains immutable images and private environment values.
         # Re-render so interpolation or a different CLI cannot silently change what will be applied.
@@ -164,6 +166,36 @@ class ComposePair:
         effective = json.loads(rendered)
         require(digest(rendered) == snapshot["effective"],
                 "Effective rollback configuration changed")
+        return args, effective
+
+    def caddy_identity(self, app, caddy, identity):
+        directory = identity["directory"]
+        snapshots = [snapshot for source, snapshot in self.snapshots if source == directory]
+        mode = caddy["HostConfig"]["NetworkMode"]
+        if not snapshots:
+            require(not self.snapshots and not mode.startswith("container:"), "Unknown Caddy snapshot")
+            return
+        require(len(snapshots) == 1, "Ambiguous Caddy snapshot")
+        args, effective = self.render_snapshot(directory, snapshots[0])
+        logical_mode = effective["services"]["caddy"].get("network_mode", "")
+        if logical_mode != "service:app":
+            require(not logical_mode.startswith(("service:", "container:")) and not mode.startswith("container:"),
+                    "Unexpected Caddy namespace")
+            return
+        app_id = app["Id"]
+        require(re.fullmatch("[0-9a-f]{64}", app_id) and mode == "container:" + app_id, "Foreign Caddy namespace")
+        override = json.dumps({"services": {"caddy": {"network_mode": mode}}}).encode()
+        resolved = subprocess.run([*self.docker, *args, "-f", "-", "config", "--hash", "caddy"],
+                                  input=override, capture_output=True, check=True).stdout.decode().split()
+        require(resolved == ["caddy", identity["config"]], "Resolved Caddy configuration changed")
+        logical = self.run(*args, "config", "--hash", "caddy").decode().split()
+        require(len(logical) == 2 and logical[0] == "caddy" and re.fullmatch("[0-9a-f]{64}", logical[1]),
+                "Unknown logical Caddy configuration")
+        identity["config"] = logical[1]
+
+    def rollback_command(self, prior, snapshot):
+        require(prior["caddy"]["directory"] == prior["app"]["directory"], "Rollback service directories differ")
+        args, effective = self.render_snapshot(prior["app"]["directory"], snapshot)
         require(set(effective["services"]) == {"app", "caddy"}, "Unexpected rollback services")
         for name in ("app", "caddy"):
             ref = effective["services"][name]["image"]
@@ -214,6 +246,7 @@ class ComposePair:
 
 
 def check_predecessor(prior, candidate, snapshot, host, web, *, compare=False):
+    require(prior["host"]["caddy"]["directory"] == prior["host"]["app"]["directory"], "Rollback service directories differ")
     require(host.observe(compare=compare) == prior["host"] and web.observe() == prior["web"], "Predecessor drift")
     require(prior["host"]["daemon"] == candidate["host"]["daemon"] and
             prior["host"]["project"] == candidate["host"]["project"], "Deployment target changed")

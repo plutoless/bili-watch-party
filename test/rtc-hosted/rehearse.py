@@ -97,6 +97,7 @@ def start(side, ref, caddy, release, manifest):
     snapshot = {"path": str(path), "sha256": pair.digest(path.read_bytes()),
                 "effective": pair.digest(subprocess.check_output([*compose, "config", "--format", "json"]))}
     web = {"id": "dpl_" + side, "release": release, "origin": "https://web.fixture.test", "project": "prj_fixture"}
+    host.snapshots = (*host.snapshots, (str(directory), snapshot))
     return {"web": web, "host": host.observe()}, snapshot, compose
 
 
@@ -121,7 +122,7 @@ def preview_boundary(prior, candidate, rollback, forward, compose, ref):
                         "--filter", "label=com.docker.compose.oneoff=False")
             return super().run(*args)
 
-    readback = CanonicalReadback(project, docker)
+    readback = CanonicalReadback(project, docker, host.snapshots)
     flags = ["up", "-d", "--no-build", "--pull", "never", "--force-recreate", "--wait", "--wait-timeout", "60"]
     run([*compose, "up", "-d", "--no-build", "--pull", "never", "--no-deps", "--scale", "app=2", "app"])
     try:
