@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import time
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
@@ -11,6 +12,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"scripts"))
 import rtc_cache_dispatch as cache
 import rtc_live_checks as live
 import rtc_pair_recovery as pair
+from rtc_seal_coordinator import SealReadback
 
 head,tree,generation="1"*40,"2"*40,"3"*64
 api,origin="https://api.fixture.invalid:9443","https://web.fixture.invalid"
@@ -66,12 +68,12 @@ for case in ("good","asset","deep-link","revision","cors","session"):
             assert alias[0]==(candidate if case=="good" else prior)
             assert serving[0]==record["candidate" if case=="good" else "prior"]["host"]
 
-approval=dict(head=head,tree=tree,dispatchNumber=7,reader="fixture",recipient="age1"+"q"*58,prior=prior,generation=generation)
+approval=dict(head=head,tree=tree,dispatchNumber=7,reader="fixture",recipient="age1"+"q"*58,candidate=candidate,prior=prior,generation=generation)
 exact=(json.dumps(dict(tree=tree,generation=generation,release=head,web=prior),indent=2)+"\n").encode()
 for case in ("good","publisher","unapproved-publisher","wrong-publisher","missing-reader","wrong-tree","rerun","missing-receipt"):
     with TemporaryDirectory() as tmp:
         env=dict(RUNNER_TEMP=tmp,GITHUB_SHA=head,REVIEWED_SUCCESSOR=head,GITHUB_RUN_ATTEMPT="1",
-                 GITHUB_RUN_NUMBER="7",GHCR_PULL_USERNAME="fixture",CACHE_CREDENTIAL="reader",CACHE_TOKEN="fake",RTC_SUCCESSOR_CACHE_KEY="fake",
+                 GITHUB_RUN_ID="81", GITHUB_RUN_NUMBER="7", VERCEL_PROJECT_ID=prior["project"], VERCEL_ORG_ID="team_fixture", WEB_ORIGIN=origin, VERCEL_TOKEN="fixture", VERCEL_AUTOMATION_BYPASS_SECRET="fixture",GHCR_PULL_USERNAME="fixture",CACHE_CREDENTIAL="reader",CACHE_TOKEN="fake",RTC_SUCCESSOR_CACHE_KEY="fake",
                  CACHE_APPROVAL=json.dumps(approval))
         if case=="rerun": env["GITHUB_RUN_ATTEMPT"]="2"
         if case=="missing-reader": env["CACHE_TOKEN"]=""
@@ -88,17 +90,23 @@ for case in ("good","publisher","unapproved-publisher","wrong-publisher","missin
         def encrypt(tools,cmd,args,data):
             sealed.append(data)
             return b"age-encryption.org/v1\nsynthetic"
-        with patch.dict(os.environ,env,clear=True),patch.object(cache.subprocess,"check_output",return_value="bad" if case=="wrong-tree" else tree), \
+        web = Mock(team="team_fixture")
+        web.observe.return_value = prior
+        web.immutable_ready.side_effect = lambda deployment, *args, **kw: dict(url="https://"+deployment.replace("_","-")+".vercel.app/", descriptor=candidate if deployment == candidate["id"] else prior)
+        with patch.object(cache.cache,"VercelPair",return_value=web), patch.dict(os.environ,env,clear=True),patch.object(cache.subprocess,"check_output",return_value="bad" if case=="wrong-tree" else tree), \
              patch.object(cache.trust,"install_age"),patch.object(cache.trust,"age_call",side_effect=encrypt),patch.object(cache.cache,"main",side_effect=place) as operation:
             try: cache.dispatch()
             except (ValueError,FileNotFoundError): assert not success
             else: assert success
             assert operation.call_count==int(success or case=="missing-receipt")
             assert (Path(tmp)/"rtc-cache-placement.age").exists()==success
-            if success: assert sealed[-1]==exact
+            if success:
+                evidence = json.loads(sealed[-1])
+                assert evidence["cacheRun"] == 81 and evidence["web"] == prior and len(evidence["ready"]) == 2
 print("Private cache dispatch and precommit release checks passed synthetic success and refusal cases")
 
 with TemporaryDirectory() as tmp:
+    exact = json.dumps(evidence).encode()
     directory=Path(tmp).resolve()
     (directory/"identity").touch(mode=0o600)
     with patch.object(cache.trust,"verified_ciphertext",return_value=b"age-encryption.org/v1\nfixture") as verify, \
@@ -110,3 +118,26 @@ with TemporaryDirectory() as tmp:
         try: cache.retrieve(directory,head,"0"*40,generation,81)
         except ValueError: pass
         else: raise AssertionError("Accepted foreign receipt")
+
+    cli = directory / "cli" / "dist" / "vc.js"
+    cli.parent.mkdir(parents=True)
+    cli.touch()
+    (cli.parent.parent / "package.json").write_text(json.dumps(dict(name="vercel", version="66.6.0", bin={"vercel":"dist/vc.js"})))
+    plan = dict(prior=prior, candidate=candidate, team=evidence["team"], generation=generation,
+                cacheRun=81, tree=tree, placementSha256=pair.digest(exact))
+    for case in ("good", "expired", "future", "wrong-run", "wrong-digest", "wrong-generation", "wrong-url"):
+        settings = dict(plan)
+        if case == "wrong-run": settings["cacheRun"] += 1
+        if case == "wrong-digest": settings["placementSha256"] = "0"*64
+        if case == "wrong-generation": settings["generation"] = "0"*64
+        now = evidence["observed"] + {"expired":3600, "future":-1}.get(case, 1)
+        with patch("rtc_seal_coordinator.time.time", return_value=now):
+            try:
+                reader = SealReadback(settings, directory, cli)
+                with patch.object(reader, "immutable_url", return_value=evidence["ready"][0]["url"] if case!="wrong-url" else "https://other.vercel.app/"):
+                    assert reader.immutable_ready(candidate["id"]) == candidate
+                try: reader.promote(candidate)
+                except RuntimeError: pass
+                else: raise AssertionError("Seal allowed promotion")
+            except (RuntimeError, FileNotFoundError): assert case != "good"
+            else: assert case == "good"

@@ -62,6 +62,11 @@ with patch.object(site,"request",return_value=json.dumps(info).encode()), patch.
     assert site.immutable_ready(candidate["id"],"fixture-bypass")==candidate
     args=curl.call_args.args[0]
     assert args[-1]=="https://fixture.vercel.app/" and "fixture-token" not in str(curl.call_args)
+with patch.object(site, "request", return_value=json.dumps(info).encode()), patch.object(subprocess, "run") as curl:
+    curl.return_value.stdout = marker + b"\n302"
+    try: site.immutable_ready(candidate["id"], "fixture-bypass", with_url=True)
+    except RuntimeError: pass
+    else: raise AssertionError("Accepted redirect with a release marker")
 for delta in (dict(url="other.example.org"),dict(readyState="BUILDING"),dict(projectId="prj_other"),dict(id="dpl_other")):
     with patch.object(site,"request",return_value=json.dumps(info|delta).encode()), patch.object(subprocess,"run") as curl:
         try: site.immutable_ready(candidate["id"])
