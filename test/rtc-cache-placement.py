@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import subprocess
 from tempfile import TemporaryDirectory, TemporaryFile
 from unittest.mock import patch
 
@@ -33,7 +34,11 @@ elif a[0] == "version": print("linux/amd64")
 elif a[0] == "image": print(json.dumps([{"Os":"linux","Architecture":"amd64","Id":data["id"],"RepoDigests":[data["ref"]]}]))
 elif a[0] == "run":
     assert "--rm" in a and "--pull=never" in a and a[a.index("--network")+1]=="none"
-    assert a[-4:] == [data["ref"],"/app/src/server.js","--check-rtc-runtime","--require-playback-receipts"]
+    assert a[-8:-5] == ["/bin/sh",data["ref"],"-ec"]
+    assert 'test "$RELEASE_SHA" = "$1"' in a[-5] and "sha256sum -c -" in a[-5]
+    assert "/app/src/server.js" in a[-5] and "/app/src/rtc-runtime.js" in a[-5]
+    assert a[-5].endswith("--check-rtc-runtime --require-playback-receipts")
+    assert a[-4:] == ["sh",data["release"],"5"*64,"6"*64]
 elif a[0] == "volume": print(json.dumps([{"Name":"data","CreatedAt":"one"}]))
 else: raise AssertionError(a)
 '''
@@ -70,13 +75,14 @@ def test():
         class Web:
             def observe(self): return web
         app, caddy = [dict(Id=i,RestartCount=0,State={"StartedAt":"one"}) for i in ("app","caddy")]
-        for case in ("classic","containerd","registry-config","wrong-source","reader","alias","volume","service","preview","daemon","stale","journal"):
+        for case in ("classic","containerd","source-file","registry-config","wrong-source","reader","alias","volume","service","preview","daemon","stale","journal"):
             snapshot = dict(store="classic", operation="cache",release=head,commit=commit,qualified=build,published=published,
-                            prior=prior,snapshot={},preview={},reader="reader",web=web,serviceIds=["app","caddy"],volumes={"data":volume})
-            state = dict(ref=ref,store="daemon|overlay2|",registryConfig=config,id=config)
+                            prior=prior,snapshot={},preview={},sourceSha256=dict(server="5"*64,loader="6"*64),reader="reader",web=web,serviceIds=["app","caddy"],volumes={"data":volume})
+            state = dict(release=head,ref=ref,store="daemon|overlay2|",registryConfig=config,id=config)
             if case == "containerd":
                 snapshot["store"] = "containerd"
                 state.update(store="daemon|overlayfs|io.containerd.snapshotter.v1",id=ref.split("@")[1])
+            if case == "source-file": snapshot["sourceSha256"]["loader"] = "7"*64
             if case == "registry-config": state["registryConfig"] = "foreign"
             if case == "alias": snapshot["web"] = {}
             if case == "volume": snapshot["volumes"] = {"data":"foreign"}
@@ -99,12 +105,12 @@ def test():
                               side_effect=ValueError() if case=="preview" else None), \
                  patch.object(cache.pair.ComposePair,"identify",return_value=prior):
                 try: cache.place(root,records,[str(docker),"--host","unix:///var/run/docker.sock"],req,Web())
-                except (RuntimeError, ValueError):
+                except (RuntimeError, ValueError, subprocess.CalledProcessError):
                     assert case not in ("classic","containerd"), case
                 else: assert case in ("classic","containerd"), case
             ops = [json.loads(line)[0] for line in (root/"calls").read_text().splitlines()]
-            assert ops.count("pull") == ops.count("run") == int(case in ("classic","containerd")), case
-        print("Cache fixture passed two store paths and ten refusals before pull")
+            assert ops.count("pull") == ops.count("run") == int(case in ("classic","containerd","source-file")), case
+        print("Cache fixture passed two store paths and ten refusals before pull plus one rejected loader")
 
 if __name__ == "__main__":
     test()

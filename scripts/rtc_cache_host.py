@@ -94,6 +94,9 @@ def place(root, records, docker, request, web):
         prior = approval["prior"]
         host = pair.ComposePair(prior["project"], docker, [(prior["app"]["directory"], approval["snapshot"])],
                                 {"preview": approval["preview"]})
+        source = approval["sourceSha256"]
+        pair.require(set(source) == {"server", "loader"} and
+                     all(re.fullmatch("[0-9a-f]{64}", value) for value in source.values()), "Missing source pins")
         store = host.placement_store(prior["daemon"])
         pair.require(store == approval["store"], "Daemon store changed")
         verify_reader(approval["reader"], request["token"])
@@ -109,8 +112,11 @@ def place(root, records, docker, request, web):
                  "--no-healthcheck", "--log-driver", "none", "--user", "1000:1000", "--tmpfs",
                  "/tmp:rw,exec,nosuid,nodev,size=192m,mode=1777", "--cap-drop", "ALL", "--security-opt",
                  "no-new-privileges", "-e", "BILI_RTC_RUNTIME=owned", "-e", "BILI_RTC_RUNTIME_SHA256=" + pub["manifestSha256"],
-                 "-e", "AGORA_APP_ID=" + "0"*32, "-e", "AGORA_APP_CERTIFICATE=" + "0"*32, "--entrypoint", "node",
-                 ref, "/app/src/server.js", "--check-rtc-runtime", "--require-playback-receipts")
+                 "-e", "AGORA_APP_ID=" + "0"*32, "-e", "AGORA_APP_CERTIFICATE=" + "0"*32, "--entrypoint", "/bin/sh",
+                 ref, "-ec", 'test "$RELEASE_SHA" = "$1" && '
+                 'printf "%s  /app/src/server.js\\n%s  /app/src/rtc-runtime.js\\n" "$2" "$3" | sha256sum -c - >/dev/null && '
+                 'exec node /app/src/server.js --check-rtc-runtime --require-playback-receipts',
+                 "sh", head, source["server"], source["loader"])
         pair.require(host.placement_store(prior["daemon"]) == store and verify_prior(host, approval, web) == before,
                      "Post-placement drift")
 
