@@ -294,19 +294,24 @@ class ComposePair:
         require(self.run("compose", "version", "--short").decode().strip().lstrip("v") == "2.40.3+ds2-0ubuntu2",
                 "Unqualified replacement lifecycle")
 
-    def verify_placed_image(self, candidate, config):
+    def placement_store(self, daemon):
         # Match the pinned deployment selector and the store rules of placement_store in release.sh.
         store_format = '{{.ID}}|{{.Driver}}|{{range .DriverStatus}}{{if eq (index . 0) "driver-type"}}{{index . 1}}{{end}}{{end}}'
         store = self.run("info", "--format", store_format).decode().strip()
-        app = candidate["app"]
-        daemon = candidate["daemon"]
-        ids = {daemon + "|overlay2|": config, daemon + "|overlayfs|io.containerd.snapshotter.v1": app["ref"].split("@")[1]}
+        ids = {daemon + "|overlay2|": "classic", daemon + "|overlayfs|io.containerd.snapshotter.v1": "containerd"}
         require(store in ids and self.run("version", "--format", "{{.Server.Os}}/{{.Server.Arch}}").strip() == b"linux/amd64",
                 "Unsupported placement store")
+        return ids[store]
+
+    def verify_placed_image(self, candidate, config):
+        app = candidate["app"]
+        daemon = candidate["daemon"]
+        store = self.placement_store(daemon)
+        expected = config if store == "classic" else app["ref"].split("@")[1]
         image, = json.loads(self.run("image", "inspect", app["ref"]))
         require(image["Os"] == "linux" and image["Architecture"] == "amd64" and
-                app["ref"] in image["RepoDigests"] and image["Id"] == app["image"] == ids[store] and
-                self.run("info", "--format", store_format).decode().strip() == store, "Candidate placement changed")
+                app["ref"] in image["RepoDigests"] and image["Id"] == app["image"] == expected and
+                self.placement_store(daemon) == store, "Candidate placement changed")
 
     def restore(self, prior, snapshot):
         args = self.rollback_command(prior, snapshot)
