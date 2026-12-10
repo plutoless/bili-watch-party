@@ -444,20 +444,25 @@ def reconcile_replacement(path, record, host, web):
     host.run("rm", cid)  # No force, no volume removal. A fresh recovery re-inspects inventory.
 
 
+class AliasFenceRefused(RuntimeError):
+    """A live fence failed; stop automatic compensation for this invocation."""
+
+
 def await_alias(web, target, previous, verify_host):
     """Poll reads only while both the assignment and marker belong to the sealed pair."""
     for attempt in range(5):
         observed = web.observe()
-        require(verify_host(), "Serving host changed")
+        if not verify_host():
+            raise AliasFenceRefused("Serving host changed")
         if observed == target:
             return
-        require(isinstance(observed, dict) and observed.get("id") in (target["id"], previous["id"])
+        if not (isinstance(observed, dict) and observed.get("id") in (target["id"], previous["id"])
                 and observed.get("release") in (target["release"], previous["release"])
-                and observed == dict(target, id=observed["id"], release=observed["release"]),
-                "Foreign web observation")
+                and observed == dict(target, id=observed["id"], release=observed["release"])):
+            raise AliasFenceRefused("Foreign web observation")
         if attempt < 4:
             time.sleep(2)
-    raise RuntimeError("Web promotion convergence unconfirmed")
+    raise AliasFenceRefused("Web promotion convergence unconfirmed")
 
 
 def recover_locked(path, record, host, web):
@@ -468,7 +473,11 @@ def recover_locked(path, record, host, web):
     if host.intent and record["phase"] == "recreating":
         reconcile_replacement(path, record, host, web)
     live = host.observe(unhealthy=observed_health)
-    if record["phase"] == "restoring-web":
+    if record["phase"] == "promoting":
+        require(live == candidate["host"], "Promoting host changed")
+        await_alias(web, candidate["web"], prior["web"], lambda: host.observe() == live)
+        alias = candidate["web"]
+    elif record["phase"] == "restoring-web":
         require(live in (prior["host"], candidate["host"]), "Foreign deployment state")
         await_alias(web, prior["web"], candidate["web"], lambda: host.observe() == live)
         alias = prior["web"]
@@ -537,6 +546,8 @@ def transition(root, generation, host, web, *, recovery, guard=None, window=None
                 acceptance()
                 require(web.observe() == record["candidate"]["web"] and host.observe() == record["candidate"]["host"],
                         "Accepted pair changed")
+        except AliasFenceRefused:
+            raise
         except Exception:
             recover_locked(path, record, host, web)
             raise

@@ -149,8 +149,12 @@ def host_session(root, approval_dir, docker, *, allowed=OPERATIONS, writer=False
             receipt = plan["stageReceipt"]
             checks = {key: receipt[key] for key in ("apiOrigin", "webHashes")}
             pair.require(web.request("accept", checks=checks) is True, "Live acceptance failed")
-        pair.transition(root, generation, host, web, recovery=op == "recover", guard=guard, window=window,
-                        acceptance=accept if writer and op == "promote" else None)
+        try:
+            pair.transition(root, generation, host, web, recovery=op == "recover", guard=guard, window=window,
+                            acceptance=accept if writer and op == "promote" else None)
+        except pair.AliasFenceRefused:
+            send(sys.stdout.buffer, {"generation": generation, "verb": "fence-refused"})
+            raise
     send(sys.stdout.buffer, {"generation": generation, "verb": "done"})
 
 
@@ -196,6 +200,8 @@ def coordinate(operation, generation, prior_web, candidate_web, web, *, user, ho
                 pair.require(msg.get("generation") == generation and
                              set(msg) == ({"verb", "generation", "target"} if verb == "promote" else
                                           {"verb", "generation", "checks"} if verb == "accept" else {"verb", "generation"}), "Unexpected SSH reply")
+                if verb == "fence-refused" and operation in ("promote", "recover"):
+                    raise pair.AliasFenceRefused("Serving pair unconfirmed")
                 if verb == "done":
                     break
                 if verb == "accept":

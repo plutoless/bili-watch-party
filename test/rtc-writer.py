@@ -79,12 +79,13 @@ env=dict(API_ORIGIN="https://api.fixture.invalid:9443",GITHUB_RUN_NUMBER="5",GIT
          VERCEL_PROJECT_ID=site.project,VERCEL_ORG_ID=site.team,WEB_ORIGIN=site.origin,VERCEL_TOKEN="synthetic",
          RTC_SUCCESSOR_WRITER_KEY="synthetic",DEPLOY_SSH_KNOWN_HOSTS="synthetic",DEPLOY_SSH_USER="synthetic",
          DEPLOY_SSH_HOST="fixture",DEPLOY_SSH_PORT="22")
-for case in ("success","lost","recover","attempt","stale","main","web","invalid-api"):
+for case in ("success","fence","lost","recover","attempt","stale","main","web","invalid-api"):
     calls=[]
     def operate(op,*args,**kwargs):
         assert kwargs["writer"] and args[0:3]==(approval["generation"],prior_web,candidate)
         if op == "compare": assert kwargs["api_origin"] == settings["API_ORIGIN"]
         calls.append(op)
+        if op=="promote" and case=="fence": raise pair.AliasFenceRefused("Foreign observation")
         if op=="recreate" and case=="lost": raise RuntimeError("Lost reply")
     def git(args,**kwargs):
         if args[1]=="rev-parse": return head+"\n"+tree+"\n"
@@ -102,6 +103,7 @@ for case in ("success","lost","recover","attempt","stale","main","web","invalid-
         except RuntimeError: assert case not in ("success","recover")
         else: assert case in ("success","recover")
     expected={"success":["compare","prepare","recreate","promote"],"lost":["compare","prepare","recreate","recover"],"recover":["recover"]}
+    expected["fence"] = expected["success"]
     assert calls==expected.get(case,[])
 print("Offline projection, private READY identity, writer dispatch and same-generation compensation passed")
 
@@ -161,11 +163,29 @@ for reverse in (False, True):
         host.observe.return_value = successor["host"]
         host.restore.side_effect = lambda *_: setattr(host.observe, "return_value", prior)
         target, old = (prior_web, candidate) if reverse else (candidate, prior_web)
-        web.observe.side_effect = [old, dict(target, release=old["release"]), target, target]
+        web.observe.side_effect = ([prior_web, dict(candidate, release=prior_web["release"])] if reverse else []) + [old, dict(target, release=old["release"]), target, target]
         with patch("time.sleep"):
             pair.transition(root, head, host, web, recovery=reverse)
         web.promote.assert_called_once_with(target)
         assert pair.read(root / "rtc-pair.json")["phase"] == ("restored" if reverse else "committed")
+
+# A subsequent known observation must not turn a forward fence refusal into a write.
+for observed, observed_host in ((dict(candidate, id="foreign"), successor["host"]), (candidate, prior)):
+    with TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        pair.durable(root / "rtc-pair.json", dict(record, phase="recreated"))
+        host, web = Mock(), Mock()
+        host.observe.side_effect = [successor["host"], observed_host, successor["host"]]
+        web.observe.side_effect = [prior_web, observed, candidate]
+        try:
+            pair.transition(root, head, host, web, recovery=False)
+        except pair.AliasFenceRefused:
+            pass
+        else:
+            raise AssertionError("Forward fence failure admitted")
+        web.promote.assert_called_once_with(candidate)
+        host.restore.assert_not_called()
+        assert pair.read(root / "rtc-pair.json")["phase"] == "promoting"
 
 # Resuming an ambiguous restore may only read the already requested assignment.
 for observation, stable, reads in (
