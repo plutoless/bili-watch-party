@@ -1,4 +1,5 @@
 """Cache placement command fixture. Docker and the reader API consume only synthetic inputs."""
+from email.message import Message
 import base64
 import hashlib
 import json
@@ -7,7 +8,7 @@ from pathlib import Path
 import sys
 import subprocess
 from tempfile import TemporaryDirectory, TemporaryFile
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import rtc_cache_host as cache
@@ -73,9 +74,11 @@ def test():
         volume = cache.pair.digest(json.dumps({"Name":"data","CreatedAt":"one"},sort_keys=True).encode())
         web = {"id":"dpl_prior"}
         class Web:
-            def observe(self): return web
+            def observe(self):
+                pulled = any(json.loads(line)[0] == "pull" for line in (root/"calls").read_text().splitlines())
+                return {} if case == "after-drift" and pulled else web
         app, caddy = [dict(Id=i,RestartCount=0,State={"StartedAt":"one"}) for i in ("app","caddy")]
-        for case in ("classic","containerd","source-file","registry-config","wrong-source","reader","alias","volume","service","preview","daemon","stale","journal"):
+        for case in ("classic","containerd","source-file","after-drift","registry-config","wrong-source","reader","alias","volume","service","preview","daemon","stale","journal"):
             snapshot = dict(store="classic", operation="cache",release=head,commit=commit,qualified=build,published=published,
                             prior=prior,snapshot={},preview={},sourceSha256=dict(server="5"*64,loader="6"*64),reader="reader",web=web,serviceIds=["app","caddy"],volumes={"data":volume})
             state = dict(release=head,ref=ref,store="daemon|overlay2|",registryConfig=config,id=config)
@@ -109,8 +112,22 @@ def test():
                     assert case not in ("classic","containerd"), case
                 else: assert case in ("classic","containerd"), case
             ops = [json.loads(line)[0] for line in (root/"calls").read_text().splitlines()]
-            assert ops.count("pull") == ops.count("run") == int(case in ("classic","containerd","source-file")), case
-        print("Cache fixture passed two store paths and ten refusals before pull plus one rejected loader")
+            assert ops.count("pull") == ops.count("run") == int(case in ("classic","containerd","source-file","after-drift")), case
+            if "pull" in ops:
+                assert ops.index("pull") < len(ops)-1 and ops[-2:] == ["version","volume"] if case != "after-drift" else ops[-1] == "version"
+        print("Cache fixture passed two store paths, ten pre-pull refusals, loader rejection and post-pull alias drift")
 
 if __name__ == "__main__":
+    for scopes, login, allowed in ((["read:packages"],"reader",True), (["write:packages"],"reader",False),
+                                   (["read:packages"],"other",False), (["read:packages"]*2,"reader",False)):
+        response = Mock(status=200, headers=Message())
+        response.read.return_value = json.dumps({"login":login}).encode()
+        for scope in scopes:
+            response.headers["X-OAuth-Scopes"] = scope
+        with patch.object(cache.http.client, "HTTPSConnection") as connection:
+            connection.return_value.getresponse.return_value = response
+            try: cache.verify_reader("reader","ghp_fixture")
+            except RuntimeError: assert not allowed
+            else: assert allowed
+            connection.assert_called_once_with("api.github.com",timeout=15)
     test()

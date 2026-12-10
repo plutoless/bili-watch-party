@@ -105,20 +105,22 @@ def place(root, records, docker, request, web):
         def still_approved():
             pair.require(host.placement_store(prior["daemon"]) == store and
                          verify_prior(host, approval, web) == before, "Placement preflight drift")
-        pull(host, ref, config, approval["reader"], request["token"], still_approved)
-        image = config if store == "classic" else ref.split("@")[1]
-        host.verify_placed_image({"app": {"ref": ref, "image": image}, "daemon": prior["daemon"]}, config)
-        host.run("run", "--rm", "--pull=never", "--platform", "linux/amd64", "--network", "none", "--read-only",
-                 "--no-healthcheck", "--log-driver", "none", "--user", "1000:1000", "--tmpfs",
-                 "/tmp:rw,exec,nosuid,nodev,size=192m,mode=1777", "--cap-drop", "ALL", "--security-opt",
-                 "no-new-privileges", "-e", "BILI_RTC_RUNTIME=owned", "-e", "BILI_RTC_RUNTIME_SHA256=" + pub["manifestSha256"],
-                 "-e", "AGORA_APP_ID=" + "0"*32, "-e", "AGORA_APP_CERTIFICATE=" + "0"*32, "--entrypoint", "/bin/sh",
-                 ref, "-ec", 'test "$RELEASE_SHA" = "$1" && '
-                 'printf "%s  /app/src/server.js\\n%s  /app/src/rtc-runtime.js\\n" "$2" "$3" | sha256sum -c - >/dev/null && '
-                 'exec node /app/src/server.js --check-rtc-runtime --require-playback-receipts',
-                 "sh", head, source["server"], source["loader"])
-        pair.require(host.placement_store(prior["daemon"]) == store and verify_prior(host, approval, web) == before,
-                     "Post-placement drift")
+        try:
+            pull(host, ref, config, approval["reader"], request["token"], still_approved)
+            image = config if store == "classic" else ref.split("@")[1]
+            host.verify_placed_image({"app": {"ref": ref, "image": image}, "daemon": prior["daemon"]}, config)
+            host.run("run", "--rm", "--pull=never", "--platform", "linux/amd64", "--network", "none", "--read-only",
+                     "--no-healthcheck", "--log-driver", "none", "--user", "1000:1000", "--tmpfs",
+                     "/tmp:rw,exec,nosuid,nodev,size=192m,mode=1777", "--cap-drop", "ALL", "--security-opt",
+                     "no-new-privileges", "-e", "BILI_RTC_RUNTIME=owned", "-e", "BILI_RTC_RUNTIME_SHA256=" + pub["manifestSha256"],
+                     "-e", "AGORA_APP_ID=" + "0"*32, "-e", "AGORA_APP_CERTIFICATE=" + "0"*32, "--entrypoint", "/bin/sh",
+                     ref, "-ec", 'test "$RELEASE_SHA" = "$1" && '
+                     'printf "%s  /app/src/server.js\\n%s  /app/src/rtc-runtime.js\\n" "$2" "$3" | sha256sum -c - >/dev/null && '
+                     'exec node /app/src/server.js --check-rtc-runtime --require-playback-receipts',
+                     "sh", head, source["server"], source["loader"])
+        finally:
+            pair.require(host.placement_store(prior["daemon"]) == store and verify_prior(host, approval, web) == before,
+                         "Post-placement drift")
 
 
 if __name__ == "__main__":
