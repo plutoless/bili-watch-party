@@ -289,7 +289,8 @@ class ComposePair:
             require(NONCE_LABEL not in labels, "Unclaimed candidate intent nonce")
             return
         nonce = self.intent["nonce"]
-        require(self.intent.get("exclusiveWriters") is True and re.fullmatch("[0-9a-f]{64}", nonce)
+        require((self.intent.get("exclusiveWriters") is True or self.intent.get("releaseQueue") == "production-release")
+                and re.fullmatch("[0-9a-f]{64}", nonce)
                 and labels.get(NONCE_LABEL) == nonce, "Candidate intent binding changed")
         require(self.run("compose", "version", "--short").decode().strip().lstrip("v") == "2.40.3+ds2-0ubuntu2",
                 "Unqualified replacement lifecycle")

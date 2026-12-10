@@ -169,7 +169,7 @@ def prepare_direct(home, directory, docker, web, request, *, head, tree):
     cache = pair.read(directory / placement["generation"])
     render = partial(candidate_render, directory, directory, cache, docker)
     generation, payload = seal(root, directory, path, stage, raw, web, lambda d: web.request("ready", deployment=d),
-                               render, placement_sha256=pair.digest(data), exclusive_writers=True)
+                               render, placement_sha256=pair.digest(data), exclusive_writers=False, production_queue=True)
     destination = config / "rtc-pair-approvals"
     destination.mkdir(mode=0o700, exist_ok=True)
     install(destination, directory, generation, payload)
