@@ -622,7 +622,17 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
   assert.equal(run('recreate').status, 1);
   assert.equal(JSON.parse(readFileSync(journalFile)).phase, 'restored');
   assert.deepEqual(read().containers, prior);
-  assert.deepEqual(read().stages.slice(-2), ['recreate', 'restore-owned-compose']);
+  assert.deepEqual(read().stages.filter(stage => ['recreate', 'restore-owned-compose'].includes(stage)), ['recreate', 'restore-owned-compose']);
+  rmSync(journalFile);
+  save(initial);
+  checked('prepare');
+  writeFileSync(join(root, 'lose-ssh-completion'), '');
+  const lostRecreate = run('recreate');
+  assert.equal(lostRecreate.status, 1);
+  assert.match(lostRecreate.stderr, /Incomplete SSH frame/);
+  assert.equal(JSON.parse(readFileSync(journalFile)).phase, 'recreated');
+  checked('recover');
+  assert.deepEqual(read().containers, prior);
   rmSync(journalFile);
   // A containerd daemon identifies the image by its registry manifest rather than the OCI config.
   const containerdNext = structuredClone(next);

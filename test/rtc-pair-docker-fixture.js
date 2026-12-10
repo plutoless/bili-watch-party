@@ -50,6 +50,7 @@ else {
       process.exit(1);
     }
     if (installing && state.failure === 'partial-recreate') {
+      containers.app.State.Health.Status = 'unhealthy';
       state.containers.app = containers.app;
       state.stages.push('recreate');
       writeFileSync(file, JSON.stringify(state));

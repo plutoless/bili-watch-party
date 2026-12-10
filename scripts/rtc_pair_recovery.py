@@ -75,20 +75,25 @@ class ComposePair:
     def run(self, *args):
         return subprocess.run([*self.docker, *args], check=True, capture_output=True).stdout
 
-    def observe(self):
+    def observe(self, *, unhealthy=None):
         daemon = self.run("info", "--format", "{{.ID}}").decode().strip()
         require(daemon, "Deployment daemon unavailable")
         result = {"daemon": daemon, "project": self.project}
         for service in ("app", "caddy"):
-            ids = self.run("ps", "--no-trunc", "-q", "--filter", "label=com.docker.compose.project=" + self.project,
+            ids = self.run("ps", "--all", "--no-trunc", "-q", "--filter", "label=com.docker.compose.project=" + self.project,
                            "--filter", "label=com.docker.compose.service=" + service).decode().split()
             require(len(ids) == 1, "Ambiguous live service")
             item, = json.loads(self.run("inspect", ids[0]))
             config = item["Config"]
             labels = config["Labels"]
             env = dict(entry.split("=", 1) for entry in config["Env"])
-            require(item["State"]["Status"] == "running" and labels["com.docker.compose.project"] == self.project
+            require(labels["com.docker.compose.project"] == self.project
                     and labels["com.docker.compose.service"] == service, "Unexpected live service")
+            healthy = item["State"]["Status"] == "running" and (
+                service != "app" or item["State"].get("Health", {}).get("Status") == "healthy")
+            if not healthy:
+                require(unhealthy is not None, "Deployment service unhealthy")
+                unhealthy.add(service)
             mounts = sorted((m["Destination"], m["Type"], m.get("Name") or m.get("Source", ""), m["RW"])
                             for m in item["Mounts"])
             require(any(dst == "/data" and kind == "volume" and rw for dst, kind, _, rw in mounts),
@@ -98,8 +103,7 @@ class ComposePair:
                         "config": labels["com.docker.compose.config-hash"],
                         "environment": digest(json.dumps(sorted(config["Env"])).encode())}
             if service == "app":
-                require(item["State"]["Health"]["Status"] == "healthy" and
-                        env.get("BILI_RTC_RUNTIME") == "owned" and
+                require(env.get("BILI_RTC_RUNTIME") == "owned" and
                         re.fullmatch("[0-9a-f]{64}", env.get("BILI_RTC_RUNTIME_SHA256", "")) and
                         item["Path"] == "node" and item["Args"] == ["/app/src/server.js"] and
                         all(dst not in ("/", "/opt", "/opt/bili-rtc") and not dst.startswith("/opt/bili-rtc/")
@@ -219,9 +223,14 @@ def recreate(root, generation, plan, host, web, qualification):
 
 def recover_locked(path, record, host, web):
     prior, candidate = record["prior"], record["candidate"]
-    live, alias = host.observe(), web.observe()
+    unhealthy = set()
+    compensating = record["phase"] in ("recreating", "restoring-host")
+    live = host.observe(unhealthy=unhealthy if compensating else None)
+    alias = web.observe()
     known_host = live in (prior["host"], candidate["host"])
-    if record["phase"] in ("recreating", "restoring-host"):
+    if record["phase"] == "recreated":
+        require(alias == prior["web"], "Web changed before promotion")
+    if compensating:
         require(alias == prior["web"], "Web changed during host restoration")
         known_host = all(value in (prior["host"][key], candidate["host"][key]) for key, value in live.items())
     require(known_host and alias in (prior["web"], candidate["web"]),
@@ -238,10 +247,10 @@ def recover_locked(path, record, host, web):
             durable(path, record)
         if alias != prior["web"]:
             web.promote(prior["web"])
-        require(web.observe() == prior["web"] and host.observe() == live, "Restore fence changed")
+        require(web.observe() == prior["web"] and host.observe(unhealthy=unhealthy if compensating else None) == live, "Restore fence changed")
         record["phase"] = "restoring-host"
         durable(path, record)
-    if live != prior["host"]:
+    if unhealthy or live != prior["host"]:
         host.restore(prior["host"], record["snapshot"])
     require(host.observe() == prior["host"] and web.observe() == prior["web"], "Pair recovery unverified")
     record["phase"] = "restored"
