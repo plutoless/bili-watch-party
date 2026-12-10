@@ -72,3 +72,52 @@ for mismatch in (True, False):
                 assert seal.call_args.args[3:5] == (stage,raw)
                 install.assert_called_once()
 print("Direct stage validation, placement and sealed-plan handoff passed with synthetic dependencies")
+
+# Exercise capture from live-shaped labels and inventory through a private rollback file.
+with TemporaryDirectory() as tmp:
+    home = Path(tmp).resolve()
+    root, config, storage = [home/name for name in ("deploy", "config", "private")]
+    for directory in (root, config, storage):
+        directory.mkdir(mode=0o700)
+    wd = root/"releases"/"fixture"
+    wd.mkdir(parents=True)
+    (config/"compose-project").write_text("fixture")
+    (config/"compose.env").touch(mode=0o600)
+    hashes = {}
+    paths = []
+    for name in direct.COMPOSE_FILES:
+        path = wd/name
+        path.write_text(name)
+        hashes[name] = direct.pair.digest(path.read_bytes())
+        paths.append(str(path))
+    labels = {direct.pair.PREFIX+"project.working_dir":str(wd), direct.pair.PREFIX+"project.config_files":",".join(paths)}
+    def service(name):
+        return dict(Id=name, HostConfig={"NetworkMode":"bridge"},Config=dict(Labels=labels,Image=name,
+                    Env=["RELEASE_SHA="+prior["release"], "BILI_RTC_RUNTIME=owned"]),
+                    Mounts=[dict(Destination="/data",Type="volume",Name=name)])
+    app,caddy = service("app"),service("caddy")
+    preview = dict(Id="preview",HostConfig=dict(NetworkMode="host"))
+    host = Mock()
+    host.inventory.return_value = {v["Id"]:v for v in (app,caddy,preview)}
+    host.original_services.return_value = app,caddy
+    host.identify.return_value = dict(daemon="daemon",app={"mounts":[["/data","volume","app",True]]},
+                                     caddy={"mounts":[["/data","volume","caddy",True]]})
+    host.placement_store.return_value = "containerd"
+    host.run.side_effect = lambda *args: json.dumps([{"Name":args[-1]}]).encode() if args[0]=="volume" else b"rendered"
+    web = Mock()
+    web.observe.return_value = prior
+    with patch.object(direct.pair,"ComposePair",return_value=host), patch.object(direct,"verify_prior") as verify, \
+         patch("subprocess.run",return_value=Mock(stdout=b"private render")) as render:
+        result = direct.capture(root,config,storage,["docker"],web,prior,hashes)
+        assert result["serviceIds"] == ["app","caddy"] and set(result["volumes"]) == {"app","caddy"}
+        assert Path(result["snapshot"]["path"]).read_bytes() == b"private render"
+        assert render.call_args.kwargs["env"]["RELEASE_SHA"] == prior["release"]
+        host.rollback_command.assert_called_once()
+        verify.assert_called_once()
+        (storage/"predecessor.json").unlink()
+        host.rollback_command.side_effect = RuntimeError("Compose service configuration changed")
+        try: direct.capture(root,config,storage,["docker"],web,prior,hashes)
+        except RuntimeError as exc: assert "configuration changed" in str(exc)
+        else: raise AssertionError("Accepted render mismatch")
+        assert not (storage/"predecessor.json").exists()
+print("Snapshot capture bound the service inventory and discarded a mismatched rollback render")
