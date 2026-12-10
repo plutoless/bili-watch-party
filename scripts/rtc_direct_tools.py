@@ -9,7 +9,7 @@ import shlex
 from rtc_pair_transport import pinned_ssh
 from rtc_pair_recovery import require
 
-MODULES = ("rtc_cache_host.py", "rtc_candidate_snapshot.py", "rtc_live_checks.py", "rtc_pair_host.py",
+MODULES = ("rtc_direct_predecessor.py", "rtc_cache_host.py", "rtc_candidate_snapshot.py", "rtc_live_checks.py", "rtc_pair_host.py",
            "rtc_pair_recovery.py", "rtc_pair_transport.py", "rtc_publication_receipt.py",
            "rtc_seal_host.py", "rtc_successor_plan.py", "rtc_trial_receipt.py")
 
