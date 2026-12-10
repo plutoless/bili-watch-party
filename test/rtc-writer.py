@@ -19,7 +19,7 @@ head, tree, manifest = "a"*40, "b"*40, "c"*64
 ref = "ghcr.io/plutoless/bili-watch-party@sha256:"+"d"*64
 config = "sha256:"+"e"*64
 ident = dict(image="prior-image",directory="fixture", mounts=[["/data","volume","data",True]], config="old")
-prior = dict(app=ident,caddy=ident,daemon="daemon",project="project")
+prior = dict(app=dict(ident),caddy=dict(ident),daemon="daemon",project="project")
 pub = dict(imageRef=ref,imageId=config,sourceSha=head,manifestSha256=manifest)
 model = {"services":{"app":{"entrypoint":["node","/app/src/server.js"],"image":"prior",
                             "environment":{"BILI_RTC_RUNTIME":"owned","BILI_RTC_RUNTIME_SHA256":"old"}},
