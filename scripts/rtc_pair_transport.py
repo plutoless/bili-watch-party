@@ -96,7 +96,7 @@ def host_session(root, approval_dir, docker, *, allowed=OPERATIONS):
         with pair.locked(root, shared=True) as (path, _):
             pair.require(not path.exists(), "Existing generation requires explicit retirement")
             config = verify_qualification(approval_dir, plan)
-            pair.check_predecessor(plan["prior"], plan["candidate"], plan["snapshot"], host, web)
+            pair.check_predecessor(plan["prior"], plan["candidate"], plan["snapshot"], host, web, compare=True)
             host.rollback_command(plan["candidate"]["host"], plan["candidateSnapshot"])
             host.verify_placed_image(plan["candidate"]["host"], config)
     elif op == "prepare":

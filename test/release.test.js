@@ -508,12 +508,15 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
       const app = name === 'app';
       const ref = app ? appImage : image('5');
       return [name, {
+        Id: name, HostConfig: { NetworkMode: app ? 'bridge' : 'container:app' },
         Image: ref, Path: app ? 'node' : 'caddy', Args: app ? ['/app/src/server.js'] : [],
         State: { Status: 'running', Health: { Status: 'healthy' } },
         Config: { Image: ref, Env: app ? ['RELEASE_SHA=' + revision, 'BILI_RTC_RUNTIME=owned',
           'BILI_RTC_RUNTIME_SHA256=' + manifest, 'HOST_PASSWORD=a$b'] : [], Labels: {
           'com.docker.compose.project': 'existing-project', 'com.docker.compose.service': name,
-          'com.docker.compose.config-hash': revision, 'com.docker.compose.project.working_dir': '/fixture/' + revision,
+          'com.docker.compose.config-hash': revision.padEnd(64, '0'),
+          'com.docker.compose.oneoff': 'False', 'com.docker.compose.container-number': '1',
+          'com.docker.compose.project.config_files': '/fixture/compose.yaml', 'com.docker.compose.project.working_dir': '/fixture/' + revision,
         } },
         Mounts: [{ Destination: '/data', Type: 'volume', Name: app ? 'fixture-rooms' : 'fixture-tls', RW: true }],
       }];
@@ -637,6 +640,16 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
   switched.candidateSnapshot = { path: switchedPath, sha256: digest(switchedBytes), effective: digest(switchedBytes + '\n') };
   assert.equal(run('compare', receipt(switched)).status, 1);
   checked('compare');
+  save({ ...initial, extra: 'preview' });
+  checked('compare');
+  assert.equal(run('observe').status, 1);
+  save({ ...initial, extra: 'replica' });
+  assert.equal(run('compare').status, 1);
+  const disconnected = structuredClone(prior);
+  disconnected.caddy.HostConfig.NetworkMode = 'container:unrelated';
+  save({ ...initial, extra: 'preview', containers: disconnected });
+  assert.equal(run('compare').status, 1);
+  save(initial);
   rmSync(join(root, 'read-only-key'));
   assert.equal(existsSync(journalFile), false);
   assert.deepEqual(read().containers, prior);

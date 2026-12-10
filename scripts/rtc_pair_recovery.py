@@ -109,7 +109,7 @@ class ComposePair:
         require([entry["address"] for entry in upstreams] == ["127.0.0.1:3000"], "Ambiguous serving upstream")
         return app
 
-    def observe(self, *, unhealthy=None):
+    def observe(self, *, unhealthy=None, compare=False):
         daemon = self.run("info", "--format", "{{.ID}}").decode().strip()
         require(daemon, "Deployment daemon unavailable")
         result = {"daemon": daemon, "project": self.project}
@@ -117,7 +117,7 @@ class ComposePair:
         for service in ("app", "caddy"):
             ids = self.run("ps", "--all", "--no-trunc", "-q", "--filter", "label=com.docker.compose.project=" + self.project,
                            "--filter", "label=com.docker.compose.service=" + service).decode().split()
-            require(len(ids) == 1 or (service == "app" and len(ids) == 2), "Ambiguous live service")
+            require(len(ids) == 1 or (compare and service == "app" and len(ids) == 2), "Ambiguous live service")
             services[service] = [json.loads(self.run("inspect", cid))[0] for cid in ids]
         if len(services["app"]) == 2:
             services["app"] = [self.serving_app(services["app"], services["caddy"][0])]
@@ -213,8 +213,8 @@ class ComposePair:
                  "--wait-timeout", "60")
 
 
-def check_predecessor(prior, candidate, snapshot, host, web):
-    require(host.observe() == prior["host"] and web.observe() == prior["web"], "Predecessor drift")
+def check_predecessor(prior, candidate, snapshot, host, web, *, compare=False):
+    require(host.observe(compare=compare) == prior["host"] and web.observe() == prior["web"], "Predecessor drift")
     require(prior["host"]["daemon"] == candidate["host"]["daemon"] and
             prior["host"]["project"] == candidate["host"]["project"], "Deployment target changed")
     for side in (prior, candidate):
