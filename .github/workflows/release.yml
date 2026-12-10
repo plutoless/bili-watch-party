@@ -277,7 +277,7 @@ jobs:
         env:
           RELEASE_SHA: ${{ inputs.stage_successor_web }}
           STAGE_APPROVAL: ${{ secrets.RTC_SUCCESSOR_WEB_STAGE_APPROVAL }}
-          VERCEL_TOKEN: ${{ secrets.RTC_SUCCESSOR_WEB_STAGE_TOKEN }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
           VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
           VERCEL_TELEMETRY_DISABLED: '1'
       - name: Retain encrypted staging receipt

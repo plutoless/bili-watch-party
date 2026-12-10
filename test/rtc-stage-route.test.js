@@ -4,6 +4,8 @@ import test from 'node:test';
 
 test('web stage dispatch cannot select any other release job', () => {
   const workflow = readFileSync('.github/workflows/release.yml', 'utf8');
+  const stageJob = workflow.split('\n  stage_successor_web:\n')[1].split('\n  successor_writer:\n')[0];
+  assert.match(stageJob, /^          VERCEL_TOKEN: \$\{\{ secrets\.VERCEL_TOKEN \}\}$/m);
   const conditions = [...workflow.matchAll(/^  (\w+):\n(?:    (?:#.*|needs: verify)\n)*    if: (?:>-\n([\s\S]*?)\n    runs-on:|\$\{\{ (.*) \}\})/gm)];
   assert.deepEqual(conditions.map(match => match[1]), ['verify', 'deploy', 'pull_preflight', 'compare_successor', 'stage_successor_web', 'successor_writer', 'cache_successor']);
   const github = { event_name: 'workflow_dispatch', sha: 'a'.repeat(40), ref: 'refs/heads/main',
