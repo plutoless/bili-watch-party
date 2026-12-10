@@ -2,7 +2,7 @@
 
 The paired room flow uses a private local import as the source for the RTC publisher. The room URL and seat claims use the existing pairing and presence routes. The first-playback commands use the existing room playback route. A deployment without the RTC runtime continues to serve paired room import status and the incumbent legacy room endpoints.
 
-General RTC deployment waits for the empty-room parking and saved-position lifecycle in [#42](https://github.com/plutoless/bili-watch-party/issues/42). The RTC Compose overlay is for isolated first-playback acceptance during this slice. The production release uses its existing Compose configuration.
+This guide covers isolated first-playback acceptance. The parking and saved-position requirements are tracked in [#42](https://github.com/plutoless/bili-watch-party/issues/42). For managed production, select the [release path for the observed predecessor](production-release.md#choose-the-release-path). An isolated overlay or successful staging check grants no production authority.
 
 ## Stage the approved artifacts
 

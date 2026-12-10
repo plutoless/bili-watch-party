@@ -4,7 +4,19 @@ Open the homepage in an enrolled host browser and paste a public Bilibili BV lin
 
 Use **Pairing management** on the host homepage to create a one-time invitation. Open it in the guest browser and use the request code to approve the pairing as host. The guest browser can bookmark `/pair`, which opens the latest Room assigned to its active Pairing. A new Room gets the Pairing active at creation. Approval can assign the latest viewing if its guest seat has never been assigned. Revoking the pairing removes that browser's access, and rooms already assigned to it keep their original audience.
 
-Paired Rooms can show both seats' presence during import. Issue #39 covers the flow through source readiness. The playback and per-room invitation behavior below applies to legacy Rooms, including those created by the prior web revision during a backend-first update.
+## Paired viewing and state ownership
+
+The [fixed-pair PRD](https://github.com/plutoless/bili-watch-party/issues/36) defines the host and guest journeys. The December 10, 2026 [host-access decision](https://github.com/plutoless/bili-watch-party/issues/88) replaces interactive password entry with administrator-issued, single-use browser enrollment. This preserves server authorization and existing Room and Pairing links without introducing a separate identity service. [PR #89](https://github.com/plutoless/bili-watch-party/pull/89) implements the change. For any deployed instance, verify its web and API revisions before assuming it supports enrollment.
+
+| What survives a change? | Where it is owned |
+| --- | --- |
+| Host authorization across reload or a server restart | The [enrollment store](src/host-enrollment.js) persists device digests in the backend data volume. The browser presents its device credential to renew a short-lived host session. The [server](src/server.js) verifies privileged requests. A guest Pairing confers guest access only. |
+| A guest's current entry and a particular viewing | The [Room store](src/rooms.js) and [Pairing module](src/admission.js) bind the guest to a seat. The web entry at `/pair` resolves the current Room. A saved Room URL still identifies its original viewing. Knowing that URL grants no seat. |
+| Playback when one participant leaves | The Room owns shared intent and seat presence. The [opening controller](src/room-opening.js) coordinates readiness with the [RTC publisher](src/rtc-publisher.js). On an RTC-enabled Room, one absent seat does not stop a healthy publication. After both seats are absent for 60 seconds the Room parks at its acknowledged position. See the [lifecycle decision and limits on crash recovery](docs/adr/0001-room-and-rtc-publication-lifecycle.md). |
+
+## Legacy Room behavior
+
+The per-room invitation, buffering and playback behavior below applies to legacy Rooms, including those created by the prior web revision during a backend-first update. For paired RTC first playback, use the [isolated staging guide](docs/rtc-first-playback.md).
 
 视频就绪后，两端各点一次「准备好了」。页面显示双方的就绪情况，房主可播放、暂停或拖动进度。访客的播放器自动跟随。跳转时，两端会暂停并等待在目标位置就绪，随后按房主原先的播放状态继续或保持暂停。如果浏览器阻止起播，页面会提示再次点按，房间会等待。
 

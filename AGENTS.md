@@ -3,6 +3,16 @@
 Use either Chinese or English for day-to-day communication. Write all project
 documentation and GitHub issue content in English.
 
+## Finding project knowledge
+
+Bili Watch Party serves a host and one paired guest watching a public BV/P in a stable Room. Start with the document for the question:
+
+- Product and component ownership — [README](README.md#paired-viewing-and-state-ownership), [product decisions in PRD #36](https://github.com/plutoless/bili-watch-party/issues/36), [Room lifecycle ADR](docs/adr/0001-room-and-rtc-publication-lifecycle.md).
+- Delivery — [choose the release path](docs/production-release.md#choose-the-release-path). For verification, use the issue's acceptance criteria, the [PR checks](.github/workflows/check.yml) and the Validation section below.
+- Resuming work — read the original Issue or Item for its owner, target revision, last verified result and remaining condition. Match evidence to its revision, environment and user entry point. Reopen a settled question when those change or evidence conflicts. A worktree can be older than the release it describes.
+
+When a confirmed product decision, state boundary, operating procedure or recurring diagnosis changes, correct its owning document and cite the dated decision, code or verified run and its scope. Keep hypotheses, outstanding actions and private evidence in the existing task record. Link to the canonical source from other roles' entry points.
+
 ## Agent skills
 
 ### Issue tracker

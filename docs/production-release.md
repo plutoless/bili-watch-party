@@ -1,14 +1,27 @@
-# Vercel 和 Vultr 自动发布
+# Managed production release
 
-PR 合入 `main` 后，Actions 测试并构建确切的合并 SHA。生产作业先生成暂未绑定域名的 Vercel 候选网页，并检查首页、房间与邀请深链接。随后通过 SSH 在 Vultr 构建和启动该 SHA 的后台，依次检查 Compose 健康状态、后台的 HTTPS SHA 和正式网页 Origin 的跨源访问。检查通过后才切换 Vercel 正式域名，并检查正式 HTTPS 页面与候选产物一致。
+## Choose the release path
 
-普通 PR 检查无生产凭据。直接推送、未合并关闭及合入其他分支均不会触发生产发布。生产作业串行执行。修复配置后可从 Actions 的 **Release production → Run workflow** 选择当前 `main` 显式重试。
+Read the serving web revision from the live homepage's `watch-release` marker and the API revision from `/api/release`. Determine whether the backend already runs RTC. Put this pair and the issue-specific acceptance criteria in the existing delivery record.
 
-Production is skipped when a two-parent PR merge on `main` changes only regular Markdown files in the release allowlist (`AGENTS.md`, `README.md`, `docs/production-release.md`, and `docs/r2-media.md`). Use **Create a merge commit** for this path. Squash and rebase merges, uncertain comparisons, and manual runs use the normal release path. If `main` advances while a release is queued, the run may still publish its verified SHA when each intervening first-parent change is docs-only. Otherwise the older run skips deployment.
+| Situation | Procedure and evidence |
+| --- | --- |
+| Isolated instance or private rehearsal | Follow [split deployment](split-deployment.md) or [first RTC playback](rtc-first-playback.md). An immutable Vercel candidate can serve new bytes while the public alias still serves its predecessor. Its preview origin also differs from the same-site production origin used for session cookies and credentialed CORS. |
+| First activation from an RTC-off predecessor | The [successful activation](https://github.com/plutoless/bili-watch-party/actions/runs/48357626245) used workflow `0353f86` to select application `1ca1d5d`. It staged the web, switched and checked the backend, then promoted and checked the live web. Its owner-pull exception pins that application. The RTC-off recovery section below applies to this path. |
+| Updating a managed RTC-on pair | Follow [successor admission](rtc-successor-admission.md). Qualify and publish the target, stage the web, place the image, seal predecessor and candidate, and confirm the approved generation and idle window. The writer changes the backend before promoting the web. Preserve the volumes, predecessor and independent preview. |
 
-**生产发布会重启后台。后台重启会中断正在播放的同步，清空内存中的共享播放状态，房主需要重新登录。** 原有房间、影片和 Caddy 证书沿用服务器卷。
+The [release workflow](../.github/workflows/release.yml) can verify a PR merged into `main`. Production jobs require a manual dispatch and their respective approvals. The [docs-only classifier](../scripts/release-change.js) affects verification. Even a documentation merge advances `main` and can invalidate an exact-head candidate. Coordinate landing with the existing release owner while a candidate is pinned.
 
-For releases that reach production, a successful CI run covers the build, deployment, and live HTTP checks. Record a successful HTTPS `GET /api/release` with `200` and the expected SHA as backend health. Record the first real R2 upload and public `Range` read separately, using the [R2 acceptance steps](r2-media.md#验收).
+### Interpreting release evidence
+
+On December 10, 2026, [private image publication](https://github.com/plutoless/bili-watch-party/actions/runs/48498653706) and [web staging](https://github.com/plutoless/bili-watch-party/actions/runs/48499237102) succeeded for `eb8e3ee`. The latter ran only `stage_successor_web`. Cache, compare and writer were skipped. For live delivery, verify both serving revisions and the originating issue's behavior. For [passwordless access](https://github.com/plutoless/bili-watch-party/issues/88), this includes enrollment, recovery, denial of unauthorized actions and entry through existing Room and Pairing URLs. Real two-seat playback has its own [acceptance scope](https://github.com/plutoless/bili-watch-party/issues/44).
+
+- **Provider and environment.** Private registry reads require package access. Vercel READY metadata, an HTTPS read of the actual deployment bytes, and permission to move its alias answer three separate questions. Verify each in the environment that will perform it.
+- **Project safeguards.** Use the reviewed private image, pinned host identity, retained volumes, approved window and paired recovery. Local administrator, protected runner and deployment host have distinct permissions. Approval for staging establishes only that operation.
+- **Repository choices.** Exact-current-main admission, fixed commands and separate stage, cache, seal and writer operations constrain this implementation. Reusing the first-activation input can select the historical revision. Reconcile an ambiguous registry write by authenticated readback of the exact target before retrying. See the [readback run](https://github.com/plutoless/bili-watch-party/actions/runs/48498326387).
+- **Revision-specific diagnosis.** At [`eb8e3ee`](https://github.com/plutoless/bili-watch-party/blob/eb8e3ee/scripts/rtc_live_checks.py#L24), an approved HTTPS API origin with an explicit nonstandard port passes the [release parser](https://github.com/plutoless/bili-watch-party/blob/eb8e3ee/scripts/release.sh#L873) but fails the writer's authority/hostname comparison before any HTTPS request. The [writer](https://github.com/plutoless/bili-watch-party/blob/eb8e3ee/scripts/write-rtc-successor.py#L46) calls this check after recreation. Check the actual validator and origin shape before a new attempt. A working HTTP read or a portless fixture alone cannot exercise this path.
+
+Recreating the backend can interrupt playback and invalidates process-local host sessions. On a revision supporting enrollment, an enrolled browser can obtain a new session if its device record is preserved. For R2, record upload and public Range access separately as described in [R2 acceptance](r2-media.md#验收).
 
 The web checks compare the homepage, `/index.html`, `/pair`, Room and invitation deep links, and the React entry, RTC and legacy player scripts with the candidate artifact.
 
@@ -42,6 +55,8 @@ The historical pre-Pairing rollback fixture uses a backend that rejects `POST /a
 CI 的 R2 后台配置由两项 R2 Variable 和两项 R2 Secret 组成。四项均留空时，后台沿用主机的 `compose.env`。填写任一项时，四项和 `MEDIA_ORIGIN` 都必填。先按 [R2 公开媒体](r2-media.md#应用配置) 发布支持媒体域的网页，再配置后台。
 
 ## 失败与恢复
+
+These procedures apply to the legacy deploy job. For a managed RTC-on successor, reconcile the generation and journal with the [successor recovery procedure](rtc-successor-admission.md#install-and-use-a-sealed-successor-generation) before any retry or rollback.
 
 - **缺少配置、SSH 不可达或主机密钥异常。** 先核对环境变量、专用账号、runner 网络路径及公开主机密钥。SSH 连通和身份探测通过后才传输后台源码。保留严格校验。
 - **测试、候选网页或后台镜像构建失败。** 原容器和正式网页继续服务。修正问题后显式运行当前 `main`。Actions 只记录 SHA、阶段和结果。需要细节时在服务器或私有终端重现该阶段。
