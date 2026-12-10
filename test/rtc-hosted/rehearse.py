@@ -5,7 +5,9 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
+import time
 import tarfile
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -85,6 +87,7 @@ def start(side, ref, caddy, release, manifest):
     for name in ("app", "caddy"):
         services[name] = {"image": ref if name == "app" else caddy, "network_mode": "none",
                           "entrypoint": ["node", "/app/src/server.js"], "volumes": [name + ":/data"]}
+    services["caddy"]["network_mode"] = "service:app"
     services["app"].update(environment={"RELEASE_SHA": release, "BILI_RTC_RUNTIME": "owned",
                                        "BILI_RTC_RUNTIME_SHA256": manifest},
                            healthcheck={"test": ["CMD", "/node", "healthy"], "interval": "1s"})
@@ -106,6 +109,78 @@ class Alias:
 
     def promote(self, target):
         self.value = target
+
+
+def preview_boundary(prior, candidate, rollback, forward, compose, ref):
+    # The production observer must still refuse duplicate matches. This fixture-only
+    # readback checks canonical service identity against the pre-preview snapshots.
+    class CanonicalReadback(pair.ComposePair):
+        def run(self, *args):
+            if args[0] == "ps":
+                args = (*args, "--filter", "label=com.docker.compose.config-hash",
+                        "--filter", "label=com.docker.compose.oneoff=False")
+            return super().run(*args)
+
+    readback = CanonicalReadback(project, docker)
+    flags = ["up", "-d", "--no-build", "--pull", "never", "--force-recreate", "--wait", "--wait-timeout", "60"]
+    run([*compose, "up", "-d", "--no-build", "--pull", "never", "--no-deps", "--scale", "app=2", "app"])
+    try:
+        readback.observe()
+    except RuntimeError as error:
+        assert str(error) == "Ambiguous live service"
+    else:
+        raise AssertionError("Accepted a second Compose replica")
+    run([*compose, "up", "-d", "--no-build", "--pull", "never", "--scale", "app=1"])
+    host.restore(prior["host"], rollback)
+    src = run([*docker, "create", "--entrypoint", "/node", ref, "/app/src/server.js"]).strip()
+    changes = [arg for key, val in (("project", project), ("service", "app"), ("version", "2.40.3"))
+               for arg in ("--change", "LABEL com.docker.compose." + key + "=" + val)]
+    image = run([*docker, "commit", *changes, src]).strip()
+    preview = run([*docker, "run", "-d", "--network", "host", "-v", "private-preview:/data", image]).strip()
+    run([*docker, "exec", preview, "/node", "write", "preview-only"])
+
+    def preview_identity():
+        item, = json.loads(run([*docker, "inspect", preview]))
+        assert item["State"]["Running"] and item["HostConfig"]["NetworkMode"] == "host"
+        assert run([*docker, "exec", preview, "/node", "read"]).strip() == "preview-only"
+        return item["Id"], item["Name"], item["State"]["StartedAt"], item["RestartCount"], item["Mounts"]
+
+    before = preview_identity()
+    try:
+        host.observe()
+    except RuntimeError as error:
+        assert str(error) == "Ambiguous live service"
+    else:
+        raise AssertionError("Mutation observer accepted the preview")
+
+    def verify(side):
+        assert readback.observe() == side["host"] and preview_identity() == before
+        app, caddy = [run([*compose, "ps", "-q", name]).strip() for name in ("app", "caddy")]
+        assert run([*docker, "inspect", "-f", "{{.HostConfig.NetworkMode}}", caddy]).strip() == "container:" + app
+        for name in ("app", "caddy"):
+            assert run([*compose, "exec", "-T", name, "/node", "read"]).strip() == name
+
+    operation = [*docker, *host.rollback_command(candidate["host"], forward), *flags, "--no-deps", "app", "caddy"]
+    run(operation)
+    verify(candidate)
+    host.restore(prior["host"], rollback)
+    verify(prior)
+    # While the App is stopping, Caddy has already stopped. Interrupt the actual
+    # Compose client and prove the gap before reusing the exact retained restore.
+    caddy = run([*compose, "ps", "-q", "caddy"]).strip()
+    with subprocess.Popen(operation, start_new_session=True) as process:
+        deadline = time.monotonic() + 45
+        while process.poll() is None and time.monotonic() < deadline:
+            if run([*docker, "inspect", "-f", "{{.State.Status}}", caddy]).strip() == "exited":
+                os.killpg(process.pid, signal.SIGKILL)
+                break
+            time.sleep(0.1)
+        assert process.wait() < 0, "Missed the interrupted-recreation boundary"
+    assert preview_identity() == before
+    host.restore(prior["host"], rollback)
+    verify(prior)
+    print("Verified genuine replica refusal, forward recreate, interrupted Compose and exact predecessor restore; "
+          "preview ID, start, restart count, private mount and all three volume markers retained", flush=True)
 
 
 def main():
@@ -154,6 +229,7 @@ def main():
     for name in ("app", "caddy"):
         assert run([*compose, "exec", "-T", name, "/node", "read"]).strip() == name
     print("Verified exact paired recovery and both retained volume markers", flush=True)
+    preview_boundary(prior, candidate, rollback, forward, compose, prior_ref)
 
 
 if __name__ == "__main__":

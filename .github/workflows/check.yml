@@ -61,6 +61,15 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
+      - name: Verify the Ubuntu AMD64 Compose package for the isolated rehearsal
+        run: |
+          package=docker-compose-v2_2.40.3+ds2-0ubuntu2_amd64.deb
+          curl --fail --location --proto '=https' --proto-redir '=https' --output "$RUNNER_TEMP/$package" \
+            "https://launchpad.net/ubuntu/+source/docker-compose-v2/2.40.3+ds2-0ubuntu2/+build/33799619/+files/$package"
+          echo "f9c0f74aac64bfef8c6aea6460f55fd91500d547eecdf6dd5fa14fed29c59ae3  $RUNNER_TEMP/$package" | sha256sum -c -
+          test "$(dpkg-deb -f "$RUNNER_TEMP/$package" Version)" = 2.40.3+ds2-0ubuntu2
+          test "$(dpkg-deb -f "$RUNNER_TEMP/$package" Architecture)" = amd64
+          dpkg-deb -x "$RUNNER_TEMP/$package" "$RUNNER_TEMP/compose-distro"
       - name: Rehearse the fixed SSH command on an isolated native daemon
         env:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
@@ -69,5 +78,5 @@ jobs:
           echo "Rehearsal revision $EXPECTED_HEAD"
           docker info --format 'Runner store {{.Driver}} {{json .DriverStatus}}'
           sudo env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root \
-            SOURCE="$PWD" OUTER_NET_NS="$(readlink /proc/self/ns/net)" \
+            COMPOSE_PLUGIN="$RUNNER_TEMP/compose-distro/usr/libexec/docker/cli-plugins/docker-compose" SOURCE="$PWD" OUTER_NET_NS="$(readlink /proc/self/ns/net)" \
             unshare --net --mount --pid --fork --mount-proc bash test/rtc-hosted/run.sh

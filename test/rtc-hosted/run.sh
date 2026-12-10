@@ -4,6 +4,8 @@ set -euo pipefail
 umask 077
 [[ $(uname -sm) == 'Linux x86_64' && $(readlink /proc/self/ns/net) != "$OUTER_NET_NS" ]]
 mount --make-rprivate /
+# Preserve the verified plugin before hiding the runner temporary directories.
+exec 8<"$COMPOSE_PLUGIN"
 mount -t tmpfs tmpfs /run
 mount -t tmpfs -o mode=0700 tmpfs /root
 mount -t tmpfs tmpfs /tmp
@@ -14,7 +16,11 @@ printf '%s\n' '127.0.0.1 localhost ghcr.io' >hosts
 mount --bind hosts /etc/hosts
 mkdir -p /run/sshd /root/.ssh /root/.local/lib/bili-watch-party /root/.config/bili-watch-party/rtc-pair-approvals /root/.local/share/bili-watch-party-deploy
 cp "$SOURCE"/scripts/rtc_pair_{host,recovery,transport}.py /root/.local/lib/bili-watch-party/
-echo '{}' >daemon.json
+mkdir -p /root/.docker/cli-plugins
+install -m 755 /proc/self/fd/8 /root/.docker/cli-plugins/docker-compose
+exec 8<&-
+docker compose version --short | grep -Ex 'v?2\.40\.3\+ds2-0ubuntu2'
+echo '{"features":{"containerd-snapshotter":true}}' >daemon.json
 dockerd --config-file "$work/daemon.json" --data-root "$work/docker" --iptables=false --bridge=none --ip-forward=false --ip-masq=false --insecure-registry ghcr.io >docker.log 2>&1 &
 for _ in {1..60}; do
   if docker info >/dev/null 2>&1; then break; fi
@@ -22,6 +28,8 @@ for _ in {1..60}; do
 done
 docker version --format '{{.Server.Os}}/{{.Server.Arch}}' | grep -Fx linux/amd64
 docker info --format 'Rehearsal daemon {{.ID}} store {{.Driver}} {{json .DriverStatus}}'
+docker info --format '{{.Driver}}|{{range .DriverStatus}}{{if eq (index . 0) "driver-type"}}{{index . 1}}{{end}}{{end}}' | grep -Fx 'overlayfs|io.containerd.snapshotter.v1'
+docker version --format 'Rehearsal engine {{.Server.Version}}'
 ssh-keygen -q -t ed25519 -N '' -f host
 ssh-keygen -q -t ed25519 -N '' -f user
 cp user.pub /root/.ssh/authorized_keys
