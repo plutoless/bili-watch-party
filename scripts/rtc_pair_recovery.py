@@ -556,8 +556,10 @@ class VercelPair:
         require(re.fullmatch("[A-Za-z0-9_.-]*", bypass), "Invalid bypass credential")
         headers = ('header = "x-vercel-protection-bypass: ' + bypass + '"\n').encode() if bypass else b""
         body = subprocess.run(["curl", "--disable", "--silent", "--fail", "--proto", "=https", "--max-time", "20",
-                               "--config", "-", "https://" + info["url"] + "/"], input=headers,
+                               "--config", "-", "--write-out", "\n%{http_code}", "https://" + info["url"] + "/"], input=headers,
                               check=True, capture_output=True).stdout
+        body, _, status = body.rpartition(b"\n")
+        require(status == b"200", "Immutable marker response unavailable")
         markers = re.findall(rb'<meta name="watch-release" content="([0-9a-f]{40})">', body)
         require(len(markers) == 1, "Missing immutable web marker")
         return dict(id=deployment, release=markers[0].decode(), project=self.project, origin=self.origin)

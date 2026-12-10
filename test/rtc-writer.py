@@ -56,7 +56,7 @@ candidate=dict(prior_web,id="dpl_candidate",release=head)
 info=dict(id=candidate["id"],projectId=site.project,target="production",readyState="READY",url="fixture.vercel.app")
 marker=('<meta name="watch-release" content="'+head+'">').encode()
 with patch.object(site,"request",return_value=json.dumps(info).encode()), patch.object(subprocess,"run") as curl:
-    curl.return_value.stdout=marker
+    curl.return_value.stdout=marker+b"\n200"
     assert site.immutable_ready(candidate["id"],"fixture-bypass")==candidate
     args=curl.call_args.args[0]
     assert args[-1]=="https://fixture.vercel.app/" and "fixture-token" not in str(curl.call_args)

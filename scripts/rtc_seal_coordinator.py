@@ -35,3 +35,34 @@ def seal_remote(generation, prior, candidate, web, bypass, *, user, host, port, 
         finally:
             ssh.stdin.close()
             ssh.stdout.close()
+
+
+def main():
+    import json
+    from pathlib import Path
+    from rtc_pair_recovery import private, read, VercelPair
+    from rtc_trial_receipt import require_absent, write_private_bytes
+    env = os.environ
+    custody = Path(env["SEAL_CUSTODY_DIRECTORY"])
+    require(custody.is_absolute() and custody == custody.resolve() and
+            not any((p / ".git").exists() for p in (custody, *custody.parents)), "Invalid custody directory")
+    private(custody, 0o700)
+    plan = read(custody / "seal-request.json")
+    require(re.fullmatch("[0-9a-f]{64}", plan["generation"]), "Invalid generation")
+    key, pins = custody / "seal-key", custody / "known_hosts"
+    private(key, 0o600)
+    private(pins, 0o600)
+    target = custody / ("sealed-" + plan["generation"] + ".json")
+    require_absent(target)
+    web = VercelPair(plan["prior"]["project"], plan["team"], plan["prior"]["origin"], env["VERCEL_TOKEN"])
+    generation = seal_remote(plan["generation"], plan["prior"], plan["candidate"], web,
+                             env.get("VERCEL_AUTOMATION_BYPASS_SECRET",""), user=plan["user"], host=plan["host"],
+                             port=plan["port"], key=key, known_hosts=pins)
+    write_private_bytes(target, json.dumps({"generation": generation, "cache": plan["generation"]}).encode())
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        raise SystemExit("Private sealing receipt unavailable") from None
