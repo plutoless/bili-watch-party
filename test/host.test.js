@@ -15,12 +15,11 @@ import { createImporter, ImportError } from '../src/importer.js';
 import { openingSourceIdentity } from '../src/opening-native.js';
 import { createR2Media } from '../src/r2-media.js';
 import { startRtcProfile } from '../src/rtc-profile.js';
+import { issueEnrollment } from './host-enrollment-fixture.js';
 import { startServer } from '../src/server.js';
 import { startR2Fixture } from './r2-fixture.js';
 
 const source = 'https://www.bilibili.com/video/BV1TDyazeEuY';
-const fixturePassword = 'synthetic-test-password';
-
 test('R2 retries preserve one publication across an ambiguous write and restart', async t => {
   const storage = await startR2Fixture();
   t.after(storage.close);
@@ -114,7 +113,7 @@ async function setup(t, importVideo, { prepareData, ...options } = {}) {
     await rm(dataDir, { recursive: true, force: true });
   });
   async function start(startBackend = startServer) {
-    app = await startBackend({ dataDir, password: fixturePassword, port: 0, importVideo, ...options });
+    app = await startBackend({ dataDir, port: 0, importVideo, ...options });
   }
   await prepareData?.(dataDir);
   await start();
@@ -131,7 +130,7 @@ async function setup(t, importVideo, { prepareData, ...options } = {}) {
   }
   async function login() {
     const response = await request('/api/session', {
-      method: 'POST', body: { password: fixturePassword },
+      method: 'POST', body: { enrollment: issueEnrollment(dataDir, options.now?.()) },
     });
     assert.equal(response.status, 204);
     return response.headers.get('set-cookie').split(';')[0];
@@ -694,7 +693,13 @@ test('an unsupported successor leaves the saved position but withdraws RTC Resum
 test('RTC controls acknowledge one current host command across refresh and rebind a paused guest', async t => {
   const r = await releaseControlledRoom(t);
   const fields = r.fields(r.playing);
-  assert.equal((await r.command('guest', 'pause', fields)).status, 403);
+  for (const action of ['pause', 'play', 'seek', 'end']) {
+    const input = action === 'seek' ? { ...fields, position: 12 } : fields;
+    assert.equal((await r.command('guest', action, input)).status, 403, action);
+    const body = { ...input, action, binding: r.current.host.binding };
+    assert.equal((await post(r.app, r.url + '/playback', null, body)).status, 401, action);
+  }
+  assert.equal(r.operations.length, 0);
   const accepted = await r.command('host', 'pause', fields);
   assert.equal(accepted.status, 200);
   const pending = (await accepted.json()).playback;
@@ -1203,6 +1208,29 @@ for (const trigger of ['takeover', 'lease expiry']) {
   });
 }
 
+test('single-use host enrollment survives session expiry and backend restart', async t => {
+  let time = Date.now();
+  const app = await setup(t, async () => { throw new ImportError('network'); }, { now: () => time });
+  const redeem = enrollment => post(app, '/api/session', null, { enrollment });
+  const token = issueEnrollment(app.dataDir, time);
+  time += 15 * 60_000;
+  assert.equal((await redeem(token)).status, 401);
+  const fresh = issueEnrollment(app.dataDir, time);
+  const attempts = await Promise.all([redeem(fresh), redeem(fresh)]);
+  assert.deepEqual(attempts.map(result => result.status).sort(), [204, 401]);
+  const [session, device] = attempts.find(result => result.ok).headers.getSetCookie().map(value => value.split(';')[0]);
+  const [created, room] = await app.create(session);
+  assert.equal(created, 201);
+  time += 12 * 60 * 60_000;
+  assert.equal((await app.request('/api/session', { cookie: session })).status, 401);
+  await app.restart();
+  const recovered = await app.request('/api/rooms/' + room.id, { cookie: device });
+  assert.equal(recovered.status, 200);
+  assert.equal((await recovered.json()).role, 'host');
+  assert.match(recovered.headers.get('set-cookie'), /^watch_party_host=/);
+  assert.equal((await app.request('/api/session')).status, 401);
+});
+
 test('anonymous requests cannot create, inspect, retry, or read media from a room', async t => {
   const app = await setup(t, async () => assert.fail('Anonymous submission started an import'));
   assert.equal((await app.create())[0], 401);
@@ -1240,7 +1268,7 @@ test('split HTTPS mode limits credentialed API and media access to the configure
   assert.equal(denied.headers.get('access-control-allow-origin'), null);
   assert.equal(denied.headers.get('vary'), 'Origin');
 
-  const loginOptions = { method: 'POST', body: { password: fixturePassword } };
+  const loginOptions = { method: 'POST', body: { enrollment: issueEnrollment(app.dataDir) } };
   assert.equal((await app.request(session, loginOptions)).status, 403);
   const login = await app.request(session, { ...loginOptions, headers: { Origin: webOrigin } });
   assert.equal(login.status, 204);
@@ -1362,6 +1390,12 @@ test('Pairing authorizes one browser, persists across restart, and revokes every
   assert.equal((await post(app, pairingPath, guest, { action: 'approve', requestId })).status, 401);
   assert.equal((await app.request(roomPath, { cookie: guest })).status, 401);
   assert.equal((await post(app, pairingPath, host, { action: 'approve', requestId })).status, 200);
+  for (const cookie of [null, guest]) {
+    const create = { url: source, requestId: randomUUID() };
+    assert.equal((await post(app, '/api/paired-rooms', cookie, create)).status, 401);
+    assert.equal((await post(app, pairingPath, cookie, { action: 'approve', requestId })).status, 401);
+    assert.equal((await post(app, pairingPath, cookie, { action: 'revoke' })).status, 401);
+  }
   assert.equal((await post(app, pairingPath, host, { action: 'invite' })).status, 409);
   assert.equal((await post(app, roomPath + '/invitation', host, { action: 'generate' })).status, 404);
 
@@ -1532,8 +1566,11 @@ test('Watch Room rollback rejects paired creation on the previous binary and pre
   const [, queued] = await app.create(host, source + '?p=3', requestId);
   assert.equal(queued.status, 'queued');
 
-  await app.restart(previous.startServer);
-  host = await app.login();
+  const previousPassword = 'synthetic-rollback-password';
+  await app.restart(options => previous.startServer({ ...options, password: previousPassword }));
+  const legacySession = await post(app, '/api/session', null, { password: previousPassword });
+  assert.equal(legacySession.status, 204);
+  host = legacySession.headers.get('set-cookie').split(';')[0];
   const [replayed, existing] = await app.submit(host, source + '?p=10');
   assert.equal(replayed, 200);
   assert.equal(existing.id, legacy.id);

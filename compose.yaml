@@ -3,7 +3,6 @@ services:
     build: .
     restart: unless-stopped
     environment:
-      HOST_PASSWORD: ${HOST_PASSWORD:?Set HOST_PASSWORD in the server configuration}
       PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:?Set PUBLIC_ORIGIN to the HTTPS site URL}
       WEB_ORIGIN: ${WEB_ORIGIN:-}
       MEDIA_ORIGIN: ${MEDIA_ORIGIN:-}

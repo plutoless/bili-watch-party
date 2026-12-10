@@ -1,3 +1,4 @@
+import { issueEnrollment } from './host-enrollment-fixture.js';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
@@ -765,7 +766,6 @@ test('a terminal join keeps its result across duplicate hashchange events', asyn
 
 async function visitorGateway(t, beforeHeaders) {
   const dataDir = await mkdtemp(join(tmpdir(), 'admission-client-test-'));
-  const password = 'synthetic-test-password';
   const gates = [];
   let app;
   let gateway;
@@ -780,7 +780,7 @@ async function visitorGateway(t, beforeHeaders) {
     await app?.close();
     await rm(dataDir, { recursive: true, force: true });
   });
-  app = await startServer({ dataDir, password, port: 0, async importVideo({ output }) {
+  app = await startServer({ dataDir, port: 0, async importVideo({ output }) {
     await writeFile(output, 'synthetic media');
     return 5;
   } });
@@ -789,7 +789,7 @@ async function visitorGateway(t, beforeHeaders) {
     headers: { Origin: app.origin, 'Content-Type': 'application/json', ...(cookie && { Cookie: cookie }) },
     body: body && JSON.stringify(body),
   });
-  const host = (await call('/api/session', { body: { password } })).headers.get('set-cookie').split(';')[0];
+  const host = (await call('/api/session', { body: { enrollment: issueEnrollment(dataDir) } })).headers.get('set-cookie').split(';')[0];
   const room = await (await call('/api/rooms', { cookie: host,
     body: { url: 'https://www.bilibili.com/video/BV1TDyazeEuY' } })).json();
   const roomPath = '/api/rooms/' + room.id;

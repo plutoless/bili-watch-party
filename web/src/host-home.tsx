@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import { Button } from './components/ui/button';
 import { Input } from './components/ui/input';
-import { createRoom, hasSession, messageOf, signIn, statusOf, uuidPattern } from './host-api';
+import { createRoom, hasSession, messageOf, statusOf, uuidPattern } from './host-api';
 import type { ViewingRequest } from './host-api';
 import { PairingDialog } from './pairing-dialog';
 import { savePairingReturn, takePairingReturn } from './pairing-handoff';
@@ -37,6 +37,16 @@ export function HostHome({ pairingReturn, openPairing }: { pairingReturn: Pairin
     refetchOnReconnect: false,
     networkMode: 'always',
   });
+  useEffect(() => {
+    async function enroll() {
+      if (location.hash.startsWith('#host-enrollment=')) {
+        await queryClient.cancelQueries({ queryKey: hostSessionKey });
+        await queryClient.invalidateQueries({ queryKey: hostSessionKey });
+      }
+    }
+    window.addEventListener('hashchange', enroll);
+    return () => window.removeEventListener('hashchange', enroll);
+  }, [queryClient]);
   const signedIn = session.data === true;
 
   return <>
@@ -44,43 +54,13 @@ export function HostHome({ pairingReturn, openPairing }: { pairingReturn: Pairin
     {session.data === undefined
       ? <p id="startup" role="status">{session.error?.message ?? '正在连接服务…'}</p>
       : <>
-        <SignIn hidden={signedIn} onSuccess={() => queryClient.setQueryData(hostSessionKey, true)} />
+        <section id="signin" className="panel form-panel" hidden={signedIn}>
+          <h1>授权此浏览器</h1><p>请向管理员索取新的房主授权链接，并在此浏览器中打开。</p>
+        </section>
         <ViewingHome hidden={!signedIn} pairingReturn={pairingReturn} openPairing={openPairing}
           onUnauthorized={() => queryClient.setQueryData(hostSessionKey, false)} />
       </>}
   </>;
-}
-
-function SignIn({ hidden, onSuccess }: { hidden: boolean; onSuccess: () => void }) {
-  const [password, setPassword] = useState('');
-  const [error, setError] = useState('');
-  const login = useMutation({ mutationFn: signIn, gcTime: 0, networkMode: 'always' });
-
-  async function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (login.isPending) return;
-    setError('');
-    try {
-      await login.mutateAsync(password);
-      setPassword('');
-      onSuccess();
-    } catch (error) {
-      setError(messageOf(error));
-    } finally {
-      login.reset();
-    }
-  }
-
-  return <section id="signin" className="panel form-panel" hidden={hidden}>
-    <h1>房主登录</h1>
-    <form id="login-form" onSubmit={submit}>
-      <label htmlFor="password">房主密码</label>
-      <Input id="password" type="password" autoComplete="current-password" required
-        value={password} onChange={event => setPassword(event.target.value)} />
-      <p id="login-error" className="error" role="alert">{error}</p>
-      <Button type="submit" disabled={login.isPending}>登录</Button>
-    </form>
-  </section>;
 }
 
 function ViewingHome({ hidden, pairingReturn, openPairing, onUnauthorized }: {

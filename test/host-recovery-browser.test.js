@@ -1,5 +1,5 @@
+import { issueEnrollment } from './host-enrollment-fixture.js';
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
 import { appendFileSync, copyFileSync, readFileSync } from 'node:fs';
 import { createServer as httpServer, request } from 'node:http';
 import { createServer as httpsServer } from 'node:https';
@@ -43,7 +43,6 @@ function closeServer(server) {
 
 async function service(dataDir, trace, retain) {
   const tls = { cert: readFileSync(cert), key: readFileSync(key) };
-  const password = randomBytes(24).toString('hex');
   let upstream, authority, held, offline = false;
   const pend = new Set();
   const guestSockets = new Set();
@@ -101,7 +100,7 @@ async function service(dataDir, trace, retain) {
   });
   const proxy = { server: 'http://127.0.0.1:' + await listen(tunnel) };
   const app = await startServer({
-    password, port: 0, publicOrigin: origin, dataDir,
+    port: 0, publicOrigin: origin, dataDir,
     async importVideo({ output, update }) {
       update({ title: 'Synthetic host recovery regression' });
       copyFileSync(fixture, output);
@@ -111,7 +110,7 @@ async function service(dataDir, trace, retain) {
   retain(() => app.close());
   upstream = app.localOrigin;
   return {
-    origin, password, proxy,
+    origin, dataDir, proxy,
     hold() { held = true; },
     pending() { return pend.size; },
     release() {
@@ -233,7 +232,7 @@ async function scenario(kind, root, t) {
   const api = endpoint.origin + '/api';
   const headers = { Origin: endpoint.origin };
   const post = (path, data) => host.request.post(api + path, { data, headers });
-  assert.equal((await post('/session', { password: endpoint.password })).status(), 204);
+  assert.equal((await post('/session', { enrollment: issueEnrollment(endpoint.dataDir) })).status(), 204);
   const created = await post('/rooms', { url: 'https://www.bilibili.com/video/BV1aa1111111' });
   assert.equal(created.status(), 201);
   const { id } = await created.json();

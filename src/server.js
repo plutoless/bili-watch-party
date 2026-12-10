@@ -1,7 +1,7 @@
-import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { open, readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { isIP } from 'node:net';
+import { openHostEnrollment } from './host-enrollment.js';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pipeline } from 'node:stream/promises';
@@ -87,36 +87,18 @@ function validateHttpsOrigin(value, name) {
   }
 }
 
-function hostSession(password) {
+function hostSession(now) {
   const secret = randomBytes(32);
-  const digest = value => createHash('sha256').update(value).digest();
-  const passwordHash = digest(password);
   const sign = payload => createHmac('sha256', secret).update(payload).digest('base64url');
-  const failures = new Map();
-  let resetAt = 0;
   return {
-    login(input, secure, client) {
-      if (Date.now() >= resetAt) {
-        failures.clear();
-        resetAt = Date.now() + 60_000;
-      }
-      const count = failures.get(client) ?? 0;
-      if (count >= 10) throw new HttpError(429, '尝试次数过多，请等一分钟。');
-      if (typeof input !== 'string' || !timingSafeEqual(passwordHash, digest(input))) {
-        if (failures.size >= 10_000 && !failures.has(client)) {
-          failures.delete(failures.keys().next().value);
-        }
-        failures.set(client, count + 1);
-        throw new HttpError(401, '房主密码不正确。');
-      }
-      failures.delete(client);
-      const payload = Math.floor(Date.now() / 1000 + lifetime) + '.' + randomBytes(16).toString('hex');
+    issue(secure) {
+      const payload = Math.floor(now() / 1000 + lifetime) + '.' + randomBytes(16).toString('hex');
       return sessionCookie(cookieName, payload + '.' + sign(payload), secure) + '; Max-Age=' + lifetime;
     },
     verify(req) {
       const cookie = getCookie(req, cookieName);
-      const token = /^(\d{10}\.[a-f0-9]{32})\.([\w-]{43})$/.exec(cookie ?? '');
-      return token && Number(token[1].split('.')[0]) > Date.now() / 1000 &&
+      const token = /^(\d{1,12}\.[a-f0-9]{32})\.([\w-]{43})$/.exec(cookie ?? '');
+      return token && Number(token[1].split('.')[0]) > now() / 1000 &&
         timingSafeEqual(Buffer.from(token[2]), Buffer.from(sign(token[1])));
     },
   };
@@ -164,7 +146,6 @@ async function serveMedia(req, res, path) {
 
 export async function startServer({
   dataDir = join(homedir(), '.bili-watch-party'),
-  password,
   port = 3000,
   now = Date.now,
   retentionMs = 24 * 60 * 60_000,
@@ -177,9 +158,6 @@ export async function startServer({
   rtcSdk,
   scheduleRoomDeadline,
 } = {}) {
-  if (typeof password !== 'string' || password.length < 16) {
-    throw new Error('设置至少 16 字符的 HOST_PASSWORD。');
-  }
   if (publicOrigin) validateHttpsOrigin(publicOrigin, 'PUBLIC_ORIGIN');
   if (webOrigin) {
     validateHttpsOrigin(webOrigin, 'WEB_ORIGIN');
@@ -191,8 +169,9 @@ export async function startServer({
     throw new Error('房间保留期限必须是正数。');
   }
   const secure = Boolean(publicOrigin);
-  const sessions = hostSession(password);
+  const sessions = hostSession(now);
   const rooms = openRooms(dataDir, importVideo, { now, retentionMs, r2Media });
+  const enrollment = openHostEnrollment(dataDir);
   const { admission, pairing, presence } = rooms;
   const openings = new Map();
   const mediaResponses = new Map();
@@ -200,8 +179,9 @@ export async function startServer({
   const playbackNow = now === Date.now ? () => performance.now() : now;
   let origin = publicOrigin;
 
+  const hostRequests = new WeakSet();
   function requireHost(req) {
-    if (!sessions.verify(req)) throw new HttpError(401, '请先以房主身份登录。');
+    if (!hostRequests.has(req)) throw new HttpError(401, '请先以房主身份登录。');
   }
 
   const visitorCookieName = id => 'watch_party_visitor_' + id;
@@ -259,7 +239,7 @@ export async function startServer({
   async function pairedRoom(req, res, id, action) {
     const body = action ? await readJson(req) : null;
     const guest = pairing.identity(pairingToken(req));
-    const role = sessions.verify(req) ? 'host' : rooms.guestEligible(id, guest) ? 'guest' : null;
+    const role = hostRequests.has(req) ? 'host' : rooms.guestEligible(id, guest) ? 'guest' : null;
     if (!role) throw new HttpError(401, '请使用已配对的浏览器，或以房主身份登录。');
     if (action && !['open', 'presence', 'retry'].includes(action) && !(action === 'playback' && rtcMedia)) {
       throw new HttpError(404, '此房间不支持该操作。');
@@ -441,12 +421,12 @@ export async function startServer({
 
   async function roomMedia(req, res, id) {
     if (rooms.usesPairing(id)) {
-      if (!sessions.verify(req) && !rooms.guestEligible(id, pairing.identity(pairingToken(req)))) {
+      if (!hostRequests.has(req) && !rooms.guestEligible(id, pairing.identity(pairingToken(req)))) {
         throw new HttpError(401, '仅房主和已配对的访客可访问房间。');
       }
       throw new HttpError(404, '视频还不可用。');
     }
-    if (!sessions.verify(req) && !admission.isApproved(id, visitorToken(req, id))) {
+    if (!hostRequests.has(req) && !admission.isApproved(id, visitorToken(req, id))) {
       throw new HttpError(401, '仅房主和已批准的访客可读取视频。');
     }
     if (rooms.isEnded(id)) throw new HttpError(410, '房间已结束。');
@@ -491,14 +471,20 @@ export async function startServer({
     }
     if (path === '/api/session' && method === 'POST') {
       const body = await readJson(req);
-      // The application binds exclusively to loopback. Its HTTPS proxy must overwrite this header.
-      const forwarded = req.headers['x-forwarded-for'];
-      const client = secure && typeof forwarded === 'string' && isIP(forwarded)
-        ? forwarded : req.socket.remoteAddress;
-      res.setHeader('Set-Cookie', sessions.login(body?.password, secure, client));
+      const device = enrollment.redeem(body?.enrollment, now());
+      if (!device) throw new HttpError(401, '授权链接已失效，请向管理员索取新的房主授权链接。');
+      res.setHeader('Set-Cookie', [sessions.issue(secure),
+        sessionCookie('watch_party_device', device, secure) + '; Max-Age=34560000']);
       return send(res, 204);
     }
 
+    if (path.startsWith('/api/') || path.startsWith('/media/')) {
+      if (sessions.verify(req)) hostRequests.add(req);
+      else if (enrollment.enrolled(getCookie(req, 'watch_party_device'))) {
+        hostRequests.add(req);
+        res.setHeader('Set-Cookie', sessions.issue(secure));
+      }
+    }
     if (path === '/api/pairing/entry' && ['GET', 'POST'].includes(method)) return pairingEntry(req, res);
     if (path === '/api/pairing' && ['GET', 'POST'].includes(method)) return managePairing(req, res);
     const match = roomRoute.exec(path);
@@ -575,6 +561,7 @@ export async function startServer({
       server.listen(port, '127.0.0.1', resolve);
     });
   } catch (error) {
+    enrollment.close();
     await rooms.close();
     throw error;
   }
@@ -591,6 +578,7 @@ export async function startServer({
       }).then(async () => {
         const closed = await Promise.all([...openings.values()].map(opening => opening.close()));
         if (closed.includes(false)) throw new Error('RTC reader or publisher cleanup remains unconfirmed');
+        enrollment.close();
         await rooms.close();
       }).catch(error => {
         shutdown = undefined;
@@ -609,7 +597,6 @@ async function startService(env) {
     if (agora && !env.WEB_ORIGIN && !rtcSdk) throw new Error('Same-origin RTC requires a verified Web SDK file');
     const app = await startServer({
       dataDir: env.DATA_DIR,
-      password: env.HOST_PASSWORD,
       retentionMs: Number(env.ENDED_ROOM_RETENTION_HOURS ?? 24) * 60 * 60_000,
       port: Number(env.PORT ?? 3000),
       publicOrigin: env.PUBLIC_ORIGIN,

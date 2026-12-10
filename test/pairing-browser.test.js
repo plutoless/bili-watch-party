@@ -1,3 +1,4 @@
+import { issueEnrollment } from './host-enrollment-fixture.js';
 import assert from 'node:assert/strict';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -7,7 +8,6 @@ import { webkit } from 'playwright';
 import { ImportError } from '../src/importer.js';
 import { startServer } from '../src/server.js';
 
-const password = 'synthetic-pairing-password';
 const source = 'https://www.bilibili.com/video/BV1TDyazeEuY?p=2';
 const waitForStatus = (page, status) => page.locator('#status[data-status="' + status + '"]').waitFor();
 const visibleText = (page, id, text) =>
@@ -29,7 +29,7 @@ test('host, paired guest and unpaired desktop WebKit sessions exercise the impor
     }
   });
   app = await startServer({
-    dataDir, password, port: 0,
+    dataDir, port: 0,
     async importVideo({ output, update }) {
       update({ title: 'Synthetic film', partTitle: 'Part two' });
       if (++imports === 1) {
@@ -46,9 +46,7 @@ test('host, paired guest and unpaired desktop WebKit sessions exercise the impor
   );
   const origin = app.localOrigin;
   const guestEntry = origin + '/pair';
-  await host.goto(origin);
-  await host.locator('#password').fill(password);
-  await host.locator('#login-form button').click();
+  await host.goto(origin + '/#host-enrollment=' + issueEnrollment(dataDir));
   await host.locator('#open-pairing').click();
   await host.locator('#invite-pairing').click();
   const link = host.locator('#pairing-url');

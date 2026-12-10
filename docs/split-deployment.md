@@ -14,19 +14,19 @@
 ## 首次设置 Vultr
 
 1. 在可访问 B 站公开 API 和媒体 CDN 的 Linux 主机上安装 Docker Engine 与 Compose v2。部署账号需要读取源码和服务器配置，并有权运行 Docker Compose。把后台域的 DNS 解析到 Vultr，放行 TCP 80 和 443。确认浏览器可直连该地址。
-2. 在主机上检出要发布的提交。把配置写入仅部署账号可读、位于仓库之外的文件。已有部署保留 `HOST_PASSWORD`、Compose 项目名和原有卷配置，将 `PUBLIC_ORIGIN` 改为后台域，并增加 `WEB_ORIGIN`。以下命令供首次设置，在配置文件尚不存在时运行。
+2. Check out the release commit and keep its configuration outside the repository, readable only by the deployment account. Preserve the existing Compose project name and volume configuration. Set `PUBLIC_ORIGIN` to the backend origin and `WEB_ORIGIN` to the frontend origin. For a new installation with no configuration file, run the following commands.
 
    ```sh
    mkdir -p "$HOME/.config/bili-watch-party"
    (
      umask 077
-     printf 'PUBLIC_ORIGIN=%s\nWEB_ORIGIN=%s\nHOST_PASSWORD=%s\n' \
-       'https://api-watch.example.org' 'https://watch.example.org' "$(openssl rand -hex 32)" \
+     printf 'PUBLIC_ORIGIN=%s\nWEB_ORIGIN=%s\n' \
+       'https://api-watch.example.org' 'https://watch.example.org' \
        > "$HOME/.config/bili-watch-party/compose.env"
    )
    ```
 
-3. 在仓库根目录验证配置并启动。迁移或升级时，用相同的项目名和卷名启动，保留应用数据和 Caddy 证书卷。Caddy 会为新后台域申请证书。房主在服务重启后需要重新登录。
+3. Validate and start Compose from the repository root. Use the same project and volume names across migrations and upgrades to preserve app data and Caddy certificates. Caddy obtains the certificate for the new backend domain.
 
    ```sh
    docker compose --env-file "$HOME/.config/bili-watch-party/compose.env" config --quiet
@@ -38,7 +38,7 @@
 
 ## 手动发布 Vercel 网页
 
-1. 准备一个手动发布的 Vercel 项目，在项目中绑定并验证正式网页域 `watch.example.org`。在 Production 环境设置公开变量 `API_ORIGIN=https://api-watch.example.org`，源地址末尾不带斜杠。房主密码和运行数据只保留在 Vultr。
+1. Configure a manually deployed Vercel project and verify its production domain, such as `watch.example.org`. Set the public Production variable `API_ORIGIN=https://api-watch.example.org` with no trailing slash.
 2. Use Node.js 24 or later and a clean checkout of the same commit. `vercel.json` runs `npm run build:web` to write the React distribution and public API origin to `dist/`. It rewrites `/pair`, `/rooms/:id`, and `/invite/:id` to the static entry. The prebuilt deployment uploads that static output.
 
    ```sh
@@ -107,7 +107,7 @@ npx playwright install chromium webkit
 BROWSER_WEB_SOURCE="$LEGACY_WEB_SOURCE" BROWSER_SYNTHETIC_SPLIT=1 SYNTHETIC_VIDEO=1 npm run test:browser
 ```
 
-For the Caddy setup above, run the explicit legacy build from the historical checkout and set `WATCH_WEB_DIST` to its `dist/` before starting the static site. Supply the isolated backend's `HOST_PASSWORD` to the test process. `BROWSER_LOCAL_TLS=1` allows the local test certificates. `BROWSER_DATA_DIR` optionally points to readable backend data for FFprobe and full decode checks.
+For the Caddy setup above, run the explicit legacy build from the historical checkout and set `WATCH_WEB_DIST` to its `dist/` before starting the static site. Supply one fresh enrollment token per host browser in the space-separated `BROWSER_HOST_ENROLLMENTS` environment variable. `BROWSER_LOCAL_TLS=1` allows the local test certificates. `BROWSER_DATA_DIR` optionally points to readable backend data for FFprobe and full decode checks.
 
 ```sh
 (cd "$LEGACY_WEB_SOURCE" && API_ORIGIN=https://localhost:8443 npm run build:web)
