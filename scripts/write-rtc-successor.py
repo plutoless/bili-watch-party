@@ -76,6 +76,13 @@ def run(env, *, direct=False):
 
 if __name__ == "__main__":
     try:
-        run(os.environ)
+        mode = os.environ["WRITER_MODE"]
+        if mode in ("direct-cutover", "direct-recover"):
+            approval = json.loads(os.environ["WRITER_APPROVAL"])
+            require(approval["route"] == mode and (mode == "direct-recover" or "stage" in approval),
+                    "Unapproved direct dispatch")
+            run(dict(os.environ, WRITER_MODE=mode.removeprefix("direct-")), direct=True)
+        else:
+            run(os.environ)
     except Exception:
         raise SystemExit("Writer incomplete; reconcile the approved journal before retry") from None

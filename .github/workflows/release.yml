@@ -291,7 +291,7 @@ jobs:
 
   successor_writer:
     if: >-
-      !inputs.cache_successor && github.event_name == 'workflow_dispatch' && (inputs.successor_writer == 'cutover' || inputs.successor_writer == 'recover') &&
+      !inputs.cache_successor && github.event_name == 'workflow_dispatch' && (inputs.successor_writer == 'cutover' || inputs.successor_writer == 'recover' || inputs.successor_writer == 'direct-cutover' || inputs.successor_writer == 'direct-recover') &&
       github.repository == 'plutoless/bili-watch-party' && github.ref == 'refs/heads/main' &&
       github.actor == 'plutoless' && github.triggering_actor == 'plutoless' && github.run_attempt == 1 &&
       !inputs.stage_successor_web && !inputs.inspect_successor && !inputs.reuse_ghcr_publish_token && !inputs.pull_preflight &&
@@ -307,6 +307,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
+          fetch-depth: 0
           ref: ${{ github.sha }}
           persist-credentials: false
       - name: Execute approved generation
@@ -315,7 +316,10 @@ jobs:
           API_ORIGIN: ${{ vars.API_ORIGIN }}
           WRITER_MODE: ${{ inputs.successor_writer }}
           WRITER_APPROVAL: ${{ secrets.RTC_SUCCESSOR_WRITER_APPROVAL }}
-          RTC_SUCCESSOR_WRITER_KEY: ${{ secrets.RTC_SUCCESSOR_WRITER_KEY }}
+          RTC_SUCCESSOR_WRITER_KEY: ${{ (inputs.successor_writer == 'cutover' || inputs.successor_writer == 'recover') && secrets.RTC_SUCCESSOR_WRITER_KEY || '' }}
+          DEPLOY_SSH_KEY: ${{ startsWith(inputs.successor_writer, 'direct-') && secrets.DEPLOY_SSH_KEY || '' }}
+          STAGE_APPROVAL: ${{ inputs.successor_writer == 'direct-cutover' && secrets.RTC_SUCCESSOR_WEB_STAGE_APPROVAL || '' }}
+          CACHE_TOKEN: ${{ inputs.successor_writer == 'direct-cutover' && secrets.GHCR_PUBLISH_TOKEN || '' }}
           DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
           DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
           DEPLOY_SSH_PORT: ${{ vars.DEPLOY_SSH_PORT }}
