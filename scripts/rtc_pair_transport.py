@@ -111,16 +111,20 @@ def host_session(root, approval_dir, docker, *, allowed=OPERATIONS):
     send(sys.stdout.buffer, {"generation": generation, "verb": "done"})
 
 
-def coordinate(operation, generation, prior_web, candidate_web, web, *, user, host, port, key, known_hosts, revision=None):
-    pair.require(operation in OPERATIONS and re.fullmatch("[0-9a-f]{64}", generation), "Invalid operation")
+def pinned_ssh(user, host, port, key, known_hosts, command):
     pair.require(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", user) and
                  re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.:-]*", host) and 1 <= port <= 65535,
                  "Invalid SSH destination")
-    args = ["ssh", "-T", "-F", "/dev/null", "-p", str(port), "-i", str(key),
+    return ["ssh", "-T", "-F", "/dev/null", "-p", str(port), "-i", str(key),
             "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "StrictHostKeyChecking=yes",
             "-o", "UserKnownHostsFile=" + str(known_hosts), "-o", "GlobalKnownHostsFile=/dev/null",
             "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes", "-o", "ConnectTimeout=10",
-            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", user + "@" + host, REMOTE]
+            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", user + "@" + host, command]
+
+
+def coordinate(operation, generation, prior_web, candidate_web, web, *, user, host, port, key, known_hosts, revision=None):
+    pair.require(operation in OPERATIONS and re.fullmatch("[0-9a-f]{64}", generation), "Invalid operation")
+    args = pinned_ssh(user, host, port, key, known_hosts, REMOTE)
     # SSH receives neither deployment tokens nor arbitrary runner environment/forwarding config.
     with subprocess.Popen(args, stderr=subprocess.DEVNULL if operation == "compare" else None, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           env={"PATH": os.environ["PATH"], "LC_ALL": "C"}) as ssh:
