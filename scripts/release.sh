@@ -1013,7 +1013,7 @@ if [[ $ci_r2 == 1 ]]; then
     fail '正式网页尚未允许 R2 媒体源。请先只配置 MEDIA_ORIGIN 并发布网页。'
 fi
 if [[ $stage_only == true ]]; then
-  [[ $prior =~ ^dpl_[A-Za-z0-9]+$ ]] || fail 'Missing live predecessor.'
+  [[ $prior =~ ^dpl_[A-Za-z0-9]+$ && $prior == "${STAGE_PREDECESSOR:-}" ]] || fail 'Approved web predecessor changed.'
   current_main
 fi
 staged=$("${vercel_cli[@]}" deploy --prebuilt --prod --skip-domain --yes --token "$VERCEL_TOKEN" 2>/dev/null) ||

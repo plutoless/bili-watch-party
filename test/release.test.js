@@ -179,10 +179,10 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
 
   const second = advance();
   for (const [failure, diagnostic] of [['', null], ['alias-drift', /Live alias changed/],
-    ['wrong-stage-marker', /候选网页 HTTPS/], ['not-ready', /未就绪/], ['candidate-project', /未就绪/]]) {
+    ['wrong-predecessor', /Approved web predecessor changed/], ['wrong-stage-marker', /候选网页 HTTPS/], ['not-ready', /未就绪/], ['candidate-project', /未就绪/]]) {
     writeFileSync(stateFile, JSON.stringify({ ...state, stages: [], failure }));
     const result = spawnSync('bash', ['scripts/release.sh', '--stage-web'], {
-      cwd: repo, env: { ...env, RELEASE_SHA: second, DEPLOY_SSH_KEY: '' }, encoding: 'utf8',
+      cwd: repo, env: { ...env, RELEASE_SHA: second, DEPLOY_SSH_KEY: '', STAGE_PREDECESSOR: failure === 'wrong-predecessor' ? 'dpl_other' : state.liveId }, encoding: 'utf8',
     });
     assert.equal(result.status, diagnostic ? 1 : 0, result.stderr);
     assert.equal(result.stdout, diagnostic ? '' : 'dpl_' + second + '\n');
@@ -190,7 +190,7 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
     const staged = readState();
     assert.equal(staged.backend, first);
     assert.equal(staged.liveId, failure === 'alias-drift' ? 'dpl_foreign' : state.liveId);
-    assert.ok(staged.stages.includes('stage-web'));
+    assert.equal(staged.stages.includes('stage-web'), failure !== 'wrong-predecessor');
     assert.ok(staged.stages.every(step => ['web-build', 'stage-web', 'stage-https', 'stage-pair',
       'stage-player', 'candidate-project'].includes(step)), JSON.stringify(staged.stages));
   }
