@@ -16,5 +16,9 @@ if sys.argv[2] == "observe":
     print(json.dumps(host.observe()))
 else:
     web = pair.VercelPair("prj_fixture", "team_fixture", os.environ["WEB_ORIGIN"], os.environ["VERCEL_TOKEN"])
-    transport.coordinate(sys.argv[2], sys.argv[3], intent["prior"]["web"], intent["candidate"]["web"], web,
-                         user="fixture", host="ssh.fixture.test", port=2222, key=root / "key", known_hosts=root / "pins")
+    mode = sys.argv[2]
+    revision = (os.environ["RELEASE_SHA"], intent["qualification"]["tree"])
+    if mode == "wrong-release":
+        mode, revision = "compare", ("0" * 40, revision[1])
+    transport.coordinate(mode, sys.argv[3], intent["prior"]["web"], intent["candidate"]["web"], web,
+                         user="fixture", host="ssh.fixture.test", port=2222, key=root / "key", known_hosts=root / "pins", revision=revision)

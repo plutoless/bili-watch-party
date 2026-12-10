@@ -617,6 +617,12 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
   writeFileSync(join(approvals, otherGeneration), otherBytes, { mode: 0o600 });
   const journalFile = join(journalRoot, 'rtc-pair.json');
   save(initial);
+  const lockFile = join(journalRoot, 'deploy.lock');
+  if (!existsSync(lockFile)) writeFileSync(lockFile, '', { mode: 0o600 });
+  assert.match(run('wrong-release').stderr, /Successor revision mismatch/);
+  checked('compare');
+  assert.equal(existsSync(journalFile), false);
+  assert.deepEqual(read().containers, prior);
   checked('prepare');
   save({ ...initial, failure: 'partial-recreate' });
   assert.equal(run('recreate').status, 1);

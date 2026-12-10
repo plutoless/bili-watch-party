@@ -1,4 +1,5 @@
 """Internal SSH transport for a previously approved RTC pair. No workflow dispatch entry."""
+import fcntl
 import hashlib
 import json
 import os
@@ -9,7 +10,7 @@ import sys
 import rtc_pair_recovery as pair
 
 REMOTE = 'python3 -I "$HOME/.local/lib/bili-watch-party/rtc_pair_host.py"'
-OPERATIONS = ("prepare", "recreate", "promote", "recover")
+OPERATIONS = ("compare", "prepare", "recreate", "promote", "recover")
 
 
 def send(stream, data):
@@ -76,9 +77,10 @@ def verify_qualification(directory, plan):
     return config
 
 
-def host_session(root, approval_dir, docker):
+def host_session(root, approval_dir, docker, *, allowed=OPERATIONS):
     request = receive(sys.stdin.buffer)
-    pair.require(set(request) == {"operation", "generation"} and request["operation"] in OPERATIONS,
+    fields = {"operation", "generation", "release", "tree"} if request.get("operation") == "compare" else {"operation", "generation"}
+    pair.require(set(request) == fields and request["operation"] in allowed,
                  "Unsupported RTC pair operation")
     generation = request["generation"]
     pair.require(isinstance(generation, str) and re.fullmatch("[0-9a-f]{64}", generation), "Invalid generation")
@@ -88,7 +90,20 @@ def host_session(root, approval_dir, docker):
     host = pair.ComposePair(plan["prior"]["host"]["project"], docker)
     web = WebChannel(generation)
     op = request["operation"]
-    if op == "prepare":
+    if op == "compare":
+        pair.require(plan["candidate"]["host"]["app"]["release"] == plan["candidate"]["web"]["release"] == request["release"]
+                     and plan["qualification"]["tree"] == request["tree"], "Successor revision mismatch")
+        # Read the existing writer lock without creating a journal or a lock file.
+        with (root / "deploy.lock").open("rb") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            pair.require(not (root / "rtc-pair.json").exists(), "Existing generation requires explicit retirement")
+            config = verify_qualification(approval_dir, plan)
+            prior = plan["prior"]
+            pair.require(host.observe() == prior["host"] and web.observe() == prior["web"], "Predecessor drift")
+            host.rollback_command(prior["host"], plan["snapshot"])
+            host.rollback_command(plan["candidate"]["host"], plan["candidateSnapshot"])
+            host.verify_placed_image(plan["candidate"]["host"], config)
+    elif op == "prepare":
         verify_qualification(approval_dir, plan)
         pair.prepare(root, generation, plan["prior"], plan["candidate"], plan["snapshot"], host, web)
     elif op == "recreate":
@@ -98,7 +113,7 @@ def host_session(root, approval_dir, docker):
     send(sys.stdout.buffer, {"generation": generation, "verb": "done"})
 
 
-def coordinate(operation, generation, prior_web, candidate_web, web, *, user, host, port, key, known_hosts):
+def coordinate(operation, generation, prior_web, candidate_web, web, *, user, host, port, key, known_hosts, revision=None):
     pair.require(operation in OPERATIONS and re.fullmatch("[0-9a-f]{64}", generation), "Invalid operation")
     pair.require(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]*", user) and
                  re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.:-]*", host) and 1 <= port <= 65535,
@@ -112,7 +127,11 @@ def coordinate(operation, generation, prior_web, candidate_web, web, *, user, ho
     with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           env={"PATH": os.environ["PATH"], "LC_ALL": "C"}) as ssh:
         try:
-            send(ssh.stdin, {"generation": generation, "operation": operation})
+            request = {"generation": generation, "operation": operation}
+            if operation == "compare":
+                release, tree = revision
+                request.update(release=release, tree=tree)
+            send(ssh.stdin, request)
             while True:
                 msg = receive(ssh.stdout)
                 verb = msg.get("verb")
