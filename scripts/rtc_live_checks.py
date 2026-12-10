@@ -1,11 +1,11 @@
 """Read-only public HTTPS acceptance while the candidate generation is still recoverable."""
 import hashlib
+from ipaddress import IPv4Address
 import json
 from pathlib import Path
 import re
 import subprocess
 from tempfile import TemporaryDirectory
-from urllib.parse import urlsplit
 
 from rtc_pair_recovery import require
 
@@ -21,10 +21,24 @@ def fetch(url, origin=None):
         return int(status), headers.read_bytes().lower().splitlines(), body.read_bytes()
 
 
+def validate_api_origin(api):
+    label = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    match = re.fullmatch(rf"https://({label}(?:\.{label})*\.?)(?::([1-9][0-9]{{0,4}}))?", api)
+    require(match and len(match[1].rstrip(".")) <= 253, "Invalid API origin")
+    # WHATWG normalizes numeric host spellings; release.sh accepts only the canonical origin.
+    host = match[1]
+    if re.fullmatch(r"(?:[0-9]+|0x[0-9a-f]*)", host.rstrip(".").split(".")[-1]):
+        try:
+            canonical = str(IPv4Address(host))
+        except ValueError:
+            canonical = None
+        require(host == canonical, "Invalid API origin")
+    port = match[2]
+    require(port is None or (int(port) <= 65535 and port != "443"), "Invalid API origin")
+
+
 def backend(api, target):
-    site = urlsplit(api)
-    require(site.scheme == "https" and site.netloc == site.hostname and not site.path and not site.query and
-            not site.fragment and re.fullmatch(r"[a-z0-9.-]+",site.netloc), "Invalid API origin")
+    validate_api_origin(api)
     origin = target["origin"]
     status, headers, body = fetch(api + "/api/release",origin)
     require(status == 200 and json.loads(body)["sha"] == target["release"] and

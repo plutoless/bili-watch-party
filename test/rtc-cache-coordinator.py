@@ -109,8 +109,11 @@ place_and_retain(root,sys.argv[3],sys.argv[4],sys.argv[5],"ghp_fixture",web,lamb
     def ready(deployment):
         return staged_web if deployment=="dpl_new" else prior_web
     with patch.object(plans,"verify_prior"):
-        def seal(receipt=stage, binding=raw):
-            return plans.seal(root,records,placed,receipt,binding,web,ready,render,exclusive_writers=True)
+        def seal(receipt=stage, binding=raw, pin=plans.pair.digest(placed.read_bytes())):
+            return plans.seal(root,records,placed,receipt,binding,web,ready,render,placement_sha256=pin,exclusive_writers=True)
+        try: seal(pin=plans.pair.digest(placed.read_bytes()+b" "))
+        except RuntimeError as error: assert str(error) == "Placement receipt changed"
+        else: raise AssertionError("Different placement bytes accepted")
         first, data=seal()
         assert first == plans.pair.digest(data) and first != seal()[0]
         installed = root / "pair-approvals"

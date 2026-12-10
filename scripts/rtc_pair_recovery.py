@@ -515,6 +515,11 @@ class VercelPair:
     """Use project-scoped READY deployment identity and the public release marker as the web fence."""
 
     def __init__(self, project, team, origin, token):
+        self.set_scope(project, team, origin)
+        require(token and all(c.isalnum() or c in "-_." for c in token), "Invalid bearer credential")
+        self.token = token
+
+    def set_scope(self, project, team, origin):
         from urllib.parse import urlsplit
         site = urlsplit(origin)
         require(site.scheme == "https" and site.hostname == site.netloc and not site.path and
@@ -523,8 +528,6 @@ class VercelPair:
         require(re.fullmatch(r"prj_[\w-]+", project) and re.fullmatch(r"team_[\w-]+", team),
                 "Invalid Vercel scope")
         self.project, self.team, self.origin, self.domain = project, team, origin, site.netloc
-        require(token and all(c.isalnum() or c in "-_." for c in token), "Invalid bearer credential")
-        self.token = token
 
     def request(self, path, *, promote=False):
         args = ["curl", "--disable", "--silent", "--fail", "--proto", "=https", "--max-time", "20"]
@@ -551,22 +554,27 @@ class VercelPair:
         require(len(markers) == 1, "Missing web revision")
         return dict(id=deployment, release=markers[0].decode(), project=self.project, origin=self.origin)
 
-    def immutable_ready(self, deployment, bypass=""):
+    def immutable_url(self, deployment):
         require(re.fullmatch("dpl_[A-Za-z0-9]+", deployment), "Invalid deployment ID")
         info = json.loads(self.request("/v13/deployments/" + deployment))
         require(info["id"] == deployment and info["projectId"] == self.project and info["readyState"] == "READY"
                 and info["target"] == "production" and re.fullmatch(r"[a-zA-Z0-9-]+\.vercel\.app", info["url"]),
                 "Immutable deployment unavailable")
+        return "https://" + info["url"] + "/"
+
+    def immutable_ready(self, deployment, bypass="", *, with_url=False):
+        url = self.immutable_url(deployment)
         require(re.fullmatch("[A-Za-z0-9_.-]*", bypass), "Invalid bypass credential")
         headers = ('header = "x-vercel-protection-bypass: ' + bypass + '"\n').encode() if bypass else b""
         body = subprocess.run(["curl", "--disable", "--silent", "--fail", "--proto", "=https", "--max-time", "20",
-                               "--config", "-", "--write-out", "\n%{http_code}", "https://" + info["url"] + "/"], input=headers,
+                               "--config", "-", "--write-out", "\n%{http_code}", url], input=headers,
                               check=True, capture_output=True).stdout
         body, _, status = body.rpartition(b"\n")
         require(status == b"200", "Immutable marker response unavailable")
         markers = re.findall(rb'<meta name="watch-release" content="([0-9a-f]{40})">', body)
         require(len(markers) == 1, "Missing immutable web marker")
-        return dict(id=deployment, release=markers[0].decode(), project=self.project, origin=self.origin)
+        descriptor = dict(id=deployment, release=markers[0].decode(), project=self.project, origin=self.origin)
+        return {"url": url, "descriptor": descriptor} if with_url else descriptor
 
     def promote(self, target):
         require(target["project"] == self.project and target["origin"] == self.origin and

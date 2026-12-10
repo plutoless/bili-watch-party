@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import re
+import time
 import sys
 import subprocess
 from tempfile import TemporaryDirectory
@@ -31,11 +32,26 @@ def dispatch():
     with TemporaryDirectory(dir=root) as directory:
         env.update(CACHE_PRIOR_WEB=json.dumps(approval["prior"]), CACHE_GENERATION=approval["generation"],
                    CACHE_RECEIPT_DIRECTORY=str(Path(directory).resolve()))
+        web = cache.VercelPair(env["VERCEL_PROJECT_ID"], env["VERCEL_ORG_ID"], env["WEB_ORIGIN"], env["VERCEL_TOKEN"])
+        candidate = approval["candidate"]
+        prior = approval["prior"]
+        require(candidate == dict(prior, id=candidate["id"], release=approval["head"]) and candidate["id"] != prior["id"])
+        require(env.get("VERCEL_AUTOMATION_BYPASS_SECRET"))
+        observed = int(time.time())
+        ready = []
+        for target in (candidate, prior):
+            entry = web.immutable_ready(target["id"], env["VERCEL_AUTOMATION_BYPASS_SECRET"], with_url=True)
+            require(entry["descriptor"] == target)
+            ready.append(entry)
+        require(web.observe() == prior)
         cache.main()
         data = (Path(directory) / ("cache-placement-" + approval["generation"] + ".json")).read_bytes()
         parsed = json.loads(data)
         require(parsed == dict(generation=approval["generation"], release=approval["head"], tree=approval["tree"],
                                web=approval["prior"]))
+        require(web.observe() == prior)
+        data = json.dumps(dict(parsed, ready=ready, observed=observed, team=web.team,
+                               cacheRun=int(env["GITHUB_RUN_ID"])), sort_keys=True).encode()
         encrypted = trust.age_call(tools, "age", ["-r", recipient], data)
         require(encrypted.startswith(b"age-encryption.org/v1\n"))
         trust.write_private_bytes(root / "rtc-cache-placement.age", encrypted)
@@ -54,7 +70,7 @@ def retrieve(directory, head, tree, generation, run):
     data = trust.age_call(directory / "tools", "age", ["-d","-i",str(directory/"identity")], ciphertext)
     parsed = json.loads(data, object_pairs_hook=trust.unique_object)
     trust.require(re.fullmatch("[0-9a-f]{64}", generation) and re.fullmatch("[0-9a-f]{40}", tree) and
-                  parsed["generation"] == generation and parsed["release"] == head and parsed["tree"] == tree)
+                  parsed["cacheRun"] == run and parsed["generation"] == generation and parsed["release"] == head and parsed["tree"] == tree)
     target = directory / ("cache-placement-" + generation + ".json")
     try:
         trust.write_private_bytes(target, data)

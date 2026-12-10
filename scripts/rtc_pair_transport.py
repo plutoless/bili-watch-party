@@ -82,6 +82,8 @@ def host_session(root, approval_dir, docker, *, allowed=OPERATIONS, writer=False
     fields = {"operation", "generation", "release", "tree"} if request.get("operation") == "compare" else {"operation", "generation"}
     if writer:
         fields = fields | {"priorWeb", "candidateWeb"}
+    if writer and request.get("operation") == "compare":
+        fields.add("apiOrigin")
     pair.require(set(request) == fields and request["operation"] in allowed,
                  "Unsupported RTC pair operation")
     generation = request["generation"]
@@ -115,6 +117,8 @@ def host_session(root, approval_dir, docker, *, allowed=OPERATIONS, writer=False
     guard = authorize if writer else None
     window = check_window if writer else None
     if op == "compare":
+        if writer:
+            pair.require(request["apiOrigin"] == plan["stageReceipt"]["apiOrigin"], "Unapproved API origin")
         pair.require(plan["candidate"]["host"]["app"]["release"] == plan["candidate"]["web"]["release"] == request["release"]
                      and plan["qualification"]["tree"] == request["tree"], "Successor revision mismatch")
         # Read the existing writer lock without creating a journal or a lock file.
@@ -152,7 +156,7 @@ def pinned_ssh(user, host, port, key, known_hosts, command):
             "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", user + "@" + host, command]
 
 
-def coordinate(operation, generation, prior_web, candidate_web, web, *, user, host, port, key, known_hosts, revision=None, writer=False, acceptance=None):
+def coordinate(operation, generation, prior_web, candidate_web, web, *, user, host, port, key, known_hosts, revision=None, writer=False, acceptance=None, api_origin=None):
     pair.require(operation in OPERATIONS and re.fullmatch("[0-9a-f]{64}", generation), "Invalid operation")
     args = pinned_ssh(user, host, port, key, known_hosts, REMOTE)
     # SSH receives neither deployment tokens nor arbitrary runner environment/forwarding config.
@@ -163,6 +167,8 @@ def coordinate(operation, generation, prior_web, candidate_web, web, *, user, ho
             if writer:
                 request.update(priorWeb=prior_web, candidateWeb=candidate_web)
             if operation == "compare":
+                if writer:
+                    request["apiOrigin"] = api_origin
                 release, tree = revision
                 request.update(release=release, tree=tree)
             send(ssh.stdin, request)
