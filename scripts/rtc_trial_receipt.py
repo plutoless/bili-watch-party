@@ -130,11 +130,12 @@ def require_main(head):
 
 
 def verified_ciphertext(run_id, head, *, workflow=WORKFLOW, workflow_id=WORKFLOW_ID, job_name="metadata",
-                        skipped=(), artifact_prefix="rtc-trial-receipt", member=CIPHERTEXT,
+                        current_main=True, skipped=(), artifact_prefix="rtc-trial-receipt", member=CIPHERTEXT,
                         steps=("Check the current main revision", "Install pinned age for receipt",
                                "Read bounded metadata over pinned SSH", "Check main before uploading receipt",
                                "Upload encrypted trial receipt")):
-    require_main(head)
+    if current_main:
+        require_main(head)
     run = github_json(f"actions/runs/{run_id}")
     for key, expected in {
         "id": run_id, "workflow_id": workflow_id, "path": workflow, "head_sha": head,

@@ -13,7 +13,6 @@ import rtc_publication_receipt as receipt
 tools = Path(sys.argv[1]).resolve()
 with tempfile.TemporaryDirectory() as scratch:
     root = Path(scratch)
-    recipient = None
     for name in ("identity", "foreign"):
         subprocess.run([tools / "age-keygen", "-o", root / name], stderr=subprocess.DEVNULL, check=True)
     recipient = receipt.trust.age_call(tools, "age-keygen", ["-y", str(root / "identity")]).decode().strip()
@@ -56,4 +55,27 @@ with tempfile.TemporaryDirectory() as scratch:
     refused(lambda: decrypt("foreign"))
     refused(lambda: receipt.unpack(payload, binding, 124))
     refused(lambda: receipt.envelope(binding, 123, [files[0], json.dumps(pub | {"packageId":"1"}).encode()]))
+    receipt.save_pair(root, 123, files)
+    receipt.save_pair(root, 123, files)
+    dest = root / "publication-123"
+    conflict = dest / receipt.FILES[1]
+    conflict.write_bytes(b"conflicting prior receipt")
+    refused(lambda: receipt.save_pair(root, 123, files))
+    assert conflict.read_bytes() == b"conflicting prior receipt" and (dest / receipt.FILES[0]).read_bytes() == files[0]
+    (dest / receipt.FILES[0]).unlink()
+    refused(lambda: receipt.save_pair(root, 123, files))
+    assert not (dest / receipt.FILES[0]).exists() and conflict.read_bytes() == b"conflicting prior receipt"
+    calls = []
+    def historical_api(path):
+        calls.append(path)
+        # Current main has advanced. Only the successful historical run can authenticate the export.
+        if path == "git/ref/heads/main":
+            return {"object": {"sha": "0"*40}}
+        return {"id": 999}
+    with patch.object(receipt.trust, "github_json", historical_api):
+        refused(lambda: receipt.publication_ciphertext(123, head))
+        assert calls == ["actions/runs/123"]
+        calls.clear()
+        refused(lambda: receipt.trust.verified_ciphertext(123, head))
+        assert calls == ["git/ref/heads/main"]
 print("Synthetic age round trip retained exact JSON bytes and rejected unbound identities and requests.")

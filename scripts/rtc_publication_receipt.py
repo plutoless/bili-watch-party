@@ -1,5 +1,6 @@
 """Seal and verify the two original files for an independently approved publication request."""
 import base64
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -7,6 +8,7 @@ import re
 import stat
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
 import rtc_trial_receipt as trust
 
@@ -76,6 +78,34 @@ def unpack(payload, binding, run):
     return files
 
 
+def publication_ciphertext(run, head):
+    return trust.verified_ciphertext(run, head, workflow=WORKFLOW, workflow_id=442743031,
+                                     job_name="publish", skipped=("qualify",), artifact_prefix="rtc-publication",
+                                     member=MEMBER, steps=STEPS, current_main=False)
+
+
+def save_pair(directory, run, files):
+    target = directory / f"publication-{run}"
+    lock = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if os.path.lexists(target):
+            info = target.lstat()
+            trust.require(stat.S_ISDIR(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o700
+                          and info.st_uid == os.getuid() and set(os.listdir(target)) == set(FILES))
+            for name, data in zip(FILES, files):
+                trust.require_private_bytes(target / name, data)
+            return
+        with TemporaryDirectory(dir=directory) as temp:
+            pair = Path(temp) / "pair"
+            pair.mkdir(mode=0o700)
+            for name, data in zip(FILES, files):
+                trust.write_private_bytes(pair / name, data)
+            pair.rename(target)
+    finally:
+        os.close(lock)
+
+
 def main():
     mode, *args = sys.argv[1:]
     if mode in ("preflight", "seal"):
@@ -109,15 +139,10 @@ def main():
         print(commitment(binding))
         return
     run, = map(int, runs)
-    ciphertext = trust.verified_ciphertext(run, head, workflow=WORKFLOW, workflow_id=442743031,
-                                           job_name="publish", skipped=("qualify",), artifact_prefix="rtc-publication",
-                                           member=MEMBER, steps=STEPS)
+    ciphertext = publication_ciphertext(run, head)
     files = unpack(trust.age_call(tools, "age", ["-d", "-i", str(directory / "identity")], ciphertext), binding, run)
-    for name, data in zip(FILES, files):
-        try:
-            trust.require_private_bytes(directory / name, data)
-        except FileNotFoundError:
-            trust.write_private_bytes(directory / name, data)
+    save_pair(directory, run, files)
+
 
 
 if __name__ == "__main__":
