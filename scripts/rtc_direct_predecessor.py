@@ -3,6 +3,10 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
+
+if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import rtc_pair_recovery as pair
 from rtc_cache_host import verify_prior
@@ -144,3 +148,25 @@ def prepare_direct(home, directory, docker, web, request, *, head, tree):
     destination.mkdir(mode=0o700, exist_ok=True)
     install(destination, directory, generation, payload)
     return generation
+
+
+if __name__ == "__main__":
+    import sys
+    import tempfile
+    from rtc_pair_transport import WebChannel, send
+    try:
+        head, tree, run = sys.argv[1:]
+        pair.require(re.fullmatch("[0-9a-f]{40}", head) and re.fullmatch("[0-9a-f]{40}", tree) and
+                     re.fullmatch("[1-9][0-9]{0,19}", run), "Unexpected prepare identity")
+        frame = sys.stdin.buffer.readline(262145)
+        pair.require(len(frame) <= 262144 and frame.endswith(b"\n"), "Invalid prepare frame")
+        home = Path.home()
+        config = home / ".config/bili-watch-party"
+        pair.private(config, 0o700)
+        # Snapshot bytes here must survive lost replies and same-generation recovery.
+        directory = Path(tempfile.mkdtemp(prefix="direct-" + run + "-", dir=config))
+        generation = prepare_direct(home, directory, ["/usr/bin/docker", "--host", "unix:///var/run/docker.sock"],
+                                    WebChannel(run), json.loads(frame), head=head, tree=tree)
+        send(sys.stdout.buffer, dict(generation=run, verb="sealed", digest=generation))
+    except Exception:
+        raise SystemExit("Direct preparation incomplete") from None

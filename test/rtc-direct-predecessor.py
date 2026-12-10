@@ -37,3 +37,38 @@ for mismatch in (False, True):
                 assert record["prior"]["app"] == prior and record["snapshot"]["sha256"] == "fixture"
                 assert "synthetic" not in (root/result["generation"]).read_text()
 print("Observed predecessor carried to placement and alias drift refused before pull")
+
+import base64
+prior = dict(id="dpl_old", release="1"*40, origin="https://example.invalid", project="prj_fixture")
+candidate = dict(prior, id="dpl_new", release=head)
+approved = dict(head=head, tree=tree, prior=prior["id"], publicationRun=7, target=dict(
+    WEB_ORIGIN=prior["origin"], VERCEL_PROJECT_ID=prior["project"], API_ORIGIN="https://api.example.invalid"),
+    build="YQ==", publication="Yg==")
+raw = json.dumps(approved).encode()
+stage = dict(approvalSha256=direct.pair.digest(raw), head=head, tree=tree, prior=prior["id"], candidate=candidate["id"],
+             publicationRun=7, apiOrigin=approved["target"]["API_ORIGIN"],
+             webHashes={k:"0"*64 for k in ("index.html","xgplayer.js","assets/entry-a.js","assets/room-rtc-b.js")})
+for mismatch in (True, False):
+    with TemporaryDirectory() as tmp:
+        home = Path(tmp)
+        (home/".config/bili-watch-party").mkdir(parents=True)
+        (home/("c"*64)).write_text("{}")
+        (home/("c"*64)).chmod(0o600)
+        req = dict(stage=dict(stage, candidate="dpl_wrong") if mismatch else stage, prior=prior, candidate=candidate,
+                   approval=base64.b64encode(raw).decode(), composeHashes={}, serverHashes={}, commit=commit, token="synthetic")
+        web = Mock()
+        web.request.side_effect = [candidate, prior]
+        with patch.object(direct,"capture_and_place",return_value=dict(generation="c"*64)) as placement, \
+             patch("rtc_successor_plan.seal",return_value=("e"*64,b"fixture")) as seal, patch("rtc_successor_plan.install") as install:
+            try:
+                result = direct.prepare_direct(home,home,[],web,req,head=head,tree=tree)
+            except RuntimeError:
+                assert mismatch
+                placement.assert_not_called()
+                seal.assert_not_called()
+                install.assert_not_called()
+            else:
+                assert not mismatch and result == "e"*64 and placement.call_args.kwargs["receipts"] == [b"a",b"b"]
+                assert seal.call_args.args[3:5] == (stage,raw)
+                install.assert_called_once()
+print("Direct stage validation, placement and sealed-plan handoff passed with synthetic dependencies")
