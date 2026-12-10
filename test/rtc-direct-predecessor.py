@@ -146,3 +146,39 @@ with TemporaryDirectory() as tmp:
     try: real.render_snapshot(str(wd), observed["snapshot"])
     except RuntimeError as exc: assert str(exc) == "Retained Caddyfile changed"
     else: raise AssertionError("Accepted changed Caddyfile before replay")
+
+# Docker can change the enumeration order of otherwise identical preview mounts.
+from copy import deepcopy
+
+mounts = [dict(Destination="/z", Source="/synthetic/z", RW=False),
+          dict(Destination="/a", Source="/synthetic/a", RW=True)]
+preview = dict(Id="preview", Name="/preview", Image="image", Config={}, HostConfig={"NetworkMode":"host"},
+               Mounts=mounts, RestartCount=0, State={"Running":True, "StartedAt":"first"})
+pin = direct.pair.ComposePair.preview_pin
+reordered = dict(preview, Mounts=list(reversed(mounts)))
+assert pin(preview) == pin(reordered)
+for key, value in (("Source","/other"), ("Destination","/elsewhere"), ("RW",True)):
+    changed = deepcopy(preview)
+    changed["Mounts"][0][key] = value
+    assert pin(changed) != pin(preview)
+assert pin(dict(preview, RestartCount=1)) != pin(preview)
+legacy = direct.pair.digest(json.dumps(["preview", "/preview", "image", {}, {"NetworkMode":"host"},
+                                        mounts, 0, "first"], sort_keys=True).encode())
+assert legacy == pin(preview, legacy=True)
+print("Preview pin tolerates mount reordering and detects mount and restart drift")
+
+host = direct.pair.ComposePair("fixture", [], intent={"preview":{"id":"preview", "identity":legacy}})
+owned = {}
+for service in ("app", "caddy"):
+    labels = {direct.pair.PREFIX + k: v for k, v in {
+        "service":service, "project":"fixture", "oneoff":"False", "container-number":"1"}.items()}
+    owned[service] = {"Name":f"/fixture-{service}-1", "Config":{"Labels":labels}}
+assert host.original_services(dict(owned, preview=preview), healthy=False) == (owned["app"], owned["caddy"])
+host.intent["preview"]["identity"] = pin(preview)
+assert host.original_services(dict(owned, preview=reordered), healthy=False) == (owned["app"], owned["caddy"])
+try:
+    host.original_services(dict(owned, preview=changed), healthy=False)
+except RuntimeError as exc:
+    assert str(exc) == "Approved preview changed"
+else:
+    raise AssertionError("Accepted changed preview mount")

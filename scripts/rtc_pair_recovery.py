@@ -123,11 +123,14 @@ class ComposePair:
         return {item["Id"]: item for item in items}
 
     @staticmethod
-    def preview_pin(item):
+    def preview_pin(item, *, legacy=False):
         state = item["State"]
         require(state["Running"] and item["HostConfig"]["NetworkMode"] == "host", "Preview changed")
-        fields = [item[k] for k in ("Id", "Name", "Image", "Config", "HostConfig", "Mounts", "RestartCount")]
-        return digest(json.dumps([*fields, state["StartedAt"]], sort_keys=True).encode())
+        mounts = item["Mounts"]
+        if not legacy:
+            mounts = sorted(mounts, key=lambda mount: mount["Destination"])
+        fields = [item[k] for k in ("Id", "Name", "Image", "Config", "HostConfig")]
+        return digest(json.dumps([*fields, mounts, item["RestartCount"], state["StartedAt"]], sort_keys=True).encode())
 
     def original_services(self, inventory, *, healthy):
         remaining = inventory.copy()
@@ -135,7 +138,8 @@ class ComposePair:
         if "preview" in self.intent:
             pin = self.intent["preview"]
             preview = remaining.pop(pin["id"], None)
-            require(preview and self.preview_pin(preview) == pin["identity"], "Approved preview changed")
+            require(preview and (self.preview_pin(preview) == pin["identity"] or
+                                 self.preview_pin(preview, legacy=True) == pin["identity"]), "Approved preview changed")
         require(len(remaining) == 2, "Ambiguous live service")
         services = {}
         for item in remaining.values():
