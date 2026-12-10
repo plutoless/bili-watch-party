@@ -4,8 +4,8 @@ import test from 'node:test';
 
 test('web stage dispatch cannot select any other release job', () => {
   const workflow = readFileSync('.github/workflows/release.yml', 'utf8');
-  const conditions = [...workflow.matchAll(/^  (\w+):\n(?:    #.*\n)*    if: (?:>-\n([\s\S]*?)\n    runs-on:|\$\{\{ (.*) \}\})/gm)];
-  assert.equal(conditions.length, 5);
+  const conditions = [...workflow.matchAll(/^  (\w+):\n(?:    (?:#.*|needs: verify)\n)*    if: (?:>-\n([\s\S]*?)\n    runs-on:|\$\{\{ (.*) \}\})/gm)];
+  assert.deepEqual(conditions.map(match => match[1]), ['verify', 'deploy', 'pull_preflight', 'compare_successor', 'stage_successor_web']);
   const github = { event_name: 'workflow_dispatch', sha: 'a'.repeat(40), ref: 'refs/heads/main',
     repository: 'plutoless/bili-watch-party', actor: 'plutoless', triggering_actor: 'plutoless', run_attempt: 1,
     event: { pull_request: { merged: true, base: { ref: 'main' } } } };
