@@ -9,7 +9,7 @@ import sys
 import rtc_pair_recovery as pair
 
 REMOTE = 'python3 -I "$HOME/.local/lib/bili-watch-party/rtc_pair_host.py"'
-OPERATIONS = ("prepare", "promote", "recover")
+OPERATIONS = ("prepare", "recreate", "promote", "recover")
 
 
 def send(stream, data):
@@ -61,16 +61,19 @@ def verify_qualification(directory, plan):
     pair.require(re.fullmatch("[0-9a-f]{40}", tree) and commit.startswith(f"tree {tree}\n".encode()) and
                  hashlib.sha1(f"commit {len(commit)}\0".encode() + commit).hexdigest() == app["release"],
                  "Source tree mismatch")
-    identity = {"sourceSha": app["release"], "imageId": app["image"], "manifestSha256": app["manifest"]}
     qualified = private_record(directory, proof["qualified"])
+    config = qualified["imageId"]
+    identity = {"sourceSha": app["release"], "imageId": config, "manifestSha256": app["manifest"]}
     expected = dict(identity, platform="linux/amd64", uid=1000, positive="accepted", wrongDigest="refused")
     pair.require(all(qualified.get(k) == v for k, v in expected.items()) and
-                 qualified.get("playbackReceipts") is True and re.fullmatch("sha256:[0-9a-f]{64}", app["image"])
+                 qualified.get("playbackReceipts") is True and re.fullmatch("sha256:[0-9a-f]{64}", config)
+                 and app["image"] in (config, app["ref"].split("@")[-1])
                  and re.fullmatch("[0-9a-f]{64}", app["manifest"]), "Qualification mismatch")
     published = private_record(directory, proof["published"])
     pair.require(all(published.get(k) == v for k, v in identity.items()) and published.get("imageRef") == app["ref"]
                  and re.fullmatch(r"ghcr\.io/plutoless/bili-watch-party@sha256:[0-9a-f]{64}", app["ref"])
                  and re.fullmatch("[1-9][0-9]{0,14}", published.get("packageId", "")), "Publication mismatch")
+    return config
 
 
 def host_session(root, approval_dir, docker):
@@ -88,6 +91,8 @@ def host_session(root, approval_dir, docker):
     if op == "prepare":
         verify_qualification(approval_dir, plan)
         pair.prepare(root, generation, plan["prior"], plan["candidate"], plan["snapshot"], host, web)
+    elif op == "recreate":
+        pair.recreate(root, generation, plan, host, web, lambda: verify_qualification(approval_dir, plan))
     else:
         pair.transition(root, generation, host, web, recovery=op == "recover")
     send(sys.stdout.buffer, {"generation": generation, "verb": "done"})
@@ -120,7 +125,7 @@ def coordinate(operation, generation, prior_web, candidate_web, web, *, user, ho
                     result = web.observe()
                 else:
                     targets = [prior_web, candidate_web] if operation == "promote" else [prior_web]
-                    pair.require(verb == "promote" and operation != "prepare" and msg["target"] in targets,
+                    pair.require(verb == "promote" and operation in ("recover", "promote") and msg["target"] in targets,
                                  "Unexpected web mutation")
                     try:
                         web.promote(msg["target"])

@@ -9,21 +9,31 @@ const state = JSON.parse(readFileSync(file));
 const service = args.at(-1).endsWith('app') ? 'app' : 'caddy';
 if (args[0] === 'ps') console.log(service);
 else if (args[0] === 'inspect') console.log(JSON.stringify([state.containers[service]]));
-else if (args[0] === 'info') console.log('fixture-daemon');
-else if (args[0] === 'image') console.log(args.includes('{{json .Config.Env}}') ? '[]' : args.at(-1));
+else if (args[0] === 'info') console.log(args.at(-1).includes('DriverStatus')
+  ? 'fixture-daemon|' + (state.containerd ? 'overlayfs|io.containerd.snapshotter.v1' : 'overlay2|') : 'fixture-daemon');
+else if (args[0] === 'version') console.log('linux/amd64');
+else if (args[0] === 'image') {
+  const ref = args.at(-1);
+  const id = ref === state.successor.app.Config.Image ? state.successor.app.Image : ref;
+  if (!args.includes('--format')) console.log(JSON.stringify([{ Os: 'linux', Architecture: 'amd64', Id: id,
+    RepoDigests: state.wrongImage ? [] : [ref] }]));
+  else console.log(args.includes('{{json .Config.Env}}') ? '[]' : id);
+}
 else {
   assert.equal(args[0], 'compose');
   const config = JSON.parse(readFileSync(args[args.indexOf('-f') + 1]));
-  if (args.includes('--hash')) console.log(args.at(-1) + ' ' + state.retained[args.at(-1)].Config.Labels['com.docker.compose.config-hash']);
+  const installing = config.services.app.image === state.successor.app.Config.Image;
+  const target = installing ? state.successor : state.retained;
+  if (args.includes('--hash')) console.log(args.at(-1) + ' ' + target[args.at(-1)].Config.Labels['com.docker.compose.config-hash']);
   else if (args.includes('config')) console.log(JSON.stringify(config));
   else {
     assert.deepEqual(args.slice(args.indexOf('up')), ['up', '-d', '--no-build', '--pull', 'never',
-      '--force-recreate', '--wait', '--wait-timeout', '60']);
+      '--force-recreate', '--wait', '--wait-timeout', '60', ...(installing ? ['--no-deps', 'app', 'caddy'] : [])]);
     assert.equal(config.services.app.environment.BILI_RTC_RUNTIME, 'owned');
     const containers = {};
     for (const name of ['app', 'caddy']) {
-      const restored = state.retained[name];
-      assert.equal(config.services[name].image, restored.Image);
+      const restored = target[name];
+      assert.equal(config.services[name].image, restored.Config.Image);
       containers[name] = structuredClone(restored);
       containers[name].Mounts = config.services[name].volumes.map(m => ({
         Destination: m.target, Type: m.type, Name: config.volumes[m.source].name, RW: !m.read_only,
@@ -39,9 +49,15 @@ else {
       process.kill(process.ppid, 'SIGKILL');
       process.exit(1);
     }
+    if (installing && state.failure === 'partial-recreate') {
+      state.containers.app = containers.app;
+      state.stages.push('recreate');
+      writeFileSync(file, JSON.stringify(state));
+      process.exit(1);
+    }
     state.containers = containers;
-    state.backend = state.retained.app.Config.Env.find(x => x.startsWith('RELEASE_SHA=')).split('=')[1];
-    state.stages.push('restore-owned-compose');
+    state.backend = target.app.Config.Env.find(x => x.startsWith('RELEASE_SHA=')).split('=')[1];
+    state.stages.push(installing ? 'recreate' : 'restore-owned-compose');
     writeFileSync(file, JSON.stringify(state));
   }
 }

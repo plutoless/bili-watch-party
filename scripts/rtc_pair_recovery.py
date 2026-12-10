@@ -50,7 +50,7 @@ def locked(root):
     fd = os.open(root / "deploy.lock", os.O_NOFOLLOW | os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        yield root / "rtc-pair.json"
+        yield root / "rtc-pair.json", fd
     finally:
         os.close(fd)
 
@@ -151,6 +151,20 @@ class ComposePair:
                 "Rollback RTC configuration changed")
         return args
 
+    def verify_placed_image(self, candidate, config):
+        # Match the pinned deployment selector and the store rules of placement_store in release.sh.
+        store_format = '{{.ID}}|{{.Driver}}|{{range .DriverStatus}}{{if eq (index . 0) "driver-type"}}{{index . 1}}{{end}}{{end}}'
+        store = self.run("info", "--format", store_format).decode().strip()
+        app = candidate["app"]
+        daemon = candidate["daemon"]
+        ids = {daemon + "|overlay2|": config, daemon + "|overlayfs|io.containerd.snapshotter.v1": app["ref"].split("@")[1]}
+        require(store in ids and self.run("version", "--format", "{{.Server.Os}}/{{.Server.Arch}}").strip() == b"linux/amd64",
+                "Unsupported placement store")
+        image, = json.loads(self.run("image", "inspect", app["ref"]))
+        require(image["Os"] == "linux" and image["Architecture"] == "amd64" and
+                app["ref"] in image["RepoDigests"] and image["Id"] == app["image"] == ids[store] and
+                self.run("info", "--format", store_format).decode().strip() == store, "Candidate placement changed")
+
     def restore(self, prior, snapshot):
         args = self.rollback_command(prior, snapshot)
         self.run(*args, "up", "-d", "--no-build", "--pull", "never", "--force-recreate", "--wait",
@@ -160,7 +174,7 @@ class ComposePair:
 def prepare(root, generation, prior, candidate, snapshot, host, web):
     """Persist before backend cutover. The admission caller must authenticate both bound tuples."""
     require(re.fullmatch("[0-9a-f]{64}", generation), "Invalid generation")
-    with locked(root) as path:
+    with locked(root) as (path, _):
         require(not path.exists(), "Existing generation requires explicit retirement")
         require(host.observe() == prior["host"] and web.observe() == prior["web"], "Predecessor drift")
         require(prior["host"]["daemon"] == candidate["host"]["daemon"] and
@@ -177,11 +191,37 @@ def prepare(root, generation, prior, candidate, snapshot, host, web):
         durable(path, dict(generation=generation, prior=prior, candidate=candidate, snapshot=snapshot, phase="armed"))
 
 
+def recreate(root, generation, plan, host, web, qualification):
+    with locked(root) as (path, lock_fd):
+        record = read(path)
+        require(record["generation"] == generation, "Stale generation")
+        require(record["phase"] == "armed", "Recreate requires armed generation")
+        prior, candidate = record["prior"], record["candidate"]
+        config = qualification()
+        host.rollback_command(prior["host"], record["snapshot"])
+        args = host.rollback_command(candidate["host"], plan["candidateSnapshot"])
+        host.verify_placed_image(candidate["host"], config)
+        require(host.observe() == prior["host"] and web.observe() == prior["web"], "Predecessor drift")
+        record["phase"] = "recreating"
+        durable(path, record)
+        try:
+            # Keep the lock across host endpoint loss until the in-flight Compose command exits.
+            subprocess.run([*host.docker, *args, "up", "-d", "--no-build", "--pull", "never", "--force-recreate",
+                            "--wait", "--wait-timeout", "60", "--no-deps", "app", "caddy"],
+                           check=True, capture_output=True, pass_fds=(lock_fd,))
+            require(host.observe() == candidate["host"] and web.observe() == prior["web"], "Recreate unverified")
+        except Exception:
+            recover_locked(path, record, host, web)
+            raise
+        record["phase"] = "recreated"
+        durable(path, record)
+
+
 def recover_locked(path, record, host, web):
     prior, candidate = record["prior"], record["candidate"]
     live, alias = host.observe(), web.observe()
     known_host = live in (prior["host"], candidate["host"])
-    if record["phase"] == "restoring-host":
+    if record["phase"] in ("recreating", "restoring-host"):
         require(alias == prior["web"], "Web changed during host restoration")
         known_host = all(value in (prior["host"][key], candidate["host"][key]) for key, value in live.items())
     require(known_host and alias in (prior["web"], candidate["web"]),
@@ -189,12 +229,13 @@ def recover_locked(path, record, host, web):
     if record["phase"] == "restored":
         require(live == prior["host"] and alias == prior["web"], "Completed generation drift")
         return
-    require(record["phase"] in ("armed", "promoting", "restoring-web", "restoring-host"), "Generation is closed")
+    require(record["phase"] in ("armed", "recreating", "recreated", "promoting", "restoring-web", "restoring-host"), "Generation is closed")
     # Before a candidate alias is observed a timed-out promotion can still commit.
     require(record["phase"] != "promoting" or alias == candidate["web"], "Promotion outcome unresolved")
     if record["phase"] != "restoring-host":
-        record["phase"] = "restoring-web"
-        durable(path, record)
+        if record["phase"] != "recreating":
+            record["phase"] = "restoring-web"
+            durable(path, record)
         if alias != prior["web"]:
             web.promote(prior["web"])
         require(web.observe() == prior["web"] and host.observe() == live, "Restore fence changed")
@@ -208,12 +249,12 @@ def recover_locked(path, record, host, web):
 
 
 def transition(root, generation, host, web, *, recovery):
-    with locked(root) as path:
+    with locked(root) as (path, _):
         record = read(path)
         require(record["generation"] == generation, "Stale generation")
         if recovery:
             return recover_locked(path, record, host, web)
-        require(record["phase"] == "armed" and host.observe() == record["candidate"]["host"]
+        require(record["phase"] == "recreated" and host.observe() == record["candidate"]["host"]
                 and web.observe() == record["prior"]["web"], "Promotion fence changed")
         record["phase"] = "promoting"
         durable(path, record)

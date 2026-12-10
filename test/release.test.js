@@ -558,6 +558,14 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
     return pin;
   }
   intent.qualification = { tree, commit, qualified: receipt(qualified), published: receipt(published) };
+  const successor = JSON.parse(config);
+  successor.services.app.image = registryRef;
+  successor.services.app.environment.RELEASE_SHA = candidateSha;
+  const candidateConfig = JSON.stringify(successor);
+  const candidatePath = join(root, 'candidate.json');
+  writeFileSync(candidatePath, candidateConfig, { mode: 0o600 });
+  intent.candidateSnapshot = { path: candidatePath, sha256: digest(candidateConfig), effective: digest(candidateConfig + '\n') };
+  initial.successor = next;
   const intentPath = join(root, 'fixture-intent');
   writeFileSync(intentPath, JSON.stringify(intent));
   for (const [key, live, digit] of [['candidate', next, '2'], ['prior', prior, '1']]) {
@@ -607,12 +615,46 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
   const otherBytes = JSON.stringify(intent, null, 2);
   const otherGeneration = digest(otherBytes);
   writeFileSync(join(approvals, otherGeneration), otherBytes, { mode: 0o600 });
+  const journalFile = join(journalRoot, 'rtc-pair.json');
+  save(initial);
+  checked('prepare');
+  save({ ...initial, failure: 'partial-recreate' });
+  assert.equal(run('recreate').status, 1);
+  assert.equal(JSON.parse(readFileSync(journalFile)).phase, 'restored');
+  assert.deepEqual(read().containers, prior);
+  assert.deepEqual(read().stages.slice(-2), ['recreate', 'restore-owned-compose']);
+  rmSync(journalFile);
+  // A containerd daemon identifies the image by its registry manifest rather than the OCI config.
+  const containerdNext = structuredClone(next);
+  containerdNext.app.Image = registryRef.split('@')[1];
+  const containerdIntent = structuredClone(intent);
+  containerdIntent.candidate.host.app.image = containerdNext.app.Image;
+  const containerdPin = receipt(containerdIntent);
+  save({ ...initial, containerd: true, successor: containerdNext });
+  for (const op of ['prepare', 'recreate', 'recover']) {
+    const result = run(op, containerdPin);
+    assert.equal(result.status, 0, result.stderr);
+  }
+  assert.deepEqual(read().containers, prior);
+  rmSync(journalFile);
   for (const fault of ['promotion-response-lost', 'promotion-runner-lost']) {
     save(initial);
     checked('prepare');
     const journal = join(journalRoot, 'rtc-pair.json');
     assert.equal(statSync(journal).mode & 0o777, 0o600);
-    save({ ...initial, backend: sha('2'), containers: next, failure: fault });
+    assert.match(run('recreate', otherGeneration).stderr, /Stale generation/);
+    for (const overrides of [{ wrongImage: true }, { containers: reused }, { liveId: web('2').id }]) {
+      save({ ...initial, ...overrides });
+      const rejected = run('recreate');
+      assert.equal(rejected.status, 1);
+      assert.equal(read().stages.includes('recreate'), false);
+      assert.equal(JSON.parse(readFileSync(journal)).phase, 'armed');
+    }
+    save(initial);
+    checked('recreate');
+    assert.deepEqual(read().containers, next);
+    assert.deepEqual(read().stages.filter(stage => stage === 'recreate'), ['recreate']);
+    save({ ...read(), failure: fault });
     const failed = run('promote');
     if (fault === 'promotion-runner-lost') {
       assert.equal(failed.signal, 'SIGKILL');
