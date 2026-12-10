@@ -19,17 +19,18 @@ import base64, hashlib, json, os, pathlib, re, shutil, stat, sys, tempfile
 def check(ok):
     if not ok:
         raise ValueError("Host module verification failed")
-def directory(p):
+def directory(p, *, ancestor=False, private=False):
     s = p.lstat()
-    check(stat.S_ISDIR(s.st_mode) and s.st_uid == os.getuid() and s.st_mode & 0o022 == 0)
+    check(stat.S_ISDIR(s.st_mode) and (s.st_uid == os.geteuid() or (ancestor and s.st_uid == 0)))
+    check(stat.S_IMODE(s.st_mode) == 0o700 if private else s.st_mode & 0o022 == 0)
 def verify(p):
-    directory(p)
+    directory(p, private=True)
     check(set(x.name for x in p.iterdir()) == set(files))
     for name, data in files.items():
         f = p / name
         s = f.lstat()
         check(stat.S_ISREG(s.st_mode) and stat.S_IMODE(s.st_mode) == 0o400 and
-              s.st_uid == os.getuid() and s.st_nlink == 1 and s.st_size == len(data) and f.read_bytes() == data)
+              s.st_uid == os.geteuid() and s.st_nlink == 1 and s.st_size == len(data) and f.read_bytes() == data)
 raw = sys.stdin.buffer.read(1048577)
 check(len(raw) <= 1048576 and hashlib.sha256(raw).hexdigest() == sys.argv[2])
 head = sys.argv[1]
@@ -37,13 +38,15 @@ check(re.fullmatch("[0-9a-f]{40}", head))
 files = {k:base64.b64decode(v, validate=True) for k,v in json.loads(raw).items()}
 check(set(files) == set(sys.argv[3:]))
 root = pathlib.Path.home()
-for part in (".local", "share", "bili-watch-party-deploy"):
-    directory(root)
-    root = root / part
 directory(root)
+for part in (".local", "share"):
+    root = root / part
+    directory(root, ancestor=True)
+root = root / "bili-watch-party-deploy"
+directory(root, private=True)
 root = root / "direct-tools"
 root.mkdir(mode=0o700, exist_ok=True)
-directory(root)
+directory(root, private=True)
 target = root / head
 if not os.path.lexists(target):
     temp = pathlib.Path(tempfile.mkdtemp(dir=root))

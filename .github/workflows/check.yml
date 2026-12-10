@@ -28,6 +28,7 @@ jobs:
           python3 -B test/rtc-run8-lookup.py
           python3 -B test/rtc-writer.py
           python3 -B test/rtc-direct-tools.py
+          sudo /usr/bin/python3 -IB test/rtc-direct-ancestry.py
           python3 -B test/rtc-direct-predecessor.py
           python3 -B test/rtc-terminal-checks.py
       - run: npm run build:web:legacy
