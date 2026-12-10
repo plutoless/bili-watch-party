@@ -45,11 +45,13 @@ def durable(path, data):
 
 
 @contextmanager
-def locked(root):
+def locked(root, *, shared=False):
     private(root, 0o700)
-    fd = os.open(root / "deploy.lock", os.O_NOFOLLOW | os.O_CREAT | os.O_RDWR, 0o600)
+    flags = os.O_RDONLY if shared else os.O_CREAT | os.O_RDWR
+    fd = os.open(root / "deploy.lock", os.O_NOFOLLOW | flags, 0o600)
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        require(stat.S_ISREG(os.fstat(fd).st_mode), "Invalid deployment lock")
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB if shared else fcntl.LOCK_EX)
         yield root / "rtc-pair.json", fd
     finally:
         os.close(fd)
@@ -175,23 +177,27 @@ class ComposePair:
                  "--wait-timeout", "60")
 
 
+def check_predecessor(prior, candidate, snapshot, host, web):
+    require(host.observe() == prior["host"] and web.observe() == prior["web"], "Predecessor drift")
+    require(prior["host"]["daemon"] == candidate["host"]["daemon"] and
+            prior["host"]["project"] == candidate["host"]["project"], "Deployment target changed")
+    for side in (prior, candidate):
+        require(side["host"]["app"]["release"] == side["web"]["release"], "Unpaired revision")
+    require(prior["web"]["project"] == candidate["web"]["project"] and
+            prior["web"]["origin"] == candidate["web"]["origin"] and prior["web"]["id"] != candidate["web"]["id"],
+            "Web deployment target changed")
+    host.rollback_command(prior["host"], snapshot)
+    for name in ("app", "caddy"):
+        volumes = lambda service: [m for m in service["mounts"] if m[1] == "volume"]
+        require(volumes(prior["host"][name]) == volumes(candidate["host"][name]), "Volume change")
+
+
 def prepare(root, generation, prior, candidate, snapshot, host, web):
     """Persist before backend cutover. The admission caller must authenticate both bound tuples."""
     require(re.fullmatch("[0-9a-f]{64}", generation), "Invalid generation")
     with locked(root) as (path, _):
         require(not path.exists(), "Existing generation requires explicit retirement")
-        require(host.observe() == prior["host"] and web.observe() == prior["web"], "Predecessor drift")
-        require(prior["host"]["daemon"] == candidate["host"]["daemon"] and
-                prior["host"]["project"] == candidate["host"]["project"], "Deployment target changed")
-        for side in (prior, candidate):
-            require(side["host"]["app"]["release"] == side["web"]["release"], "Unpaired revision")
-        require(prior["web"]["project"] == candidate["web"]["project"] and
-                prior["web"]["origin"] == candidate["web"]["origin"] and prior["web"]["id"] != candidate["web"]["id"],
-                "Web deployment target changed")
-        host.rollback_command(prior["host"], snapshot)
-        for name in ("app", "caddy"):
-            volumes = lambda service: [m for m in service["mounts"] if m[1] == "volume"]
-            require(volumes(prior["host"][name]) == volumes(candidate["host"][name]), "Volume change")
+        check_predecessor(prior, candidate, snapshot, host, web)
         durable(path, dict(generation=generation, prior=prior, candidate=candidate, snapshot=snapshot, phase="armed"))
 
 

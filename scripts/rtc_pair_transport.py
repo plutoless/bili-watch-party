@@ -1,5 +1,4 @@
 """Internal SSH transport for a previously approved RTC pair. No workflow dispatch entry."""
-import fcntl
 import hashlib
 import json
 import os
@@ -94,13 +93,10 @@ def host_session(root, approval_dir, docker, *, allowed=OPERATIONS):
         pair.require(plan["candidate"]["host"]["app"]["release"] == plan["candidate"]["web"]["release"] == request["release"]
                      and plan["qualification"]["tree"] == request["tree"], "Successor revision mismatch")
         # Read the existing writer lock without creating a journal or a lock file.
-        with (root / "deploy.lock").open("rb") as lock:
-            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            pair.require(not (root / "rtc-pair.json").exists(), "Existing generation requires explicit retirement")
+        with pair.locked(root, shared=True) as (path, _):
+            pair.require(not path.exists(), "Existing generation requires explicit retirement")
             config = verify_qualification(approval_dir, plan)
-            prior = plan["prior"]
-            pair.require(host.observe() == prior["host"] and web.observe() == prior["web"], "Predecessor drift")
-            host.rollback_command(prior["host"], plan["snapshot"])
+            pair.check_predecessor(plan["prior"], plan["candidate"], plan["snapshot"], host, web)
             host.rollback_command(plan["candidate"]["host"], plan["candidateSnapshot"])
             host.verify_placed_image(plan["candidate"]["host"], config)
     elif op == "prepare":
@@ -124,7 +120,7 @@ def coordinate(operation, generation, prior_web, candidate_web, web, *, user, ho
             "-o", "ForwardAgent=no", "-o", "ClearAllForwardings=yes", "-o", "ConnectTimeout=10",
             "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", user + "@" + host, REMOTE]
     # SSH receives neither deployment tokens nor arbitrary runner environment/forwarding config.
-    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    with subprocess.Popen(args, stderr=subprocess.DEVNULL if operation == "compare" else None, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           env={"PATH": os.environ["PATH"], "LC_ALL": "C"}) as ssh:
         try:
             request = {"generation": generation, "operation": operation}

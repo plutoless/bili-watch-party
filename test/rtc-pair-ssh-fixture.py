@@ -15,7 +15,8 @@ expected = ['-T', '-F', '/dev/null', '-p', '2222', '-i', str(root / 'key'), '-o'
             'fixture@ssh.fixture.test', 'python3 -I "$HOME/.local/lib/bili-watch-party/rtc_pair_host.py"']
 assert args == expected
 assert not any(k.startswith("VERCEL") for k in os.environ)
-with subprocess.Popen([sys.executable, "-I", str(root / ".local/lib/bili-watch-party/rtc_pair_host.py")],
+endpoint_flags = ["--compare-only"] if (root / "read-only-key").exists() else []
+with subprocess.Popen([sys.executable, "-I", str(root / ".local/lib/bili-watch-party/rtc_pair_host.py"), *endpoint_flags],
                       stdout=subprocess.PIPE, env={"HOME": str(root), "PATH": os.environ["PATH"],
                       "FIXTURE_STATE": str(root / "state")}) as endpoint:
     for frame in endpoint.stdout:
