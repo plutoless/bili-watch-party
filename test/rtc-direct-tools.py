@@ -13,7 +13,7 @@ from rtc_direct_tools import INSTALL, MODULES
 
 with tempfile.TemporaryDirectory() as temp:
     root = Path(temp) / ".local/share/bili-watch-party-deploy"
-    root.mkdir(parents=True)
+    root.mkdir(mode=0o700, parents=True)
     head = "a"*40
     frame = json.dumps({name: base64.b64encode(name.encode()).decode() for name in MODULES}).encode()
     pin = hashlib.sha256(frame).hexdigest()
