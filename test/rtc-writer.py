@@ -79,12 +79,13 @@ env=dict(API_ORIGIN="https://api.fixture.invalid:9443",GITHUB_RUN_NUMBER="5",GIT
          VERCEL_PROJECT_ID=site.project,VERCEL_ORG_ID=site.team,WEB_ORIGIN=site.origin,VERCEL_TOKEN="synthetic",
          RTC_SUCCESSOR_WRITER_KEY="synthetic",DEPLOY_SSH_KNOWN_HOSTS="synthetic",DEPLOY_SSH_USER="synthetic",
          DEPLOY_SSH_HOST="fixture",DEPLOY_SSH_PORT="22")
-for case in ("success","lost","recover","attempt","stale","main","web","invalid-api"):
+for case in ("success","fence","lost","recover","attempt","stale","main","web","invalid-api"):
     calls=[]
     def operate(op,*args,**kwargs):
         assert kwargs["writer"] and args[0:3]==(approval["generation"],prior_web,candidate)
         if op == "compare": assert kwargs["api_origin"] == settings["API_ORIGIN"]
         calls.append(op)
+        if op=="promote" and case=="fence": raise pair.AliasFenceRefused("Foreign observation")
         if op=="recreate" and case=="lost": raise RuntimeError("Lost reply")
     def git(args,**kwargs):
         if args[1]=="rev-parse": return head+"\n"+tree+"\n"
@@ -102,6 +103,7 @@ for case in ("success","lost","recover","attempt","stale","main","web","invalid-
         except RuntimeError: assert case not in ("success","recover")
         else: assert case in ("success","recover")
     expected={"success":["compare","prepare","recreate","promote"],"lost":["compare","prepare","recreate","recover"],"recover":["recover"]}
+    expected["fence"] = expected["success"]
     assert calls==expected.get(case,[])
 print("Offline projection, private READY identity, writer dispatch and same-generation compensation passed")
 
@@ -115,6 +117,21 @@ with patch.object(transport.subprocess, "Popen") as process:
                          user="fixture", host="fixture", port=22, key="key", known_hosts="pins",
                          revision=(head, tree), writer=True, api_origin=env["API_ORIGIN"])
     assert json.loads(ssh.stdin.write.call_args.args[0])["apiOrigin"] == env["API_ORIGIN"]
+
+# A real provider scope error must reach the writer as a fence refusal.
+with patch.object(transport.subprocess, "Popen") as process, patch.object(site, "request") as request:
+    ssh = process.return_value.__enter__.return_value
+    ssh.stdin = MagicMock()
+    ssh.stdout = io.BytesIO(json.dumps(dict(generation=approval["generation"], verb="observe")).encode() + b"\n")
+    request.side_effect = [json.dumps(dict(deploymentId=candidate["id"], projectId="foreign")).encode()]
+    try:
+        transport.coordinate("promote", approval["generation"], prior_web, candidate, site,
+                             user="fixture", host="fixture", port=22, key="key", known_hosts="pins", writer=True)
+    except pair.AliasFenceRefused:
+        pass
+    else:
+        raise AssertionError("Provider scope error permitted compensation")
+    assert request.call_count == 1
 
 # A well-formed origin with a different port must fail the sealed host comparison.
 with TemporaryDirectory() as tmp:
@@ -147,6 +164,85 @@ with TemporaryDirectory() as tmp:
         compensate.assert_called_once()
     assert pair.read(root/"rtc-pair.json")["phase"]=="recreated"
 assert subprocess.run([sys.executable,"-I",str(scripts/"rtc_pair_host.py")],capture_output=True).returncode==2
+
+# Assignment and marker reads may converge on different requests in either direction.
+for reverse in (False, True):
+    with TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        phase = "promoting" if reverse else "recreated"
+        previous = {"host": prior, "web": prior_web}
+        successor = {"host": dict(prior, tag="candidate"), "web": candidate}
+        record = dict(generation=head, phase=phase, prior=previous, candidate=successor, snapshot={})
+        pair.durable(root / "rtc-pair.json", record)
+        host, web = Mock(), Mock()
+        host.observe.return_value = successor["host"]
+        host.restore.side_effect = lambda *_: setattr(host.observe, "return_value", prior)
+        target, old = (prior_web, candidate) if reverse else (candidate, prior_web)
+        web.observe.side_effect = ([prior_web, dict(candidate, release=prior_web["release"])] if reverse else []) + [old, dict(target, release=old["release"]), target, target]
+        with patch("time.sleep"):
+            pair.transition(root, head, host, web, recovery=reverse)
+        web.promote.assert_called_once_with(target)
+        assert pair.read(root / "rtc-pair.json")["phase"] == ("restored" if reverse else "committed")
+
+# A subsequent known observation must not turn a forward fence refusal into a write.
+for observed, observed_host in ((dict(candidate, id="foreign"), successor["host"]), (candidate, prior),
+                                (candidate, RuntimeError("Inventory unavailable"))):
+    with TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        pair.durable(root / "rtc-pair.json", dict(record, phase="recreated"))
+        host, web = Mock(), Mock()
+        host.observe.side_effect = [successor["host"], observed_host, successor["host"]]
+        web.observe.side_effect = [prior_web, observed, candidate]
+        try:
+            pair.transition(root, head, host, web, recovery=False)
+        except pair.AliasFenceRefused:
+            pass
+        else:
+            raise AssertionError("Forward fence failure admitted")
+        web.promote.assert_called_once_with(candidate)
+        host.restore.assert_not_called()
+        assert pair.read(root / "rtc-pair.json")["phase"] == "promoting"
+
+# After acceptance, the final fence remains a single exact read.
+with TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    pair.durable(root / "rtc-pair.json", dict(record, phase="recreated"))
+    host, web, accept = Mock(), Mock(), Mock()
+    host.observe.side_effect = [successor["host"], successor["host"], RuntimeError("Lost final inventory")]
+    web.observe.side_effect = [prior_web, candidate, candidate]
+    try:
+        pair.transition(root, head, host, web, recovery=False, acceptance=accept)
+    except pair.AliasFenceRefused:
+        pass
+    else:
+        raise AssertionError("Missing final inventory admitted")
+    accept.assert_called_once_with()
+    web.promote.assert_called_once_with(candidate)
+    host.restore.assert_not_called()
+    assert pair.read(root / "rtc-pair.json")["phase"] == "promoting"
+
+# Resuming an ambiguous restore may only read the already requested assignment.
+for observation, stable, reads in (
+        (candidate, True, 5), (dict(prior_web, id="foreign"), True, 1),
+        (dict(prior_web, release="foreign"), True, 1), (dict(prior_web, project="foreign"), True, 1),
+        (dict(prior_web, origin="https://foreign.invalid"), True, 1), (prior_web, False, 1)):
+    with TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        pair.durable(root / "rtc-pair.json", dict(record, phase="restoring-web"))
+        host, web = Mock(), Mock()
+        host.observe.side_effect = [successor["host"]] + [successor["host"] if stable else prior] * reads
+        web.observe.return_value = observation
+        with patch("time.sleep"):
+            try:
+                pair.transition(root, head, host, web, recovery=True)
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("Unconfirmed restoration admitted")
+        assert web.observe.call_count == reads
+        web.promote.assert_not_called()
+        host.restore.assert_not_called()
+        assert pair.read(root / "rtc-pair.json")["phase"] == "restoring-web"
 
 # The direct deploy key supplies approval through the reviewed SSH command.
 # A JSON frame alone cannot select direct authority.

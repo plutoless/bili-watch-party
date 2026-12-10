@@ -9,7 +9,7 @@ import re
 import subprocess
 from tempfile import TemporaryDirectory
 
-from rtc_pair_recovery import VercelPair, require
+from rtc_pair_recovery import AliasFenceRefused, VercelPair, require
 from rtc_pair_transport import coordinate
 
 
@@ -68,6 +68,8 @@ def run(env, *, direct=False):
                 if operation == "prepare":
                     armed = True
                 invoke(operation)
+        except AliasFenceRefused:
+            raise
         except Exception:
             if armed:
                 invoke("recover")

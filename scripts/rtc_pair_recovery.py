@@ -11,6 +11,7 @@ import re
 import stat
 import subprocess
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -443,6 +444,31 @@ def reconcile_replacement(path, record, host, web):
     host.run("rm", cid)  # No force, no volume removal. A fresh recovery re-inspects inventory.
 
 
+class AliasFenceRefused(RuntimeError):
+    """A live fence failed; stop automatic compensation for this invocation."""
+
+
+def await_alias(web, target, previous, verify_host, *, reads=5):
+    """Poll reads only while both the assignment and marker belong to the sealed pair."""
+    for attempt in range(reads):
+        try:
+            observed = web.observe()
+            stable = verify_host()
+        except Exception as error:
+            raise AliasFenceRefused("Pair observation unavailable") from error
+        if not stable:
+            raise AliasFenceRefused("Serving host changed")
+        if observed == target:
+            return
+        if not (isinstance(observed, dict) and observed.get("id") in (target["id"], previous["id"])
+                and observed.get("release") in (target["release"], previous["release"])
+                and observed == dict(target, id=observed["id"], release=observed["release"])):
+            raise AliasFenceRefused("Foreign web observation")
+        if attempt + 1 < reads:
+            time.sleep(2)
+    raise AliasFenceRefused("Promotion outcome unresolved")
+
+
 def recover_locked(path, record, host, web):
     prior, candidate = record["prior"], record["candidate"]
     unhealthy = set()
@@ -451,7 +477,16 @@ def recover_locked(path, record, host, web):
     if host.intent and record["phase"] == "recreating":
         reconcile_replacement(path, record, host, web)
     live = host.observe(unhealthy=observed_health)
-    alias = web.observe()
+    if record["phase"] == "promoting":
+        require(live == candidate["host"], "Foreign deployment state")
+        await_alias(web, candidate["web"], prior["web"], lambda: host.observe() == live)
+        alias = candidate["web"]
+    elif record["phase"] == "restoring-web":
+        require(live in (prior["host"], candidate["host"]), "Foreign deployment state")
+        await_alias(web, prior["web"], candidate["web"], lambda: host.observe() == live)
+        alias = prior["web"]
+    else:
+        alias = web.observe()
     known_host = live in (prior["host"], candidate["host"])
     if record["phase"] == "armed":
         require(live == prior["host"] and alias == prior["web"], "Predecessor drift")
@@ -474,7 +509,9 @@ def recover_locked(path, record, host, web):
             durable(path, record)
         if alias != prior["web"]:
             web.promote(prior["web"])
-        require(web.observe() == prior["web"] and host.observe(unhealthy=observed_health) == live, "Restore fence changed")
+            await_alias(web, prior["web"], candidate["web"], lambda: host.observe(unhealthy=observed_health) == live)
+        else:
+            require(web.observe() == prior["web"] and host.observe(unhealthy=observed_health) == live, "Restore fence changed")
         record["phase"] = "restoring-host"
         durable(path, record)
     if unhealthy or live != prior["host"]:
@@ -507,12 +544,14 @@ def transition(root, generation, host, web, *, recovery, guard=None, window=None
                     durable(path, record)
                     raise
             web.promote(record["candidate"]["web"])
-            require(web.observe() == record["candidate"]["web"] and host.observe() == record["candidate"]["host"],
-                    "Promoted pair unverified")
+            await_alias(web, record["candidate"]["web"], record["prior"]["web"],
+                        lambda: host.observe() == record["candidate"]["host"])
             if acceptance:
                 acceptance()
-                require(web.observe() == record["candidate"]["web"] and host.observe() == record["candidate"]["host"],
-                        "Accepted pair changed")
+                await_alias(web, record["candidate"]["web"], record["prior"]["web"],
+                            lambda: host.observe() == record["candidate"]["host"], reads=1)
+        except AliasFenceRefused:
+            raise
         except Exception:
             recover_locked(path, record, host, web)
             raise
