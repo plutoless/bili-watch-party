@@ -475,3 +475,265 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   assert.equal(state.liveId, 'dpl_' + rtcNext);
   assert.equal(readFileSync(r2Rollback.r2EnvFile, 'utf8'), overlayContents);
 });
+
+test('lost promotion response restores the exact healthy RTC-on predecessor pair', t => {
+  const root = mkdtempSync(join(tmpdir(), 'rtc-pair-recovery-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const [name, file] of [['curl', 'release-command-fixture.js'], ['docker', 'rtc-pair-docker-fixture.js']]) {
+    const target = join(root, name + '.js');
+    copyFileSync('test/' + file, target);
+    chmodSync(target, 0o700);
+    symlinkSync(target, join(root, name));
+  }
+  const hostLib = join(root, '.local/lib/bili-watch-party');
+  const approvals = join(root, '.config/bili-watch-party/rtc-pair-approvals');
+  const journalRoot = join(root, '.local/share/bili-watch-party-deploy');
+  for (const directory of [hostLib, approvals, journalRoot]) mkdirSync(directory, { recursive: true, mode: 0o700 });
+  for (const file of ['rtc_pair_host.py', 'rtc_pair_transport.py', 'rtc_pair_recovery.py']) {
+    copyFileSync('scripts/' + file, join(hostLib, file));
+  }
+  copyFileSync('test/rtc-pair-ssh-fixture.py', join(root, 'ssh'));
+  chmodSync(join(root, 'ssh'), 0o700);
+  let generation;
+  const tree = '7'.repeat(40);
+  const commit = `tree ${tree}\nauthor Fixture <fixture@example.org> 1 +0000\ncommitter Fixture <fixture@example.org> 1 +0000\n\nCandidate\n`;
+  const candidateSha = createHash('sha1').update('commit ' + Buffer.byteLength(commit) + '\0' + commit).digest('hex');
+  const sha = digit => digit === '2' ? candidateSha : digit.repeat(40);
+  const image = digit => 'sha256:' + digit.repeat(64);
+  const manifest = '6'.repeat(64);
+  const project = 'prj_fixture';
+  const origin = 'https://web.fixture.test';
+  function containers(revision, appImage) {
+    return Object.fromEntries(['app', 'caddy'].map(name => {
+      const app = name === 'app';
+      const ref = app ? appImage : image('5');
+      return [name, {
+        Image: ref, Path: app ? 'node' : 'caddy', Args: app ? ['/app/src/server.js'] : [],
+        State: { Status: 'running', Health: { Status: 'healthy' } },
+        Config: { Image: ref, Env: app ? ['RELEASE_SHA=' + revision, 'BILI_RTC_RUNTIME=owned',
+          'BILI_RTC_RUNTIME_SHA256=' + manifest, 'HOST_PASSWORD=a$b'] : [], Labels: {
+          'com.docker.compose.project': 'existing-project', 'com.docker.compose.service': name,
+          'com.docker.compose.config-hash': revision, 'com.docker.compose.project.working_dir': '/fixture/' + revision,
+        } },
+        Mounts: [{ Destination: '/data', Type: 'volume', Name: app ? 'fixture-rooms' : 'fixture-tls', RW: true }],
+      }];
+    }));
+  }
+  const file = join(root, 'state');
+  const save = state => writeFileSync(file, JSON.stringify(state));
+  const read = () => JSON.parse(readFileSync(file));
+  const run = (mode, gen = generation || '9'.repeat(64)) => spawnSync('python3', ['-B', 'test/rtc-pair-driver.py', root, mode, gen],
+    { encoding: 'utf8', env: { PATH: root + ':' + process.env.PATH, FIXTURE_REMOTE_HOME: root, FIXTURE_STATE: file,
+      ...(mode !== 'observe' && { VERCEL_TOKEN: 'synthetic-vercel-token' }), RELEASE_SHA: sha('2'), WEB_ORIGIN: origin, VERCEL_PROJECT_ID: project, VERCEL_ORG_ID: 'team_fixture' } });
+  const checked = mode => {
+    const result = run(mode);
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout;
+  };
+  const prior = containers(sha('1'), image('3'));
+  const next = containers(sha('2'), image('8'));
+  const registryRef = 'ghcr.io/plutoless/bili-watch-party@' + image('4');
+  next.app.Config.Image = registryRef;
+  const web = digit => ({ id: 'dpl_' + sha(digit), release: sha(digit), project, origin });
+  const page = digit => '<meta name="watch-release" content="' + sha(digit) + '">';
+  const initial = { backend: sha('1'), liveId: web('1').id, candidate: page('2'), pages: { [web('1').id]: page('1') },
+    players: {}, candidatePlayer: '', stages: ['backend-https'], retained: prior, containers: prior };
+  const config = JSON.stringify({ volumes: { rooms: { name: 'fixture-rooms' }, tls: { name: 'fixture-tls' } },
+    services: { app: { image: prior.app.Image, environment: {
+      RELEASE_SHA: sha('1'), BILI_RTC_RUNTIME: 'owned', BILI_RTC_RUNTIME_SHA256: manifest, HOST_PASSWORD: 'a$$b',
+    }, volumes: [{ type: 'volume', source: 'rooms', target: '/data' }] },
+    caddy: { image: prior.caddy.Image, volumes: [{ type: 'volume', source: 'tls', target: '/data' }] } } });
+  const path = join(root, 'rollback.json');
+  writeFileSync(path, config, { mode: 0o600 });
+  const digest = bytes => createHash('sha256').update(bytes).digest('hex');
+  const intent = { snapshot: { path, sha256: digest(config), effective: digest(config + '\n') } };
+  const qualified = { sourceSha: candidateSha, imageId: image('8'), manifestSha256: manifest,
+    platform: 'linux/amd64', uid: 1000, positive: 'accepted', wrongDigest: 'refused', playbackReceipts: true };
+  const published = { sourceSha: candidateSha, imageId: image('8'), manifestSha256: manifest,
+    imageRef: registryRef, packageId: '123' };
+  function receipt(data) {
+    const bytes = JSON.stringify(data);
+    const pin = digest(bytes);
+    writeFileSync(join(approvals, pin), bytes, { mode: 0o600 });
+    return pin;
+  }
+  intent.qualification = { tree, commit, qualified: receipt(qualified), published: receipt(published) };
+  const successor = JSON.parse(config);
+  successor.services.app.image = registryRef;
+  successor.services.app.environment.RELEASE_SHA = candidateSha;
+  const candidateConfig = JSON.stringify(successor);
+  const candidatePath = join(root, 'candidate.json');
+  writeFileSync(candidatePath, candidateConfig, { mode: 0o600 });
+  intent.candidateSnapshot = { path: candidatePath, sha256: digest(candidateConfig), effective: digest(candidateConfig + '\n') };
+  initial.successor = next;
+  const intentPath = join(root, 'fixture-intent');
+  writeFileSync(intentPath, JSON.stringify(intent));
+  for (const [key, live, digit] of [['candidate', next, '2'], ['prior', prior, '1']]) {
+    save({ ...initial, containers: live });
+    intent[key] = { host: JSON.parse(checked('observe')), web: web(digit) };
+  }
+  writeFileSync(intentPath, JSON.stringify(intent));
+  generation = digest(JSON.stringify(intent));
+  writeFileSync(join(approvals, generation), JSON.stringify(intent), { mode: 0o600 });
+  function expectRefusal(approved, reason) {
+    const pin = receipt(approved);
+    const before = read();
+    const refused = run('prepare', pin);
+    assert.equal(refused.status, 1, 'prepare must reject invalid admission evidence');
+    assert.match(refused.stderr, reason);
+    assert.equal(existsSync(join(journalRoot, 'rtc-pair.json')), false);
+    assert.deepEqual(read().containers, before.containers);
+    assert.equal(read().liveId, before.liveId);
+    assert.deepEqual(read().stages.filter(s => ['promote', 'restore-web', 'restore-owned-compose'].includes(s)), []);
+  }
+  save(initial);
+  for (const [field, value] of Object.entries({ sourceSha: sha('1'), imageId: image('3'),
+    manifestSha256: '0'.repeat(64), platform: 'linux/arm64', playbackReceipts: false })) {
+    const stale = receipt({ ...qualified, [field]: value });
+    expectRefusal({ ...intent, qualification: { ...intent.qualification, qualified: stale } }, /Qualification mismatch/);
+  }
+  const wrongPublication = receipt({ ...published, imageRef: 'ghcr.io/plutoless/bili-watch-party@' + image('9') });
+  expectRefusal({ ...intent, qualification: { ...intent.qualification, published: wrongPublication } }, /Publication mismatch/);
+  expectRefusal({ ...intent, qualification: { ...intent.qualification, tree: sha('1') } }, /Source tree mismatch/);
+  save({ ...initial, containers: next });
+  expectRefusal(intent, /Predecessor drift/);
+  const reused = structuredClone(prior);
+  reused.caddy.Config.Labels['com.docker.compose.project.working_dir'] = '/fixture/older-release';
+  save({ ...initial, containers: reused });
+  const mixedIntent = { ...intent, prior: { ...intent.prior, host: JSON.parse(checked('observe')) } };
+  const mixedBytes = JSON.stringify(mixedIntent);
+  const mixedGeneration = digest(mixedBytes);
+  writeFileSync(join(approvals, mixedGeneration), mixedBytes, { mode: 0o600 });
+  const refused = run('prepare', mixedGeneration);
+  assert.equal(refused.status, 1, 'prepare must reject a reused Caddy from another directory');
+  assert.match(refused.stderr, /Rollback service directories differ/);
+  assert.equal(existsSync(join(journalRoot, 'rtc-pair.json')), false);
+  assert.deepEqual(read().containers, reused);
+  assert.equal(read().liveId, initial.liveId);
+  assert.ok(!read().stages.some(s => ['promote', 'restore-web', 'restore-owned-compose'].includes(s)));
+  // A second authorized intent still cannot operate on the active journal.
+  const otherBytes = JSON.stringify(intent, null, 2);
+  const otherGeneration = digest(otherBytes);
+  writeFileSync(join(approvals, otherGeneration), otherBytes, { mode: 0o600 });
+  const journalFile = join(journalRoot, 'rtc-pair.json');
+  save(initial);
+  const lockFile = join(journalRoot, 'deploy.lock');
+  if (!existsSync(lockFile)) writeFileSync(lockFile, '', { mode: 0o600 });
+  writeFileSync(join(root, 'read-only-key'), '');
+  assert.match(run('prepare').stderr, /Unsupported RTC pair operation/);
+  assert.equal(run('wrong-release').status, 1);
+  const missing = '/private/synthetic-rollback-path';
+  const missingPin = receipt({ ...intent, snapshot: { ...intent.snapshot, path: missing } });
+  const privateRefusal = run('compare', missingPin);
+  assert.equal(privateRefusal.status, 1);
+  assert.ok(!privateRefusal.stderr.includes(missing));
+  const switched = structuredClone(intent);
+  switched.candidate.host.app.mounts[0][2] = 'other-rooms';
+  const switchedConfig = structuredClone(successor);
+  switchedConfig.volumes.rooms.name = 'other-rooms';
+  const switchedPath = join(root, 'different-rooms.json');
+  const switchedBytes = JSON.stringify(switchedConfig);
+  writeFileSync(switchedPath, switchedBytes, { mode: 0o600 });
+  switched.candidateSnapshot = { path: switchedPath, sha256: digest(switchedBytes), effective: digest(switchedBytes + '\n') };
+  assert.equal(run('compare', receipt(switched)).status, 1);
+  checked('compare');
+  rmSync(join(root, 'read-only-key'));
+  assert.equal(existsSync(journalFile), false);
+  assert.deepEqual(read().containers, prior);
+  checked('prepare');
+  save({ ...initial, failure: 'partial-recreate' });
+  assert.equal(run('recreate').status, 1);
+  assert.equal(JSON.parse(readFileSync(journalFile)).phase, 'restored');
+  assert.deepEqual(read().containers, prior);
+  assert.deepEqual(read().stages.filter(stage => ['recreate', 'restore-owned-compose'].includes(stage)), ['recreate', 'restore-owned-compose']);
+  rmSync(journalFile);
+  save(initial);
+  checked('prepare');
+  writeFileSync(join(root, 'lose-ssh-completion'), '');
+  const lostRecreate = run('recreate');
+  assert.equal(lostRecreate.status, 1);
+  assert.match(lostRecreate.stderr, /Incomplete SSH frame/);
+  assert.equal(JSON.parse(readFileSync(journalFile)).phase, 'recreated');
+  const degraded = read();
+  degraded.containers.app.State.Health.Status = 'unhealthy';
+  save(degraded);
+  checked('recover');
+  assert.deepEqual(read().containers, prior);
+  rmSync(journalFile);
+  // A containerd daemon identifies the image by its registry manifest rather than the OCI config.
+  const containerdNext = structuredClone(next);
+  containerdNext.app.Image = registryRef.split('@')[1];
+  const containerdIntent = structuredClone(intent);
+  containerdIntent.candidate.host.app.image = containerdNext.app.Image;
+  const containerdPin = receipt(containerdIntent);
+  save({ ...initial, containerd: true, successor: containerdNext });
+  for (const op of ['prepare', 'recreate', 'recover']) {
+    const result = run(op, containerdPin);
+    assert.equal(result.status, 0, result.stderr);
+  }
+  assert.deepEqual(read().containers, prior);
+  rmSync(journalFile);
+  for (const fault of ['promotion-response-lost', 'promotion-runner-lost']) {
+    save(initial);
+    checked('prepare');
+    const journal = join(journalRoot, 'rtc-pair.json');
+    assert.equal(statSync(journal).mode & 0o777, 0o600);
+    assert.match(run('recreate', otherGeneration).stderr, /Stale generation/);
+    for (const overrides of [{ wrongImage: true }, { containers: reused }, { liveId: web('2').id }]) {
+      save({ ...initial, ...overrides });
+      const rejected = run('recreate');
+      assert.equal(rejected.status, 1);
+      assert.equal(read().stages.includes('recreate'), false);
+      assert.equal(JSON.parse(readFileSync(journal)).phase, 'armed');
+    }
+    save(initial);
+    checked('recreate');
+    assert.deepEqual(read().containers, next);
+    assert.deepEqual(read().stages.filter(stage => stage === 'recreate'), ['recreate']);
+    save({ ...read(), failure: fault });
+    const failed = run('promote');
+    if (fault === 'promotion-runner-lost') {
+      assert.equal(failed.signal, 'SIGKILL');
+      const interrupted = read();
+      assert.equal(interrupted.liveId, web('2').id);
+      assert.equal(JSON.parse(readFileSync(journal)).phase, 'promoting');
+      assert.match(run('recover', otherGeneration).stderr, /Stale generation/);
+      save({ ...interrupted, liveId: web('1').id });
+      assert.match(run('recover').stderr, /Promotion outcome unresolved/);
+      const foreign = structuredClone(interrupted);
+      foreign.containers.caddy.Mounts[0].Name = 'other-tls';
+      save(foreign);
+      assert.match(run('recover').stderr, /Foreign deployment state/);
+      assert.deepEqual(read().stages.filter(s => s.startsWith('restore')), []);
+      const premature = structuredClone(interrupted);
+      premature.containers.app = prior.app;
+      save(premature);
+      assert.match(run('recover').stderr, /Foreign deployment state/);
+      save({ ...interrupted, failure: 'host-restore-interrupted' });
+      assert.notEqual(run('recover').status, 0); // Interrupted remote host returns no SSH receipt.
+      const partial = read();
+      assert.equal(JSON.parse(readFileSync(journal)).phase, 'restoring-host');
+      assert.deepEqual(partial.containers, { app: prior.app, caddy: next.caddy });
+      save({ ...partial, liveId: web('2').id });
+      assert.match(run('recover').stderr, /Web changed during host restoration/);
+      save(partial);
+      writeFileSync(join(root, 'lose-ssh-completion'), '');
+      const unconfirmed = run('recover');
+      assert.equal(unconfirmed.status, 1);
+      assert.match(unconfirmed.stderr, /Incomplete SSH frame/);
+      assert.equal(JSON.parse(readFileSync(journal)).phase, 'restored');
+      checked('recover');
+    } else {
+      assert.notEqual(failed.status, 0);
+    }
+    const restored = read();
+    assert.equal(restored.liveId, web('1').id);
+    assert.deepEqual(restored.containers, prior);
+    assert.equal(JSON.parse(readFileSync(journal)).phase, 'restored');
+    const mutations = s => s.stages.filter(v => ['promote', 'restore-web', 'restore-owned-compose'].includes(v));
+    assert.deepEqual(mutations(restored), ['promote', 'restore-web', 'restore-owned-compose']);
+    checked('recover');
+    assert.deepEqual(mutations(read()), mutations(restored));
+    rmSync(journal); // A separate synthetic transaction for the other failure mode.
+  }
+});
