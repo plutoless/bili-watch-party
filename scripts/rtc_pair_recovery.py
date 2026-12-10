@@ -211,6 +211,10 @@ class ComposePair:
         private(path.parent, 0o700)
         private(path, 0o600)
         require(digest(path.read_bytes()) == snapshot["sha256"], "Retained Compose snapshot changed")
+        if "caddySha256" in snapshot:
+            caddyfile = Path(directory) / "Caddyfile"
+            require(caddyfile == caddyfile.resolve() and digest(caddyfile.read_bytes()) == snapshot["caddySha256"],
+                    "Retained Caddyfile changed")
         args = ("compose", "--project-name", self.project, "--project-directory", directory,
                 "-f", str(path))
         # The retained fully rendered config contains immutable images and private environment values.
@@ -289,7 +293,8 @@ class ComposePair:
             require(NONCE_LABEL not in labels, "Unclaimed candidate intent nonce")
             return
         nonce = self.intent["nonce"]
-        require(self.intent.get("exclusiveWriters") is True and re.fullmatch("[0-9a-f]{64}", nonce)
+        require((self.intent.get("exclusiveWriters") is True or self.intent.get("releaseQueue") == "production-release")
+                and re.fullmatch("[0-9a-f]{64}", nonce)
                 and labels.get(NONCE_LABEL) == nonce, "Candidate intent binding changed")
         require(self.run("compose", "version", "--short").decode().strip().lstrip("v") == "2.40.3+ds2-0ubuntu2",
                 "Unqualified replacement lifecycle")

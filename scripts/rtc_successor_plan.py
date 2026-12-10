@@ -9,7 +9,7 @@ from rtc_cache_host import verify_prior
 from rtc_pair_transport import private_record, verify_qualification
 
 
-def seal(root, records, placement_path, stage, stage_approval, prior_web, inspect_ready, render, *, placement_sha256, exclusive_writers):
+def seal(root, records, placement_path, stage, stage_approval, prior_web, inspect_ready, render, *, placement_sha256, exclusive_writers, production_queue=False):
     pair.private(placement_path.parent, 0o700)
     pair.private(records, 0o700)
     pair.private(placement_path, 0o600)
@@ -21,10 +21,10 @@ def seal(root, records, placement_path, stage, stage_approval, prior_web, inspec
     with pair.locked(root) as (journal, _):
         pair.require(not journal.exists() and pair.read(records / "active") == placement["generation"],
                      "Cache generation no longer available")
-        return _seal(records, placement, stage, stage_approval, prior_web, inspect_ready, render, exclusive_writers)
+        return _seal(records, placement, stage, stage_approval, prior_web, inspect_ready, render, exclusive_writers, production_queue)
 
 
-def _seal(records, placement, stage, stage_approval, prior_web, inspect_ready, render, exclusive_writers):
+def _seal(records, placement, stage, stage_approval, prior_web, inspect_ready, render, exclusive_writers, production_queue=False):
     """Call under deploy.lock. render(nonce, intent) returns host, projected candidate identity and snapshot.
 
     placement and stage come from verified private transport and artifact custody respectively.
@@ -32,7 +32,8 @@ def _seal(records, placement, stage, stage_approval, prior_web, inspect_ready, r
     """
     cache = private_record(records, placement["generation"])
     head, tree = placement["release"], placement["tree"]
-    pair.require(exclusive_writers is True and cache["operation"] == "cache" and
+    pair.require(((exclusive_writers is True and production_queue is False) or
+                  (exclusive_writers is False and production_queue is True)) and cache["operation"] == "cache" and
                  stage["head"] == cache["release"] == head and stage["tree"] == tree and
                  stage["prior"] == cache["web"]["id"] and placement["web"] == cache["web"], "Unpaired receipts")
     approved = json.loads(stage_approval)
@@ -50,7 +51,11 @@ def _seal(records, placement, stage, stage_approval, prior_web, inspect_ready, r
     pair.require(candidate_web["id"] == stage["candidate"] and candidate_web["release"] == head and
                  inspect_ready(stage["prior"]) == cache["web"], "READY deployment changed")
     nonce = secrets.token_hex(32)
-    intent = dict(nonce=nonce, exclusiveWriters=True, preview=cache["preview"])
+    intent = dict(nonce=nonce, preview=cache["preview"])
+    if production_queue:
+        intent["releaseQueue"] = "production-release"
+    else:
+        intent["exclusiveWriters"] = True
     host, projected, snapshot = render(nonce, intent)
     pair.require(host.intent == intent and projected["app"]["release"] == head, "Candidate render changed")
     proof = {k: cache[k] for k in ("commit", "qualified", "published")}

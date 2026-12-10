@@ -23,12 +23,13 @@ test('web stage dispatch cannot select any other release job', () => {
     assert.deepEqual(selected({ cache_successor: github.sha, [input]: true }), []);
   assert.deepEqual(selected({ cache_successor: github.sha }, {run_attempt: 2}), []);
   assert.deepEqual(selected({ cache_successor: 'wrong' }), []);
-  for (const mode of ['cutover', 'recover']) {
+  for (const mode of ['cutover', 'recover', 'direct-cutover', 'direct-recover']) {
     const writer = { successor_writer: mode };
     assert.deepEqual(selected(writer), ['successor_writer']);
     for (const conflict of ['stage_successor_web', 'inspect_successor', 'reuse_ghcr_publish_token', 'pull_preflight',
       'pull_cache_observation', 'cached_loader_preflight', 'cached_loader_first_start_diagnostic']) {
-      assert.deepEqual(selected({ ...writer, [conflict]: github.sha }), []);
+      assert.deepEqual(selected({ ...writer, [conflict]: github.sha }),
+        mode === "direct-cutover" && conflict === "reuse_ghcr_publish_token" ? ["successor_writer"] : []);
     }
     for (const changed of [{ run_attempt: 2 }, { actor: 'other' }, { event_name: 'pull_request_target' }])
       assert.deepEqual(selected(writer, changed), []);
