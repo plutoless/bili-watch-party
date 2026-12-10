@@ -1,10 +1,13 @@
 """Offline publication custody regression. Pass the directory containing the verified age binaries."""
+from datetime import datetime, timedelta, timezone
+import io
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import zipfile
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
@@ -65,17 +68,29 @@ with tempfile.TemporaryDirectory() as scratch:
     (dest / receipt.FILES[0]).unlink()
     refused(lambda: receipt.save_pair(root, 123, files))
     assert not (dest / receipt.FILES[0]).exists() and conflict.read_bytes() == b"conflicting prior receipt"
-    calls = []
-    def historical_api(path):
-        calls.append(path)
-        # Current main has advanced. Only the successful historical run can authenticate the export.
-        if path == "git/ref/heads/main":
-            return {"object": {"sha": "0"*40}}
-        return {"id": 999}
-    with patch.object(receipt.trust, "github_json", historical_api):
-        refused(lambda: receipt.publication_ciphertext(123, head))
-        assert calls == ["actions/runs/123"]
-        calls.clear()
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, "w") as zipped:
+        zipped.writestr(receipt.MEMBER, cipher)
+    now = datetime.now(timezone.utc)
+    repo = dict(full_name=receipt.trust.REPO, id=receipt.trust.REPO_ID)
+    owner = dict(login=receipt.trust.OWNER)
+    run_meta = dict(id=123, workflow_id=442743031, path=receipt.WORKFLOW, head_sha=head, head_branch="main",
+                    run_attempt=1, event="workflow_dispatch", status="completed", conclusion="success",
+                    actor=owner, triggering_actor=owner, repository=repo, head_repository=repo)
+    job = dict(id=5, name="publish", run_id=123, run_attempt=1, head_sha=head, status="completed",
+               conclusion="success", steps=[dict(name=s, conclusion="success") for s in receipt.STEPS])
+    artifact = dict(id=6, name="rtc-publication-123", expired=False, size_in_bytes=len(archive.getvalue()),
+                    created_at=now.isoformat(), expires_at=(now+timedelta(days=1)).isoformat(),
+                    digest="sha256:" + receipt.trust.sha256(archive.getvalue()),
+                    workflow_run=dict(id=123, head_sha=head, head_branch="main", repository_id=repo["id"],
+                                      head_repository_id=repo["id"]))
+    responses = {"git/ref/heads/main": {"object": {"sha": "0"*40}}, "actions/runs/123": run_meta,
+                 "actions/runs/123/attempts/1/jobs": dict(total_count=2, jobs=[job, dict(name="qualify", conclusion="skipped")]),
+                 "actions/runs/123/artifacts": dict(total_count=1, artifacts=[artifact])}
+    with patch.object(receipt.trust, "github_json", responses.__getitem__), patch.object(
+            receipt.trust, "api", {"actions/artifacts/6/zip": archive.getvalue()}.__getitem__):
+        assert receipt.publication_ciphertext(123, head) == cipher
         refused(lambda: receipt.trust.verified_ciphertext(123, head))
-        assert calls == ["git/ref/heads/main"]
+        run_meta["id"] = 999
+        refused(lambda: receipt.publication_ciphertext(123, head))
 print("Synthetic age round trip retained exact JSON bytes and rejected unbound identities and requests.")
