@@ -1,4 +1,5 @@
 """Isolated forced command for one approved successor cache pull on the deployment daemon."""
+from contextlib import contextmanager
 import base64
 import hashlib
 import http.client
@@ -14,6 +15,22 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import rtc_pair_recovery as pair
 from rtc_pair_transport import private_record, receive, send, WebChannel
 import rtc_publication_receipt as publication
+
+
+# Only these fixed labels may cross the direct preparation protocol.
+PLACEMENT_PHASES = ("loader", "store", "services", "alias-readback", "volumes", "restart", "receipt")
+
+
+class PlacementFailure(RuntimeError):
+    pass
+
+
+@contextmanager
+def placement_check(phase):
+    try:
+        yield
+    except Exception as exc:
+        raise PlacementFailure(phase) from exc
 
 
 def verify_reader(login, token, credential="reader"):
@@ -55,19 +72,22 @@ def pull(host, ref, config, login, token, check_before_pull):
 
 
 def verify_prior(host, approval, web):
-    inventory = host.inventory()
-    app, caddy = host.original_services(inventory, healthy=True)
-    prior = approval["prior"]
-    pair.require(host.identify({"app": [app], "caddy": [caddy]}, None) == prior and
-                 [app["Id"], caddy["Id"]] == approval["serviceIds"] and
-                 prior["app"]["directory"] == prior["caddy"]["directory"] and
-                 web.observe() == approval["web"], "Predecessor changed")
-    volumes = sorted({m[2] for service in ("app", "caddy") for m in prior[service]["mounts"] if m[1] == "volume"})
-    for name in volumes:
-        record, = json.loads(host.run("volume", "inspect", name))
-        pair.require(record["Name"] == name and pair.digest(json.dumps(record, sort_keys=True).encode())
-                     == approval["volumes"][name], "Volume changed")
-    pair.require(set(volumes) == set(approval["volumes"]), "Volume inventory changed")
+    with placement_check("services"):
+        inventory = host.inventory()
+        app, caddy = host.original_services(inventory, healthy=True)
+        prior = approval["prior"]
+        pair.require(host.identify({"app": [app], "caddy": [caddy]}, None) == prior and
+                     [app["Id"], caddy["Id"]] == approval["serviceIds"] and
+                     prior["app"]["directory"] == prior["caddy"]["directory"], "Predecessor changed")
+    with placement_check("alias-readback"):
+        pair.require(web.observe() == approval["web"], "Predecessor changed")
+    with placement_check("volumes"):
+        volumes = sorted({m[2] for service in ("app", "caddy") for m in prior[service]["mounts"] if m[1] == "volume"})
+        for name in volumes:
+            record, = json.loads(host.run("volume", "inspect", name))
+            pair.require(record["Name"] == name and pair.digest(json.dumps(record, sort_keys=True).encode())
+                         == approval["volumes"][name], "Volume changed")
+        pair.require(set(volumes) == set(approval["volumes"]), "Volume inventory changed")
     return [(i["RestartCount"], i["State"]["StartedAt"]) for i in (app, caddy)]
 
 
@@ -114,18 +134,22 @@ def place(root, records, docker, request, web):
             pull(host, ref, config, approval["reader"], request["token"], still_approved)
             image = config if store == "classic" else ref.split("@")[1]
             host.verify_placed_image({"app": {"ref": ref, "image": image}, "daemon": prior["daemon"]}, config)
-            host.run("run", "--rm", "--pull=never", "--platform", "linux/amd64", "--network", "none", "--read-only",
-                     "--no-healthcheck", "--log-driver", "none", "--user", "1000:1000", "--tmpfs",
-                     "/tmp:rw,exec,nosuid,nodev,size=192m,mode=1777", "--cap-drop", "ALL", "--security-opt",
-                     "no-new-privileges", "-e", "BILI_RTC_RUNTIME=owned", "-e", "BILI_RTC_RUNTIME_SHA256=" + pub["manifestSha256"],
-                     "-e", "AGORA_APP_ID=" + "0"*32, "-e", "AGORA_APP_CERTIFICATE=" + "0"*32, "--entrypoint", "/bin/sh",
-                     ref, "-ec", 'test "$RELEASE_SHA" = "$1" && '
-                     'printf "%s  /app/src/server.js\\n%s  /app/src/rtc-runtime.js\\n" "$2" "$3" | sha256sum -c - >/dev/null && '
-                     'exec node /app/src/server.js --check-rtc-runtime --require-playback-receipts',
-                     "sh", head, source["server"], source["loader"])
+            with placement_check("loader"):
+                host.run("run", "--rm", "--pull=never", "--platform", "linux/amd64", "--network", "none", "--read-only",
+                         "--no-healthcheck", "--log-driver", "none", "--user", "1000:1000", "--tmpfs",
+                         "/tmp:rw,exec,nosuid,nodev,size=192m,mode=1777", "--cap-drop", "ALL", "--security-opt",
+                         "no-new-privileges", "-e", "BILI_RTC_RUNTIME=owned", "-e", "BILI_RTC_RUNTIME_SHA256=" + pub["manifestSha256"],
+                         "-e", "AGORA_APP_ID=" + "0"*32, "-e", "AGORA_APP_CERTIFICATE=" + "0"*32, "--entrypoint", "/bin/sh",
+                         ref, "-ec", 'test "$RELEASE_SHA" = "$1" && '
+                         'printf "%s  /app/src/server.js\\n%s  /app/src/rtc-runtime.js\\n" "$2" "$3" | sha256sum -c - >/dev/null && '
+                         'exec node /app/src/server.js --check-rtc-runtime --require-playback-receipts',
+                         "sh", head, source["server"], source["loader"])
         finally:
-            pair.require(host.placement_store(prior["daemon"]) == store and verify_prior(host, approval, web) == before,
-                         "Post-placement drift")
+            with placement_check("store"):
+                pair.require(host.placement_store(prior["daemon"]) == store, "Post-placement drift")
+            after = verify_prior(host, approval, web)
+            with placement_check("restart"):
+                pair.require(after == before, "Post-placement drift")
 
 
 if __name__ == "__main__":
