@@ -77,7 +77,7 @@ def verify_qualification(directory, plan):
     return config
 
 
-def host_session(root, approval_dir, docker, *, allowed=OPERATIONS, writer=False):
+def host_session(root, approval_dir, docker, *, allowed=OPERATIONS, writer=False, direct=None):
     request = receive(sys.stdin.buffer)
     fields = {"operation", "generation", "release", "tree"} if request.get("operation") == "compare" else {"operation", "generation"}
     if writer:
@@ -99,6 +99,14 @@ def host_session(root, approval_dir, docker, *, allowed=OPERATIONS, writer=False
     if writer:
         pair.require(request["priorWeb"] == plan["prior"]["web"] and request["candidateWeb"] == plan["candidate"]["web"],
                      "Approved web pair changed")
+    if direct is not None:
+        approved_generation, head, tree, mode = direct
+        pair.require(writer and generation == approved_generation and
+                     mode in ("cutover", "recover") and (mode == "cutover" or op == "recover") and
+                     re.fullmatch("[0-9a-f]{40}", head) and re.fullmatch("[0-9a-f]{40}", tree) and
+                     plan["candidate"]["host"]["app"]["release"] == plan["candidate"]["web"]["release"] == head and
+                     plan["qualification"]["tree"] == tree, "Direct release approval mismatch")
+
     def check_window():
         window = pair.read(approval_dir / "writer-window")
         pair.require(window["generation"] == generation and plan["recoveryIntent"]["exclusiveWriters"] is True
@@ -107,7 +115,8 @@ def host_session(root, approval_dir, docker, *, allowed=OPERATIONS, writer=False
             pair.require(window["start"] <= time.time() < window["end"], "Inactive cutover window")
 
     def authorize():
-        check_window()
+        if direct is None:
+            check_window()
         if op in ("compare", "prepare", "recreate"):
             from rtc_cache_host import verify_prior
             verify_prior(host, {"prior": plan["prior"]["host"], "web": plan["prior"]["web"],
@@ -115,7 +124,7 @@ def host_session(root, approval_dir, docker, *, allowed=OPERATIONS, writer=False
             pair.require(host.placement_store(plan["prior"]["host"]["daemon"]) == plan["store"], "Store changed")
 
     guard = authorize if writer else None
-    window = check_window if writer else None
+    window = check_window if writer and direct is None else None
     if op == "compare":
         if writer:
             pair.require(request["apiOrigin"] == plan["stageReceipt"]["apiOrigin"], "Unapproved API origin")
@@ -156,9 +165,18 @@ def pinned_ssh(user, host, port, key, known_hosts, command):
             "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", user + "@" + host, command]
 
 
-def coordinate(operation, generation, prior_web, candidate_web, web, *, user, host, port, key, known_hosts, revision=None, writer=False, acceptance=None, api_origin=None):
+def coordinate(operation, generation, prior_web, candidate_web, web, *, user, host, port, key, known_hosts, revision=None, writer=False, acceptance=None, api_origin=None, direct_mode=None):
     pair.require(operation in OPERATIONS and re.fullmatch("[0-9a-f]{64}", generation), "Invalid operation")
-    args = pinned_ssh(user, host, port, key, known_hosts, REMOTE)
+    command = REMOTE
+    if direct_mode is not None:
+        head, tree = revision
+        pair.require(writer and direct_mode in ("cutover", "recover") and
+                     (direct_mode == "cutover" or operation == "recover") and
+                     re.fullmatch("[0-9a-f]{40}", head) and re.fullmatch("[0-9a-f]{40}", tree),
+                     "Invalid direct release command")
+        command = (f'/usr/bin/python3 -IB "$HOME/.local/share/bili-watch-party-deploy/direct-tools/{head}/rtc_pair_host.py" '
+                   f'--direct-writer {generation} {head} {tree} {direct_mode}')
+    args = pinned_ssh(user, host, port, key, known_hosts, command)
     # SSH receives neither deployment tokens nor arbitrary runner environment/forwarding config.
     with subprocess.Popen(args, stderr=subprocess.DEVNULL if writer or operation == "compare" else None, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           env={"PATH": os.environ["PATH"], "LC_ALL": "C"}) as ssh:

@@ -147,3 +147,47 @@ with TemporaryDirectory() as tmp:
         compensate.assert_called_once()
     assert pair.read(root/"rtc-pair.json")["phase"]=="recreated"
 assert subprocess.run([sys.executable,"-I",str(scripts/"rtc_pair_host.py")],capture_output=True).returncode==2
+
+# The direct deploy key supplies approval through the reviewed SSH command.
+# A JSON frame alone cannot select direct authority.
+with TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    pin = "f" * 64
+    prior_host = dict(prior, app=dict(ident, release=prior_web["release"], runtime="owned"))
+    next_host = dict(prior, app=dict(ident, release=head, runtime="owned"))
+    sealed = dict(prior=dict(host=prior_host, web=prior_web), candidate=dict(host=next_host, web=candidate),
+                  snapshot={}, candidateSnapshot={}, qualification=dict(tree=tree), volumes={}, serviceIds=[],
+                  store="containerd")
+    request = dict(operation="prepare", generation=pin, priorWeb=prior_web, candidateWeb=candidate)
+    for direct, accepted in [((pin, head, tree, "cutover"), True), ((pin, head, tree, "recover"), False),
+                             (("0"*64, head, tree, "cutover"), False), ((pin, "0"*40, tree, "cutover"), False),
+                             ((pin, head, "0"*40, "cutover"), False), (None, False)]:
+        (root/"rtc-pair.json").unlink(missing_ok=True)
+        with patch.object(transport, "receive", return_value=request), patch.object(transport, "private_record", return_value=sealed), \
+             patch.object(transport, "verify_qualification"), patch.object(transport, "send"), \
+             patch.object(pair, "ComposePair") as ctor, patch.object(transport.WebChannel, "observe", return_value=prior_web), \
+             patch("rtc_cache_host.verify_prior"):
+            ctor.return_value.intent = {"nonce": "1"*64}
+            ctor.return_value.observe.return_value = prior_host
+            ctor.return_value.placement_store.return_value = "containerd"
+            try:
+                transport.host_session(root, root, [], writer=True, direct=direct)
+            except (RuntimeError, FileNotFoundError):
+                assert not accepted
+            assert (root/"rtc-pair.json").exists() == accepted
+
+owner_env = env | dict(WRITER_APPROVAL=json.dumps(approval), GITHUB_EVENT_NAME="workflow_dispatch",
+                       GITHUB_REF="refs/heads/main", GITHUB_REPOSITORY_ID="1468252491",
+                       GITHUB_ACTOR="plutoless", GITHUB_TRIGGERING_ACTOR="plutoless", DEPLOY_SSH_KEY="old-deploy-key")
+del owner_env["RTC_SUCCESSOR_WRITER_KEY"]
+for actor in ("foreign", "plutoless"):
+    calls = []
+    def direct_call(op, *args, **kwargs):
+        assert kwargs["direct_mode"] == "cutover" and kwargs["revision"] == (head, tree)
+        assert kwargs["key"].read_text().strip() == "old-deploy-key"
+        calls.append(op)
+    with patch.object(writer.subprocess, "check_output", side_effect=git), patch.object(writer, "coordinate", side_effect=direct_call), \
+         patch.object(writer.rtc_live_checks, "backend"), patch.object(pair.VercelPair, "immutable_ready", side_effect=ready):
+        try: writer.run(owner_env | dict(GITHUB_ACTOR=actor), direct=True)
+        except RuntimeError: assert actor == "foreign"
+    assert calls == ([] if actor == "foreign" else ["compare", "prepare", "recreate", "promote"])

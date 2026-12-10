@@ -7,9 +7,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from rtc_pair_transport import OPERATIONS, host_session
 
 if __name__ == "__main__":
-    if sys.argv[1:] not in (["--compare-only"], ["--approved-writer"]):
+    direct = tuple(sys.argv[2:]) if sys.argv[1:2] == ["--direct-writer"] and len(sys.argv) == 6 else None
+    if direct is None and sys.argv[1:] not in (["--compare-only"], ["--approved-writer"]):
         raise SystemExit(2)
     allowed = ("compare",) if sys.argv[1:] == ["--compare-only"] else OPERATIONS
     home = Path.home()
     host_session(home / ".local/share/bili-watch-party-deploy", home / ".config/bili-watch-party/rtc-pair-approvals",
-                 ["docker", "--host", "unix:///var/run/docker.sock"], allowed=allowed, writer=sys.argv[1:] == ["--approved-writer"])
+                 ["docker", "--host", "unix:///var/run/docker.sock"], allowed=allowed, writer=direct is not None or sys.argv[1:] == ["--approved-writer"], direct=direct)
