@@ -46,7 +46,7 @@ def retrieve(directory, head, tree, generation, run):
     private(directory, 0o700)
     private(directory / "identity", 0o600)
     ciphertext = trust.verified_ciphertext(run, head, workflow=".github/workflows/release.yml", workflow_id=427756214,
-        job_name="cache_successor", skipped=("verify","deploy","pull_preflight","compare_successor","stage_successor_web","successor_writer"),
+        job_name="cache_successor", current_main=False, skipped=("verify","deploy","pull_preflight","compare_successor","stage_successor_web","successor_writer"),
         artifact_prefix="rtc-cache-placement", member="rtc-cache-placement.age",
         steps=("Place approved image and encrypt exact receipt","Retain encrypted placement receipt"))
     data = trust.age_call(directory / "tools", "age", ["-d","-i",str(directory/"identity")], ciphertext)

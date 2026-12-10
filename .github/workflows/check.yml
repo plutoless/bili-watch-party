@@ -19,6 +19,14 @@ jobs:
           node-version: 24
       - run: npm ci
       - run: npm run check && npm test && npm run test:release
+      - name: Check offline successor release boundaries
+        run: |
+          node --test test/rtc-stage-route.test.js
+          python3 -B test/rtc-web-stage.py
+          python3 -B test/rtc-cache-placement.py
+          python3 -B test/rtc-cache-coordinator.py
+          python3 -B test/rtc-writer.py
+          python3 -B test/rtc-terminal-checks.py
       - run: npm run build:web:legacy
         env:
           API_ORIGIN: https://api-watch.example.org

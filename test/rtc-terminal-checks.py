@@ -79,3 +79,16 @@ for case in ("good","missing-reader","wrong-tree","rerun","missing-receipt"):
             assert (Path(tmp)/"rtc-cache-placement.age").exists()==(case=="good")
             if case=="good": assert sealed[-1]==exact
 print("Private cache dispatch and precommit release checks passed synthetic success and refusal cases")
+
+with TemporaryDirectory() as tmp:
+    directory=Path(tmp).resolve()
+    (directory/"identity").touch(mode=0o600)
+    with patch.object(cache.trust,"verified_ciphertext",return_value=b"age-encryption.org/v1\nfixture") as verify, \
+         patch.object(cache.trust,"age_call",return_value=exact):
+        cache.retrieve(directory,head,tree,generation,81)
+        assert verify.call_args.kwargs["current_main"] is False
+        assert verify.call_args.kwargs["workflow_id"]==427756214
+        assert (directory/("cache-placement-"+generation+".json")).read_bytes()==exact
+        try: cache.retrieve(directory,head,"0"*40,generation,81)
+        except ValueError: pass
+        else: raise AssertionError("Accepted foreign receipt")
