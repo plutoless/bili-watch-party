@@ -203,6 +203,24 @@ for observed, observed_host in ((dict(candidate, id="foreign"), successor["host"
         host.restore.assert_not_called()
         assert pair.read(root / "rtc-pair.json")["phase"] == "promoting"
 
+# After acceptance, the final fence remains a single exact read.
+with TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    pair.durable(root / "rtc-pair.json", dict(record, phase="recreated"))
+    host, web, accept = Mock(), Mock(), Mock()
+    host.observe.side_effect = [successor["host"], successor["host"], RuntimeError("Lost final inventory")]
+    web.observe.side_effect = [prior_web, candidate, candidate]
+    try:
+        pair.transition(root, head, host, web, recovery=False, acceptance=accept)
+    except pair.AliasFenceRefused:
+        pass
+    else:
+        raise AssertionError("Missing final inventory admitted")
+    accept.assert_called_once_with()
+    web.promote.assert_called_once_with(candidate)
+    host.restore.assert_not_called()
+    assert pair.read(root / "rtc-pair.json")["phase"] == "promoting"
+
 # Resuming an ambiguous restore may only read the already requested assignment.
 for observation, stable, reads in (
         (candidate, True, 5), (dict(prior_web, id="foreign"), True, 1),

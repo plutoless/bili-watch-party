@@ -448,9 +448,9 @@ class AliasFenceRefused(RuntimeError):
     """A live fence failed; stop automatic compensation for this invocation."""
 
 
-def await_alias(web, target, previous, verify_host):
+def await_alias(web, target, previous, verify_host, *, reads=5):
     """Poll reads only while both the assignment and marker belong to the sealed pair."""
-    for attempt in range(5):
+    for attempt in range(reads):
         try:
             observed = web.observe()
             stable = verify_host()
@@ -464,7 +464,7 @@ def await_alias(web, target, previous, verify_host):
                 and observed.get("release") in (target["release"], previous["release"])
                 and observed == dict(target, id=observed["id"], release=observed["release"])):
             raise AliasFenceRefused("Foreign web observation")
-        if attempt < 4:
+        if attempt + 1 < reads:
             time.sleep(2)
     raise AliasFenceRefused("Promotion outcome unresolved")
 
@@ -548,8 +548,8 @@ def transition(root, generation, host, web, *, recovery, guard=None, window=None
                         lambda: host.observe() == record["candidate"]["host"])
             if acceptance:
                 acceptance()
-                require(web.observe() == record["candidate"]["web"] and host.observe() == record["candidate"]["host"],
-                        "Accepted pair changed")
+                await_alias(web, record["candidate"]["web"], record["prior"]["web"],
+                            lambda: host.observe() == record["candidate"]["host"], reads=1)
         except AliasFenceRefused:
             raise
         except Exception:
