@@ -12,8 +12,15 @@ rtc_pull_preflight=false
 rtc_cache_only=false
 rtc_cached_loader=false
 rtc_cached_loader_mode=diagnose
+stage_only=false
 case ${1:-} in
   '') ;;
+  --stage-web)
+    [[ $# == 1 && $rtc_owner_pull == false && -z $rtc_approval ]] || exit 2
+    stage_only=true
+    unset DEPLOY_SSH_KEY DEPLOY_SSH_KNOWN_HOSTS
+    exec 3>&1 1>&2  # Only the verified deployment ID is returned on original stdout.
+    ;;
   --pull-preflight) rtc_pull_preflight=true ;;
   --pull-cache-observation) rtc_pull_preflight=true; rtc_cache_only=true ;;
   --cached-loader-preflight) rtc_pull_preflight=true; rtc_cache_only=true; rtc_cached_loader=true ;;
@@ -98,6 +105,10 @@ fi
 current_main() {
   local head result=0
   head=$(git ls-remote --exit-code origin refs/heads/main 2>/dev/null) || fail '无法核对远端 main。'
+  if [[ $stage_only == true ]]; then
+    [[ ${head%%$'\t'*} == "$RELEASE_SHA" && $checkout_sha == "$RELEASE_SHA" ]] || fail 'Staging requires exact current main.'
+    return
+  fi
   if [[ $rtc_owner_pull == true ]]; then
     [[ ${head%%$'\t'*} == "$checkout_sha" ]] || fail 'Item 116 transport is no longer current main.'
     return
@@ -859,7 +870,7 @@ fi
 for name in API_ORIGIN WEB_ORIGIN VERCEL_ORG_ID VERCEL_PROJECT_ID VERCEL_TOKEN; do
   [[ -n ${!name:-} ]] || fail "缺少生产发布配置 $name。"
 done
-check_ssh_settings
+if [[ $stage_only == false ]]; then check_ssh_settings; fi
 [[ $VERCEL_ORG_ID =~ ^[a-zA-Z0-9_]+$ && $VERCEL_PROJECT_ID =~ ^prj_[a-zA-Z0-9]+$ ]] ||
   fail 'Vercel 项目标识无效。'
 if ! node -e '
@@ -886,23 +897,29 @@ if [[ -n ${r2_values[0]}${r2_values[1]}${r2_values[2]}${r2_values[3]} ]]; then
   ci_r2=1
 fi
 web_host=${WEB_ORIGIN#https://}
-prepare_ssh
+if [[ $stage_only == true ]]; then
+  work=$(mktemp -d)
+  trap 'rm -rf "$work"' EXIT
+  [[ $(vercel --version) == 66.6.0 ]] || fail 'Unexpected Vercel CLI version.'
+else
+  prepare_ssh
 
-git archive --format=tar --output="$work/backend.tar" "$RELEASE_SHA" \
-  Dockerfile .dockerignore compose.yaml compose.release.yaml compose.rtc.yaml compose.rtc.registry.yaml compose.rtc.release.yaml compose.rtc.rollback.yaml \
-  Caddyfile package.json package-lock.json src public native/opening/startup-profile.mjs scripts/deploy-backend.sh scripts/deploy-rtc-gate.sh
-if [[ $rtc_owner_pull == true ]]; then
-  # Replace only the release gate with the checked-out transport revision. App and Compose
-  # inputs, the backend launcher, and the web archive still come from the qualified SHA.
-  mkdir "$work/backend-archive"
-  tar -xpf "$work/backend.tar" -C "$work/backend-archive"
-  {
-    git show "$checkout_sha:scripts/deploy-rtc-gate.sh" &&
-      printf '\n%s\n' 'rtc_owner_activation=true' &&
-      declare -f item116_successor_pins pinned_placement_docker placement_store_snapshot placement_store \
-        inspect_placed_image placement_image_matches run_placed_loader
-  } >"$work/backend-archive/scripts/deploy-rtc-gate.sh" || fail 'RTC activation transport cannot be archived.'
-  tar -cf "$work/backend.tar" -C "$work/backend-archive" .
+  git archive --format=tar --output="$work/backend.tar" "$RELEASE_SHA" \
+    Dockerfile .dockerignore compose.yaml compose.release.yaml compose.rtc.yaml compose.rtc.registry.yaml compose.rtc.release.yaml compose.rtc.rollback.yaml \
+    Caddyfile package.json package-lock.json src public native/opening/startup-profile.mjs scripts/deploy-backend.sh scripts/deploy-rtc-gate.sh
+  if [[ $rtc_owner_pull == true ]]; then
+    # Replace only the release gate with the checked-out transport revision. App and Compose
+    # inputs, the backend launcher, and the web archive still come from the qualified SHA.
+    mkdir "$work/backend-archive"
+    tar -xpf "$work/backend.tar" -C "$work/backend-archive"
+    {
+      git show "$checkout_sha:scripts/deploy-rtc-gate.sh" &&
+        printf '\n%s\n' 'rtc_owner_activation=true' &&
+        declare -f item116_successor_pins pinned_placement_docker placement_store_snapshot placement_store \
+          inspect_placed_image placement_image_matches run_placed_loader
+    } >"$work/backend-archive/scripts/deploy-rtc-gate.sh" || fail 'RTC activation transport cannot be archived.'
+    tar -cf "$work/backend.tar" -C "$work/backend-archive" .
+  fi
 fi
 mkdir -p "$work/web/.vercel"
 git archive "$RELEASE_SHA" vercel.json package.json package-lock.json public scripts/build-web.js src/rtc-web.js web |
@@ -995,6 +1012,10 @@ if [[ $ci_r2 == 1 ]]; then
     media_origin_allowed "$work/prior-page" ||
     fail '正式网页尚未允许 R2 媒体源。请先只配置 MEDIA_ORIGIN 并发布网页。'
 fi
+if [[ $stage_only == true ]]; then
+  [[ $prior =~ ^dpl_[A-Za-z0-9]+$ ]] || fail 'Missing live predecessor.'
+  current_main
+fi
 staged=$("${vercel_cli[@]}" deploy --prebuilt --prod --skip-domain --yes --token "$VERCEL_TOKEN" 2>/dev/null) ||
   fail 'Vercel 候选网页部署失败，正式域名保持原版本。'
 [[ $staged =~ ^https://[a-zA-Z0-9-]+\.vercel\.app$ ]] || fail 'Vercel 候选网页地址无效。'
@@ -1012,6 +1033,11 @@ staged_id=$(jq -er --arg project "$VERCEL_PROJECT_ID" \
   fail '候选网页不属于配置的项目或未就绪。'
 
 current_main
+if [[ $stage_only == true ]]; then
+  [[ $staged_id != "$prior" && $(active_web) == "$prior" ]] || fail 'Live alias changed during staging.'
+  printf '%s\n' "$staged_id" >&3
+  exit 0
+fi
 if [[ $ci_r2 == 1 && $(active_web) != "$prior" ]]; then
   fail '正式网页部署已变化，未启用 CI 的 R2 配置。'
 fi

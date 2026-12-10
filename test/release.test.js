@@ -178,6 +178,23 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   assert.ok(state.stages.indexOf('backend-https') < state.stages.indexOf('promote'));
 
   const second = advance();
+  for (const [failure, diagnostic] of [['', null], ['alias-drift', /Live alias changed/],
+    ['wrong-stage-marker', /候选网页 HTTPS/], ['not-ready', /未就绪/], ['candidate-project', /未就绪/]]) {
+    writeFileSync(stateFile, JSON.stringify({ ...state, stages: [], failure }));
+    const result = spawnSync('bash', ['scripts/release.sh', '--stage-web'], {
+      cwd: repo, env: { ...env, RELEASE_SHA: second, DEPLOY_SSH_KEY: '' }, encoding: 'utf8',
+    });
+    assert.equal(result.status, diagnostic ? 1 : 0, result.stderr);
+    assert.equal(result.stdout, diagnostic ? '' : 'dpl_' + second + '\n');
+    if (diagnostic) assert.match(result.stderr, diagnostic);
+    const staged = readState();
+    assert.equal(staged.backend, first);
+    assert.equal(staged.liveId, failure === 'alias-drift' ? 'dpl_foreign' : state.liveId);
+    assert.ok(staged.stages.includes('stage-web'));
+    assert.ok(staged.stages.every(step => ['web-build', 'stage-web', 'stage-https', 'stage-pair',
+      'stage-player', 'candidate-project'].includes(step)), JSON.stringify(staged.stages));
+  }
+  writeFileSync(stateFile, JSON.stringify(state));
   const custom = { DEPLOY_SSH_PORT: '2222', DEPLOY_SSH_KNOWN_HOSTS: '[ssh.fixture.test]:2222 ' + hostKey };
   assert.equal(release(second, 'backend-build', /现有容器仍在运行/, custom).backend, first);
   assert.equal(release(second, 'backend-https', /后台 HTTPS.*未切换/, custom).liveId, 'dpl_' + first);

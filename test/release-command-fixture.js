@@ -303,6 +303,7 @@ switch (command) {
     break;
   }
   case 'vercel': {
+    if (has('--version')) { console.log('66.6.0'); break; }
     const cwd = value('--cwd');
     const output = join(cwd, '.vercel/output/static');
     if (has('build')) {
@@ -377,7 +378,8 @@ switch (command) {
         body = JSON.stringify({ verified: true });
       } else if (url.pathname === '/v13/deployments/staged-fixture.vercel.app') {
         const projectId = stage('candidate-project') ? 'prj_other' : project;
-        body = JSON.stringify({ id: candidateId, projectId, readyState: 'READY', target: 'production' });
+        if (state.failure === 'alias-drift') { state.liveId = 'dpl_foreign'; save(); }
+        body = JSON.stringify({ id: candidateId, projectId, readyState: state.failure === 'not-ready' ? 'BUILDING' : 'READY', target: 'production' });
       } else if (url.pathname === '/v13/deployments/' + state.liveId) {
         body = JSON.stringify({ id: state.liveId, projectId: project, readyState: 'READY', target: 'production' });
       } else if (url.pathname.startsWith(promotePath)) {
@@ -428,7 +430,7 @@ switch (command) {
         body = readFileSync(join(state.candidateOutput, url.pathname));
       } else {
         if (stage('stage-https') || (url.pathname === '/pair' && stage('stage-pair'))) status = 404;
-        body = state.candidate;
+        body = state.failure === 'wrong-stage-marker' ? state.candidate.replace(process.env.RELEASE_SHA, '0'.repeat(40)) : state.candidate;
       }
     } else {
       assert.equal(url.origin, process.env.WEB_ORIGIN);
