@@ -24,7 +24,7 @@ with TemporaryDirectory() as tmp:
     ssh.write_text("#!" + sys.executable + '''
 import sys, json, os
 from pathlib import Path
-assert set(os.environ) <= {"LC_ALL", "PATH", "LC_CTYPE"}
+assert set(os.environ) <= {"LC_ALL", "PATH", "LC_CTYPE", "__CF_USER_TEXT_ENCODING"}
 args=sys.argv[1:]
 assert args[-2:]==["deploy@fixture", 'python3 -I "$HOME/.local/lib/bili-watch-party/rtc_cache_host.py"']
 assert "StrictHostKeyChecking=yes" in args and "IdentitiesOnly=yes" in args and "ClearAllForwardings=yes" in args
@@ -33,6 +33,7 @@ assert args[args.index("-i")+1]==str(root/"cache-key") and "UserKnownHostsFile="
 req=json.loads(input())
 assert set(req)=={"operation","generation","release","tree","token"} and req["operation"]=="cache" and req["token"]=="ghp_fixture"
 case=(root/"case").read_text()
+(root/"observed").write_text(case)
 for i in range(3):
     verb="promote" if case=="mutation" else "observe"
     gen="stale" if case=="stale" else req["generation"]
@@ -52,6 +53,7 @@ if case!="lost": print(json.dumps(dict(generation=gen,verb="done")),flush=True)
         return pin, base64.b64encode(data).decode()
     def endpoint(case, generation):
         (root/"case").write_text(case)
+        (root/"observed").unlink(missing_ok=True)
         program = """
 import sys,json
 from pathlib import Path
@@ -66,6 +68,7 @@ place_and_retain(root,sys.argv[3],sys.argv[4],sys.argv[5],"ghp_fixture",web,lamb
         completed = subprocess.run([sys.executable,"-B","-c",program,str(Path(coord.__file__).parent),str(root),
                                     generation,head,tree,json.dumps(prior_web)],capture_output=True,
                                    env={"PATH":str(root),"VERCEL_TOKEN":"never-forward"})
+        assert (root/"observed").read_text() == case
         if completed.returncode:
             assert not output.exists() and case != "ok", completed.stderr
             raise RuntimeError("Unconfirmed placement")
