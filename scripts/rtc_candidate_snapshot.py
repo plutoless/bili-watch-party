@@ -37,6 +37,8 @@ def candidate_render(directory, records, cache, docker, nonce, intent):
     rendered = host.run(*forward, "config", "--format", "json")
     require(json.loads(rendered) == model, "Candidate render changed on replay")
     snapshot = dict(path=str(path), sha256=digest(data), effective=digest(rendered))
+    if "caddySha256" in cache["snapshot"]:
+        snapshot["caddySha256"] = cache["snapshot"]["caddySha256"]
     host.snapshots.append((wd, snapshot))
     projected = copy.deepcopy(prior)
     defaults.update({k: v.replace("$$", "$") for k, v in app["environment"].items()})

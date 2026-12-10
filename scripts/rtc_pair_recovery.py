@@ -211,6 +211,10 @@ class ComposePair:
         private(path.parent, 0o700)
         private(path, 0o600)
         require(digest(path.read_bytes()) == snapshot["sha256"], "Retained Compose snapshot changed")
+        if "caddySha256" in snapshot:
+            caddyfile = Path(directory) / "Caddyfile"
+            require(caddyfile == caddyfile.resolve() and digest(caddyfile.read_bytes()) == snapshot["caddySha256"],
+                    "Retained Caddyfile changed")
         args = ("compose", "--project-name", self.project, "--project-directory", directory,
                 "-f", str(path))
         # The retained fully rendered config contains immutable images and private environment values.

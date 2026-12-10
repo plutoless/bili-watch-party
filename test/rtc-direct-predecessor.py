@@ -96,6 +96,10 @@ with TemporaryDirectory() as tmp:
                     Env=["RELEASE_SHA="+prior["release"], "BILI_RTC_RUNTIME=owned"]),
                     Mounts=[dict(Destination="/data",Type="volume",Name=name)])
     app,caddy = service("app"),service("caddy")
+    caddy_file = wd/"Caddyfile"
+    caddy_file.write_bytes(b"fixture caddy")
+    hashes["Caddyfile"] = direct.pair.digest(caddy_file.read_bytes())
+    caddy["Mounts"].append(dict(Destination="/etc/caddy/Caddyfile",Type="bind",RW=False,Source=str(caddy_file)))
     preview = dict(Id="preview",HostConfig=dict(NetworkMode="host"))
     host = Mock()
     host.inventory.return_value = {v["Id"]:v for v in (app,caddy,preview)}
@@ -103,7 +107,7 @@ with TemporaryDirectory() as tmp:
     host.identify.return_value = dict(daemon="daemon",app={"mounts":[["/data","volume","app",True]]},
                                      caddy={"mounts":[["/data","volume","caddy",True]]})
     host.placement_store.return_value = "containerd"
-    host.run.side_effect = lambda *args: json.dumps([{"Name":args[-1]}]).encode() if args[0]=="volume" else b"rendered"
+    host.run.side_effect = lambda *args: json.dumps([{"Name":args[-1]}]).encode() if args[0]=="volume" else ((hashes["Caddyfile"]+"  /etc/caddy/Caddyfile").encode() if args[0]=="exec" else b"rendered")
     web = Mock()
     web.observe.return_value = prior
     with patch.object(direct.pair,"ComposePair",return_value=host), patch.object(direct,"verify_prior") as verify, \
@@ -136,4 +140,9 @@ with TemporaryDirectory() as tmp:
         observed = direct.capture(root,config,storage,["docker"],web,prior,hashes)
         assert Path(observed["snapshot"]["path"]).read_bytes() == b"frozen prior"
         render.assert_not_called()
-print("Snapshot capture bound the service inventory and discarded a mismatched rollback render")
+
+    caddy_file.write_bytes(b"changed after admission")
+    real = direct.pair.ComposePair("fixture", [])
+    try: real.render_snapshot(str(wd), observed["snapshot"])
+    except RuntimeError as exc: assert str(exc) == "Retained Caddyfile changed"
+    else: raise AssertionError("Accepted changed Caddyfile before replay")

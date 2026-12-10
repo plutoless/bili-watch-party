@@ -42,9 +42,17 @@ def capture(root, config, directory, docker, web, expected_web, source_hashes):
         pair.require(all(label[pair.PREFIX + "project.working_dir"] == str(wd) and
                          label[pair.PREFIX + "project.config_files"].split(",") == provenance
                          for label in labels), "Different Compose provenance")
+        caddy_hash = source_hashes["Caddyfile"]
+        caddy_file = wd / "Caddyfile"
+        target = "/etc/caddy/Caddyfile"
+        mount, = [m for m in caddy["Mounts"] if m["Destination"] == target]
+        pair.require(mount["Type"] == "bind" and not mount["RW"] and mount["Source"] == str(caddy_file)
+                     and caddy_file == caddy_file.resolve() and pair.digest(caddy_file.read_bytes()) == caddy_hash
+                     and host.run("exec", caddy["Id"], "sha256sum", target).decode().split() == [caddy_hash, target],
+                     "Serving Caddyfile changed")
         retained = None
         if provenance == list(map(str, files)):
-            pair.require(set(source_hashes) == set(COMPOSE_FILES) and all(
+            pair.require(set(source_hashes) == {*COMPOSE_FILES, "Caddyfile"} and all(
                 f == f.resolve() and pair.digest(f.read_bytes()) == source_hashes[f.name] for f in files),
                 "Predecessor Compose source changed")
         else:
@@ -90,7 +98,7 @@ def capture(root, config, directory, docker, web, expected_web, source_hashes):
             rendered = host.run(*args[len(docker):], "-f", str(path), "config", "--format", "json")
             if retained is not None:
                 pair.require(pair.digest(rendered) == effective_hash, "Retained predecessor render changed")
-            snapshot = dict(path=str(path), sha256=pair.digest(raw), effective=pair.digest(rendered))
+            snapshot = dict(path=str(path), sha256=pair.digest(raw), effective=pair.digest(rendered), caddySha256=caddy_hash)
             host.snapshots = [(str(wd), snapshot)]
             prior = host.identify({"app": [app], "caddy": [caddy]}, None)
             host.rollback_command(prior, snapshot)
