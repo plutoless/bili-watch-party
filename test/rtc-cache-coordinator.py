@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import sys
+import subprocess
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
@@ -51,9 +52,25 @@ if case!="lost": print(json.dumps(dict(generation=gen,verb="done")),flush=True)
         return pin, base64.b64encode(data).decode()
     def endpoint(case, generation):
         (root/"case").write_text(case)
-        with patch.dict(os.environ, {"PATH":str(root), "VERCEL_TOKEN":"never-forward"}):
-            return coord.coordinate(generation,head,tree,"ghp_fixture",prior_web,lambda:prior_web,
-                                    user="deploy",host="fixture",port=22,key=root/"cache-key",known_hosts=root/"pins")
+        program = """
+import sys,json
+from pathlib import Path
+sys.path.insert(0,sys.argv[1])
+from rtc_cache_coordinator import place_and_retain
+root=Path(sys.argv[2])
+web=json.loads(sys.argv[6])
+place_and_retain(root,sys.argv[3],sys.argv[4],sys.argv[5],"ghp_fixture",web,lambda:web,
+                 user="deploy",host="fixture",port=22,key=root/"cache-key",known_hosts=root/"pins")
+"""
+        output = root / ("cache-placement-" + generation + ".json")
+        completed = subprocess.run([sys.executable,"-B","-c",program,str(Path(coord.__file__).parent),str(root),
+                                    generation,head,tree,json.dumps(prior_web)],capture_output=True,
+                                   env={"PATH":str(root),"VERCEL_TOKEN":"never-forward"})
+        if completed.returncode:
+            assert not output.exists() and case != "ok", completed.stderr
+            raise RuntimeError("Unconfirmed placement")
+        assert not completed.stdout and output.stat().st_mode & 0o777 == 0o600
+        return output
     for case in ("mutation","stale","lost"):
         try: endpoint(case,"a"*64)
         except RuntimeError: pass
@@ -92,7 +109,7 @@ if case!="lost": print(json.dumps(dict(generation=gen,verb="done")),flush=True)
         first, data=seal()
         assert first == plans.pair.digest(data) and first != seal()[0]
         plan=json.loads(data)
-        assert plan["candidateSnapshot"]["nonce"] == plan["recoveryIntent"]["nonce"] and plan["placement"]==placed
+        assert plan["candidateSnapshot"]["nonce"] == plan["recoveryIntent"]["nonce"] and plan["placement"]==json.loads(placed.read_bytes())
         for bad in (dict(stage,prior="dpl_foreign"),dict(stage,publicationRun=98),dict(stage,tree=head)):
             try: seal(bad)
             except RuntimeError: pass

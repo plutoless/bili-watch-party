@@ -6,7 +6,8 @@ import re
 import subprocess
 from tempfile import TemporaryDirectory
 
-from rtc_pair_recovery import VercelPair, require
+from rtc_pair_recovery import VercelPair, require, private
+from rtc_trial_receipt import require_absent, write_private_bytes
 from rtc_pair_transport import pinned_ssh, receive, send
 
 REMOTE = 'python3 -I "$HOME/.local/lib/bili-watch-party/rtc_cache_host.py"'
@@ -40,6 +41,18 @@ def coordinate(generation, release, tree, reader, expected_web, observe, *, user
     return dict(generation=generation, release=release, tree=tree, web=expected_web)
 
 
+def place_and_retain(directory, generation, *args, **kwargs):
+    require(directory.is_absolute() and directory == directory.resolve() and
+            not any((p / ".git").exists() for p in (directory, *directory.parents)) and
+            re.fullmatch("[0-9a-f]{64}", generation), "Invalid private placement destination")
+    private(directory, 0o700)
+    target = directory / ("cache-placement-" + generation + ".json")
+    require_absent(target)
+    receipt = coordinate(generation, *args, **kwargs)
+    write_private_bytes(target, json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode())
+
+
+
 def main():
     env = os.environ
     head, tree = subprocess.check_output(["git", "rev-parse", "HEAD", "HEAD^{tree}"], text=True).splitlines()
@@ -54,7 +67,7 @@ def main():
             require(env[var].strip(), "Missing SSH pin or dedicated key")
             path.write_text(env[var] + "\n")
             path.chmod(0o600)
-        coordinate(env["CACHE_GENERATION"], head, tree, env["GHCR_PULL_TOKEN"], expected, web.observe,
+        place_and_retain(Path(env["CACHE_RECEIPT_DIRECTORY"]), env["CACHE_GENERATION"], head, tree, env["GHCR_PULL_TOKEN"], expected, web.observe,
                    user=env["DEPLOY_SSH_USER"], host=env["DEPLOY_SSH_HOST"], port=int(env["DEPLOY_SSH_PORT"] or 22),
                    key=key, known_hosts=pins)
 

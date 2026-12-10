@@ -8,7 +8,12 @@ from rtc_cache_host import verify_prior
 from rtc_pair_transport import private_record, verify_qualification
 
 
-def seal(root, records, placement, stage, stage_approval, prior_web, inspect_ready, render, *, exclusive_writers):
+def seal(root, records, placement_path, stage, stage_approval, prior_web, inspect_ready, render, *, exclusive_writers):
+    pair.private(placement_path.parent, 0o700)
+    pair.private(records, 0o700)
+    placement = pair.read(placement_path)
+    pair.require(placement_path.name == "cache-placement-" + placement["generation"] + ".json",
+                 "Unbound placement receipt")
     with pair.locked(root) as (journal, _):
         pair.require(not journal.exists() and pair.read(records / "active") == placement["generation"],
                      "Cache generation no longer available")
