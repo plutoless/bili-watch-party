@@ -23,7 +23,7 @@ on:
         type: string
         required: false
       reuse_ghcr_publish_token:
-        description: Deploy the qualified Item 116 image using the owner PAT on Vultr
+        description: Select the owner PAT on Vultr for an approved successor cache pull or the qualified Item 116 deployment
         type: boolean
         default: false
       pull_preflight:

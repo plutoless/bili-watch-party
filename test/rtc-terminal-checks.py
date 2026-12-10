@@ -56,13 +56,19 @@ for case in ("good","asset","deep-link","revision","cors","session"):
 
 approval=dict(head=head,tree=tree,dispatchNumber=7,reader="fixture",recipient="age1"+"q"*58,prior=prior,generation=generation)
 exact=(json.dumps(dict(tree=tree,generation=generation,release=head,web=prior),indent=2)+"\n").encode()
-for case in ("good","missing-reader","wrong-tree","rerun","missing-receipt"):
+for case in ("good","publisher","unapproved-publisher","wrong-publisher","missing-reader","wrong-tree","rerun","missing-receipt"):
     with TemporaryDirectory() as tmp:
         env=dict(RUNNER_TEMP=tmp,GITHUB_SHA=head,REVIEWED_SUCCESSOR=head,GITHUB_RUN_ATTEMPT="1",
-                 GITHUB_RUN_NUMBER="7",GHCR_PULL_USERNAME="fixture",GHCR_PULL_TOKEN="fake",RTC_SUCCESSOR_CACHE_KEY="fake",
+                 GITHUB_RUN_NUMBER="7",GHCR_PULL_USERNAME="fixture",CACHE_CREDENTIAL="reader",CACHE_TOKEN="fake",RTC_SUCCESSOR_CACHE_KEY="fake",
                  CACHE_APPROVAL=json.dumps(approval))
         if case=="rerun": env["GITHUB_RUN_ATTEMPT"]="2"
-        if case=="missing-reader": env["GHCR_PULL_TOKEN"]=""
+        if case=="missing-reader": env["CACHE_TOKEN"]=""
+        if case in ("publisher","unapproved-publisher","wrong-publisher"):
+            env["CACHE_CREDENTIAL"]="publisher"
+            if case!="unapproved-publisher":
+                env["CACHE_APPROVAL"]=json.dumps(dict(approval, credential="publisher",
+                    reader="fixture" if case=="wrong-publisher" else "plutoless"))
+        success = case in ("good","publisher")
         sealed=[]
         def place():
             if case!="missing-receipt":
@@ -73,11 +79,11 @@ for case in ("good","missing-reader","wrong-tree","rerun","missing-receipt"):
         with patch.dict(os.environ,env,clear=True),patch.object(cache.subprocess,"check_output",return_value="bad" if case=="wrong-tree" else tree), \
              patch.object(cache.trust,"install_age"),patch.object(cache.trust,"age_call",side_effect=encrypt),patch.object(cache.cache,"main",side_effect=place) as operation:
             try: cache.dispatch()
-            except (ValueError,FileNotFoundError): assert case!="good"
-            else: assert case=="good"
-            assert operation.call_count==int(case in ("good","missing-receipt"))
-            assert (Path(tmp)/"rtc-cache-placement.age").exists()==(case=="good")
-            if case=="good": assert sealed[-1]==exact
+            except (ValueError,FileNotFoundError): assert not success
+            else: assert success
+            assert operation.call_count==int(success or case=="missing-receipt")
+            assert (Path(tmp)/"rtc-cache-placement.age").exists()==success
+            if success: assert sealed[-1]==exact
 print("Private cache dispatch and precommit release checks passed synthetic success and refusal cases")
 
 with TemporaryDirectory() as tmp:
