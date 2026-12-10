@@ -282,6 +282,18 @@ class ComposePair:
                 "Rollback RTC configuration changed")
         return args
 
+    def validate_marker(self, candidate, snapshot):
+        _, effective = self.render_snapshot(candidate["app"]["directory"], snapshot)
+        labels = effective["services"]["app"].get("labels", {})
+        if self.intent is None:
+            require(NONCE_LABEL not in labels, "Unclaimed candidate intent nonce")
+            return
+        nonce = self.intent["nonce"]
+        require(self.intent.get("exclusiveWriters") is True and re.fullmatch("[0-9a-f]{64}", nonce)
+                and labels.get(NONCE_LABEL) == nonce, "Candidate intent binding changed")
+        require(self.run("compose", "version", "--short").decode().strip().lstrip("v") == "2.40.3+ds2-0ubuntu2",
+                "Unqualified replacement lifecycle")
+
     def verify_placed_image(self, candidate, config):
         # Match the pinned deployment selector and the store rules of placement_store in release.sh.
         store_format = '{{.ID}}|{{.Driver}}|{{range .DriverStatus}}{{if eq (index . 0) "driver-type"}}{{index . 1}}{{end}}{{end}}'
@@ -318,12 +330,15 @@ def check_predecessor(prior, candidate, snapshot, host, web, *, compare=False):
         require(volumes(prior["host"][name]) == volumes(candidate["host"][name]), "Volume change")
 
 
-def prepare(root, generation, prior, candidate, snapshot, host, web):
+def prepare(root, generation, prior, candidate, snapshot, host, web, *, forward):
     """Persist before backend cutover. The admission caller must authenticate both bound tuples."""
     require(re.fullmatch("[0-9a-f]{64}", generation), "Invalid generation")
     with locked(root) as (path, _):
         require(not path.exists(), "Existing generation requires explicit retirement")
         check_predecessor(prior, candidate, snapshot, host, web)
+        host.validate_marker(candidate["host"], forward)
+        if host.intent:
+            require(not (root / ("used-" + host.intent["nonce"])).exists(), "Intent nonce already used")
         durable(path, dict(generation=generation, prior=prior, candidate=candidate, snapshot=snapshot, phase="armed"))
 
 
@@ -338,11 +353,10 @@ def recreate(root, generation, plan, host, web, qualification):
         args = host.rollback_command(candidate["host"], plan["candidateSnapshot"])
         host.verify_placed_image(candidate["host"], config)
         require(host.observe() == prior["host"] and web.observe() == prior["web"], "Predecessor drift")
+        host.validate_marker(candidate["host"], plan["candidateSnapshot"])
         if host.intent:
             nonce = host.intent["nonce"]
-            require(re.fullmatch("[0-9a-f]{64}", nonce), "Invalid intent nonce")
-            _, effective = host.render_snapshot(candidate["host"]["app"]["directory"], plan["candidateSnapshot"])
-            require(effective["services"]["app"].get("labels", {}).get(NONCE_LABEL) == nonce, "Missing candidate intent nonce")
+            record["forward"] = plan["candidateSnapshot"]
             app, caddy = host.original_services(host.inventory(), healthy=True)
             require(host.identify({"app": [app], "caddy": [caddy]}, None) == prior["host"], "Predecessor changed")
             require(app["Config"]["Labels"].get(NONCE_LABEL) != nonce, "Reused predecessor nonce")
@@ -395,6 +409,10 @@ def reconcile_replacement(path, record, host, web):
             and labels.get(PREFIX + "replace") == "app-1"
             and labels.get(PREFIX + "oneoff") == "False" and labels.get(PREFIX + "container-number") == "1"
             and item["Name"] == "/" + app["Id"][:12] + "_" + app["Name"].lstrip("/"), "Unowned replacement")
+    host.rollback_command(record["prior"]["host"], record["snapshot"])
+    host.rollback_command(record["candidate"]["host"], record["forward"])
+    host.validate_marker(record["candidate"]["host"], record["forward"])
+    require(labels.get(PREFIX + "project.config_files") == record["forward"]["path"], "Replacement snapshot changed")
     # Use the full approved App identity. Caddy still belongs to the exact original App.
     require(host.service_identity(item, "app") == record["candidate"]["host"]["app"], "Replacement configuration changed")
     require(record.get("cleanup", cid) == cid, "Replacement ID changed")

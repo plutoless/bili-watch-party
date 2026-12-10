@@ -103,7 +103,7 @@ def host_session(root, approval_dir, docker, *, allowed=OPERATIONS):
             host.verify_placed_image(plan["candidate"]["host"], config)
     elif op == "prepare":
         verify_qualification(approval_dir, plan)
-        pair.prepare(root, generation, plan["prior"], plan["candidate"], plan["snapshot"], host, web)
+        pair.prepare(root, generation, plan["prior"], plan["candidate"], plan["snapshot"], host, web, forward=plan["candidateSnapshot"])
     elif op == "recreate":
         pair.recreate(root, generation, plan, host, web, lambda: verify_qualification(approval_dir, plan))
     else:

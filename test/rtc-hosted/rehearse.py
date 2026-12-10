@@ -162,7 +162,7 @@ def preview_boundary(prior, candidate, rollback, forward, compose, ref, nonce, p
             assert run([*compose, "exec", "-T", name, "/node", "read"]).strip() == name
 
     item, = json.loads(run([*docker, "inspect", preview]))
-    marked = {**plan, "recoveryIntent": {"nonce": nonce, "preview": {"id": preview, "identity": host.preview_pin(item)}}}
+    marked = {**plan, "recoveryIntent": {"exclusiveWriters": True, "nonce": nonce, "preview": {"id": preview, "identity": host.preview_pin(item)}}}
     generation = receipt(marked)
     journal.unlink()  # Isolated fixture retires its completed ordinary transaction.
     operate = partial(enact, generation=generation)
@@ -190,6 +190,13 @@ def preview_boundary(prior, candidate, rollback, forward, compose, ref, nonce, p
     operate("recover")
     verify(prior)
     assert run([*compose, "ps", "-q"]) == ids and json.loads(journal.read_bytes())["phase"] == "restored"
+    journal.unlink()
+    try:
+        operate("prepare")
+    except RuntimeError:
+        assert not journal.exists() and run([*compose, "ps", "-q"]) == ids
+    else:
+        raise AssertionError("Replayed retired intent nonce")
     print("Verified marked replacement cleanup after fixed SSH recreate interruption, lost removal reply, "
           "same-generation paired restore, stable retry IDs, preview and three retained volume markers", flush=True)
 
@@ -205,7 +212,7 @@ def main():
     release = hashlib.sha1(f"commit {len(commit)}\0{commit}".encode()).hexdigest()
     manifest = "6" * 64
     nonce = os.urandom(32).hex()
-    candidate, forward, _ = start("candidate", candidate_ref, prior_ref, release, manifest, nonce)
+    candidate, forward, _ = start("candidate", candidate_ref, prior_ref, release, manifest)
     prior, rollback, compose = start("prior", prior_ref, prior_ref, "1" * 40, manifest)
     common = {"sourceSha": release, "imageId": config_id, "manifestSha256": manifest}
     qualification = {"tree": tree, "commit": commit,
@@ -241,7 +248,11 @@ def main():
     for name in ("app", "caddy"):
         assert run([*compose, "exec", "-T", name, "/node", "read"]).strip() == name
     print("Verified exact paired recovery and both retained volume markers", flush=True)
-    preview_boundary(prior, candidate, rollback, forward, compose, prior_ref, nonce, plan, enact)
+    marked, forward, _ = start("marked", candidate_ref, prior_ref, release, manifest, nonce)
+    marked["web"] = candidate["web"]
+    host.restore(prior["host"], rollback)
+    plan = {**plan, "candidate": marked, "candidateSnapshot": forward}
+    preview_boundary(prior, marked, rollback, forward, compose, prior_ref, nonce, plan, enact)
 
 
 if __name__ == "__main__":

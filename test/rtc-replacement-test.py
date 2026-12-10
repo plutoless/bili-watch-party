@@ -19,10 +19,10 @@ class ReplacementTests(unittest.TestCase):
         self.old, self.caddy, self.new, self.preview = (c * 64 for c in "abcd")
         self.nonce = "1" * 64
         self.record = {"prior": {"host": "original", "web": "prior"}, "candidate": {"host": {"app": "candidate"}},
-                       "generation": "2" * 64, "before": {"app": self.old, "caddy": self.caddy}}
+                       "forward": {"path": "/candidate"}, "snapshot": {}, "generation": "2" * 64, "before": {"app": self.old, "caddy": self.caddy}}
         pair.durable(self.path.parent / ("used-" + self.nonce), self.record["generation"])
         self.item = {"Id": self.new, "State": {"Status": "created", "StartedAt": "0001-01-01T00:00:00Z"},
-                     "Config": {"Labels": {pair.NONCE_LABEL: self.nonce, pair.PREFIX + "replace": "app-1",
+                     "Config": {"Labels": {pair.NONCE_LABEL: self.nonce, pair.PREFIX + "replace": "app-1", pair.PREFIX + "project.config_files": "/candidate",
                                pair.PREFIX + "oneoff": "False", pair.PREFIX + "container-number": "1"}},
                      "RestartCount": 0, "Name": "/" + self.old[:12] + "_fixture-app-1",
                      "identity": "candidate"}
@@ -32,7 +32,7 @@ class ReplacementTests(unittest.TestCase):
         self.host = SimpleNamespace(intent={"nonce": self.nonce, "preview": {"id": self.preview}},
                                     inventory=lambda: self.inventory, original_services=self.original_services,
                                     identify=lambda *_: "original", service_identity=lambda item, _: item["identity"],
-                                    run=self.remove)
+                                    run=self.remove, rollback_command=lambda *_: None, validate_marker=lambda *_: None)
 
     def original_services(self, items, healthy):
         self.assertEqual(set(items), {self.old, self.caddy, self.preview})
