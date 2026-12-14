@@ -386,7 +386,7 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   chmodSync(dirname(activationEnv), 0o700);
   const recoveryBlock = readFileSync('docs/production-release.md', 'utf8').match(/  ```bash\n([\s\S]+?)  ```/)[1];
   const recover = (config, directory = beforeActivation.backendDir, sha = third) => {
-    const recovery = recoveryBlock.replace('<上一次健康后台的完整 SHA>', sha);
+    const recovery = recoveryBlock.replace('<full SHA of the last healthy backend>', sha);
     return spawnSync('bash', ['-c', 'set -eo pipefail\n' + recovery], {
       cwd: directory, encoding: 'utf8', env: {
         ...env, ...r2, HOME: home, R2_ROLLBACK_CONFIG: config,

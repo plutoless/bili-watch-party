@@ -1,7 +1,3 @@
-# Domain docs
+# Domain documentation
 
-本仓库采用单一领域结构。
-
-- `GLOSSARY.md` 放在仓库根目录，记录项目术语。工作前读取已有术语，在工单、代码讨论和测试中沿用同一套用词。
-- `docs/adr/` 记录架构决策。修改相关设计前阅读对应 ADR，发现冲突时说明原因并提出是否重审现有决策。
-- 术语表和 ADR 按需创建。如果文件或目录尚未存在，继续当前工作。
+Use the root [glossary](../../GLOSSARY.md) for terminology in issues, code discussions and tests. Read relevant [architecture decisions](../adr/) before changing a design. If a change conflicts with a decision, explain the conflict and propose whether to revisit it. Add terms and decisions as needed.

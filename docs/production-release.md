@@ -1,14 +1,14 @@
-# Vercel 和 Vultr 自动发布
+# Production releases on Vercel and Vultr
 
-PR 合入 `main` 后，Actions 测试并构建确切的合并 SHA。生产作业先生成暂未绑定域名的 Vercel 候选网页，并检查首页、房间与邀请深链接。随后通过 SSH 在 Vultr 构建和启动该 SHA 的后台，依次检查 Compose 健康状态、后台的 HTTPS SHA 和正式网页 Origin 的跨源访问。检查通过后才切换 Vercel 正式域名，并检查正式 HTTPS 页面与候选产物一致。
+After a PR merges into `main`, Actions tests and builds the merge SHA. It stages the Vercel site and checks the homepage, Room and invitation routes. Over SSH it builds and starts the matching Vultr backend, checking Compose health, the HTTPS release SHA and CORS for the production web origin. It then promotes the staged site and verifies the live HTTPS page against the staged artifact.
 
-普通 PR 检查无生产凭据。直接推送、未合并关闭及合入其他分支均不会触发生产发布。生产作业串行执行。修复配置后可从 Actions 的 **Release production → Run workflow** 选择当前 `main` 显式重试。
+Production jobs run serially. Ordinary PR checks have no production credentials. Direct pushes, closed unmerged PRs and merges into other branches do not deploy. After correcting a failure, select the current `main` under **Release production → Run workflow** to retry.
 
 Production is skipped when a two-parent PR merge on `main` changes only regular Markdown files in the release allowlist (`AGENTS.md`, `README.md`, `docs/production-release.md`, and `docs/r2-media.md`). Use **Create a merge commit** for this path. Squash and rebase merges, uncertain comparisons, and manual runs use the normal release path. If `main` advances while a release is queued, the run may still publish its verified SHA when each intervening first-parent change is docs-only. Otherwise the older run skips deployment.
 
-**生产发布会重启后台。后台重启会中断正在播放的同步，清空内存中的共享播放状态，房主需要重新登录。** 原有房间、影片和 Caddy 证书沿用服务器卷。
+**A backend restart interrupts active playback and clears in-memory synchronization state.** Rooms, media and Caddy certificates persist on server volumes. Enrolled host browsers can renew their sessions.
 
-For releases that reach production, a successful CI run covers the build, deployment, and live HTTP checks. Record a successful HTTPS `GET /api/release` with `200` and the expected SHA as backend health. Record the first real R2 upload and public `Range` read separately, using the [R2 acceptance steps](r2-media.md#验收).
+For releases that reach production, a successful CI run covers the build, deployment, and live HTTP checks. Record a successful HTTPS `GET /api/release` with `200` and the expected SHA as backend health. Record the first real R2 upload and public `Range` read separately, using the [R2 acceptance steps](r2-media.md#acceptance).
 
 The web checks compare the homepage, `/index.html`, `/pair`, Room and invitation deep links, and the React entry, RTC and legacy player scripts with the candidate artifact.
 
@@ -16,45 +16,45 @@ For the React cutover, the prior production frontend loads `/app.js` and submits
 
 The historical pre-Pairing rollback fixture uses a backend that rejects `POST /api/paired-rooms` for either paired homepage. A paired homepage retains its draft for retry once a compatible backend returns. With its matching historical web entry, the pre-Pairing backend can create and reuse ordinary Rooms by source and serve their invitations and media from the shared volume. Paired Room records, seat bindings, and private sources on that volume become available again when a compatible web and backend revision returns.
 
-## 首次设置
+## Initial setup
 
-1. 在同一可注册域名下准备两个 HTTPS 子域，例如 `watch.example.org` 和 `api-watch.example.org`。网页域按 Vercel 项目要求配置 DNS，并绑定为项目的生产域名。后台域解析到 Vultr，放行 HTTP 80 和 HTTPS 443，供 Caddy 获取证书和向浏览器提供服务。SSH 地址可以与 HTTPS 地址不同。
-2. 在 Vercel 使用专用于此网页的静态项目，解绑现有 Git 集成，停用指向该项目的 Deploy Hooks，并保留上一份生产部署供恢复。仓库的 `git.deploymentEnabled: false` 也会禁用 Git 自动部署。生产域名应直接提供网页。若保护了候选部署，在 Vercel 创建可供自动化使用的 Protection Bypass，并放入对应的 Actions 环境 Secret。
-3. 在 Vultr 安装 Docker Engine、Compose v2、`bash`、`tar`、`flock` 和 `jq`。创建具有独立家目录的专用 SSH 账号，允许该账号写入 `~/.local/share/bili-watch-party-deploy/`、读取下面的配置并运行 `docker compose`。能控制 Docker 的账号具有主机级权限。为 Actions 生成专用 SSH 密钥，将公钥加入该账号的 `authorized_keys`。确保部署 runner 可以访问 SSH 端口。仅有私网入口时，需为生产作业准备可信的网络路径或专用 runner。
+1. Configure two HTTPS subdomains of the same registrable domain. Bind the frontend production domain to Vercel. Point the API domain at Vultr and allow TCP 80 and 443 for Caddy and browser traffic. SSH can use another address.
+2. Use a dedicated static Vercel project. Disconnect Git integration and deploy hooks, and retain the prior production deployment for recovery. The repository disables Git deployments with `git.deploymentEnabled: false`. Serve the site directly on its production domain. For protected candidates, create an automation protection bypass and store it in the Actions environment secret.
+3. Install Docker Engine, Compose v2, Bash, tar, flock and jq on Vultr. Give a dedicated SSH account a private home, write access to `~/.local/share/bili-watch-party-deploy/`, read access to the configuration, and permission to run Compose. Docker access grants host-level privileges. Add the dedicated Actions public key to authorized_keys. The runner needs a trusted route to the SSH port; private networks may require a dedicated runner.
 4. Create `~/.config/bili-watch-party/` under the deployment account with mode 0700. Use mode 0600 for its two files. Put the Compose project name on one line in `compose-project` and set `PUBLIC_ORIGIN=https://api-watch.example.org` and `WEB_ORIGIN=https://watch.example.org` in `compose.env`. For an existing deployment, inspect `docker compose ls` and container mounts to preserve the project name, `WATCH_DATA_VOLUME`, and `WATCH_TLS_VOLUME`. Back up the current data and configuration and retain the previous source checkout for rollback. Preserve the previous backend’s private `HOST_PASSWORD` setting while that revision is a rollback target.
-5. 从服务器控制台或其他可信渠道核对 SSH 主机公钥指纹。为实际地址及端口创建对应的 OpenSSH `known_hosts` 记录。默认端口格式为 `ssh.example.org ssh-ed25519 <公钥>`，自定义端口格式为 `[ssh.example.org]:2222 ssh-ed25519 <公钥>`。主机密钥轮换时通过相同渠道核对，再更新环境凭据。
-6. 在 GitHub Actions 创建 `production` 环境，只允许来自 `main` 的部署，按下表配置。两个 Origin 均为 HTTPS 地址，末尾省略斜杠。普通 PR 使用 GitHub 托管 runner。
+5. Verify the SSH host key fingerprint through the server console or another trusted channel. Record the actual host and port in OpenSSH known_hosts format (for example, `[ssh.example.org]:2222 ssh-ed25519 <public-key>` for a custom port). Reverify rotated keys before updating credentials.
+6. Create a GitHub Actions `production` environment restricted to `main`. Use HTTPS origins without trailing slashes. Ordinary PRs run on GitHub-hosted runners.
 
-| 类型 | 名称 | 内容 |
+| Type | Name | Purpose |
 | --- | --- | --- |
-| Secret | `DEPLOY_SSH_HOST`、`DEPLOY_SSH_USER` | SSH 主机名或 IP，以及专用账号 |
-| Secret | `DEPLOY_SSH_KEY` | Actions 专用私钥，保留多行格式 |
-| Secret | `DEPLOY_SSH_KNOWN_HOSTS` | 已核对的服务器主机公钥记录 |
-| Variable | `DEPLOY_SSH_PORT` | 可选，默认 `22` |
-| Secret | `VERCEL_TOKEN` | 具备目标项目部署、生产切换及查询域名权限的 Vercel token |
-| Secret | `VERCEL_AUTOMATION_BYPASS_SECRET` | 可选，供 HTTPS 检查访问受保护的候选网页 |
-| Variable | `VERCEL_ORG_ID`、`VERCEL_PROJECT_ID` | Vercel 账号或团队 ID，以及网页项目 ID |
-| Variable | `API_ORIGIN`、`WEB_ORIGIN` | Vultr 的后台 HTTPS Origin、Vercel 的正式网页 HTTPS Origin |
-| Variable | `MEDIA_ORIGIN` | 可选。R2 公开媒体 HTTPS Origin，用于网页的媒体来源限制。启用 CI 的 R2 后台配置时必填。 |
-| Variable | `R2_ACCOUNT_ID`、`R2_BUCKET` | 可选。CI 要配置的 R2 账号 ID 和本应用的成品媒体专用桶。 |
-| Secret | `R2_ACCESS_KEY_ID`、`R2_SECRET_ACCESS_KEY` | 可选。仅限该桶的写入凭据，通过已校验主机身份的 SSH 传给 Vultr，仅 app 容器使用。 |
+| Secret | `DEPLOY_SSH_HOST`, `DEPLOY_SSH_USER` | SSH host or IP and dedicated user |
+| Secret | `DEPLOY_SSH_KEY` | Dedicated multiline private key |
+| Secret | `DEPLOY_SSH_KNOWN_HOSTS` | Verified server host key entries |
+| Variable | `DEPLOY_SSH_PORT` | Optional port (default 22) |
+| Secret | `VERCEL_TOKEN` | Vercel project deployment, promotion and domain lookup token |
+| Secret | `VERCEL_AUTOMATION_BYPASS_SECRET` | Optional automation bypass for protected candidate URLs |
+| Variable | `VERCEL_ORG_ID`, `VERCEL_PROJECT_ID` | Account or team ID and project ID |
+| Variable | `API_ORIGIN`, `WEB_ORIGIN` | Backend and production frontend HTTPS origins |
+| Variable | `MEDIA_ORIGIN` | Optional public R2 HTTPS media origin for CSP. Required for CI-managed R2. |
+| Variable | `R2_ACCOUNT_ID`, `R2_BUCKET` | Optional R2 account and dedicated finished-media bucket |
+| Secret | `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` | Optional bucket-scoped credentials delivered over verified SSH to the app container |
 
-CI 的 R2 后台配置由两项 R2 Variable 和两项 R2 Secret 组成。四项均留空时，后台沿用主机的 `compose.env`。填写任一项时，四项和 `MEDIA_ORIGIN` 都必填。先按 [R2 公开媒体](r2-media.md#应用配置) 发布支持媒体域的网页，再配置后台。
+Leave all four R2 backend inputs unset to use the host compose.env. If any is set, supply all four and MEDIA_ORIGIN. First [release the web configuration](r2-media.md#application-configuration).
 
-## 失败与恢复
+## Failure and recovery
 
-- **缺少配置、SSH 不可达或主机密钥异常。** 先核对环境变量、专用账号、runner 网络路径及公开主机密钥。SSH 连通和身份探测通过后才传输后台源码。保留严格校验。
-- **测试、候选网页或后台镜像构建失败。** 原容器和正式网页继续服务。修正问题后显式运行当前 `main`。Actions 只记录 SHA、阶段和结果。需要细节时在服务器或私有终端重现该阶段。
-- **Compose 或后台 HTTPS 失败。** 正式网页仍指向之前的部署。检查服务器上的 Compose 状态、Caddy 证书和本地日志，修正后重试。若需尽快恢复且卷格式兼容，在发布停止时进入上一次健康 SHA 对应的 `~/.local/share/bili-watch-party-deploy/releases/<SHA>.<后缀>/`，使用同一服务器配置和项目名重启保存的镜像。第一次接管旧实例而旧版本没有发布 SHA 时，回到原源码目录，用原项目名、配置和原 Compose 启动命令恢复。
+- **Configuration or SSH failure.** Check environment settings, deployment identity, network reachability and the verified host key. Source transfer follows the SSH identity check.
+- **Test, staging or image build failure.** The existing containers and web deployment continue serving. Fix the problem and retry current main. Actions records the SHA, stage and outcome. Reproduce detailed failures in a private terminal.
+- **Compose or backend HTTPS failure.** The frontend stays on its prior deployment. Inspect Compose, Caddy certificates and private logs before retrying. For urgent recovery with compatible volumes, stop releases, enter the last healthy backend directory under `~/.local/share/bili-watch-party-deploy/releases/<SHA>.<suffix>/` and restart the saved image with the same configuration and project. For an older installation without a release SHA, use its original checkout, project, configuration and Compose command.
 
-  在执行 Compose 前，确认旧镜像理解现有房间的媒体配置。若当前或失败的发布已启用 R2 并可能发布成品，必须保留可读取这些成品的媒体域、桶和有效凭据。首次启用后的回退可能需要使用新发布的私有配置文件，即使选中的旧版本此前没有该文件。仅在旧发布没有 `.ci-r2` 标记且已确认主机 `compose.env` 与相关房间兼容时，将 `R2_ROLLBACK_CONFIG` 设为 `host`。否则将其设为已核验的私有配置文件绝对路径，再运行下方命令。无法确认兼容性时暂停回退，先核查或恢复兼容配置。
+  Verify that the old image supports media already published for active Rooms. Preserve access to their R2 origin, bucket and credentials, including private configuration first introduced by the failed release. Select `R2_ROLLBACK_CONFIG=host` only when the old release lacks a .ci-r2 marker and the host configuration is compatible. Otherwise supply the verified absolute private configuration path. Resolve unknown compatibility before proceeding.
 
   ```bash
   export COMPOSE_PROJECT_NAME=$(cat "$HOME/.config/bili-watch-party/compose-project")
-  export RELEASE_SHA='<上一次健康后台的完整 SHA>'
+  export RELEASE_SHA='<full SHA of the last healthy backend>'
   env_files=(--env-file "$HOME/.config/bili-watch-party/compose.env")
-  # R2_ROLLBACK_CONFIG 由操作者在运行前确认。值为 host 或已验证的私有配置文件绝对路径。
-  : "${R2_ROLLBACK_CONFIG:?请先确认兼容现有房间的后台配置}"
+  # Select host or the verified absolute private configuration path.
+  : "${R2_ROLLBACK_CONFIG:?Select a backend configuration compatible with existing Rooms}"
   unset MEDIA_ORIGIN R2_ACCOUNT_ID R2_BUCKET R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY
   if [[ $R2_ROLLBACK_CONFIG == host ]]; then
     [[ ! -e .ci-r2 ]] || exit 1
@@ -71,17 +71,17 @@ CI 的 R2 后台配置由两项 R2 Variable 和两项 R2 Secret 组成。四项�
     up -d --no-build --pull never --force-recreate --wait
   ```
 
-- **Vercel 切换失败。** 流水线尝试将此前的网页部署重新设为生产，并核对正式域名。通过检查的新后台继续服务旧网页。若恢复未获确认，在 Vercel 查看生产域名的当前指向，将此前兼容的生产部署重新设为生产并验证 HTTPS。首次发布没有旧网页时，检查正式域名是否已切换，修复 DNS、证书或部署后重试。若人工恢复后台，确保它兼容当前正式网页。
+- **Vercel promotion failure.** The workflow attempts to restore the previous web deployment and checks the domain. The verified new backend continues serving. If restoration is unconfirmed, inspect the current domain assignment, promote the previous compatible deployment and verify HTTPS. On first deployment, check the assignment, correct DNS, certificates or deployment errors, and retry. Any manually restored backend must support the current frontend.
 
-CI 的 R2 配置保存在 Vultr 的私有 `r2-config` 目录。发布根目录、`releases` 和 `r2-config` 均由部署账号所有且权限为 `0700`。文件与发布目录同名并加 `.env` 后缀，权限为 `0600`。使用过 CI R2 的发布目录保留 `.ci-r2` 标记。保留恢复所需文件，并确认选中的配置仍能访问现有房间使用的媒体域和桶。发布目录、对应的私有配置和镜像供故障恢复使用。清理前在服务器核对正在运行的 Compose 容器、Caddy 的挂载来源和上一个健康版本，保留对应目录、私有配置及镜像。日常升级和恢复均保留持久卷。
+The deployment account owns the release root, releases and r2-config directories (0700). Private CI R2 files use the release directory name plus .env (0600). The .ci-r2 marker identifies releases using CI settings. Before cleanup, inspect running containers, Caddy mount sources and the previous healthy release. Retain their release directories, compatible private configurations and images. Preserve persistent volumes during upgrades and recovery.
 
-## 隔离验收与首次生产记录
+## Verify deployed revisions
 
-- `npm run check`、`npm test`、`npm run test:release` 验证代码与隔离发布流程。发布夹具使用本地 Git 仓库并替代 SSH、Compose 和 Vercel 的外部命令，覆盖默认与自定义 SSH 端口、缺失配置、主机身份异常、连接失败、构建和健康检查错误、Vercel 切换及回退、同 SHA 重试和旧 SHA 跳过。
-- `npm run test:release:compose` 在独立 Linux Docker Engine 上验证首次启用和两次升级。需要回环 TCP 18443 端口、Compose v2、curl 和 jq。夹具创建专用项目和卷，使用 Caddy 本地 CA 检查 HTTPS，并验证应用数据与 CA 卷得以复用。
+- Run `npm run check`, `npm test` and `npm run test:release`. The local Git, SSH, Compose and Vercel fixtures cover SSH ports and identity, missing settings, connection, build and health failures, promotion, rollback, same-SHA retries and skipping stale releases.
+- Run `npm run test:release:compose` on an isolated Linux Docker Engine with Compose v2, curl, jq and loopback TCP 18443. The fixture exercises initial activation and two upgrades, checking HTTPS with the local Caddy CA and confirming volume reuse.
 - Use the existing split HTTPS desktop WebKit fixtures for the React candidate. For historical ordinary Room compatibility, the separate legacy invitation harness covers guest approval, authorized `206`, playback, and seeking. That harness needs the pre-Pairing web checkout and runs only when the project owner explicitly requests Chromium for the current work. [Split deployment validation](split-deployment.md#isolated-desktop-webkit-validation)
 
-实际生产首发由维护者另行启用。核对域名、凭据和既有卷后，运行当前 `main` 的 **Release production**。通过两个正式 HTTPS 域检查网页和后台的 SHA，再用公开片源在独立验收房间测试登录、审批、播放和跳转。记录 Actions 运行链接、日期、两端 SHA、HTTPS 和浏览器验收结果及是否复用原卷。配置、Cookie、邀请、媒体地址、影片及原始日志留在私有位置。
+For the first production release, verify domains, credentials and volumes before dispatching current main. Check both HTTPS revisions, then verify sign-in, approval, playback and seeking with a public source in an isolated Room. Record the Actions run, date, revisions, HTTPS and browser results, and volume reuse. Keep credentials, invitations, media URLs, videos and raw logs private.
 
 For CI-built releases, compare the live web page's `watch-release` meta value and the live API's `/api/release` JSON `sha` to the expected release commit. Both should match it. If R2 is enabled, check the live page's CSP `media-src` for the configured media origin. These revision markers are release-build specific. For an older or manually built entry without them, confirm its revision from deployment records before reusing it.
 

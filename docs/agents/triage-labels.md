@@ -1,11 +1,9 @@
 # Triage labels
 
-本仓库沿用五个默认角色。技能提到某个分诊角色时，使用下表对应的 GitHub 标签。
-
-| 角色 | GitHub 标签 | 含义 |
-| --- | --- | --- |
-| `needs-triage` | `needs-triage` | 等待维护者分诊。 |
-| `needs-info` | `needs-info` | 等待补充信息。 |
-| `ready-for-agent` | `ready-for-agent` | 需求充分明确，可由 agent 领取。 |
-| `ready-for-human` | `ready-for-human` | 需要人工实现。 |
-| `wontfix` | `wontfix` | 决定不处理。 |
+| GitHub label | When to use it |
+| --- | --- |
+| `needs-triage` | Awaiting maintainer triage. |
+| `needs-info` | More information is needed. |
+| `ready-for-agent` | An agent can implement the agreed scope. |
+| `ready-for-human` | A person needs to implement the change. |
+| `wontfix` | The maintainers have decided to close the request without implementing it. |

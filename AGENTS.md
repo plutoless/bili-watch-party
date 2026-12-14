@@ -7,15 +7,15 @@ documentation and GitHub issue content in English.
 
 ### Issue tracker
 
-在 `plutoless/bili-watch-party` 的 GitHub Issues 跟踪需求和实现任务。参见 [issue tracker](docs/agents/issue-tracker.md)。
+Track requirements and implementation work in [GitHub Issues](docs/agents/issue-tracker.md).
 
 ### Triage labels
 
-使用五个默认分诊标签。参见 [triage labels](docs/agents/triage-labels.md)。
+Use the five [triage labels](docs/agents/triage-labels.md).
 
 ### Domain docs
 
-采用单一领域结构，术语表位于根目录的 `GLOSSARY.md`，架构决策位于 `docs/adr/`。参见 [domain docs](docs/agents/domain.md)。
+Use the root glossary and ADRs as described in [domain documentation](docs/agents/domain.md).
 
 ## Synchronized playback delivery
 
@@ -25,6 +25,19 @@ assumptions for that issue. Any further delivery change, including
 reintroducing MP4/Range as an option, requires an explicit product decision.
 Source and import file formats and rollout are separate from this delivery
 decision.
+
+## Delivering a defined change
+
+When the desired behavior and acceptance criteria are clear, default to one
+GitHub issue and one pull request. Reuse an issue that already captures the
+change, or use `/to-spec` to write it. For work spanning multiple sessions,
+use `/to-tickets` to split the spec into independently verifiable tasks and
+record their dependencies.
+
+Use `/implement` on the issue and `/tdd` for behavior changes. Before opening
+the pull request, use `/code-review` against the issue and project standards.
+Use `/pr` to write the pull request description with the issue link and
+validation results.
 
 ## Evaluating a new capability or implementation direction
 
@@ -50,11 +63,8 @@ through the usual issue and validation process.
    direction. If the result is inconclusive, record the missing evidence and
    either define the smallest follow-up check that could resolve the decision
    or defer the proposal.
-5. When the evidence supports the agreed direction, proceed with `/implement`.
-   If delivery spans multiple sessions, first use `/to-prd` to capture the
-   decision and acceptance criteria, then `/to-issues` to create independently
-   verifiable work with explicit dependencies. Use `/tdd` for behavior changes
-   and `/code-review` to check the agreed spec and project standards.
+5. When the evidence supports the agreed direction, follow
+   [Delivering a defined change](#delivering-a-defined-change).
 
 Keep temporary references out of tracked docs.
 
@@ -104,4 +114,4 @@ Follow the existing issue and release requirements.
 
 ## Public repository
 
-仅提交源码、文档和可公开的测试样本。下载的影片、含凭证的配置、Cookie、有效邀请链接、私密房间及会话数据、本地运行日志留在仓库之外。公开验收材料使用公开或合成样本。
+Commit source, documentation and public or synthetic test samples. Keep downloaded videos, credentials, cookies, active invitations, private Room and session data, and local logs outside the repository.
