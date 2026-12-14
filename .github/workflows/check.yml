@@ -31,7 +31,6 @@ jobs:
           sudo /usr/bin/python3 -IB test/rtc-direct-ancestry.py
           python3 -B test/rtc-direct-predecessor.py
           python3 -B test/rtc-terminal-checks.py
-      - run: npm run build:web:local
       - run: npm run build:web
         env:
           API_ORIGIN: https://api-watch.example.org

@@ -24,8 +24,8 @@ async function setup(t, importVideo, { prepareData, ...options } = {}) {
     await app?.close();
     await rm(dataDir, { recursive: true, force: true });
   });
-  async function start(startBackend = startServer) {
-    app = await startBackend({ dataDir, port: 0, importVideo, ...options });
+  async function start() {
+    app = await startServer({ dataDir, port: 0, importVideo, ...options });
   }
   await prepareData?.(dataDir);
   await start();
@@ -68,10 +68,10 @@ async function setup(t, importVideo, { prepareData, ...options } = {}) {
   return {
     request, login, submit, create, status,
     dataDir,
-    async restart(startBackend) {
+    async restart() {
       await app.close();
       app = null;
-      await start(startBackend);
+      await start();
     },
   };
 }

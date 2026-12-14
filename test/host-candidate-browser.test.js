@@ -33,7 +33,7 @@ test('host candidate keeps the split HTTPS sign-in, homepage and Room handoff in
         await rm(directory, { recursive: true, force: true });
       }
     });
-    fixture = await startSplitFixture(directory, { hostReleaseSha: releaseSha });
+    fixture = await startSplitFixture(directory, releaseSha);
     const { apiOrigin, webOrigin } = fixture;
     app = await startServer({
       dataDir: join(directory, 'data'), port: 0,

@@ -1,6 +1,6 @@
 # Production releases on Vercel and Vultr
 
-After a PR merges into `main`, Actions tests and builds the merge SHA. It stages the Vercel site and checks the homepage, Room and invitation routes. Over SSH it builds and starts the matching Vultr backend, checking Compose health, the HTTPS release SHA and CORS for the production web origin. It then promotes the staged site and verifies the live HTTPS page against the staged artifact.
+After a PR merges into `main`, Actions tests and builds the merge SHA. It stages the Vercel site and checks the homepage, Pairing and Room routes. Over SSH it builds and starts the matching Vultr backend, checking Compose health, the HTTPS release SHA and CORS for the production web origin. It then promotes the staged site and verifies the live HTTPS page against the staged artifact.
 
 Production jobs run serially. Ordinary PR checks have no production credentials. Direct pushes, closed unmerged PRs and merges into other branches do not deploy. After correcting a failure, select the current `main` under **Release production → Run workflow** to retry.
 
@@ -10,11 +10,9 @@ Production is skipped when a two-parent PR merge on `main` changes only regular 
 
 For releases that reach production, a successful CI run covers the build, deployment, and live HTTP checks. Record a successful HTTPS `GET /api/release` with `200` and the expected SHA as backend health. For fresh installations, use the [paired RTC opening check](rtc-first-playback.md#verify-the-first-opening) to verify playback.
 
-The web checks compare the homepage, `/index.html`, `/pair`, Room and invitation deep links, and the React entry, RTC and legacy player scripts with the candidate artifact.
+The web checks compare the homepage, `/index.html`, `/pair`, stable Room URLs, the stylesheet, the React entry and the RTC bundle with the candidate artifact.
 
-For the React cutover, the prior production frontend loads `/app.js` and submits creation to `POST /api/paired-rooms`, as does the React homepage. The saved production backend `61de497824ae8cd20b8d71cfad00be7a8798dd25` supports either homepage. With the existing production Compose configuration, both frontends support paired imports and Room status without paired RTC playback. Authenticated clients can still create ordinary Rooms with `POST /api/rooms`, and existing ordinary Room and invitation links use the existing player and media delivery. The saved frontend also remains compatible with the new backend during a backend-first release or a web-only rollback.
-
-The historical pre-Pairing rollback fixture uses a backend that rejects `POST /api/paired-rooms` for either paired homepage. A paired homepage retains its draft for retry once a compatible backend returns. With its matching historical web entry, the pre-Pairing backend can create and reuse ordinary Rooms by source and serve their invitations and media from the shared volume. Paired Room records, seat bindings, and private sources on that volume become available again when a compatible web and backend revision returns.
+Fresh installations use a new data directory. Hosts enroll, issue a Pairing invitation and approve the guest browser before watching together. Historical ordinary Room URLs and per-Room invitations are retired. To investigate an older release, use its matching checkout and runbook.
 
 ## Initial setup
 
@@ -79,7 +77,7 @@ The deployment account owns the release root, releases and r2-config directories
 
 - Run `npm run check`, `npm test` and `npm run test:release`. The local Git, SSH, Compose and Vercel fixtures cover SSH ports and identity, missing settings, connection, build and health failures, promotion, rollback, same-SHA retries and skipping stale releases.
 - Run `npm run test:release:compose` on an isolated Linux Docker Engine with Compose v2, curl, jq and loopback TCP 18443. The fixture exercises initial activation and two upgrades, checking HTTPS with the local Caddy CA and confirming volume reuse.
-- Use the existing split HTTPS desktop WebKit fixtures for the React candidate. For historical ordinary Room compatibility, the separate legacy invitation harness covers guest approval, authorized `206`, playback, and seeking. That harness needs the pre-Pairing web checkout and runs only when the project owner explicitly requests Chromium for the current work. [Split deployment validation](split-deployment.md#isolated-desktop-webkit-validation)
+- Use the existing split HTTPS desktop WebKit fixtures for host enrollment, Pairing and stable Room entry. [Split deployment validation](split-deployment.md#isolated-desktop-webkit-validation)
 
 For the first production release, verify domains, credentials and volumes before dispatching current main. Check both HTTPS revisions, then verify sign-in, approval, playback and seeking with a public source in an isolated Room. Record the Actions run, date, revisions, HTTPS and browser results, and volume reuse. Keep credentials, invitations, media URLs, videos and raw logs private.
 

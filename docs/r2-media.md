@@ -1,8 +1,6 @@
 # Historical R2 media deployments
 
-Fresh installations keep Room sources private for the RTC publisher. The following procedures apply only to archived releases that served ordinary Rooms.
-
-# Public media on Cloudflare R2
+Fresh installations keep Room sources private for the RTC publisher. Use the matching historical checkout for these procedures. The final pre-retirement version of the guide and its fixtures is available at [af002e5](https://github.com/plutoless/bili-watch-party/tree/af002e570ee51908fe2002febb2b061582339e7a).
 
 With R2 enabled, FFmpeg copies public Bilibili H.264 and AAC tracks into a fast-start MP4. Browsers request ranges directly from the media domain. Room access, invitations and playback controls still use backend sessions. Anyone holding the public media URL can play it until the object is deleted, even after the Room ends. Room records, credentials, source tracks and temporary files remain on the backend.
 

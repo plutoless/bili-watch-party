@@ -30,7 +30,7 @@ test('the split HTTPS frontend supports Pairing in independent desktop WebKit se
       }
     });
 
-    fixture = await startSplitFixture(directory, { hostReleaseSha: releaseSha });
+    fixture = await startSplitFixture(directory, releaseSha);
     const { apiOrigin, webOrigin } = fixture;
     app = await startServer({
       dataDir: join(directory, 'data'), port: 0, webOrigin, publicOrigin: apiOrigin,
