@@ -47,6 +47,13 @@ export function createRoomOpening(id, {
   }
 
   const expired = () => parked && now() >= parked.stoppedAt + resumeWindowMs;
+  const unsupportedSource = () => attempt !== undefined && unsupportedAttempt === attempt;
+  const parkedRoomPhase = () => expired() ? 'expired' : parked && !resuming ? 'parked' : undefined;
+
+  function canResume(role, ownsSeat, parkedPhase) {
+    return role === 'host' && ownsSeat === true && parkedPhase === 'parked' &&
+      !terminal && !retiring && !unsupportedSource() && guestEligible();
+  }
 
   function watchAbsence() {
     const opening = active;
@@ -301,15 +308,14 @@ export function createRoomOpening(id, {
     const slot = canAttach && includeReceiver ? receiverFor(role, binding) : active?.receivers[role];
     const receiver = active && canAttach && includeReceiver && slot?.seat === binding ? slot.binding : undefined;
     const control = active?.control;
-    const unsupportedSource = attempt !== undefined && unsupportedAttempt === attempt;
-    const parkedPhase = expired() ? 'expired' : parked && !resuming ? 'parked' : undefined;
+    const parkedPhase = parkedRoomPhase();
     return {
       revision, phase: terminal ?? (retiring?.parking ? 'parking' : parkedPhase ?? phase), failure,
       ...(parked && parkedPhase !== 'expired' && !terminal && {
         savedPosition: parked.position,
-        canResume: role === 'host' && owns === true && parkedPhase === 'parked' && !retiring && !unsupportedSource && guestEligible(),
+        canResume: canResume(role, owns, parkedPhase),
       }),
-      unsupportedSource,
+      unsupportedSource: unsupportedSource(),
       retiring: Boolean(retiring),
       publication: active?.publication.id,
       canCancel: role === 'host' && !terminal && !parkedPhase && !released() && !active?.dispatched && !retiring?.dispatched &&
@@ -393,16 +399,18 @@ export function createRoomOpening(id, {
     },
     command(role, binding, { action, revision: expected, publication, proof }) {
       refresh();
-      if (terminal || expired() || expected !== revision || !seatCurrent(role, binding)) return false;
+      if (expected !== revision) return false;
+      const ownsSeat = seatCurrent(role, binding);
+      const parkedPhase = parkedRoomPhase();
       if (action === 'resume') {
-        if (role !== 'host' || !parked || resuming || retiring || unsupportedAttempt === attempt || !guestEligible()) return false;
+        if (!canResume(role, ownsSeat, parkedPhase)) return false;
         resuming = true;
         revision = randomUUID();
         seats = { host: binding };
         prepare();
         return true;
       }
-      if (parked && !resuming) return false;
+      if (terminal || parkedPhase || !ownsSeat) return false;
       if (released()) {
         const slot = active.receivers[role];
         if (action !== 'lost' || active.publication.id !== publication || slot?.seat !== binding ||
