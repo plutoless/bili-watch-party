@@ -334,7 +334,10 @@ for op, callback in (("recreate", {"verb":"current-main"}), ("promote", {"verb":
                                  key=None, known_hosts=None, writer=True, direct_mode="owner-main", revision=(head,tree),
                                  current=Mock(side_effect=RuntimeError("Main advanced")))
         except RuntimeError as error:
-            assert str(error) == ("Post-release cleanup failed" if callback["verb"] == "done" else "Main advanced")
+            if callback["verb"] == "done":
+                assert isinstance(error, transport.CommittedCleanupError)
+            else:
+                assert str(error) == "Main advanced"
         else: raise AssertionError("Unconfirmed release accepted")
         provider.promote.assert_not_called()
         if callback["verb"] == "done":

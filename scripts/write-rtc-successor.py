@@ -11,7 +11,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 from rtc_pair_recovery import VercelPair, require
-from rtc_pair_transport import coordinate
+from rtc_pair_transport import CommittedCleanupError, coordinate
 
 
 def run(env, *, direct=False):
@@ -103,5 +103,7 @@ if __name__ == "__main__":
             run(dict(env, WRITER_MODE="cutover", DIRECT_ROUTE=mode), direct=True)
         else:
             run(env)
+    except CommittedCleanupError:
+        raise SystemExit("Release committed. Inspect project cleanup and record the outstanding disk measurements.") from None
     except Exception:
         raise SystemExit("Release stopped at the reported step. Current state unconfirmed; retry through the release workflow.") from None

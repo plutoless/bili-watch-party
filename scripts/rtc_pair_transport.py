@@ -186,6 +186,10 @@ def pinned_ssh(user, host, port, key, known_hosts, command):
             "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", user + "@" + host, command]
 
 
+class CommittedCleanupError(RuntimeError):
+    """The deployment committed before host maintenance failed."""
+
+
 def coordinate(operation, generation, prior_web, candidate_web, web, *, user, host, port, key, known_hosts, revision=None, writer=False, acceptance=None, api_origin=None, direct_mode=None, current=None):
     pair.require(operation in OPERATIONS and re.fullmatch("[0-9a-f]{64}", generation), "Invalid operation")
     command = REMOTE
@@ -220,7 +224,7 @@ def coordinate(operation, generation, prior_web, candidate_web, web, *, user, ho
                         pair.require(msg == {"generation": generation, "verb": "done"}, "Unexpected cleanup reply")
                         print(f"Release committed: backend {candidate_web['release']}, web {candidate_web['release']}. "
                               "Artifact cleanup failed; measurements unconfirmed.", flush=True)
-                        raise RuntimeError("Post-release cleanup failed")
+                        raise CommittedCleanupError("Post-release cleanup failed")
                     if summary is False or summary is None:
                         print("Release healthy; artifact cleanup unconfirmed. Operational acceptance is pending.")
                     else:
