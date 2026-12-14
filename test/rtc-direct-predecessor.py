@@ -52,6 +52,7 @@ for mismatch in (True, False):
     with TemporaryDirectory() as tmp:
         home = Path(tmp)
         (home/".config/bili-watch-party").mkdir(parents=True)
+        (home/".local/share/bili-watch-party-deploy").mkdir(parents=True, mode=0o700)
         (home/("c"*64)).write_text("{}")
         (home/("c"*64)).chmod(0o600)
         req = dict(stage=dict(stage, candidate="dpl_wrong") if mismatch else stage, prior=prior, candidate=candidate,

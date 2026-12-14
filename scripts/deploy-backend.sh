@@ -35,6 +35,8 @@ if [[ -e .ci-r2 || -n $r2_file ]]; then
      -O $r2_dir && $(private_mode "$r2_dir") == 700 ]] ||
     fail '后台 CI R2 配置缺失、归属错误或权限不安全。'
 fi
+source scripts/deploy-rtc-gate.sh
+source scripts/release-compose.sh
 if [[ -n $rtc_approval ]]; then
   rtc_prior=${7:-}
   [[ $rtc_prior =~ ^dpl_[A-Za-z0-9]+$ ]] &&
@@ -42,7 +44,6 @@ if [[ -n $rtc_approval ]]; then
     [[ $rtc_app =~ ^[0-9a-fA-F]{32}$ && $rtc_certificate =~ ^[0-9a-fA-F]{32}$ ]] ||
     fail 'Missing or invalid RTC signing configuration.'
   exec 8<&-
-  source scripts/deploy-rtc-gate.sh
   prepare_rtc_release
 else
   compose+=(--env-file "$config/compose.env")
@@ -65,21 +66,54 @@ if ! compose_without_signer config --format json 2>/dev/null | jq -e \
    .services.app.environment.WEB_ORIGIN == $web' >/dev/null 2>&1; then
   fail '后台 Compose 配置无效，或 HTTPS Origin 与 Actions 不一致。'
 fi
-if [[ -z $rtc_reuse_image && -z $rtc_image_ref ]]; then
-  printf '后台构建 %s\n' "$RELEASE_SHA"
-  compose_without_signer build app >/dev/null 2>&1 || fail '后台镜像构建或拉取失败，现有容器仍在运行。'
+placement_size=${rtc_unpacked:-rtc}
+placement_compressed=${rtc_compressed:-4294967296}
+app_ref=
+if [[ -z $rtc_image_ref ]]; then
+  receipt=$(jq -ers --arg sha "$RELEASE_SHA" '
+    select(length == 1) | .[0] | select(.sourceSha == $sha and
+      (.imageRef | test("\\Aghcr[.]io/plutoless/bili-watch-party@sha256:[0-9a-f]{64}\\z")) and
+      (.imageId | test("\\Asha256:[0-9a-f]{64}\\z")) and (.platform | IN("linux/arm64","linux/amd64")) and
+      ([.unpackedBytes,.compressedBytes] | all(type == "number" and . == floor and . > 0 and . < 1e11))) |
+      [.imageRef,.imageId,.platform,.unpackedBytes,.compressedBytes] | @tsv' <<<"${BILI_APP_PUBLICATION:-}") ||
+    fail 'Missing or mismatched CI App publication.'
+  IFS=$'\t' read -r app_ref app_config app_platform placement_size placement_compressed <<<"$receipt"
+  rtc_read_matches "$app_platform" docker version --format '{{.Server.Os}}/{{.Server.Arch}}' ||
+    fail 'App publication platform differs from deployment daemon.'
+fi
+daemon=$(docker info --format '{{.ID}}') && [[ -n $daemon ]] &&
+  rtc_read_matches "$daemon" docker --host unix:///var/run/docker.sock info --format '{{.ID}}' ||
+  fail 'Deployment must target the local image store.'
+store=$(docker info --format '{{.DockerRootDir}}') || fail 'Cannot measure deployment image store.'
+cached_ref=${app_ref:-$rtc_image_ref}
+cached_id=${app_config:-${rtc_owner_daemon_image_id:-${rtc_image_id:-}}}
+if cached_release_image "$cached_ref" "$cached_id" "${app_platform:-linux/amd64}"; then
+  placement_size=0 placement_compressed=0
+fi
+if [[ -n $rtc_reuse_image ]]; then
+  [[ $placement_size == 0 ]] && rtc_read_matches "$rtc_reuse_image" docker image inspect --format '{{.Id}}' "$app_ref" ||
+    fail 'Same-SHA activation requires the serving CI digest.'
+fi
+space() { python3 -B scripts/release_space.py "$1" "$release" "$store" "$placement_size" "$placement_compressed" 2>&1; }
+space before || fail 'Insufficient image placement headroom.'
+if [[ -n $app_ref ]]; then
+  if [[ $placement_size != 0 ]]; then
+    rtc_image_ref=$app_ref rtc_image_id=$app_config pull_rtc_candidate "$app_platform" ordinary
+  fi
+  exec 7<&-
+  pin_release_image "$app_ref"
 fi
 if ! compose_without_signer pull --policy missing caddy >/dev/null 2>&1; then
   fail '后台镜像构建或拉取失败，现有容器仍在运行。'
 fi
 if [[ -n $rtc_approval ]]; then check_rtc_candidate; fi
+space after || fail 'Cannot measure placed image.'
 printf '%s\n' '后台更新与 Compose 健康检查'
-update=(up -d --no-build --pull never --force-recreate --wait --wait-timeout 60)
 if [[ -n $rtc_approval ]]; then
-  compose_with_rtc_media "${update[@]}" >/dev/null 2>&1 ||
+  activate_services compose_with_rtc_media >/dev/null 2>&1 ||
     fail 'Compose 启动或健康检查失败，请在后台主机检查服务。'
   verify_running_rtc_release
-elif ! "${compose[@]}" "${update[@]}" >/dev/null 2>&1; then
+elif ! activate_services "${compose[@]}" >/dev/null 2>&1; then
   fail 'Compose 启动或健康检查失败，请在后台主机检查服务。'
 fi
 printf 'Compose 健康检查通过 %s\n' "$RELEASE_SHA"

@@ -139,9 +139,10 @@ def capture_and_place(root, config, directory, docker, web, expected_web, source
                     qualified=pair.digest(qualified), published=pair.digest(published), reader=reader, credential=credential)
     raw = json.dumps(approval, sort_keys=True, separators=(",", ":")).encode()
     generation = pair.digest(raw)
-    for blob in (qualified, published, raw):
-        write_private_bytes(directory / pair.digest(blob), blob)
-    write_private_bytes(directory / "active", json.dumps(generation).encode())
+    with pair.locked(root):
+        for blob in (qualified, published, raw):
+            write_private_bytes(directory / pair.digest(blob), blob)
+        write_private_bytes(directory / "active", json.dumps(generation).encode())
     place(root, directory, docker, dict(operation="cache", release=head, tree=tree, generation=generation, token=token), web)
     return {"generation": generation, "release": head, "tree": tree, "web": expected_web}
 
@@ -185,7 +186,8 @@ def prepare_direct(home, directory, docker, web, request, *, head, tree):
                                render, placement_sha256=pair.digest(data), exclusive_writers=False, production_queue=True)
     destination = config / "rtc-pair-approvals"
     destination.mkdir(mode=0o700, exist_ok=True)
-    install(destination, directory, generation, payload)
+    with pair.locked(root):
+        install(destination, directory, generation, payload)
     return generation
 
 

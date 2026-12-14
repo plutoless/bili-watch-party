@@ -28,10 +28,12 @@ with (root / "calls").open("a") as log: print(json.dumps(a), file=log)
 data = json.loads((root / "state").read_bytes())
 if a[0] == "manifest":
     assert a == ["manifest","inspect",data["ref"]]
-    print(json.dumps({"schemaVersion":2,"config":{"digest":data["registryConfig"]},"layers":[{}]}))
+    print(json.dumps({"schemaVersion":2,"config":{"digest":data["registryConfig"]},"layers":[{"size":1234}]}))
 elif a[0] == "pull": assert a == ["pull","--platform","linux/amd64",data["ref"]]
+elif a == ["info","--format","{{.DockerRootDir}}"]: print(root)
 elif a[0] == "info": print(data["store"])
 elif a[0] == "version": print("linux/amd64")
+elif a[0] == "image" and not data.get("cached") and not any(json.loads(row)[0]=="pull" for row in (root/"calls").read_text().splitlines()): sys.exit(1)
 elif a[0] == "image": print(json.dumps([{"Os":"linux","Architecture":"amd64","Id":data["id"],"RepoDigests":[data["ref"]]}]))
 elif a[0] == "run":
     assert "--rm" in a and "--pull=never" in a and a[a.index("--network")+1]=="none"
@@ -68,7 +70,7 @@ def test():
         ref = "ghcr.io/plutoless/bili-watch-party@sha256:" + "3"*64
         identity = dict(sourceSha=head,imageId=config,manifestSha256="4"*64)
         build = save(dict(identity,platform="linux/amd64",uid=1000,positive="accepted",wrongDigest="refused",playbackReceipts=True))
-        published = save(dict(identity,imageRef=ref,packageId="17650960"))
+        published = save(dict(identity,imageRef=ref,packageId="17650960",unpackedBytes=256*1024**2,compressedBytes=1234))
         service = {"directory":"fixture","mounts":[["/data","volume","data",True]]}
         prior = dict(project="fixture",daemon="daemon",app=service,caddy=service)
         volume = cache.pair.digest(json.dumps({"Name":"data","CreatedAt":"one"},sort_keys=True).encode())
@@ -78,10 +80,11 @@ def test():
                 pulled = any(json.loads(line)[0] == "pull" for line in (root/"calls").read_text().splitlines())
                 return {} if case == "after-drift" and pulled else web
         app, caddy = [dict(Id=i,RestartCount=0,State={"StartedAt":"one"}) for i in ("app","caddy")]
-        for case in ("classic","containerd","source-file","after-drift","registry-config","wrong-source","reader","alias","volume","service","preview","daemon","stale","journal"):
+        for case in ("classic","containerd","cached","low-space","source-file","after-drift","registry-config","wrong-source","reader","alias","volume","service","preview","daemon","stale","journal"):
             snapshot = dict(store="classic", operation="cache",release=head,commit=commit,qualified=build,published=published,
                             prior=prior,snapshot={},preview={},sourceSha256=dict(server="5"*64,loader="6"*64),reader="reader",web=web,serviceIds=["app","caddy"],volumes={"data":volume})
             state = dict(release=head,ref=ref,store="daemon|overlay2|",registryConfig=config,id=config)
+            if case == "cached": state["cached"] = True
             if case == "containerd":
                 snapshot["store"] = "containerd"
                 state.update(store="daemon|overlayfs|io.containerd.snapshotter.v1",id=ref.split("@")[1])
@@ -101,7 +104,9 @@ def test():
             # On macOS emulate only Linux's anonymous fd allocation; the fake CLI opens the real inherited fd.
             def memory(name):
                 with TemporaryFile() as f: return os.dup(f.fileno())
-            with patch.object(os,"memfd_create",getattr(os,"memfd_create",memory),create=True), \
+            free = 1024 if case == "low-space" else (1100 if case == "cached" else 1500) * 1024**2
+            with patch("shutil.disk_usage", return_value=Mock(free=free)), \
+                 patch.object(os,"memfd_create",getattr(os,"memfd_create",memory),create=True), \
                  patch.object(cache,"verify_reader",side_effect=ValueError() if case=="reader" else None), \
                  patch.object(cache.pair.ComposePair,"inventory",return_value={}), \
                  patch.object(cache.pair.ComposePair,"original_services",return_value=(app,caddy),
@@ -109,14 +114,15 @@ def test():
                  patch.object(cache.pair.ComposePair,"identify",return_value=prior):
                 try: cache.place(root,records,[str(docker),"--host","unix:///var/run/docker.sock"],req,Web())
                 except (RuntimeError, ValueError, subprocess.CalledProcessError) as exc:
-                    assert case not in ("classic","containerd"), case
+                    assert case not in ("classic","containerd","cached"), case
                     phases = {"source-file":"loader", "after-drift":"alias-readback", "volume":"volumes",
                               "service":"services", "preview":"services"}
                     if case in phases:
                         assert isinstance(exc, cache.PlacementFailure) and str(exc) == phases[case], case
-                else: assert case in ("classic","containerd"), case
+                else: assert case in ("classic","containerd","cached"), case
             ops = [json.loads(line)[0] for line in (root/"calls").read_text().splitlines()]
-            assert ops.count("pull") == ops.count("run") == int(case in ("classic","containerd","source-file","after-drift")), case
+            assert ops.count("run") == ops.count("pull") + int(case == "cached"), case
+            assert ops.count("pull") == int(case in ("classic","containerd","source-file","after-drift")), case
             if "pull" in ops:
                 assert ops.index("pull") < len(ops)-1 and ops[-2:] == ["version","volume"] if case != "after-drift" else ops[-1] == "version"
         print("Cache fixture passed two store paths, ten pre-pull refusals, loader rejection and post-pull alias drift")

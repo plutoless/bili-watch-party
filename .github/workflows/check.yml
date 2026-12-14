@@ -23,6 +23,7 @@ jobs:
         run: |
           node --test test/rtc-stage-route.test.js
           python3 -B test/rtc-web-stage.py
+          python3 -B test/release-cleanup.py
           python3 -B test/rtc-cache-placement.py
           python3 -B test/rtc-cache-coordinator.py
           python3 -B test/rtc-run8-lookup.py

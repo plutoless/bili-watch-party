@@ -38,7 +38,7 @@ if [[ $rtc_cache_only == true ]]; then unset GHCR_PULL_USERNAME GHCR_PULL_TOKEN;
 if [[ -n $rtc_approval ]]; then
   rtc_app=${AGORA_APP_ID:-}
   rtc_certificate=${AGORA_APP_CERTIFICATE:-}
-elif [[ $rtc_pull_preflight == false ]]; then
+elif [[ $stage_only == true ]]; then
   unset GHCR_PULL_USERNAME GHCR_PULL_TOKEN
 fi
 unset AGORA_APP_ID AGORA_APP_CERTIFICATE
@@ -673,6 +673,14 @@ placement_value_matches() {
   observed=$("$@") && [[ $observed == "$expected" ]]
 }
 
+# Embed the same byte budget in the historical pinned transport, which predates release_space.py.
+emit_placement_space() {
+  printf '%s\n' 'placement_space() {' 'local store' 'store=$(docker info --format "{{.DockerRootDir}}") || return 1'
+  printf '%s\n' "python3 -IB - \"\$1\" \"\$HOME/.local/share/bili-watch-party-deploy\" \"\$store\" \"\${2:-rtc}\" <<'PY_SPACE'"
+  cat scripts/release_space.py || return
+  printf '%s\n' PY_SPACE '}'
+}
+
 verify_placed_candidate() {
   local ref=$5 config_id=$6 expected_id store snapshot platform current
   umask 077
@@ -688,7 +696,14 @@ verify_placed_candidate() {
   rtc_image_ref=$ref rtc_image_id=$expected_id
   export BILI_RTC_RUNTIME_SHA256=$7
   exec 7<&0 </dev/null
-  pull_rtc_candidate
+  if placement_image_matches "$ref" "$expected_id"; then
+    placement_space before 0 || return 47
+    printf '%s\n' rtc-local-image-v1
+  else
+    placement_space before || return 47
+    pull_rtc_candidate
+  fi
+  placement_space after 0 || return 47
   exec 7<&-
   placement_image_matches "$ref" "$expected_id" || return 44
   current=$(placement_store_snapshot) && [[ $current == "$snapshot" ]] || return 46
@@ -756,12 +771,13 @@ pull_preflight() {
       fi
     else
       [[ $selectors == *"$lock_line"* ]] || exit 1
-      selectors=${selectors/"$lock_line"/"$lock_line"$'placement_daemon=$(docker info --format "{{.ID}}")\n[[ -n $placement_daemon ]]\n'}
+      selectors=${selectors/"$lock_line"/$'\nflock -xn 9\nplacement_daemon=$(docker info --format "{{.ID}}")\n[[ -n $placement_daemon ]]\n'}
       selectors=$(placement_rollback_selectors "$selectors") || exit 1
       declare -f pinned_placement_docker placement_value_matches &&
       printf '%s\n' 'unset DOCKER_HOST DOCKER_CONTEXT' 'docker() { pinned_placement_docker "$@"; }' "$selectors" &&
       git show "$RELEASE_SHA:scripts/deploy-rtc-gate.sh" &&
       printf '%s\n' 'private_mode() { stat -c "%a" -- "$1"; }' 'fail() { placement_pull_failure "$@"; }' &&
+      emit_placement_space &&
       declare -f placement_pull_failure run_placed_loader inspect_placed_image \
         placement_store_snapshot placement_store placement_image_matches verify_placed_candidate &&
       printf '%s\n' 'verify_placed_candidate "$@"'
@@ -826,15 +842,19 @@ pull_preflight() {
   timeout -k 10s 260s "${ssh_command[@]}" "$command" <"$work/pull-in" >"$work/pull-out" 2>/dev/null &
   pid=$!
   exec 7>"$work/pull-in" 6<"$work/pull-out"
-  if IFS= read -r -n 64 marker <&6 && [[ $marker == rtc-ghcr-reader-v1 ]] &&
-    (current_main) && validate_ghcr_reader && (current_main); then
-    if (printf '%s\n' "$GHCR_PULL_USERNAME" "$GHCR_PULL_TOKEN" >&7); then sent=true; fi
+  if IFS= read -r -n 64 marker <&6 && (current_main) && validate_ghcr_reader && (current_main); then
+    if [[ $marker == rtc-local-image-v1 ]]; then
+      sent=true
+    elif [[ $marker == rtc-ghcr-reader-v1 ]] && (printf '%s\n' "$GHCR_PULL_USERNAME" "$GHCR_PULL_TOKEN" >&7); then
+      sent=true
+    fi
   fi
   unset GHCR_PULL_USERNAME GHCR_PULL_TOKEN
   exec 7>&-
   receipt=$(read_placement_receipt <&6)
   exec 6<&-
   wait "$pid" || ssh_status=$?
+  [[ $ssh_status != 47 ]] || fail 'Insufficient or unconfirmed image placement headroom.'
   [[ $sent == true ]] || fail 'RTC preflight refused before credential transfer.'
   if [[ $ssh_status != 0 || $receipt != $'rtc-image-cached-v1\n.' ]]; then
     if [[ $receipt != . && $receipt != $'Cannot remove private GHCR pull configuration.\n.' ]]; then
@@ -913,9 +933,11 @@ if [[ $stage_only == true ]]; then
 else
   prepare_ssh
 
+  extra_sources=()
+  if [[ $rtc_owner_pull == false ]]; then extra_sources+=(scripts/release_space.py scripts/release_cleanup.py scripts/release-compose.sh); fi
   git archive --format=tar --output="$work/backend.tar" "$RELEASE_SHA" \
     Dockerfile .dockerignore compose.yaml compose.release.yaml compose.rtc.yaml compose.rtc.registry.yaml compose.rtc.release.yaml compose.rtc.rollback.yaml \
-    Caddyfile package.json package-lock.json src public native/opening/startup-profile.mjs scripts/deploy-backend.sh scripts/deploy-rtc-gate.sh
+    Caddyfile package.json package-lock.json src public native/opening/startup-profile.mjs scripts/deploy-backend.sh scripts/deploy-rtc-gate.sh "${extra_sources[@]}"
   if [[ $rtc_owner_pull == true ]]; then
     # Replace only the release gate with the checked-out transport revision. App and Compose
     # inputs, the backend launcher, and the web archive still come from the qualified SHA.
@@ -924,6 +946,7 @@ else
     {
       git show "$checkout_sha:scripts/deploy-rtc-gate.sh" &&
         printf '\n%s\n' 'rtc_owner_activation=true' &&
+        emit_placement_space &&
         declare -f item116_successor_pins pinned_placement_docker placement_store_snapshot placement_store \
           inspect_placed_image placement_image_matches run_placed_loader
     } >"$work/backend-archive/scripts/deploy-rtc-gate.sh" || fail 'RTC activation transport cannot be archived.'
@@ -1088,6 +1111,8 @@ remote_command='set +x
       { mode=$(stat -c "%a" "$1" 2>/dev/null) || mode=$(stat -f "%Lp" "$1" 2>/dev/null); } &&
       [[ $mode == 700 ]]
   }
+  IFS= read -r inventory
+  IFS= read -r app_publication
   IFS= read -r ci_r2
   case "$ci_r2" in
     0) ;;
@@ -1107,10 +1132,10 @@ remote_command='set +x
     IFS= read -r rtc_prior
     IFS= read -r rtc_app
     IFS= read -r rtc_certificate
-    IFS= read -r archive_size
-    [[ $archive_size =~ ^[1-9][0-9]{0,11}$ ]]
   fi
-  if [[ $ci_r2 == 1 || -n $rtc_approval ]]; then
+  IFS= read -r archive_size
+  [[ $archive_size =~ ^[1-9][0-9]{0,11}$ ]]
+  {
     mkdir -p "$root"
     private_dir "$root" || { echo "后台发布根目录须由部署账号拥有且权限为 0700。"; exit 1; }
     mkdir -p "$root/releases" "$root/r2-config"
@@ -1118,12 +1143,10 @@ remote_command='set +x
     private_dir "$root/r2-config" || { echo "后台 R2 配置目录须由部署账号拥有且权限为 0700。"; exit 1; }
     [[ ! -L $root/deploy.lock && ( ! -e $root/deploy.lock || ( -f $root/deploy.lock && -O $root/deploy.lock ) ) ]] ||
       { echo "后台发布锁文件无效。"; exit 1; }
-  else
-    mkdir -p "$root/releases"
-  fi
+  }
   exec 9>"$root/deploy.lock"
   flock -w 120 9 || { echo "后台发布锁超时。"; exit 1; }
-  if [[ -n $rtc_approval ]]; then
+  {
     frame=$(mktemp "$root/.rtc-archive.XXXXXXXX")
     cleanup_frame() { rm -f -- "$frame" 2>/dev/null || :; }
     trap cleanup_frame EXIT
@@ -1131,16 +1154,13 @@ remote_command='set +x
       frame_size=$(wc -c <"$frame") &&
       [[ ${frame_size//[[:space:]]/} == "$archive_size" ]] ||
       { echo "RTC release source archive is incomplete."; exit 1; }
-  fi
+  }
   dir=$(mktemp -d "$root/releases/$1.XXXXXXXX")
+  if [[ -n $inventory ]]; then printf "%s\n" "$inventory" >"$dir/.release-inventory.json"; fi
   # Keep tracked source readable by the image user inside the private host directory.
-  if [[ -n $rtc_approval ]]; then
-    tar -xpf "$frame" -C "$dir"
-    rm -f -- "$frame"
-    trap - EXIT
-  else
-    tar -xpf - -C "$dir"
-  fi
+  tar -xpf "$frame" -C "$dir"
+  rm -f -- "$frame"
+  trap - EXIT
   r2_file=
   if [[ $ci_r2 == 1 ]]; then
     r2_file="$root/r2-config/${dir##*/}.env"
@@ -1149,25 +1169,32 @@ remote_command='set +x
     : >"$dir/.ci-r2"
     unset r2_media_origin r2_account r2_bucket r2_access r2_secret
   fi
+  export BILI_APP_PUBLICATION="$app_publication"
   if [[ -n $rtc_approval ]]; then
     bash "$dir/scripts/deploy-backend.sh" "$dir" "$@" "$r2_file" "$rtc_approval" "$rtc_prior" \
       7<&0 8< <(printf "%s\n" "$rtc_app" "$rtc_certificate") </dev/null
   else
-    bash "$dir/scripts/deploy-backend.sh" "$dir" "$@" "$r2_file"
+    bash "$dir/scripts/deploy-backend.sh" "$dir" "$@" "$r2_file" 7<&0 </dev/null
   fi'
 write_backend_archive() {
-  printf '%s\n' "$ci_r2" || return
+  printf '%s\n' "$inventory" "$app_publication" "$ci_r2" || return
   if [[ $ci_r2 == 1 ]]; then
     printf '%s\n' "$MEDIA_ORIGIN" "${r2_values[@]}" || return
   fi
   printf '%s\n' "$rtc_approval" || return
   if [[ -n $rtc_approval ]]; then
-    printf '%s\n' "$prior" "$rtc_app" "$rtc_certificate" "$archive_size" || return
+    printf '%s\n' "$prior" "$rtc_app" "$rtc_certificate" || return
   fi
+  printf '%s\n' "$archive_size" || return
   cat "$work/backend.tar"
 }
 backend_command="bash -c '$remote_command' bash $RELEASE_SHA $API_ORIGIN $WEB_ORIGIN"
-if [[ -n $rtc_approval ]]; then
+inventory=$(python3 -B scripts/release_cleanup.py --inventory "$RELEASE_SHA") || fail 'Cannot inventory deployment archive.'
+app_publication=
+if [[ -n ${BILI_APP_PUBLICATION:-} ]]; then
+  app_publication=$(jq -ce . <<<"$BILI_APP_PUBLICATION") || fail 'Invalid App publication receipt.'
+fi
+{
   archive_size=$(wc -c <"$work/backend.tar")
   archive_size=${archive_size//[[:space:]]/}
   mkfifo "$work/backend-in" "$work/backend-out"
@@ -1198,10 +1225,7 @@ if [[ -n $rtc_approval ]]; then
   ssh_status=0
   wait "$backend_pid" || ssh_status=$?
   (( archive_status == 0 && ssh_status == 0 )) || fail '后台部署失败，正式网页未切换。'
-else
-  write_backend_archive | "${ssh_command[@]}" "$backend_command" 2>"$work/ssh-error" ||
-    fail '后台部署失败，正式网页未切换。'
-fi
+}
 
 check_backend() {
   local status
@@ -1250,3 +1274,6 @@ retry_check 12 check_promoted_web || fail "网页 HTTPS 验证失败；目标及
 last_web=$RELEASE_SHA
 retry_check 6 check_backend || fail "后台复查失败；目标及最后确认的网页版本 $RELEASE_SHA，后台当前版本未确认。"
 printf '发布通过，后台 %s，网页 %s。\n' "$RELEASE_SHA" "$RELEASE_SHA"
+"${ssh_command[@]}" "python3 -IB - --expected-release $RELEASE_SHA" <scripts/release_cleanup.py ||
+  { rc=$?; [[ $rc == 2 ]] || fail 'Release healthy; locked artifact cleanup incomplete.';
+    printf '%s\n' 'Release healthy; artifact cleanup skipped. Operational acceptance is pending.'; }

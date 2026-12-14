@@ -1,6 +1,6 @@
 # Production releases on Vercel and Vultr
 
-After a PR merges into `main`, Actions tests and builds the merge SHA. It stages the Vercel site and checks the homepage, Room and invitation routes. Over SSH it builds and starts the matching Vultr backend, checking Compose health, the HTTPS release SHA and CORS for the production web origin. It then promotes the staged site and verifies the live HTTPS page against the staged artifact.
+After a PR merges into `main`, Actions tests and builds the merge SHA. A maintainer dispatch on current `main` stages the Vercel site and checks the homepage, Room and invitation routes. Over pinned SSH it verifies and places the matching private application image by digest on Vultr, starts Compose with `--no-build --pull never`, then checks health, the HTTPS release SHA and CORS. It promotes the staged site, verifies the live page and rechecks the backend before retiring obsolete artifacts.
 
 Production jobs run serially. Ordinary PR checks have no production credentials. Direct pushes, closed unmerged PRs and merges into other branches do not deploy. After correcting a failure, select the current `main` under **Release production → Run workflow** to retry.
 
@@ -20,7 +20,7 @@ The historical pre-Pairing rollback fixture uses a backend that rejects `POST /a
 
 1. Configure two HTTPS subdomains of the same registrable domain. Bind the frontend production domain to Vercel. Point the API domain at Vultr and allow TCP 80 and 443 for Caddy and browser traffic. SSH can use another address.
 2. Use a dedicated static Vercel project. Disconnect Git integration and deploy hooks, and verify the existing production domain binding. The repository disables Git deployments with `git.deploymentEnabled: false`. Serve the site directly on its production domain. For protected candidates, create an automation protection bypass and store it in the Actions environment secret.
-3. Install Docker Engine, Compose v2, Bash, tar, flock and jq on Vultr. Give a dedicated SSH account a private home, write access to `~/.local/share/bili-watch-party-deploy/`, read access to the configuration, and permission to run Compose. Docker access grants host-level privileges. Add the dedicated Actions public key to authorized_keys. The runner needs a trusted route to the SSH port; private networks may require a dedicated runner.
+3. Install Docker Engine, Compose v2, Python 3.9 or later, Bash, tar, flock and jq on Vultr. Give a dedicated SSH account a private home, write access to `~/.local/share/bili-watch-party-deploy/`, read access to the configuration, and permission to run Compose. Docker access grants host-level privileges. Add the dedicated Actions public key to authorized_keys. The runner needs a trusted route to the SSH port; private networks may require a dedicated runner.
 4. Create `~/.config/bili-watch-party/` under the deployment account with mode 0700. Use mode 0600 for its two files. Put the Compose project name on one line in `compose-project` and set `PUBLIC_ORIGIN=https://api-watch.example.org` and `WEB_ORIGIN=https://watch.example.org` in `compose.env`. For an existing deployment, inspect `docker compose ls` and container mounts to preserve the project name, `WATCH_DATA_VOLUME`, and `WATCH_TLS_VOLUME`. Back up the current data and configuration.
 5. Verify the SSH host key fingerprint through the server console or another trusted channel. Record the actual host and port in OpenSSH known_hosts format (for example, `[ssh.example.org]:2222 ssh-ed25519 <public-key>` for a custom port). Reverify rotated keys before updating credentials.
 6. Create a GitHub Actions `production` environment restricted to `main`. Use HTTPS origins without trailing slashes. Ordinary PRs run on GitHub-hosted runners.
@@ -40,6 +40,26 @@ The historical pre-Pairing rollback fixture uses a backend that rejects `POST /a
 | Secret | `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` | Optional bucket-scoped credentials delivered over verified SSH to the app container |
 
 Leave all four R2 backend inputs unset to use the host compose.env. If any is set, supply all four and MEDIA_ORIGIN. First [release the web configuration](r2-media.md#application-configuration).
+
+## Publish and place the application image
+
+For an ordinary release or a host-mounted RTC bundle, the package owner runs **Publish production App image** on the reviewed current main SHA. Select `amd64` or `arm64` to match the deployment daemon. Supply the reviewed private GHCR package ID. The job builds on a native runner, checks the running image's release endpoint, and verifies the registry manifest against the tested image. Copy the complete JSON from the successful publication summary into the protected production variable `BILI_APP_PUBLICATION`. It binds the SHA, platform, immutable image reference, image ID and measured layer sizes. Configure the existing read-only `GHCR_PULL_USERNAME` and `GHCR_PULL_TOKEN`. Dispatch **Release production** on that SHA. A same-SHA mounted-bundle activation also verifies that the cached CI digest identifies the approved serving image.
+
+The registry RTC and successor routes retain their own qualification, package custody and activation approvals. For a registry RTC approval, copy `unpackedBytes` and `compressedBytes` from the authenticated publication into the private release approval. New successor receipts carry those fields directly. Before a pull the host measures available bytes on the deployment, Docker and root filesystems and any local containerd store. The budget includes the candidate's compressed and unpacked layers plus 1 GiB for Caddy, metadata and operating headroom. The serving image remains in place. A verified cached digest needs only the operating reserve. Older size-less RTC receipts use a conservative 4 GiB unpacked allowance on a cache miss. The historical shell transport also budgets up to 4 GiB for compressed layers when their size is unknown. An uncached old candidate can therefore exceed the available space even if a newer measured candidate fits. Use a measured qualification/publication for a forward release. A green PR does not establish the host's available space.
+
+## Historical cleanup and acceptance
+
+After an authorized rollout has passed its backend and frontend HTTPS checks, use the reviewed cleanup script from that revision as the deployment account on the same host. Confirm the expected SHA against the healthy release. Supply a trusted local Git repository with the historical revisions to verify unmarked source directories. New releases carry an archive inventory for interrupted attempts. Run:
+
+```sh
+python3 -IB scripts/release_cleanup.py --expected-release "$RELEASE_SHA" --history "$RELEASE_REPOSITORY"
+```
+
+The command takes the existing exclusive `deploy.lock`. Use the same lock when installing or rotating host approval records. It checks the live App and Caddy, their images, rendered Compose references and mounts, pending plans, pinned inputs and the writer journal before deleting. It unlinks only verified source files, obsolete project image references and private transfer archives. A repeated run can finish a partially retired tree. Shared build cache, configuration, volumes, qualification records and unrecognized artifacts are retained. A skipped reference inventory returns an unsuccessful status for this command.
+
+For the historical local Docker builder, the command inventories cache with `buildx du`. If independent build records establish that a cache record belongs exclusively to a retired project revision, the operator can install a mode-0600 `~/.config/bili-watch-party/retired-cache.json` under the lock. Its `project` and `daemon` fields pin the Compose name and local Engine ID. Its `records` object maps each exact cache ID to the retired `release` SHA and the observed `createdAt` timestamp. Only reclaimable, immutable, unshared records in this list can be removed. Missing ownership evidence or unavailable Buildx inventory leaves cache intact. [Docker cache inventory](https://docs.docker.com/reference/cli/docker/buildx/du/) · [Docker cache filters](https://docs.docker.com/reference/cli/docker/buildx/prune/)
+
+Record the root and deployment filesystem bytes before and after cleanup, the signed difference in available root bytes, counts removed and skipped, and the post-cleanup App and Caddy status. Repeat the public HTTPS release and web revision checks below and attach the results to the open operational issue. Earlier manual cleanup and a successful CI fixture do not supply that evidence.
 
 ## Failed updates and retries
 

@@ -4,6 +4,8 @@ import sys
 
 # Python isolated mode excludes both the user site and the script directory.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from contextlib import redirect_stdout
+import release_cleanup
 from rtc_pair_transport import OPERATIONS, host_session
 
 if __name__ == "__main__":
@@ -12,5 +14,13 @@ if __name__ == "__main__":
         raise SystemExit(2)
     allowed = ("compare",) if sys.argv[1:] == ["--compare-only"] else OPERATIONS
     home = Path.home()
+    writer_mode = direct is not None or sys.argv[1:] == ["--approved-writer"]
+
+    def after_commit(revision):
+        # Stdout is the authenticated JSON protocol. Maintenance evidence goes to stderr.
+        with redirect_stdout(sys.stderr):
+            return release_cleanup.run(home, expected=revision)
+
     host_session(home / ".local/share/bili-watch-party-deploy", home / ".config/bili-watch-party/rtc-pair-approvals",
-                 ["docker", "--host", "unix:///var/run/docker.sock"], allowed=allowed, writer=direct is not None or sys.argv[1:] == ["--approved-writer"], direct=direct)
+                 ["docker", "--host", "unix:///var/run/docker.sock"], allowed=allowed, writer=writer_mode, direct=direct,
+                 after_commit=after_commit if writer_mode else None)
