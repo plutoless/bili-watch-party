@@ -56,7 +56,7 @@ test('release jobs route main pushes and protected manual dispatches', () => {
 test('push verification and manual deployment select the expected release SHA', () => {
   const workflow = readFileSync('.github/workflows/release.yml', 'utf8');
   const sha = 'a'.repeat(40);
-  const [verify, deploy] = workflow.split('\n  deploy:\n');
+  const [verify, deploy] = workflow.split('\n  pull_preflight:\n')[0].split('\n  deploy:\n');
   function releaseSha(job, event_name, inputs = {}) {
     const expression = job.match(/^ +RELEASE_SHA: \$\{\{ (.+) \}\}$/m)[1];
     return Function('github', 'inputs', 'return (' + expression + ')')({ event_name, sha }, inputs);
