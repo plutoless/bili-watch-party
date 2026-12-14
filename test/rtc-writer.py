@@ -24,9 +24,10 @@ config = "sha256:"+"e"*64
 ident = dict(image="prior-image",directory="fixture", mounts=[["/data","volume","data",True]], config="old")
 prior = dict(app=dict(ident),caddy=dict(ident),daemon="daemon",project="project")
 pub = dict(imageRef=ref,imageId=config,sourceSha=head,manifestSha256=manifest)
-model = {"services":{"app":{"entrypoint":["node","/app/src/server.js"],"image":"prior",
+model = {"services":{"app":{"entrypoint":["node","/app/src/server.js"],"image":"prior", "healthcheck":{"test":["CMD","check-release"]},
                             "environment":{"BILI_RTC_RUNTIME":"owned","BILI_RTC_RUNTIME_SHA256":"old"}},
-                     "caddy":{"image":"caddy-digest"}}}
+                     "caddy":{"image":"caddy-digest","network_mode":"service:app",
+                              "depends_on":{"app":{"condition":"service_started","required":True}}}}}
 with TemporaryDirectory() as tmp:
     root=Path(tmp)
     data=json.dumps(pub).encode()
@@ -51,7 +52,8 @@ with TemporaryDirectory() as tmp:
         assert projected["app"]["image"]==config and projected["app"]["ref"]==ref and projected["caddy"]["image"]==prior["caddy"]["image"]
         artifact=json.loads(Path(snapshot["path"]).read_bytes())
         assert artifact["services"]["app"]["labels"][pair.NONCE_LABEL]=="1"*64
-        assert artifact["services"]["caddy"]==model["services"]["caddy"]
+        assert artifact["services"]["caddy"] == dict(image="caddy-digest", network_mode="service:app",
+            depends_on={"app":{"condition":"service_healthy","required":True}})
         placed.assert_called_once()
 site=pair.VercelPair("prj_fixture","team_fixture","https://fixture.invalid","fixture-token")
 prior_web=dict(id="dpl_prior",release="1"*40,origin=site.origin,project=site.project)
@@ -90,7 +92,7 @@ env=dict(API_ORIGIN="https://api.fixture.invalid:9443",GITHUB_RUN_NUMBER="5",GIT
          VERCEL_PROJECT_ID=site.project,VERCEL_ORG_ID=site.team,WEB_ORIGIN=site.origin,VERCEL_TOKEN="synthetic",
          RTC_SUCCESSOR_WRITER_KEY="synthetic",DEPLOY_SSH_KNOWN_HOSTS="synthetic",DEPLOY_SSH_USER="synthetic",
          DEPLOY_SSH_HOST="fixture",DEPLOY_SSH_PORT="22")
-for case in ("success","fence","lost","recover","attempt","stale","main","web","invalid-api"):
+for case in ("success","fence","lost","recover","attempt","stale","main","web","invalid-api","unreachable-api"):
     calls=[]
     def operate(op,*args,**kwargs):
         assert kwargs["writer"] and args[0:3]==(approval["generation"],prior_web,candidate)
@@ -109,7 +111,7 @@ for case in ("success","fence","lost","recover","attempt","stale","main","web","
     if case=="invalid-api": settings["API_ORIGIN"] += "/foreign"
     if case=="attempt": settings["GITHUB_RUN_ATTEMPT"]="2"
     if case=="stale": settings["GITHUB_RUN_NUMBER"]="6"
-    with patch.object(writer.rtc_live_checks,"backend"),patch.object(writer,"coordinate",side_effect=operate),patch.object(writer.subprocess,"check_output",side_effect=git), \
+    with patch.object(writer.rtc_live_checks,"backend", side_effect=RuntimeError("TLS unavailable") if case == "unreachable-api" else None),patch.object(writer,"coordinate",side_effect=operate),patch.object(writer.subprocess,"check_output",side_effect=git), \
          patch.object(pair.VercelPair,"immutable_ready",side_effect=ready):
         report = io.StringIO()
         try:
@@ -121,6 +123,7 @@ for case in ("success","fence","lost","recover","attempt","stale","main","web","
         assert f"Release {head}: recreate." in last
         assert f'backend {prior_web["release"]}, web {prior_web["release"]}' in last
     expected={"success":["compare","prepare","recreate","promote"],"lost":["compare","prepare","recreate"],"recover":[]}
+    expected["unreachable-api"] = ["compare", "prepare", "recreate"]
     expected["fence"] = expected["success"]
     assert calls==expected.get(case,[])
 print("Offline projection, private READY identity, writer dispatch and forward-only failure handling passed")

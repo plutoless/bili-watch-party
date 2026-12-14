@@ -39,6 +39,7 @@ def image(side, release=None):
         archive.add("node", arcname="node")
         archive.add("node", arcname="wget")
         archive.add("node", arcname="printenv")
+        archive.add("node", arcname="readlink")
         # The direct writer compares the bind mount inside the running Caddy container.
         binary = shutil.which("sha256sum")
         archive.add(str(Path(binary).resolve()), arcname="sha256sum")
@@ -103,7 +104,7 @@ def start(side, ref, caddy, release, manifest, nonce=None):
                           "entrypoint": ["node", "/app/src/server.js"], "volumes": [name + ":/data"]}
     services["caddy"]["volumes"] += ["config:/config", str(caddyfile) + ":/etc/caddy/Caddyfile:ro"]
     services["caddy"]["network_mode"] = "service:app"
-    services["app"].update(environment={"RELEASE_SHA": release, "BILI_RTC_RUNTIME": "owned",
+    services["app"].update(restart="unless-stopped", environment={"RELEASE_SHA": release, "BILI_RTC_RUNTIME": "owned",
                                        "BILI_RTC_RUNTIME_SHA256": manifest, "AGORA_APP_ID":"a"*32,
                                        "AGORA_APP_CERTIFICATE":"b"*32, "R2_BUCKET":"fixture"},
                            healthcheck={"test": ["CMD", "/node", "healthy"], "interval": "1s"})
@@ -227,6 +228,7 @@ def main():
         run([*docker, "tag", ref, "rtcfixture:" + side])
     manifest = "6" * 64
     nonce = os.urandom(32).hex()
+    older, older_snapshot, _ = start("older", prior_ref, prior_ref, "0" * 40, manifest)
     candidate, forward, _ = start("candidate", candidate_ref, prior_ref, release, manifest)
     prior, rollback, compose = start("prior", prior_ref, prior_ref, "1" * 40, manifest)
     common = {"sourceSha": release, "imageId": config_id, "manifestSha256": manifest}
@@ -275,7 +277,7 @@ def main():
     print("Projected the marked candidate without starting its App", flush=True)
     plan = {**plan, "candidate": marked, "candidateSnapshot": forward}
     from owner_update import rehearse_owner_update
-    owner_update = partial(rehearse_owner_update, root, journal, approvals, docker, common, candidate_ref, commit, tree)
+    owner_update = partial(rehearse_owner_update, root, journal, approvals, docker, common, candidate_ref, commit, tree, older, older_snapshot)
     preview_boundary(prior, marked, rollback, forward, compose, prior_ref, nonce, plan, enact, owner_update)
     registry.shutdown()
 

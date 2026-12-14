@@ -238,6 +238,12 @@ class ComposePair:
             return
         app_id = app["Id"]
         require(re.fullmatch("[0-9a-f]{64}", app_id) and mode == "container:" + app_id, "Foreign Caddy namespace")
+        # NetworkMode records the requested container ID even after an App restart.
+        # Read inside each container so the deploy user needs no access to host PID namespaces.
+        app_ns = self.run("exec", app_id, "readlink", "/proc/self/ns/net").strip()
+        require(re.fullmatch(rb"net:\[[0-9]+\]", app_ns) and
+                self.run("exec", caddy["Id"], "readlink", "/proc/self/ns/net").strip() == app_ns,
+                "Caddy is outside the serving App network namespace")
         override = json.dumps({"services": {"caddy": {"network_mode": mode}}}).encode()
         matches = set()
         for snapshot in snapshots:

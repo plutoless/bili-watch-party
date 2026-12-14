@@ -25,6 +25,13 @@ def candidate_render(directory, records, cache, docker, nonce, intent):
             set(config.get("Volumes") or {}) <= {m[0] for m in prior["app"]["mounts"]}, "Unsupported candidate image")
     require(app.get("entrypoint") == ["node", "/app/src/server.js"] and
             app["environment"]["BILI_RTC_RUNTIME"] == "owned", "Unsupported candidate entrypoint")
+    caddy = model["services"]["caddy"]
+    if caddy.get("network_mode") == "service:app":
+        health = app.get("healthcheck", {})
+        require(not health.get("disable") and health.get("test", [])[:1] in (["CMD"], ["CMD-SHELL"]),
+                "Shared Caddy namespace requires an App health check")
+        dependency = caddy.setdefault("depends_on", {}).setdefault("app", {})
+        dependency.update(condition="service_healthy", required=True)
     app["image"] = ref
     app["environment"]["BILI_RTC_RUNTIME_SHA256"] = published["manifestSha256"]
     if "RELEASE_SHA" in app["environment"]:

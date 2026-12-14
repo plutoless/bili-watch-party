@@ -30,7 +30,16 @@ test('RTC runtime gate keeps other verified decoded manifests opening-only', asy
   for (const roomPlaybackControls of [undefined, true]) {
     const directory = await temporaryDirectory(t);
     const contents = {
-      'profile.mjs': 'export const verifyRuntime = () => true; export function prepareProfile() {} export function rawDisplayAspect() {}',
+      'profile.mjs': `
+        let attempts = 0;
+        export function verifyRuntime() {
+          if (process.env.BILI_TEST_COLD_PROFILE && (++attempts === 1 || process.env.BILI_TEST_COLD_PROFILE === 'always')) {
+            throw new Error('synthetic cold native check');
+          }
+          return true;
+        }
+        export function prepareProfile() {}
+        export function rawDisplayAspect() {}`,
       'clock-binding.node': 'inert clock input',
       reader: 'inert reader',
       publisher: 'inert publisher',
@@ -58,6 +67,16 @@ test('RTC runtime gate keeps other verified decoded manifests opening-only', asy
         assert.equal(publisher.positionedOpening, false);
       } finally {
         await runtime.close();
+      }
+      try {
+        process.env.BILI_TEST_COLD_PROFILE = 'once';
+        await assert.rejects(loadPackagedRtcRuntime(env, options), /does not match the approved bundle/);
+        const serving = await loadPackagedRtcRuntime(env, { ...options, serviceStartup: true });
+        await serving.close();
+        process.env.BILI_TEST_COLD_PROFILE = 'always';
+        await assert.rejects(loadPackagedRtcRuntime(env, { ...options, serviceStartup: true }), /does not match the approved bundle/);
+      } finally {
+        delete process.env.BILI_TEST_COLD_PROFILE;
       }
       let loadedClock = false;
       const mustRefuse = { ...options, loadClock() { loadedClock = true; return options.loadClock(); } };
