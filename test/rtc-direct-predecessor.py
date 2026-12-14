@@ -142,7 +142,6 @@ with TemporaryDirectory() as tmp:
         observed = direct.capture(root,config,storage,["docker"],web,prior,hashes)
         assert Path(observed["snapshot"]["path"]).read_bytes() == b"frozen prior"
         render.assert_not_called()
-        (storage/"predecessor.json").unlink()
         app["Config"]["Env"].pop()
         try: direct.capture(root,config,storage,["docker"],web,prior,hashes)
         except RuntimeError as exc: assert str(exc) == "Serving RTC signing configuration unavailable"
