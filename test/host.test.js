@@ -616,12 +616,17 @@ test('stale RTC activity cannot renew the last lease or postpone empty retiremen
   assert.equal((await r.open('host')).playback.phase, 'failed');
 });
 
-test('an RTC Parked Room survives restart and expires at the original stop deadline', async t => {
+async function parkControlledRoom(t) {
   const r = await releaseControlledRoom(t, {
-    retireExactly: (savePosition, publication) => savePosition ? { publication: publication.id, position: 7, stoppedAt: r.now() } : true,
+    retireExactly: (parking, publication) => parking ? { publication: publication.id, position: 7, stoppedAt: r.now() } : true,
   });
   r.advance(68_000);
   await setImmediate();
+  return r;
+}
+
+test('an RTC Parked Room survives restart and expires at the original stop deadline', async t => {
+  const r = await parkControlledRoom(t);
   const parked = await r.open('host');
   assert.equal(parked.playback.phase, 'parked');
   await r.app.restart();
@@ -644,11 +649,7 @@ test('an RTC Parked Room survives restart and expires at the original stop deadl
 });
 
 async function prepareResumeBeforeCutoff(t) {
-  const r = await releaseControlledRoom(t, {
-    retireExactly: (parking, publication) => parking ? { publication: publication.id, position: 7, stoppedAt: r.now() } : true,
-  });
-  r.advance(68_000);
-  await setImmediate();
+  const r = await parkControlledRoom(t);
   r.advance(24 * 60 * 60_000 - 1_000);
   const host = await r.open('host', await r.app.login());
   assert.equal(host.presence.guest, false);
