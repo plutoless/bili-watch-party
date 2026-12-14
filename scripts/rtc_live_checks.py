@@ -48,8 +48,10 @@ def backend(api, target):
 
 
 def validate_hashes(assets):
+    # Existing approved receipts still identify the predecessor by its player asset.
+    stylesheet_or_player = r"xgplayer\.js" if "xgplayer.js" in assets else r"style\.css"
     require(len(assets) == 4 and all(sum(bool(re.fullmatch(pattern,key)) for key in assets) == 1 for pattern in
-            (r"index\.html",r"xgplayer\.js",r"assets/entry-[A-Za-z0-9_-]+\.js",r"assets/room-rtc-[A-Za-z0-9_-]+\.js"))
+            (r"index\.html",stylesheet_or_player,r"assets/entry-[A-Za-z0-9_-]+\.js",r"assets/room-rtc-[A-Za-z0-9_-]+\.js"))
             and all(re.fullmatch("[0-9a-f]{64}", val) for val in assets.values()), "Invalid staged web receipts")
 
 
@@ -59,7 +61,10 @@ def accepted(api, target, checks):
     validate_hashes(assets)
     dummy = "00000000-0000-4000-8000-000000000000"
     paths = dict(assets)
-    for key in ("","pair","rooms/"+dummy,"invite/"+dummy):
+    routes = ["", "pair", "rooms/"+dummy]
+    if "xgplayer.js" in assets:
+        routes.append("invite/"+dummy)
+    for key in routes:
         paths[key] = assets["index.html"]
     for key, digest in paths.items():
         status, _, body = fetch(target["origin"]+"/"+key+"?release="+target["release"])

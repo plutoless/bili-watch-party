@@ -327,7 +327,7 @@ switch (command) {
           ` ${origin}.invalid blob:; worker-src 'self' blob: ${origin}`;
         writeFileSync(file, readFileSync(file, 'utf8').replace(' ' + origin + ' blob:', replacement));
       }
-      if (state.failure === 'missing-player-build') rmSync(join(output, 'xgplayer.js'));
+      if (state.failure === 'missing-style-build') rmSync(join(output, 'style.css'));
       if (state.failure === 'missing-rtc-build') {
         const rtc = readdirSync(join(output, 'assets')).find(file => /^room-rtc-.+\.js$/.test(file));
         rmSync(join(output, 'assets', rtc));
@@ -336,7 +336,7 @@ switch (command) {
       assert.ok(has('--prod') && has('--prebuilt') && has('--skip-domain'));
       if (stage('stage-web')) fail();
       state.candidate = readFileSync(join(output, 'index.html'), 'utf8');
-      state.candidatePlayer = readFileSync(join(output, 'xgplayer.js'), 'utf8');
+      state.candidateStyle = readFileSync(join(output, 'style.css'), 'utf8');
       state.candidateOutput = output;
       save();
       console.log('https://staged-fixture.vercel.app');
@@ -394,7 +394,7 @@ switch (command) {
             assert.ok(state.stages.includes('backend-https'));
             state.liveId = target;
             state.pages[target] = state.candidate;
-            state.players[target] = state.candidatePlayer;
+            state.styles[target] = state.candidateStyle;
             if (state.failure === 'promotion-response-lost' || state.failure === 'promotion-runner-lost') {
               stage('promotion-response-lost'); // Persist the alias change before curl reports a timeout.
               if (state.failure === 'promotion-runner-lost') process.kill(process.ppid, 'SIGKILL');
@@ -422,9 +422,9 @@ switch (command) {
           '\r\nAccess-Control-Allow-Credentials: true\r\n');
       }
     } else if (url.origin === 'https://staged-fixture.vercel.app') {
-      if (url.pathname === '/xgplayer.js') {
-        if (stage('stage-player')) status = 404;
-        body = state.candidatePlayer;
+      if (url.pathname === '/style.css') {
+        if (stage('stage-style')) status = 404;
+        body = state.candidateStyle;
       } else if (url.pathname.startsWith('/assets/')) {
         if (url.pathname.startsWith('/assets/room-rtc-') && state.failure === 'stage-rtc') status = 404;
         body = readFileSync(join(state.candidateOutput, url.pathname));
@@ -438,9 +438,9 @@ switch (command) {
       const isNew = state.liveId === 'dpl_' + process.env.RELEASE_SHA;
       if (!state.liveId || (isNew && state.failure === 'live-https')) status = 502;
       if (isNew && url.pathname === '/pair' && state.failure === 'live-pair') status = 404;
-      if (url.pathname === '/xgplayer.js') {
-        if (isNew && state.failure === 'live-player') status = 404;
-        body = state.players[state.liveId] ?? '';
+      if (url.pathname === '/style.css') {
+        if (isNew && state.failure === 'live-style') status = 404;
+        body = state.styles[state.liveId] ?? '';
       } else if (isNew && url.pathname.startsWith('/assets/')) {
         if (url.pathname.startsWith('/assets/room-rtc-') && state.failure === 'live-rtc') status = 404;
         body = readFileSync(join(state.candidateOutput, url.pathname));

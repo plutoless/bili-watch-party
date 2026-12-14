@@ -11,7 +11,7 @@ import { startServer } from '../src/server.js';
 const source = 'https://www.bilibili.com/video/BV1TDyazeEuY?p=2';
 const waitForStatus = (page, status) => page.locator('#status[data-status="' + status + '"]').waitFor();
 const visibleText = (page, id, text) =>
-  page.waitForFunction(({ id, text }) => document.getElementById(id).textContent.includes(text), { id, text });
+  page.waitForFunction(({ id, text }) => document.getElementById(id)?.textContent.includes(text), { id, text });
 
 test('host, paired guest and unpaired desktop WebKit sessions exercise the import flow', { timeout: 45_000 }, async t => {
   const dataDir = await mkdtemp(join(tmpdir(), 'watch-party-webkit-pairing-'));

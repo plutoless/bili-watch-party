@@ -906,7 +906,7 @@ else
 
   git archive --format=tar --output="$work/backend.tar" "$RELEASE_SHA" \
     Dockerfile .dockerignore compose.yaml compose.release.yaml compose.rtc.yaml compose.rtc.registry.yaml compose.rtc.release.yaml compose.rtc.rollback.yaml \
-    Caddyfile package.json package-lock.json src public native/opening/startup-profile.mjs scripts/deploy-backend.sh scripts/deploy-rtc-gate.sh
+    Caddyfile package.json package-lock.json src public web scripts/build-web.js native/opening/startup-profile.mjs scripts/deploy-backend.sh scripts/deploy-rtc-gate.sh
   if [[ $rtc_owner_pull == true ]]; then
     # Replace only the release gate with the checked-out transport revision. App and Compose
     # inputs, the backend launcher, and the web archive still come from the qualified SHA.
@@ -934,7 +934,7 @@ static="$work/web/.vercel/output/static"
 index="$static/index.html"
 grep -Fq "name=\"watch-release\" content=\"$RELEASE_SHA\"" "$index" 2>/dev/null ||
   fail 'Vercel 产物缺少通过验证的提交标识。'
-[[ -s $static/xgplayer.js ]] || fail 'Vercel 产物缺少播放器脚本。'
+[[ -s $static/style.css ]] || fail 'Vercel 产物缺少网页样式。'
 entry_assets=("$static"/assets/entry-*.js)
 rtc_assets=("$static"/assets/room-rtc-*.js)
 [[ ${#entry_assets[@]} == 1 && -s ${entry_assets[0]} &&
@@ -990,11 +990,11 @@ active_web() {
 check_web() {
   local origin=$1 status path asset
   shift
-  for path in / /index.html /pair /rooms/00000000-0000-4000-8000-000000000000 /invite/00000000-0000-4000-8000-000000000000; do
+  for path in / /index.html /pair /rooms/00000000-0000-4000-8000-000000000000; do
     status=$(curl_request "$@" -o "$work/page" -w '%{http_code}' "$origin$path?release=$RELEASE_SHA") &&
       [[ $status == 200 ]] && cmp -s "$index" "$work/page" || return 1
   done
-  for asset in "$static/xgplayer.js" "${entry_assets[0]}" "${rtc_assets[0]}"; do
+  for asset in "$static/style.css" "${entry_assets[0]}" "${rtc_assets[0]}"; do
     status=$(curl_request "$@" -o "$work/page" -w '%{http_code}' "$origin/${asset#"$static/"}?release=$RELEASE_SHA") &&
       [[ $status == 200 ]] && cmp -s "$asset" "$work/page" || return 1
   done
@@ -1036,7 +1036,7 @@ current_main
 if [[ $stage_only == true ]]; then
   [[ $staged_id != "$prior" && $(active_web) == "$prior" ]] || fail 'Live alias changed during staging.'
   if [[ -n ${STAGE_WEB_HASHES:-} ]]; then
-    (cd "$static" && sha256sum index.html xgplayer.js "${entry_assets[0]#"$static/"}" "${rtc_assets[0]#"$static/"}") > "$STAGE_WEB_HASHES"
+    (cd "$static" && sha256sum index.html style.css "${entry_assets[0]#"$static/"}" "${rtc_assets[0]#"$static/"}") > "$STAGE_WEB_HASHES"
   fi
   printf '%s\n' "$staged_id" >&3
   exit 0

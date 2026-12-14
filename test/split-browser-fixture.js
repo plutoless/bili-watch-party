@@ -24,31 +24,25 @@ export async function startSplitFixture(directory, { mediaOrigin = '', tls, host
   const webOutput = join(directory, 'web');
   await mkdir(webOutput);
   const checkout = fileURLToPath(new URL('../', import.meta.url));
-  const webSource = hostReleaseSha ? checkout : process.env.BROWSER_WEB_SOURCE ?? checkout;
+  const webSource = checkout;
   await cp(join(webSource, 'public'), join(webOutput, 'public'), { recursive: true });
   await cp(join(webSource, 'scripts/build-web.js'), join(webOutput, 'scripts/build-web.js'), { recursive: true });
   await cp(join(webSource, 'src/rtc-web.js'), join(webOutput, 'src/rtc-web.js'), { recursive: true })
     .catch(error => { if (error.code !== 'ENOENT') throw error; });
-  if (hostReleaseSha) {
-    await cp(join(webSource, 'web'), join(webOutput, 'web'), { recursive: true });
-    await cp(join(webSource, 'package.json'), join(webOutput, 'package.json'));
-  }
+  await cp(join(webSource, 'web'), join(webOutput, 'web'), { recursive: true });
+  await cp(join(webSource, 'package.json'), join(webOutput, 'package.json'));
   await symlink(join(webSource, 'node_modules'), join(webOutput, 'node_modules'));
   tls ??= await createLoopbackTls(directory);
   const assets = {
     '/index.html': 'text/html; charset=utf-8',
-    '/app.js': 'text/javascript',
-    '/player.js': 'text/javascript',
-    '/rtc-receiver.js': 'text/javascript',
     '/style.css': 'text/css',
-    '/xgplayer.js': 'text/javascript',
   };
   const web = createServer(tls, async (req, res) => {
     const path = new URL(req.url, 'https://localhost').pathname;
-    const asset = path === '/' || path === '/pair' || /^\/(rooms|invite)\/[a-f0-9-]+$/.test(path)
+    const asset = path === '/' || path === '/pair' || /^\/rooms\/[a-f0-9-]+$/.test(path)
       ? '/index.html' : path;
     let type = Object.hasOwn(assets, asset) ? assets[asset] : undefined;
-    if (hostReleaseSha && /^\/assets\/[\w-]+\.(js|css)$/.test(asset)) {
+    if (/^\/assets\/[\w-]+\.(js|css)$/.test(asset)) {
       type = asset.endsWith('.js') ? 'text/javascript' : 'text/css';
     }
     if (!type) return res.writeHead(404).end();
@@ -96,7 +90,7 @@ export async function startSplitFixture(directory, { mediaOrigin = '', tls, host
   };
   try {
     const [webOrigin, apiOrigin] = await Promise.all([listen(web), listen(api)]);
-    execFileSync(process.execPath, ['scripts/build-web.js', ...(hostReleaseSha ? ['--host-candidate'] : [])], {
+    execFileSync(process.execPath, ['scripts/build-web.js'], {
       cwd: webOutput,
       env: { ...process.env, API_ORIGIN: apiOrigin, MEDIA_ORIGIN: mediaOrigin,
         ...(hostReleaseSha && { RELEASE_SHA: hostReleaseSha }) },

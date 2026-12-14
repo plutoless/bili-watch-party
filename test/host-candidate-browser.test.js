@@ -18,14 +18,6 @@ const releaseSha = execFileSync('git', ['rev-parse', 'HEAD'], {
 const session = (page, api, method) => page.waitForResponse(response =>
   response.url() === api + '/api/session' && response.request().method() === method);
 
-async function layout(page, selectors) {
-  return page.locator(selectors).evaluateAll(elements => elements.map(element => {
-    const { x, y, width, height } = element.getBoundingClientRect();
-    const { color, backgroundColor, borderRadius, fontSize, fontWeight } = getComputedStyle(element);
-    return { x, y, width, height, color, backgroundColor, borderRadius, fontSize, fontWeight };
-  }));
-}
-
 test('host candidate keeps the split HTTPS sign-in, homepage and Room handoff in desktop WebKit',
   { timeout: 45_000 }, async t => {
     const directory = await mkdtemp(join(tmpdir(), 'watch-party-host-candidate-'));
@@ -52,7 +44,7 @@ test('host candidate keeps the split HTTPS sign-in, homepage and Room handoff in
     browser = await webkit.launch();
     const options = { ignoreHTTPSErrors: true, viewport: { width: 1280, height: 800 } };
     const page = await browser.newPage(options);
-    const legacy = await browser.newPage(options);
+    const indexPage = await browser.newPage(options);
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
 
@@ -70,11 +62,8 @@ test('host candidate keeps the split HTTPS sign-in, homepage and Room handoff in
     assert.equal(await page.evaluate(() => fetch('/style.css').then(() => false, () => true)), true);
     await page.locator('script[type="module"][src^="/assets/"]').waitFor({ state: 'attached' });
     await page.getByRole('heading', { name: '授权此浏览器' }).waitFor();
-    await legacy.goto(webOrigin + '/index.html');
-    await legacy.getByRole('heading', { name: '授权此浏览器' }).waitFor();
-    const loginLayout = '#site-header, #signin, #signin h1, #signin p';
-    assert.deepEqual(await layout(page, loginLayout), await layout(legacy, loginLayout));
-
+    await indexPage.goto(webOrigin + '/index.html');
+    await indexPage.getByRole('heading', { name: '授权此浏览器' }).waitFor();
     const enroll = (target, url, token = issueEnrollment(join(directory, 'data'))) =>
       target.evaluate(link => location.replace(link), url + '#host-enrollment=' + token);
     const [badLogin] = await Promise.all([
@@ -96,11 +85,8 @@ test('host candidate keeps the split HTTPS sign-in, homepage and Room handoff in
     const [restoredSession] = await Promise.all([session(page, apiOrigin, 'GET'), page.reload()]);
     assert.equal(restoredSession.status(), 204);
     await page.getByRole('heading', { name: '新建观影' }).waitFor();
-    await enroll(legacy, webOrigin + '/index.html');
-    await legacy.getByRole('heading', { name: '新建观影' }).waitFor();
-    const homeLayout = '.viewing-home, .viewing-home .viewing-banner, #open-pairing, .viewing-home h1, #source, #source-form button';
-    assert.deepEqual(await layout(page, homeLayout), await layout(legacy, homeLayout));
-
+    await enroll(indexPage, webOrigin + '/index.html');
+    await indexPage.getByRole('heading', { name: '新建观影' }).waitFor();
     const foreign = await page.request.post(apiOrigin + '/api/session', {
       headers: { Origin: 'https://other.example.org' }, data: { enrollment: 'invalid' },
     });
@@ -132,10 +118,6 @@ test('host candidate keeps the split HTTPS sign-in, homepage and Room handoff in
       assert.equal(await pairingButton.evaluate(button => button === document.activeElement), true);
     }
     await openPairing();
-    await legacy.locator('#open-pairing').press('Enter');
-    await legacy.locator('#pairing-status').getByText('还没有配对的搭档。').waitFor();
-    const pairingLayout = '#pairing-tools, #pairing-tools h2, #pairing-status, #invite-pairing, #pairing-tools form button';
-    assert.deepEqual(await layout(page, pairingLayout), await layout(legacy, pairingLayout));
     await page.keyboard.press('Escape');
     await page.goBack();
     assert.equal(page.url(), previousPage);

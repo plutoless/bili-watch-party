@@ -8,7 +8,7 @@ Production is skipped when a two-parent PR merge on `main` changes only regular 
 
 **A backend restart interrupts active playback and clears in-memory synchronization state.** Rooms, media and Caddy certificates persist on server volumes. Enrolled host browsers can renew their sessions.
 
-For releases that reach production, a successful CI run covers the build, deployment, and live HTTP checks. Record a successful HTTPS `GET /api/release` with `200` and the expected SHA as backend health. Record the first real R2 upload and public `Range` read separately, using the [R2 acceptance steps](r2-media.md#acceptance).
+For releases that reach production, a successful CI run covers the build, deployment, and live HTTP checks. Record a successful HTTPS `GET /api/release` with `200` and the expected SHA as backend health. For fresh installations, use the [paired RTC opening check](rtc-first-playback.md#verify-the-first-opening) to verify playback.
 
 The web checks compare the homepage, `/index.html`, `/pair`, Room and invitation deep links, and the React entry, RTC and legacy player scripts with the candidate artifact.
 
@@ -39,7 +39,7 @@ The historical pre-Pairing rollback fixture uses a backend that rejects `POST /a
 | Variable | `R2_ACCOUNT_ID`, `R2_BUCKET` | Optional R2 account and dedicated finished-media bucket |
 | Secret | `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` | Optional bucket-scoped credentials delivered over verified SSH to the app container |
 
-Leave all four R2 backend inputs unset to use the host compose.env. If any is set, supply all four and MEDIA_ORIGIN. First [release the web configuration](r2-media.md#application-configuration).
+R2 settings apply to historical ordinary-Room releases. Leave all four R2 backend inputs unset to use the host compose.env. If any is set, supply all four and MEDIA_ORIGIN. First [release the web configuration](r2-media.md#application-configuration).
 
 ## Failure and recovery
 
