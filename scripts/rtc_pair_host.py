@@ -19,7 +19,7 @@ if __name__ == "__main__":
     def after_commit(revision):
         # Stdout is the authenticated JSON protocol. Maintenance evidence goes to stderr.
         with redirect_stdout(sys.stderr):
-            release_cleanup.run(home, expected=revision)
+            return release_cleanup.run(home, expected=revision)
 
     host_session(home / ".local/share/bili-watch-party-deploy", home / ".config/bili-watch-party/rtc-pair-approvals",
                  ["docker", "--host", "unix:///var/run/docker.sock"], allowed=allowed, writer=writer_mode, direct=direct,

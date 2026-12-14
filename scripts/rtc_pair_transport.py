@@ -160,9 +160,9 @@ def host_session(root, approval_dir, docker, *, allowed=OPERATIONS, writer=False
         except pair.AliasFenceRefused:
             send(sys.stdout.buffer, {"generation": generation, "verb": "fence-refused"})
             raise
-        if after_commit:
-            after_commit(plan["candidate"]["web"]["release"])
     done = {"generation": generation, "verb": "done"}
+    if op == "promote" and after_commit:
+        done["cleanup"] = after_commit(plan["candidate"]["web"]["release"])
     if writer and op == "compare":
         done["backend"] = plan["prior"]["host"]["app"]["release"]
     send(sys.stdout.buffer, done)
@@ -207,6 +207,17 @@ def coordinate(operation, generation, prior_web, candidate_web, web, *, user, ho
             while True:
                 msg = receive(ssh.stdout)
                 verb = msg.get("verb")
+                if verb == "done" and writer and operation == "promote":
+                    summary = msg.pop("cleanup", None)
+                    if summary is False or summary is None:
+                        print("Release healthy; artifact cleanup unconfirmed. Operational acceptance is pending.")
+                    else:
+                        fields = {"rootBefore", "rootAfter", "deploymentBefore", "deploymentAfter", "directoriesRemoved",
+                                  "imagesRemoved", "archivesRemoved", "pullConfigsRemoved", "directoriesSkipped", "imagesSkipped", "cacheRemoved", "cacheSkipped"}
+                        pair.require(isinstance(summary, dict) and set(summary) == fields and all(
+                            type(n) is int and (-1 if key == "cacheSkipped" else 0) <= n < 2**64 for key, n in summary.items()), "Invalid cleanup measurement")
+                        print("Post-cleanup App healthy, Caddy running; net root bytes reclaimed:",
+                              summary["rootAfter"] - summary["rootBefore"], json.dumps(summary, sort_keys=True))
                 if verb == "done" and writer and operation == "compare" and "backend" in msg:
                     verified_backend = msg.pop("backend")
                     pair.require(re.fullmatch("[0-9a-f]{40}", verified_backend), "Invalid live revision")

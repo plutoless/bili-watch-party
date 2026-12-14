@@ -201,7 +201,7 @@ printf '%s\n' "$GHCR_PUBLISH_TOKEN" | "${docker[@]}" login ghcr.io --username "$
 
 # A flattened export misses overwritten/deleted layer bytes. Measure each uncompressed
 # archive layer on the runner, including files hidden by later layers.
-size=$("${docker[@]}" image save "$id" | python3 scripts/image-layer-bytes.py)
+size=$("${docker[@]}" image save --platform "$platform" "$id" | python3 scripts/image-layer-bytes.py)
 [[ $size =~ ^[1-9][0-9]{0,10}$ ]]
 phase=push
 main_current && check_destination || exit 1
@@ -212,8 +212,8 @@ digest=$(sed -nE 's/^.*: digest: (sha256:[0-9a-f]{64}) size: [0-9]+$/\1/p' <<<"$
 phase=readback
 package_id=$(package_private "$expected") && repo_pull_denied || exit 1
 compressed=$("${docker[@]}" manifest inspect "$image@$digest" | jq -er --arg id "$id" '
-  select(.schemaVersion == 2 and .config.digest == $id and (.layers | length > 0)) |
-  [.layers[].size | select(type == "number" and . > 0)] | add')
+  select(.schemaVersion == 2 and .config.digest == $id and (.layers | length > 0) and
+    all(.layers[].size; type == "number" and . > 0 and . == floor)) | [.layers[].size] | add')
 [[ $compressed =~ ^[1-9][0-9]{0,10}$ ]]
 if [[ $receipt == --app ]]; then
   jq -cn --arg sourceSha "$GITHUB_SHA" --arg imageId "$id" --arg imageRef "$image@$digest" \

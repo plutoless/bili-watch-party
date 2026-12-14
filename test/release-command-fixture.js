@@ -113,6 +113,7 @@ switch (command) {
       }))));
       else if (args[0] === 'compose') console.log(state.runningImage);
       else if (args[0] === 'exec') console.log(state.backend);
+      else if (args[0] === 'buildx') assert.equal(args[1], 'du');
       else assert.deepEqual(args, ['image', 'ls', '-aq', '--no-trunc']);
       break;
     }

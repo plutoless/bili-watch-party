@@ -143,6 +143,7 @@ def services(project, config, refs):
         wd = labels.get(PREFIX + "project.working_dir")
         files = labels.get(PREFIX + "project.config_files", "").split(",")
         refs.update(files)
+        refs.update(labels.get(PREFIX + "project.environment_file", "").split(","))
         if wd:
             refs.add(wd)
         if labels.get(PREFIX + "project") != project:
@@ -189,14 +190,27 @@ def protected(path, refs):
                Path(value) in path.parents) for value in refs)
 
 
-def retire_directory(path, refs, history):
+def host_mounts():
+    # Path.is_mount cannot detect a same-filesystem bind mount on Linux.
+    mounts = Path("/proc/self/mountinfo")
+    if not mounts.exists():
+        return set()
+    return {Path(re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), row.split()[4]))
+            for row in mounts.read_text().splitlines()}
+
+
+def retire_directory(path, refs, history, mounts):
     if not ATTEMPT.fullmatch(path.name) or path.name[:40] in refs or protected(path, refs):
         return False
-    if path.is_symlink() or not path.is_dir() or path.stat().st_uid != os.geteuid():
+    if path.is_symlink() or not path.is_dir() or path.stat().st_uid != os.geteuid() or any(
+            mount == path or path in mount.parents for mount in mounts):
         return False
     marker = path / INVENTORY
     if marker.is_file() and regular(marker):
-        manifest = json.loads(marker.read_bytes())
+        try:
+            manifest = json.loads(marker.read_bytes())
+        except ValueError:
+            return False
     elif history:
         try:
             manifest = git_inventory(history, path.name[:40])
@@ -218,6 +232,8 @@ def retire_directory(path, refs, history):
             return False
         if entry == marker:
             continue
+        if str(relative) not in manifest and str(relative) not in (".ci-r2", "compose.image.yaml"):
+            return False
         data = entry.read_bytes()
         if str(relative) == ".ci-r2" and data == b"":
             continue
@@ -260,6 +276,62 @@ def retire_images(project, refs):
     return removed, skipped
 
 
+def retire_pull_configs(config, refs, mounts):
+    removed = 0
+    for path in config.glob(".rtc-ghcr.????????"):
+        if (path.resolve() != path or not path.is_dir() or path.stat().st_uid != os.geteuid() or
+                stat.S_IMODE(path.stat().st_mode) != 0o700 or protected(path, refs) or
+                any(path == m or path in m.parents for m in mounts)):
+            continue
+        files = list(path.iterdir())
+        if files:
+            auth = path / "config.json"
+            if files != [auth] or not regular(auth) or stat.S_IMODE(auth.stat().st_mode) != 0o600:
+                continue
+            try:
+                contents = json.loads(auth.read_bytes())
+                if set(contents) != {"auths"} or set(contents["auths"]) != {"ghcr.io"}:
+                    continue
+            except (ValueError, TypeError):
+                continue
+            auth.unlink()
+        path.rmdir()
+        removed += 1
+    return removed
+
+
+def retire_build_cache(config, project, refs):
+    # Historical builds used the local engine's default builder. A Docker "private" cache
+    # flag alone does not establish which project owned the build.
+    try:
+        rows = docker("buildx", "du", "--builder", "default", "--format=json").splitlines()
+        records = [json.loads(row) for row in rows]
+    except (ValueError, subprocess.CalledProcessError):
+        return 0, -1  # Older daemons may not expose a machine-readable cache inventory.
+    ownership = config / "retired-cache.json"
+    if not os.path.lexists(ownership):
+        return 0, len(records)
+    proof = record(ownership)
+    if (stat.S_IMODE(ownership.stat().st_mode) != 0o600 or proof.get("project") != project or
+            proof.get("daemon") != docker("info", "--format", "{{.ID}}") or
+            not isinstance(proof.get("records"), dict)):
+        return 0, len(records)
+    removed = 0
+    for row in records:
+        key = row["ID"]
+        owner = proof["records"].get(key, {})
+        if (not re.fullmatch("[a-z0-9]{16,64}", key) or not re.fullmatch(SHA, owner.get("release", "")) or
+                owner["release"] in refs or key in refs or owner.get("createdAt") != row["CreatedAt"] or
+                row["Reclaimable"] is not True or row["Shared"] is not False or row["Mutable"] is not False):
+            continue
+        match = "id==" + key
+        docker("buildx", "prune", "--builder", "default", "--force", "--filter", match,
+               "--filter", "private", "--filter", "immutable")
+        if not docker("buildx", "du", "--builder", "default", "--filter", match, "--format=json"):
+            removed += 1
+    return removed, len(records) - removed
+
+
 def run(home, history=None, expected=None):
     root = home / ".local/share/bili-watch-party-deploy"
     config = home / ".config/bili-watch-party"
@@ -286,25 +358,33 @@ def run(home, history=None, expected=None):
         deploy_before = shutil.disk_usage(root).free
         print(f"Before cleanup: root_available={before} deployment_available={deploy_before}", flush=True)
         removed = skipped = 0
+        mounts = host_mounts()
         for path in sorted((root / "releases").iterdir()):
-            if retire_directory(path, refs, history):
+            if retire_directory(path, refs, history, mounts):
                 removed += 1
             else:
                 skipped += 1
         images, kept_images = retire_images(project, refs)
+        cache, kept_cache = retire_build_cache(config, project, refs)
         scratch = 0
         for path in root.glob(".rtc-archive.????????"):
-            if regular(path) and stat.S_IMODE(path.stat().st_mode) == 0o600 and not protected(path, refs):
+            if path not in mounts and regular(path) and stat.S_IMODE(path.stat().st_mode) == 0o600 and not protected(path, refs):
                 path.unlink()
                 scratch += 1
+        pull_configs = retire_pull_configs(config, refs, mounts)
         after = shutil.disk_usage("/").free
-        print(f"After cleanup: root_available={after} deployment_available={shutil.disk_usage(root).free} net_root_bytes={after-before}")
-        print(f"Removed release directories={removed} image references={images} temporary archives={scratch}. "
-              f"Skipped directories={skipped} images={kept_images}; retained configuration, evidence, volumes and shared build cache.")
+        deploy_after = shutil.disk_usage(root).free
+        print(f"After cleanup: root_available={after} deployment_available={deploy_after} net_root_bytes={after-before}")
+        print(f"Removed release directories={removed} image references={images} temporary archives={scratch} pull configs={pull_configs}. "
+              f"Skipped directories={skipped} images={kept_images}. Cache records removed={cache} "
+              f"skipped={kept_cache if kept_cache >= 0 else 'inventory unavailable'}. "
+              "Retained configuration, evidence, volumes and shared build cache.")
         if services(project, config, set())[0] != healthy:
             raise ValueError("Serving pair changed during cleanup")
         print("Post-cleanup service health: same running Caddy and healthy App.")
-        return True
+        return dict(rootBefore=before, rootAfter=after, deploymentBefore=deploy_before, deploymentAfter=deploy_after,
+                    directoriesRemoved=removed, imagesRemoved=images, archivesRemoved=scratch, pullConfigsRemoved=pull_configs,
+                    directoriesSkipped=skipped, imagesSkipped=kept_images, cacheRemoved=cache, cacheSkipped=kept_cache)
 
 
 if __name__ == "__main__":

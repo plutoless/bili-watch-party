@@ -14,8 +14,6 @@ on:
         options:
           - qualify
           - publish
-          - publish-app-amd64
-          - publish-app-arm64
       receipt_recipient:
         description: Authorized one-use public age recipient for publication
         type: string
@@ -120,30 +118,3 @@ jobs:
           if-no-files-found: error
           retention-days: 1
           overwrite: false
-
-  publish-app:
-    if: >-
-      github.event_name == 'workflow_dispatch' && startsWith(inputs.operation, 'publish-app-') &&
-      github.repository == 'plutoless/bili-watch-party' && github.ref == 'refs/heads/main' &&
-      github.actor == 'plutoless' && github.triggering_actor == 'plutoless' && github.run_attempt == 1
-    runs-on: ${{ inputs.operation == 'publish-app-arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
-    environment:
-      name: production
-      deployment: false
-    permissions:
-      contents: read
-      packages: read
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - name: Verify and privately publish the selected application revision
-        env:
-          REVIEWED_SHA: ${{ inputs.release }}
-          REVIEWED_PACKAGE: ${{ inputs.package }}
-          GHCR_PUBLISH_TOKEN: ${{ secrets.GHCR_PUBLISH_TOKEN }}
-          GHCR_REPO_TOKEN: ${{ github.token }}
-        run: |
-          test "$REVIEWED_SHA" = "$GITHUB_SHA"
-          bash scripts/publish-rtc-image.sh "$REVIEWED_PACKAGE" --app

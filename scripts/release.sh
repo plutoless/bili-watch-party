@@ -676,7 +676,7 @@ placement_value_matches() {
 # Embed the same byte budget in the historical pinned transport, which predates release_space.py.
 emit_placement_space() {
   printf '%s\n' 'placement_space() {' 'local store' 'store=$(docker info --format "{{.DockerRootDir}}") || return 1'
-  printf '%s\n' 'python3 -IB - "$1" "$HOME/.local/share/bili-watch-party-deploy" "$store" rtc <<'"'PY_SPACE'"
+  printf '%s\n' "python3 -IB - \"\$1\" \"\$HOME/.local/share/bili-watch-party-deploy\" \"\$store\" \"\${2:-rtc}\" <<'PY_SPACE'"
   cat scripts/release_space.py || return
   printf '%s\n' PY_SPACE '}'
 }
@@ -696,9 +696,14 @@ verify_placed_candidate() {
   rtc_image_ref=$ref rtc_image_id=$expected_id
   export BILI_RTC_RUNTIME_SHA256=$7
   exec 7<&0 </dev/null
-  placement_space before || return 47
-  pull_rtc_candidate
-  placement_space after || return 47
+  if placement_image_matches "$ref" "$expected_id"; then
+    placement_space before 0 || return 47
+    printf '%s\n' rtc-local-image-v1
+  else
+    placement_space before || return 47
+    pull_rtc_candidate
+  fi
+  placement_space after 0 || return 47
   exec 7<&-
   placement_image_matches "$ref" "$expected_id" || return 44
   current=$(placement_store_snapshot) && [[ $current == "$snapshot" ]] || return 46
@@ -837,9 +842,12 @@ pull_preflight() {
   timeout -k 10s 260s "${ssh_command[@]}" "$command" <"$work/pull-in" >"$work/pull-out" 2>/dev/null &
   pid=$!
   exec 7>"$work/pull-in" 6<"$work/pull-out"
-  if IFS= read -r -n 64 marker <&6 && [[ $marker == rtc-ghcr-reader-v1 ]] &&
-    (current_main) && validate_ghcr_reader && (current_main); then
-    if (printf '%s\n' "$GHCR_PULL_USERNAME" "$GHCR_PULL_TOKEN" >&7); then sent=true; fi
+  if IFS= read -r -n 64 marker <&6 && (current_main) && validate_ghcr_reader && (current_main); then
+    if [[ $marker == rtc-local-image-v1 ]]; then
+      sent=true
+    elif [[ $marker == rtc-ghcr-reader-v1 ]] && (printf '%s\n' "$GHCR_PULL_USERNAME" "$GHCR_PULL_TOKEN" >&7); then
+      sent=true
+    fi
   fi
   unset GHCR_PULL_USERNAME GHCR_PULL_TOKEN
   exec 7>&-
@@ -1267,4 +1275,5 @@ last_web=$RELEASE_SHA
 retry_check 6 check_backend || fail "后台复查失败；目标及最后确认的网页版本 $RELEASE_SHA，后台当前版本未确认。"
 printf '发布通过，后台 %s，网页 %s。\n' "$RELEASE_SHA" "$RELEASE_SHA"
 "${ssh_command[@]}" "python3 -IB - --expected-release $RELEASE_SHA" <scripts/release_cleanup.py ||
-  { rc=$?; [[ $rc == 2 ]] || fail 'Release healthy; locked artifact cleanup incomplete.'; }
+  { rc=$?; [[ $rc == 2 ]] || fail 'Release healthy; locked artifact cleanup incomplete.';
+    printf '%s\n' 'Release healthy; artifact cleanup skipped. Operational acceptance is pending.'; }

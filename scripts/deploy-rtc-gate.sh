@@ -101,7 +101,9 @@ prepare_rtc_release() {
     fail 'Invalid approved image size.'
   if [[ $rtc_owner_activation == true ]]; then
     bind_owner_rtc_candidate
-    placement_space before || fail 'Insufficient image placement headroom.'
+    placement_size=rtc
+    if placement_image_matches "$rtc_image_ref" "$rtc_owner_daemon_image_id"; then placement_size=0; fi
+    placement_space before "$placement_size" || fail 'Insufficient image placement headroom.'
   fi
   if [[ $rtc_image_ref == - ]]; then
     rtc_image_ref=

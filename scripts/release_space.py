@@ -13,13 +13,13 @@ def measure(deployment, store, unpacked, compressed, *, before):
     paths = {Path(deployment), Path(store), Path("/")}
     if Path("/var/lib/containerd").exists():
         paths.add(Path("/var/lib/containerd"))
-    required = unpacked + compressed + GIB  # Caddy, layer metadata and operating reserve
+    required = (unpacked + compressed if before else 0) + GIB  # Caddy, layer metadata and operating reserve
     for path in sorted(paths):
         if not path.is_absolute() or not path.is_dir():
             raise ValueError("Unknown deployment or image-store filesystem")
         available = shutil.disk_usage(path).free
         print(f"Image placement {'before' if before else 'after'}: available={available} required={required}", file=sys.stderr)
-        if before and available < required:
+        if available < required:
             raise RuntimeError("Insufficient image placement headroom")
 
 
