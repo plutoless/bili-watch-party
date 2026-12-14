@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import tarfile
@@ -37,6 +38,13 @@ def image(side, release=None):
     with tarfile.open(fileobj=layer, mode="w") as archive:
         archive.add("node", arcname="node")
         archive.add("node", arcname="wget")
+        archive.add("node", arcname="printenv")
+        # The direct writer compares the bind mount inside the running Caddy container.
+        binary = shutil.which("sha256sum")
+        archive.add(str(Path(binary).resolve()), arcname="sha256sum")
+        for field in run(["ldd", binary]).split():
+            if field.startswith("/"):
+                archive.add(str(Path(field).resolve()), arcname=field.lstrip("/"))
     raw = layer.getvalue()
     layer_descriptor = blob(gzip.compress(raw), "application/vnd.docker.image.rootfs.diff.tar.gzip")
     config = {"architecture": "amd64", "os": "linux", "config": {"Env": ["PATH=/"], "Labels": {"fixture": side}},
@@ -82,21 +90,28 @@ def receipt(data):
 
 
 def start(side, ref, caddy, release, manifest, nonce=None):
-    directory = root / side
-    directory.mkdir()
-    path = directory / "compose.json"
+    directory = journal.parent / "releases" / (release + ".abcdefgh")
+    directory.mkdir(parents=True)
+    caddyfile = directory / "Caddyfile"
+    shutil.copyfile(Path(os.environ["SOURCE"]) / "Caddyfile", caddyfile)
+    storage = approvals.parent / ("direct-" + side)
+    storage.mkdir()
+    path = storage / ("candidate-" + "4"*64 + ".json")
     services = {}
     for name in ("app", "caddy"):
         services[name] = {"image": ref if name == "app" else caddy, "network_mode": "none",
                           "entrypoint": ["node", "/app/src/server.js"], "volumes": [name + ":/data"]}
+    services["caddy"]["volumes"] += ["config:/config", str(caddyfile) + ":/etc/caddy/Caddyfile:ro"]
     services["caddy"]["network_mode"] = "service:app"
     services["app"].update(environment={"RELEASE_SHA": release, "BILI_RTC_RUNTIME": "owned",
-                                       "BILI_RTC_RUNTIME_SHA256": manifest},
+                                       "BILI_RTC_RUNTIME_SHA256": manifest, "AGORA_APP_ID":"a"*32,
+                                       "AGORA_APP_CERTIFICATE":"b"*32, "R2_BUCKET":"fixture"},
                            healthcheck={"test": ["CMD", "/node", "healthy"], "interval": "1s"})
     if nonce:
         services["app"]["labels"] = {pair.NONCE_LABEL: nonce}
-    path.write_text(json.dumps({"services": services, "volumes": {"app": {}, "caddy": {}}}))
+    path.write_text(json.dumps({"services": services, "volumes": {"app": {}, "caddy": {}, "config": {}}}))
     compose = [*docker, "compose", "--project-name", project, "--project-directory", str(directory), "-f", str(path)]
+    path.write_bytes(subprocess.check_output([*compose, "config", "--format", "json"]))
     run([*compose, "up", "-d", "--force-recreate", "--no-build", "--pull", "never", "--wait", "--wait-timeout", "60"])
     snapshot = {"path": str(path), "sha256": pair.digest(path.read_bytes()),
                 "effective": pair.digest(subprocess.check_output([*compose, "config", "--format", "json"]))}
@@ -116,7 +131,7 @@ class Alias:
         self.value = target
 
 
-def preview_boundary(prior, candidate, rollback, forward, compose, ref, nonce, plan, enact):
+def preview_boundary(prior, candidate, rollback, forward, compose, ref, nonce, plan, enact, owner_update):
     # The production observer must still refuse duplicate matches. This fixture-only
     # readback checks canonical service identity against the pre-preview snapshots.
     class CanonicalReadback(pair.ComposePair):
@@ -166,6 +181,8 @@ def preview_boundary(prior, candidate, rollback, forward, compose, ref, nonce, p
 
     item, = json.loads(run([*docker, "inspect", preview]))
     marked = {**plan, "recoveryIntent": {"exclusiveWriters": True, "nonce": nonce, "preview": {"id": preview, "identity": host.preview_pin(item)}}}
+    owner_update(prior, rollback, candidate, before, preview_identity)
+    run([*compose, "up", "-d", "--no-build", "--pull", "never", "--force-recreate", "--wait"])
     generation = receipt(marked)
     journal.unlink()  # Isolated fixture retires its completed ordinary transaction.
     operate = partial(enact, generation=generation)
@@ -257,7 +274,9 @@ def main():
     assert host.observe() == prior["host"]
     print("Projected the marked candidate without starting its App", flush=True)
     plan = {**plan, "candidate": marked, "candidateSnapshot": forward}
-    preview_boundary(prior, marked, rollback, forward, compose, prior_ref, nonce, plan, enact)
+    from owner_update import rehearse_owner_update
+    owner_update = partial(rehearse_owner_update, root, journal, approvals, docker, common, candidate_ref, commit, tree)
+    preview_boundary(prior, marked, rollback, forward, compose, prior_ref, nonce, plan, enact, owner_update)
     registry.shutdown()
 
 

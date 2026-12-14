@@ -7,7 +7,7 @@ test('release jobs route main pushes and protected manual dispatches', () => {
   const stageJob = workflow.split('\n  stage_successor_web:\n')[1].split('\n  successor_writer:\n')[0];
   assert.match(stageJob, /^          VERCEL_TOKEN: \$\{\{ secrets\.VERCEL_TOKEN \}\}$/m);
   const conditions = [...workflow.matchAll(/^  (\w+):\n(?:    (?:#.*|needs: verify)\n)*    if: (?:>-\n([\s\S]*?)\n    runs-on:|\$\{\{ (.*) \}\})/gm)];
-  assert.deepEqual(conditions.map(match => match[1]), ['verify', 'deploy', 'pull_preflight', 'compare_successor', 'stage_successor_web', 'successor_writer', 'cache_successor']);
+  assert.deepEqual(conditions.map(match => match[1]), ['verify', 'deploy', 'historical_activation', 'pull_preflight', 'compare_successor', 'stage_successor_web', 'successor_writer', 'cache_successor']);
   const github = { event_name: 'workflow_dispatch', sha: 'a'.repeat(40), ref: 'refs/heads/main',
     repository: 'plutoless/bili-watch-party', actor: 'plutoless', triggering_actor: 'plutoless', run_attempt: 1,
     event: {} };
@@ -48,7 +48,9 @@ test('release jobs route main pushes and protected manual dispatches', () => {
   assert.deepEqual(selected({}, { event_name: 'push', ref: 'refs/heads/other' }), []);
   assert.deepEqual(selected({}, { event_name: 'pull_request_target' }), []);
   assert.deepEqual(selected({}), ['verify', 'deploy']);
-  assert.deepEqual(selected({ reuse_ghcr_publish_token: true }), ['verify', 'deploy']);
+  for (const change of [{ actor: 'other' }, { triggering_actor: 'other' }, { repository: 'fork/repo' },
+    { run_attempt: 2 }, { ref: 'refs/heads/test' }]) assert.deepEqual(selected({}, change), []);
+  assert.deepEqual(selected({ reuse_ghcr_publish_token: true }), ['verify', 'historical_activation']);
   assert.deepEqual(selected({ reuse_ghcr_publish_token: true }, { actor: 'other' }).filter(job => job === 'verify'), []);
   assert.match(workflow, /^on:\n  push:\n    branches: \[main\]\n  workflow_dispatch:/m);
 });
@@ -62,7 +64,9 @@ test('push verification and manual deployment select the expected release SHA', 
     return Function('github', 'inputs', 'return (' + expression + ')')({ event_name, sha }, inputs);
   }
   assert.equal(releaseSha(verify, 'push'), sha);
-  for (const job of [verify, deploy]) {
+  const [routine, historical] = deploy.split('\n  historical_activation:\n');
+  assert.equal(releaseSha(routine, 'workflow_dispatch'), sha);
+  for (const job of [verify, historical]) {
     assert.equal(releaseSha(job, 'workflow_dispatch'), sha);
     assert.equal(releaseSha(job, 'workflow_dispatch', { reuse_ghcr_publish_token: true }),
       '1ca1d5d51b844999d0be62986e5b000e7071e46c');

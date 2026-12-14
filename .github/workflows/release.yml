@@ -54,8 +54,8 @@ jobs:
       !inputs.cache_successor && !inputs.successor_writer && !inputs.stage_successor_web && !inputs.inspect_successor && (!inputs.pull_preflight && !inputs.pull_cache_observation && !inputs.cached_loader_preflight && !inputs.cached_loader_first_start_diagnostic) && (
       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
-       (!inputs.reuse_ghcr_publish_token || (github.repository == 'plutoless/bili-watch-party' &&
-        github.actor == 'plutoless' && github.triggering_actor == 'plutoless'))))
+       github.repository == 'plutoless/bili-watch-party' && github.actor == 'plutoless' &&
+       github.triggering_actor == 'plutoless' && github.run_attempt == 1))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
@@ -106,7 +106,80 @@ jobs:
 
   deploy:
     needs: verify
-    if: ${{ github.event_name == 'workflow_dispatch' && !inputs.cache_successor && !inputs.successor_writer && !inputs.stage_successor_web && !inputs.inspect_successor && !inputs.pull_preflight && !inputs.pull_cache_observation && !inputs.cached_loader_preflight && !inputs.cached_loader_first_start_diagnostic && needs.verify.result == 'success' && needs.verify.outputs.docs_only != 'true' }}
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.repository == 'plutoless/bili-watch-party' &&
+      github.ref == 'refs/heads/main' && github.actor == 'plutoless' && github.triggering_actor == 'plutoless' &&
+      github.run_attempt == 1 && needs.verify.result == 'success' && !inputs.reuse_ghcr_publish_token &&
+      !inputs.cache_successor && !inputs.successor_writer && !inputs.stage_successor_web && !inputs.inspect_successor &&
+      !inputs.pull_preflight && !inputs.pull_cache_observation && !inputs.cached_loader_preflight && !inputs.cached_loader_first_start_diagnostic
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    environment: production
+    permissions:
+      contents: read
+      packages: read
+    concurrency:
+      group: production-release
+      queue: max
+    env:
+      RELEASE_SHA: ${{ github.sha }}
+      # Account-owned private package and playback-qualified AMD64 runtime.
+      PACKAGE_ID: '17650960'
+      PLAYBACK_MANIFEST: 5fbf4e31ac6d9e57511ba8daf7bedd327a8f9631b531bd7ba91acd2dc4322437
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify current main and private package access
+        env:
+          GHCR_PUBLISH_TOKEN: ${{ secrets.GHCR_PUBLISH_TOKEN }}
+          GHCR_REPO_TOKEN: ${{ github.token }}
+        run: bash scripts/publish-rtc-image.sh "$PACKAGE_ID"
+      - name: Build and qualify the RTC App on native AMD64
+        run: bash scripts/build-rtc-image.sh "$RELEASE_SHA" "$RUNNER_TEMP/rtc-image-receipt.json" "$PLAYBACK_MANIFEST"
+      - name: Publish and read back the qualified digest
+        env:
+          GHCR_PUBLISH_TOKEN: ${{ secrets.GHCR_PUBLISH_TOKEN }}
+          GHCR_REPO_TOKEN: ${{ github.token }}
+        run: bash scripts/publish-rtc-image.sh "$PACKAGE_ID" "$RUNNER_TEMP/rtc-image-receipt.json" "$PLAYBACK_MANIFEST"
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Install pinned web CLI
+        run: npm install --global --no-audit --no-fund vercel@66.6.0
+      - name: Stage and verify the candidate web
+        run: python3 -B scripts/owner_release.py stage
+        env:
+          API_ORIGIN: ${{ vars.API_ORIGIN }}
+          MEDIA_ORIGIN: ${{ vars.MEDIA_ORIGIN }}
+          WEB_ORIGIN: ${{ vars.WEB_ORIGIN }}
+          VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID }}
+          VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+          VERCEL_TELEMETRY_DISABLED: '1'
+      - name: Place the verified image and release the managed pair
+        run: python3 -B scripts/write-rtc-successor.py
+        env:
+          WRITER_MODE: owner-main
+          CACHE_TOKEN: ${{ secrets.GHCR_PUBLISH_TOKEN }}
+          DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
+          DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
+          DEPLOY_SSH_PORT: ${{ vars.DEPLOY_SSH_PORT }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_SSH_KNOWN_HOSTS: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}
+          API_ORIGIN: ${{ vars.API_ORIGIN }}
+          WEB_ORIGIN: ${{ vars.WEB_ORIGIN }}
+          VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID }}
+          VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID }}
+          VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
+          VERCEL_AUTOMATION_BYPASS_SECRET: ${{ secrets.VERCEL_AUTOMATION_BYPASS_SECRET }}
+
+  historical_activation:
+    needs: verify
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.reuse_ghcr_publish_token && !inputs.cache_successor && !inputs.successor_writer && !inputs.stage_successor_web && !inputs.inspect_successor && !inputs.pull_preflight && !inputs.pull_cache_observation && !inputs.cached_loader_preflight && !inputs.cached_loader_first_start_diagnostic && needs.verify.result == 'success' && needs.verify.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: production
