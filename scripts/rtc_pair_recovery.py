@@ -72,7 +72,7 @@ def digest(data):
 
 
 class ComposePair:
-    """Inspect both live services and restore a previously captured private Compose snapshot."""
+    """Inspect live services and validate their private Compose inputs."""
 
     def __init__(self, project, docker, snapshots=(), intent=None):
         self.intent = intent
@@ -330,13 +330,18 @@ def verify_previous_run(path, live):
     record = read(path)
     previous, target = record["prior"], record["candidate"]
     phase = record["phase"]
-    # A timed-out provider request can still take effect. Require its destination
-    # before allowing a later writer to promote another deployment.
-    if phase in ("promoting", "committed"):
+    mixed = dict(host=target["host"], web=previous["web"])
+    # The provider readback waits for outstanding alias operations before it
+    # observes the serving deployment. An exited writer may have left either web.
+    if phase == "promoting":
+        allowed = [mixed, target]
+    elif phase == "committed":
         allowed = [target]
     elif phase == "restoring-web":
         allowed = [dict(host=target["host"], web=previous["web"]), previous]
-    elif phase in ("recreating", "recreated", "restoring-host"):
+    elif phase == "recreated":
+        allowed = [mixed]
+    elif phase in ("recreating", "restoring-host"):
         allowed = [previous, dict(host=target["host"], web=previous["web"])]
     elif phase in ("armed", "restored"):
         allowed = [previous]
@@ -418,10 +423,6 @@ class AliasFenceRefused(RuntimeError):
     """The live release identity could not be verified."""
 
 
-class PromotionRejected(RuntimeError):
-    """The provider explicitly refused the promotion request."""
-
-
 def await_alias(web, target, previous, verify_host, *, reads=5):
     """Poll reads only while both the assignment and marker belong to the sealed pair."""
     for attempt in range(reads):
@@ -462,12 +463,7 @@ def transition(root, generation, host, web, *, guard=None, window=None, acceptan
                 record["phase"] = "recreated"  # No provider request was sent.
                 durable(path, record)
                 raise
-        try:
-            web.promote(record["candidate"]["web"])
-        except PromotionRejected:
-            record["phase"] = "recreated"
-            durable(path, record)
-            raise
+        web.promote(record["candidate"]["web"])
         await_alias(web, record["candidate"]["web"], record["prior"]["web"],
                     lambda: host.observe() == record["candidate"]["host"])
         if acceptance:
@@ -511,13 +507,23 @@ class VercelPair:
             args += ["-H", "Content-Type: application/json", "--data", "{}",
                      "-o", os.devnull, "--write-out", "%{http_code}"]
             status = subprocess.run([*args, url], input=headers.encode(), check=True, capture_output=True).stdout
-            if status in (b"400", b"401", b"403", b"404"):
-                raise PromotionRejected("Provider refused promotion")
             require(re.fullmatch(rb"2[0-9]{2}", status), "Promotion outcome unconfirmed")
             return b""
         return subprocess.run([*args, url], input=headers.encode(), check=True, capture_output=True).stdout
 
     def observe(self):
+        # Vercel can accept a promotion before updating the public alias. Wait
+        # for the provider operation before treating either deployment as live.
+        for attempt in range(25):
+            project = json.loads(self.request("/v9/projects/" + self.project))
+            require(project["id"] == self.project and not project.get("rollingRelease"),
+                    "Project promotion state unconfirmed")
+            request = project.get("lastAliasRequest")
+            if request is None or request["jobStatus"] in ("succeeded", "failed", "skipped"):
+                break
+            require(request["jobStatus"] in ("pending", "in-progress") and attempt < 24,
+                    "Project promotion still active or unconfirmed")
+            time.sleep(5)
         alias = json.loads(self.request("/v4/aliases/" + self.domain))
         deployment = alias["deploymentId"]
         require(alias["projectId"] == self.project and re.fullmatch("dpl_[A-Za-z0-9]+", deployment),

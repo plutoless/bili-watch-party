@@ -696,7 +696,7 @@ test('interrupted RTC deployment stops and a later approved release can proceed'
   }
   assert.deepEqual(read().containers, containerdNext);
   rmSync(journalFile);
-  for (const fault of ['promotion-response-lost', 'promotion-runner-lost', 'promote']) {
+  for (const fault of ['promotion-response-lost', 'promotion-runner-lost', 'unapplied-timeout', 'promote']) {
     targetRevision = candidateSha;
     writeFileSync(intentPath, JSON.stringify(intent));
     generation = receipt(intent);
@@ -720,11 +720,11 @@ test('interrupted RTC deployment stops and a later approved release can proceed'
     const failed = run('promote');
     assert.ok(failed.status !== 0);
     const interrupted = read();
-    const applied = fault !== 'promote';
+    const applied = fault.startsWith('promotion-');
     const servingWeb = applied ? intent.candidate.web : intent.prior.web;
     assert.equal(interrupted.liveId, servingWeb.id);
     assert.deepEqual(interrupted.containers, next);
-    assert.equal(JSON.parse(readFileSync(journal)).phase, applied ? 'promoting' : 'recreated');
+    assert.equal(JSON.parse(readFileSync(journal)).phase, 'promoting');
     assert.notEqual(run('recover').status, 0);
     assert.deepEqual(read().stages.filter(s => s.startsWith('restore')), []);
 

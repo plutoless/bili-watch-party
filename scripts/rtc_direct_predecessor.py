@@ -73,7 +73,7 @@ def capture(root, config, directory, docker, web, expected_web, source_hashes):
                     for side, field in (("prior", "snapshot"), ("candidate", "candidateSnapshot")):
                         if side in plan and plan[field]["path"] == str(path) and (
                                 plan[side].get("web") == expected_web or (previous and
-                                plan[side].get("host") == previous["candidate"]["host"])):
+                                plan[side].get("host") in (previous["prior"]["host"], previous["candidate"]["host"]))):
                             matches.add((plan[field]["sha256"], plan[field]["effective"]))
             retained = path.read_bytes()
             pair.require(len(matches) == 1, "Unbound predecessor snapshot")

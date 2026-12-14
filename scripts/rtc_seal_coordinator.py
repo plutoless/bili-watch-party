@@ -40,7 +40,7 @@ class SealReadback(VercelPair):
         require(not promote, "Seal is read-only")
         if not path:
             return super().request("")
-        require(path == "/v4/aliases/" + self.domain or re.fullmatch("/v13/deployments/dpl_[A-Za-z0-9]+", path),
+        require(path in ("/v4/aliases/" + self.domain, "/v9/projects/" + self.project) or re.fullmatch("/v13/deployments/dpl_[A-Za-z0-9]+", path),
                 "Unexpected seal metadata request")
         env = dict(PATH=os.environ["PATH"], HOME=os.environ["HOME"], CI="1", VERCEL_TELEMETRY_DISABLED="1")
         return subprocess.run([self.cli, "api", "-X", "GET", "--raw", path + "?teamId=" + self.team],

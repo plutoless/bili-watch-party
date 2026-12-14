@@ -186,9 +186,10 @@ def preview_boundary(prior, candidate, rollback, forward, compose, ref, nonce, p
     # An unknown inventory must stay untouched, including the independent preview.
     ids = run([*docker, "ps", "-aq", "--no-trunc"])
     try:
-        operate("prepare")
-    except RuntimeError:
-        pass
+        inspected = pair.ComposePair(project, docker, host.snapshots, marked["recoveryIntent"])
+        inspected.observe()
+    except RuntimeError as error:
+        assert str(error) == "Ambiguous live service"
     else:
         raise AssertionError("Accepted ambiguous inventory")
     assert run([*docker, "ps", "-aq", "--no-trunc"]) == ids
@@ -227,7 +228,7 @@ def main():
     enact("recreate")
     assert host.observe() == candidate["host"] and json.loads(journal.read_bytes())["phase"] == "recreated"
     print("Verified forward recreation", candidate_ref, config_id, candidate["host"]["app"]["image"], flush=True)
-    # Lose the reply after alias promotion. A fresh endpoint must compensate the committed side effect.
+    # Lose the reply after promotion and retain the served deployment.
     def lose(target):
         alias.value = target
         raise ConnectionError("synthetic lost alias reply")

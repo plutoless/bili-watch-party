@@ -42,8 +42,6 @@ class WebChannel:
 
     def promote(self, target):
         result = self.request("promote", target=target)
-        if result == "rejected":
-            raise pair.PromotionRejected("Provider refused promotion")
         pair.require(result is True, "Web promotion unavailable")
 
 
@@ -162,7 +160,10 @@ def host_session(root, approval_dir, docker, *, allowed=OPERATIONS, writer=False
         except pair.AliasFenceRefused:
             send(sys.stdout.buffer, {"generation": generation, "verb": "fence-refused"})
             raise
-    send(sys.stdout.buffer, {"generation": generation, "verb": "done"})
+    done = {"generation": generation, "verb": "done"}
+    if writer and op == "compare":
+        done["backend"] = plan["prior"]["host"]["app"]["release"]
+    send(sys.stdout.buffer, done)
 
 
 def pinned_ssh(user, host, port, key, known_hosts, command):
@@ -204,6 +205,11 @@ def coordinate(operation, generation, prior_web, candidate_web, web, *, user, ho
             while True:
                 msg = receive(ssh.stdout)
                 verb = msg.get("verb")
+                if verb == "done" and writer and operation == "compare" and "backend" in msg:
+                    verified_backend = msg.pop("backend")
+                    pair.require(re.fullmatch("[0-9a-f]{40}", verified_backend), "Invalid live revision")
+                else:
+                    verified_backend = None
                 pair.require(msg.get("generation") == generation and
                              set(msg) == ({"verb", "generation", "target"} if verb == "promote" else
                                           {"verb", "generation", "checks"} if verb == "accept" else {"verb", "generation"}), "Unexpected SSH reply")
@@ -231,13 +237,12 @@ def coordinate(operation, generation, prior_web, candidate_web, web, *, user, ho
                     try:
                         web.promote(msg["target"])
                         result = True
-                    except pair.PromotionRejected:
-                        result = "rejected"
                     except subprocess.CalledProcessError:
                         result = False   # The request may already have reached the provider.
                 send(ssh.stdin, {"generation": generation, "result": result})
             ssh.stdin.close()
             pair.require(ssh.wait() == 0, "SSH operation unconfirmed")
+            return verified_backend
         finally:
             ssh.stdin.close()
             ssh.stdout.close()

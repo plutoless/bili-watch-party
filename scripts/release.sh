@@ -127,6 +127,7 @@ current_main() {
   head=$(git rev-parse --verify FETCH_HEAD) || fail '无法核对已获取的 main。'
   node scripts/release-change.js intervening "$RELEASE_SHA" "$head" || result=$?
   if [[ $result == 1 ]]; then
+    [[ $last_backend == unconfirmed ]] || fail 'Main changed after backend verification; web promotion stopped.'
     printf '跳过 %s，main 已变化。\n' "$RELEASE_SHA"
     exit 0
   fi
@@ -1012,6 +1013,22 @@ printf '%s\n' 'Vercel 正式域名配置检查与候选网页部署'
 [[ $(vercel_api "/v9/projects/$VERCEL_PROJECT_ID/domains/$web_host") == 200 ]] &&
   jq -e '.verified == true and .redirect == null and .gitBranch == null' \
     "$work/vercel-response" >/dev/null 2>&1 || fail 'Vercel 正式域名未验证或未绑定到项目的生产环境。'
+# A previous workflow may have exited while its provider request was still running.
+for ((attempt = 0; attempt < 25; attempt++)); do
+  [[ $(vercel_api "/v9/projects/$VERCEL_PROJECT_ID") == 200 ]] ||
+    fail 'Could not read the project promotion status.'
+  promotion_status=$(jq -er --arg project "$VERCEL_PROJECT_ID" '
+    select(.id == $project and (.rollingRelease | not)) |
+    if .lastAliasRequest == null then "idle" else .lastAliasRequest.jobStatus end' "$work/vercel-response") ||
+    fail 'Project promotion status unconfirmed.'
+  case "$promotion_status" in
+    idle|succeeded|failed|skipped) break ;;
+    in-progress|pending)
+      (( attempt < 24 )) || fail 'Previous web promotion is still active.'
+      sleep 5 ;;
+    *) fail 'Project promotion status unconfirmed.' ;;
+  esac
+done
 prior=$(active_web) || fail '无法读取上一个正式网页部署。'
 if [[ $ci_r2 == 1 ]]; then
   # The current page must support media published by the new backend before promotion.
