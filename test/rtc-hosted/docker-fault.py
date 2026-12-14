@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Inject two interruptions only in the disposable SSH endpoint's Docker client."""
+"""Inject a recreation interruption only in the disposable SSH endpoint's Docker client."""
 import json
 import os
 from pathlib import Path
@@ -29,11 +29,6 @@ if interrupt.exists() and args[-3:] == ["--no-deps", "app", "caddy"]:
                 os.kill(os.getppid(), signal.SIGKILL)
                 sys.exit(1)
         time.sleep(0.05)
-    sys.exit(1)
-if (root / "lose-rm").exists() and len(args) == 4 and args[2] == "rm":
-    subprocess.run([docker, *args], check=True)
-    (root / "lose-rm").unlink()
-    os.kill(os.getppid(), signal.SIGKILL)
     sys.exit(1)
 if args[2:4] == ["image", "inspect"]:
     result = subprocess.run([docker, *args], stderr=subprocess.PIPE)

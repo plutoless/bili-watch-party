@@ -27,7 +27,8 @@ else if (args[0] === 'info') console.log(args.at(-1).includes('DriverStatus')
 else if (args[0] === 'version') console.log('linux/amd64');
 else if (args[0] === 'image') {
   const ref = args.at(-1);
-  const id = ref === state.successor.app.Config.Image ? state.successor.app.Image : ref;
+  const known = [state.successor.app, state.retained.app].find(app => app.Config.Image === ref);
+  const id = known?.Image ?? ref;
   if (!args.includes('--format')) console.log(JSON.stringify([{ Os: 'linux', Architecture: 'amd64', Id: id,
     RepoDigests: state.wrongImage ? [] : [ref] }]));
   else console.log(args.includes('{{json .Config.Env}}') ? '[]' : id);

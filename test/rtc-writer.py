@@ -100,12 +100,42 @@ for case in ("success","fence","lost","recover","attempt","stale","main","web","
     with patch.object(writer.rtc_live_checks,"backend"),patch.object(writer,"coordinate",side_effect=operate),patch.object(writer.subprocess,"check_output",side_effect=git), \
          patch.object(pair.VercelPair,"immutable_ready",side_effect=ready):
         try: writer.run(settings)
-        except RuntimeError: assert case not in ("success","recover")
-        else: assert case in ("success","recover")
-    expected={"success":["compare","prepare","recreate","promote"],"lost":["compare","prepare","recreate","recover"],"recover":["recover"]}
+        except RuntimeError: assert case != "success"
+        else: assert case == "success"
+    expected={"success":["compare","prepare","recreate","promote"],"lost":["compare","prepare","recreate"],"recover":[]}
     expected["fence"] = expected["success"]
     assert calls==expected.get(case,[])
-print("Offline projection, private READY identity, writer dispatch and same-generation compensation passed")
+print("Offline projection, private READY identity, writer dispatch and forward-only failure handling passed")
+
+# A Compose child can outlive its writer. A later compare must wait for
+# the inherited lock descriptor even after the releasing parent closes its copy.
+with TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    with pair.locked(root) as (_, lock_fd):
+        with_child = subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdin.buffer.read(1)"],
+            stdin=subprocess.PIPE, pass_fds=(lock_fd,))
+    try:
+        contender = subprocess.Popen(
+            [sys.executable, "-B", "-c",
+             "import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); "
+             "from rtc_pair_recovery import locked; print('waiting', flush=True); "
+             "lock = locked(Path(sys.argv[2]), shared=True); lock.__enter__(); print('entered')",
+             str(scripts), str(root)], stdout=subprocess.PIPE, text=True)
+        try:
+            assert contender.stdout.readline().strip() == "waiting"
+            try: contender.wait(timeout=0.15)
+            except subprocess.TimeoutExpired: pass
+            else: raise AssertionError("Compare did not wait for the prior remote operation")
+            with_child.communicate(input=b"x", timeout=5)
+            output, _ = contender.communicate(timeout=5)
+            assert contender.returncode == 0 and output.strip() == "entered"
+        finally:
+            contender.kill()
+            contender.wait()
+    finally:
+        with_child.kill()
+        with_child.wait()
 
 # Inspect the actual first SSH frame from the writer's compare operation.
 with patch.object(transport.subprocess, "Popen") as process:
@@ -156,33 +186,27 @@ with TemporaryDirectory() as tmp:
     host,web=Mock(),Mock()
     host.observe.return_value=record["candidate"]["host"]
     web.observe.return_value=prior_web
-    with patch.object(pair,"recover_locked") as compensate:
-        try: pair.transition(root,"f"*64,host,web,recovery=False,window=Mock(side_effect=[None,RuntimeError("expired")]))
-        except RuntimeError: pass
-        else: raise AssertionError("Expired promotion")
-        web.promote.assert_not_called()
-        compensate.assert_called_once()
+    try: pair.transition(root,"f"*64,host,web,window=Mock(side_effect=[None,RuntimeError("expired")]))
+    except RuntimeError: pass
+    else: raise AssertionError("Expired promotion")
+    web.promote.assert_not_called()
     assert pair.read(root/"rtc-pair.json")["phase"]=="recreated"
 assert subprocess.run([sys.executable,"-I",str(scripts/"rtc_pair_host.py")],capture_output=True).returncode==2
 
-# Assignment and marker reads may converge on different requests in either direction.
-for reverse in (False, True):
-    with TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        phase = "promoting" if reverse else "recreated"
-        previous = {"host": prior, "web": prior_web}
-        successor = {"host": dict(prior, tag="candidate"), "web": candidate}
-        record = dict(generation=head, phase=phase, prior=previous, candidate=successor, snapshot={})
-        pair.durable(root / "rtc-pair.json", record)
-        host, web = Mock(), Mock()
-        host.observe.return_value = successor["host"]
-        host.restore.side_effect = lambda *_: setattr(host.observe, "return_value", prior)
-        target, old = (prior_web, candidate) if reverse else (candidate, prior_web)
-        web.observe.side_effect = ([prior_web, dict(candidate, release=prior_web["release"])] if reverse else []) + [old, dict(target, release=old["release"]), target, target]
-        with patch("time.sleep"):
-            pair.transition(root, head, host, web, recovery=reverse)
-        web.promote.assert_called_once_with(target)
-        assert pair.read(root / "rtc-pair.json")["phase"] == ("restored" if reverse else "committed")
+# Assignment and marker reads may converge on different requests.
+with TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    previous = {"host": prior, "web": prior_web}
+    successor = {"host": dict(prior, tag="candidate"), "web": candidate}
+    record = dict(generation=head, phase="recreated", prior=previous, candidate=successor, snapshot={})
+    pair.durable(root / "rtc-pair.json", record)
+    host, web = Mock(), Mock()
+    host.observe.return_value = successor["host"]
+    web.observe.side_effect = [prior_web, prior_web, dict(candidate, release=prior_web["release"]), candidate]
+    with patch("time.sleep"):
+        pair.transition(root, head, host, web)
+    web.promote.assert_called_once_with(candidate)
+    assert pair.read(root / "rtc-pair.json")["phase"] == "committed"
 
 # A subsequent known observation must not turn a forward fence refusal into a write.
 for observed, observed_host in ((dict(candidate, id="foreign"), successor["host"]), (candidate, prior),
@@ -194,7 +218,7 @@ for observed, observed_host in ((dict(candidate, id="foreign"), successor["host"
         host.observe.side_effect = [successor["host"], observed_host, successor["host"]]
         web.observe.side_effect = [prior_web, observed, candidate]
         try:
-            pair.transition(root, head, host, web, recovery=False)
+            pair.transition(root, head, host, web)
         except pair.AliasFenceRefused:
             pass
         else:
@@ -211,7 +235,7 @@ with TemporaryDirectory() as tmp:
     host.observe.side_effect = [successor["host"], successor["host"], RuntimeError("Lost final inventory")]
     web.observe.side_effect = [prior_web, candidate, candidate]
     try:
-        pair.transition(root, head, host, web, recovery=False, acceptance=accept)
+        pair.transition(root, head, host, web, acceptance=accept)
     except pair.AliasFenceRefused:
         pass
     else:
@@ -220,29 +244,6 @@ with TemporaryDirectory() as tmp:
     web.promote.assert_called_once_with(candidate)
     host.restore.assert_not_called()
     assert pair.read(root / "rtc-pair.json")["phase"] == "promoting"
-
-# Resuming an ambiguous restore may only read the already requested assignment.
-for observation, stable, reads in (
-        (candidate, True, 5), (dict(prior_web, id="foreign"), True, 1),
-        (dict(prior_web, release="foreign"), True, 1), (dict(prior_web, project="foreign"), True, 1),
-        (dict(prior_web, origin="https://foreign.invalid"), True, 1), (prior_web, False, 1)):
-    with TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        pair.durable(root / "rtc-pair.json", dict(record, phase="restoring-web"))
-        host, web = Mock(), Mock()
-        host.observe.side_effect = [successor["host"]] + [successor["host"] if stable else prior] * reads
-        web.observe.return_value = observation
-        with patch("time.sleep"):
-            try:
-                pair.transition(root, head, host, web, recovery=True)
-            except RuntimeError:
-                pass
-            else:
-                raise AssertionError("Unconfirmed restoration admitted")
-        assert web.observe.call_count == reads
-        web.promote.assert_not_called()
-        host.restore.assert_not_called()
-        assert pair.read(root / "rtc-pair.json")["phase"] == "restoring-web"
 
 # The direct deploy key supplies approval through the reviewed SSH command.
 # A JSON frame alone cannot select direct authority.

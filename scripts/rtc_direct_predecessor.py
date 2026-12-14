@@ -26,7 +26,8 @@ def capture(root, config, directory, docker, web, expected_web, source_hashes):
     pair.require(re.fullmatch("[a-z0-9][a-z0-9_-]*", project), "Invalid deployment project")
     host = pair.ComposePair(project, docker, intent={})
     with pair.locked(root) as (journal, _):
-        pair.require(not journal.exists() and web.observe() == expected_web, "Active release or alias drift")
+        pair.require(web.observe() == expected_web, "Active release or alias drift")
+        previous = pair.read(journal) if journal.exists() else None
         inventory = host.inventory()
         previews = [item for item in inventory.values() if item["HostConfig"]["NetworkMode"] == "host"]
         pair.require(len(previews) == 1, "Unexpected preview inventory")
@@ -70,14 +71,16 @@ def capture(root, config, directory, docker, web, expected_web, source_hashes):
                 if re.fullmatch("[0-9a-f]{64}", record.name):
                     plan = private_record(approvals, record.name)
                     for side, field in (("prior", "snapshot"), ("candidate", "candidateSnapshot")):
-                        if plan.get(side, {}).get("web") == expected_web and plan[field]["path"] == str(path):
+                        if side in plan and plan[field]["path"] == str(path) and (
+                                plan[side].get("web") == expected_web or (previous and
+                                plan[side].get("host") == previous["candidate"]["host"])):
                             matches.add((plan[field]["sha256"], plan[field]["effective"]))
             retained = path.read_bytes()
             pair.require(len(matches) == 1, "Unbound predecessor snapshot")
             retained_hash, effective_hash = matches.pop()
             pair.require(pair.digest(retained) == retained_hash, "Predecessor snapshot changed")
         live_env = dict(value.split("=", 1) for value in app["Config"]["Env"])
-        pair.require(live_env["RELEASE_SHA"] == expected_web["release"], "Unpaired predecessor")
+        pair.require(live_env["RELEASE_SHA"] == expected_web["release"] or previous, "Unpaired predecessor")
         env = {key: live_env[key] for key in ENV_KEYS if key in live_env}
         env.update(PATH="/usr/bin:/bin", HOME=str(Path.home()), COMPOSE_PROJECT_NAME=project,
                    BILI_RTC_APP_IMAGE=app["Config"]["Image"])
@@ -101,6 +104,7 @@ def capture(root, config, directory, docker, web, expected_web, source_hashes):
             snapshot = dict(path=str(path), sha256=pair.digest(raw), effective=pair.digest(rendered), caddySha256=caddy_hash)
             host.snapshots = [(str(wd), snapshot)]
             prior = host.identify({"app": [app], "caddy": [caddy]}, None)
+            pair.verify_previous_run(journal, dict(host=prior, web=expected_web))
             host.rollback_command(prior, snapshot)
             volumes = {}
             for service in ("app", "caddy"):
