@@ -32,9 +32,12 @@ compose() {
     --env-file "$server_config/compose.env" -f "$2/compose.yaml" -f "$2/compose.release.yaml" "${@:3}"
 }
 
+source scripts/release-compose.sh
+
 cleanup() {
   compose "$first" "$fixture/first" down --volumes >/dev/null 2>&1 || true
   docker image rm "$project-app:$first" "$project-app:$second" "$project-app:$third" >/dev/null 2>&1 || true
+  docker rm -f -v "$project-registry" >/dev/null 2>&1 || true
   rm -rf "$fixture"
 }
 trap cleanup EXIT
@@ -45,17 +48,28 @@ docker() {
 }
 export -f docker
 
-deploy() {
-  if ! HOME="$fixture/home" bash scripts/deploy-backend.sh "$2" "$1" "$api" "$web"; then
-    grep -Eio 'address already in use|container .* exited|container .* is unhealthy|not found|permission denied|network .* does not exist|port is already allocated|bind source path does not exist|cannot join.*' \
-      "$FIXTURE_DOCKER_ERROR" || true
-    compose "$1" "$2" ps --all --format json | jq -c '{Service, State, Health, ExitCode}' || true
-    compose "$1" "$2" logs --tail 30 app caddy | grep -Eio \
-      'E[A-Z]{3,}|ERR_[A-Z_]+|unable to open database file|database is locked|MODULE_NOT_FOUND|Cannot find module|TypeError|SyntaxError|ReferenceError|必须是 HTTPS 源地址|设置至少 16 字符|房间保留期限必须是正数|拆分部署需要不同' |
-      sort -u || true
-    exit 1
-  fi
-}
+# Publish on the fixture runner, then exercise digest placement and the same Compose activation.
+docker run -d --name "$project-registry" -p 127.0.0.1::5000 registry:2 >/dev/null
+registry=$(docker port "$project-registry" 5000/tcp)
+curl -fsS --retry 10 --retry-all-errors "http://$registry/v2/" >/dev/null
+
+deploy() (
+  export COMPOSE_PROJECT_NAME=$project RELEASE_SHA=$1
+  cd "$2"
+  local tag="$registry/$project:$1" ref
+  docker build --build-arg "RELEASE_SHA=$1" -t "$tag" .
+  docker push "$tag"
+  ref=$(docker image inspect --format '{{index .RepoDigests 0}}' "$tag")
+  [[ $ref == "$registry/$project@sha256:"* ]]
+  docker image rm "$tag"
+  docker pull "$ref"
+  local -a compose=(docker compose --project-name "$project" --env-file "$server_config/compose.env"
+                    -f compose.yaml -f compose.release.yaml)
+  pin_release_image "$ref"
+  "${compose[@]}" pull --policy missing caddy
+  activate_services "${compose[@]}"
+  [[ $(docker inspect --format '{{.Config.Image}}' "$("${compose[@]}" ps -q app)") == "$ref" ]]
+)
 
 check_https() {
   curl --fail --silent --show-error --retry 8 --retry-all-errors --retry-delay 1 \

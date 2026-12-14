@@ -45,6 +45,14 @@ require_owner_rtc_image() {
     fail 'RTC activation image or deployment daemon no longer matches the approved candidate.'
 }
 
+cached_release_image() {
+  local ref=$1 id=$2 platform=$3 actual
+  actual=$(docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}}' "$ref" 2>/dev/null) &&
+    [[ $actual == "$platform $id" || $actual == "$platform ${ref##*@}" ]] &&
+    docker image inspect --format '{{json .RepoDigests}}' "$ref" 2>/dev/null |
+      jq -e --arg ref "$ref" 'type == "array" and index($ref) != null' >/dev/null
+}
+
 prepare_rtc_release() {
   local approval="$config/rtc-release.json" root="${release%/*}" rollback_dir rollback_sha rollback_image
   local approval_bytes approval_digest approval_fields
@@ -83,15 +91,20 @@ prepare_rtc_release() {
       (.rollback.r2EnvSha256 == null or (.rollback.r2EnvSha256 | test("\\A[0-9a-f]{64}\\z")))) |
       [(.imageRef // "-"), (.imageId // "-"), .manifestSha256, (.bundleDir // "-"),
        .rollback.directory, .rollback.release, .rollback.image, .rollback.caddyImage, .rollback.roomsVolume,
-       .rollback.tlsVolume, .rollback.composeEnvSha256, (.rollback.r2EnvSha256 // "null")] | join("\t")
+       .rollback.tlsVolume, .rollback.composeEnvSha256, (.rollback.r2EnvSha256 // "null"),
+       (.unpackedBytes // "rtc"), (.compressedBytes // 4294967296)] | join("\t")
     ' 2>/dev/null) || fail 'RTC release approval does not match this release or rollback.'
   IFS=$'\t' read -r rtc_image_ref rtc_image_id rtc_manifest BILI_RTC_BUNDLE_HOST_DIR \
     rollback_dir rollback_sha rollback_image rollback_caddy_image rtc_rooms_volume \
-    rtc_tls_volume rollback_env_digest rollback_r2_digest < <(printf '%s\n' "$approval_fields")
-  if [[ $rtc_owner_activation == true ]]; then bind_owner_rtc_candidate; fi
+    rtc_tls_volume rollback_env_digest rollback_r2_digest rtc_unpacked rtc_compressed < <(printf '%s\n' "$approval_fields")
+  [[ ( $rtc_unpacked == rtc || $rtc_unpacked =~ ^[1-9][0-9]{0,10}$ ) && $rtc_compressed =~ ^[1-9][0-9]{0,10}$ ]] ||
+    fail 'Invalid approved image size.'
+  if [[ $rtc_owner_activation == true ]]; then
+    bind_owner_rtc_candidate
+    placement_space before || fail 'Insufficient image placement headroom.'
+  fi
   if [[ $rtc_image_ref == - ]]; then
     rtc_image_ref=
-    exec 7<&-
     [[ -d $BILI_RTC_BUNDLE_HOST_DIR && $(realpath -- "$BILI_RTC_BUNDLE_HOST_DIR" 2>/dev/null) == "$BILI_RTC_BUNDLE_HOST_DIR" ]] ||
       fail 'Approved RTC bundle directory is unavailable.'
     export BILI_RTC_BUNDLE_HOST_DIR
@@ -213,9 +226,19 @@ pull_rtc_candidate() (
     jq -es 'length == 1 and (.[0] | keys == ["auths"] and (.auths | keys == ["ghcr.io"] and
       (."ghcr.io".auth | type == "string" and length > 0)))' "$auth_file" >/dev/null 2>&1 ||
     fail 'Private GHCR pull configuration is unavailable.'
-  docker --config "$RTC_GHCR_DOCKER_CONFIG" pull --platform linux/amd64 "$rtc_image_ref" >/dev/null 2>&1 ||
-    fail 'Approved RTC image pull failed.'
-  rtc_read_matches "linux/amd64 $rtc_image_id" docker image inspect \
+  local platform=${1:-linux/amd64}
+  if [[ ${placement_size:-rtc} != 0 ]]; then
+    docker --config "$RTC_GHCR_DOCKER_CONFIG" pull --platform "$platform" "$rtc_image_ref" >/dev/null 2>&1 ||
+      fail 'Approved application image pull failed.'
+  fi
+  if [[ ${2:-} == ordinary ]]; then
+    local placed
+    placed=$(docker image inspect --format '{{.Id}}' "$rtc_image_ref") &&
+      [[ $placed == "$rtc_image_id" || $placed == "${rtc_image_ref##*@}" ]] ||
+      fail 'CI App image identity changed.'
+    rtc_image_id=$placed
+  fi
+  rtc_read_matches "$platform $rtc_image_id" docker image inspect \
     --format '{{.Os}}/{{.Architecture}} {{.Id}}' "$rtc_image_ref" 2>/dev/null &&
     docker image inspect --format '{{json .RepoDigests}}' "$rtc_image_id" 2>/dev/null |
       jq -e --arg ref "$rtc_image_ref" 'type == "array" and index($ref) != null' >/dev/null 2>&1 ||
@@ -230,6 +253,7 @@ check_rtc_candidate() {
       owner_rtc_store_matches || fail 'RTC activation daemon or image store changed before pulling.'
       # The pull helper compares daemon IDs. The approval still binds the OCI config digest.
       rtc_image_id=$rtc_owner_daemon_image_id pull_rtc_candidate
+      placement_space after || fail 'Cannot measure placed image.'
       require_owner_rtc_image
       candidate=$rtc_image_ref
     else
@@ -239,7 +263,7 @@ check_rtc_candidate() {
     exec 7<&-
     overlay=compose.rtc.registry.yaml
   else
-    candidate=$(docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}}' "$COMPOSE_PROJECT_NAME-app:$RELEASE_SHA" 2>/dev/null) ||
+    candidate=$(docker image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}}' "${app_ref:-${rtc_reuse_image:-$COMPOSE_PROJECT_NAME-app:$RELEASE_SHA}}" 2>/dev/null) ||
       fail 'RTC candidate App image is unavailable.'
     [[ $candidate =~ ^linux/arm64\ (sha256:[0-9a-f]{64})$ ]] ||
       fail 'RTC candidate is not an exact Linux ARM64 App image.'

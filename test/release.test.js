@@ -135,7 +135,10 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   function release(sha, failure, expected, variables = {}) {
     writeFileSync(stateFile, JSON.stringify({ ...readState(), snapshotDir: undefined, stages: [], failure }));
     const result = spawnSync('bash', ['-x', 'scripts/release.sh'], {
-      cwd: repo, env: { ...env, RELEASE_SHA: sha, ...variables }, encoding: 'utf8',
+      cwd: repo, env: { ...env, ...reader, RELEASE_SHA: sha,
+        BILI_APP_PUBLICATION: JSON.stringify({ sourceSha: sha, platform: 'linux/arm64', unpackedBytes: 134217728, compressedBytes: 67108864,
+          imageId: 'sha256:' + (readState().backend === sha ? '3' : '4').repeat(64), imageRef: 'ghcr.io/plutoless/bili-watch-party@sha256:' + sha.padEnd(64, '0') }),
+        ...variables }, encoding: 'utf8',
     });
     const output = result.stdout + result.stderr;
     assert.equal(/synthetic-ssh-key|synthetic-vercel-token|synthetic-password|synthetic-r2-|synthetic-rtc-|ghp_FixtureReaderToken|a{32}|b{32}/.test(output), false,
@@ -168,10 +171,16 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   assert.equal(release(first, 'stage-player', /候选网页 HTTPS/).backend, undefined);
   assert.equal(release(first, 'stage-rtc', /候选网页 HTTPS/).backend, undefined);
   assert.equal(release(first, 'candidate-project', /候选网页不属于配置的项目/).backend, undefined);
-  assert.equal(release(first, 'backend-build', /镜像构建或拉取失败/).backend, undefined);
+  assert.equal(release(first, '', /Missing or mismatched CI App publication/, { BILI_APP_PUBLICATION: '{}' }).backend, undefined);
+  const tooBig = JSON.stringify({ sourceSha: first, platform: 'linux/arm64', unpackedBytes: 99000000000, compressedBytes: 99000000000,
+    imageId: 'sha256:' + '4'.repeat(64), imageRef: 'ghcr.io/plutoless/bili-watch-party@sha256:' + first.padEnd(64, '0') });
+  // An unmeasurable image store fails closed before any pull, even on a large development machine.
+  const noSpace = release(first, 'store-missing', /Insufficient image placement headroom/, { BILI_APP_PUBLICATION: tooBig });
+  assert.ok(!noSpace.stages.includes('app-pull') && !noSpace.stages.includes('compose-up'));
+  assert.equal(release(first, 'app-pull', /Approved application image pull failed/).backend, undefined);
   assert.equal(release(first, 'compose-up', /Compose 启动或健康检查失败/).liveId, undefined);
   let state = release(first, '', undefined, { ...reader, AGORA_APP_ID: 'a'.repeat(32), AGORA_APP_CERTIFICATE: 'b'.repeat(32) });
-  assert.ok(!state.stages.includes('rtc-registry-reader-validation'));
+  assert.ok(state.stages.includes('app-pull') && !state.stages.includes('backend-build'));
   assert.equal(state.liveId, 'dpl_' + first);
   assert.equal(state.backend, first);
   assert.equal(state.r2EnvFile, null);
@@ -196,7 +205,7 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   }
   writeFileSync(stateFile, JSON.stringify(state));
   const custom = { DEPLOY_SSH_PORT: '2222', DEPLOY_SSH_KNOWN_HOSTS: '[ssh.fixture.test]:2222 ' + hostKey };
-  assert.equal(release(second, 'backend-build', /现有容器仍在运行/, custom).backend, first);
+  assert.equal(release(second, 'app-pull', /Approved application image pull failed/, custom).backend, first);
   assert.equal(release(second, 'backend-https', /后台 HTTPS.*未切换/, custom).liveId, 'dpl_' + first);
   state = release(second, 'promote', /HTTP 403 \(forbidden\)[\s\S]*网页当前版本未确认/, custom);
   assert.equal(state.liveId, 'dpl_' + first);
@@ -303,7 +312,7 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
     assert.ok(!state.stages.some(stage =>
       ['rtc-registry-reader-validation', 'rtc-registry-login', 'rtc-registry-pull', 'rtc-runtime'].includes(stage)));
   }
-  for (const credentials of [{}, { ...reader, GHCR_PULL_TOKEN: reader.GHCR_PULL_TOKEN + '\ninvalid' }]) {
+  for (const credentials of [{ GHCR_PULL_USERNAME: '', GHCR_PULL_TOKEN: '' }, { ...reader, GHCR_PULL_TOKEN: reader.GHCR_PULL_TOKEN + '\ninvalid' }]) {
     state = registryRelease('', /Private GHCR reader credential is unavailable/, registryApproval, credentials);
     assert.ok(!state.stages.includes('rtc-registry-reader-validation') && !state.stages.includes('rtc-registry-login'));
   }
@@ -318,7 +327,7 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   assert.ok(state.stages.includes('rtc-registry-login'));
   assert.ok(!state.stages.includes('rtc-registry-pull'));
   for (const [failure, expected] of [
-    ['rtc-registry-pull', /Approved RTC image pull failed/],
+    ['rtc-registry-pull', /Approved application image pull failed/],
     ...['digest', 'digest-missing', 'image', 'image-missing', 'platform'].map(part =>
       ['rtc-registry-' + part, /Pulled RTC image does not match the approved digest, image ID or Linux AMD64 platform/]),
   ]) {
@@ -387,7 +396,7 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   state = release(fourth, 'live-https', /网页当前版本未确认/, r2);
   assert.equal(state.backend, fourth);
   assert.equal(state.liveId, 'dpl_' + fourth);
-  assert.ok(state.stages.indexOf('check-current-web') < state.stages.indexOf('backend-build'));
+  assert.ok(state.stages.indexOf('check-current-web') < state.stages.indexOf('app-pull'));
   const overlayContents = Object.entries(r2).map(([key, value]) => key + '=' + value + '\n').join('');
   const rollbackFile = state.r2EnvFile;
   assert.equal(statSync(rollbackFile).mode & 0o777, 0o600);
@@ -462,7 +471,7 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   assert.ok(state.stages.includes('rtc-env-rotate'));
   assert.equal(JSON.stringify(state.runningMedia) === JSON.stringify(r2Rollback.runningMedia), true,
     'Changing the original CI R2 config after verification must not change enabled recreation');
-  assert.ok(state.stages.indexOf('backend-build') < state.stages.indexOf('rtc-runtime'));
+  assert.ok(state.stages.indexOf('app-pull') < state.stages.indexOf('rtc-runtime'));
   assert.ok(state.stages.indexOf('rtc-runtime') < state.stages.indexOf('compose-up'));
   assert.ok(state.stages.indexOf('rtc-running') < state.stages.indexOf('backend-https'));
   assert.equal(state.probedImage, state.runningImage);
@@ -483,7 +492,7 @@ test('interrupted RTC deployment stops and a later approved release can proceed'
   const approvals = join(root, '.config/bili-watch-party/rtc-pair-approvals');
   const journalRoot = join(root, '.local/share/bili-watch-party-deploy');
   for (const directory of [hostLib, approvals, journalRoot]) mkdirSync(directory, { recursive: true, mode: 0o700 });
-  for (const file of ['rtc_pair_host.py', 'rtc_pair_transport.py', 'rtc_pair_recovery.py']) {
+  for (const file of ['release_cleanup.py', 'rtc_pair_host.py', 'rtc_pair_transport.py', 'rtc_pair_recovery.py']) {
     copyFileSync('scripts/' + file, join(hostLib, file));
   }
   copyFileSync('test/rtc-pair-rehearsal-host.py', join(hostLib, 'rtc-pair-rehearsal-host.py'));

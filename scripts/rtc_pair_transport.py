@@ -78,7 +78,7 @@ def verify_qualification(directory, plan):
     return config
 
 
-def host_session(root, approval_dir, docker, *, allowed=OPERATIONS, writer=False, direct=None):
+def host_session(root, approval_dir, docker, *, allowed=OPERATIONS, writer=False, direct=None, after_commit=None):
     request = receive(sys.stdin.buffer)
     fields = {"operation", "generation", "release", "tree"} if request.get("operation") == "compare" else {"operation", "generation"}
     if writer:
@@ -160,6 +160,8 @@ def host_session(root, approval_dir, docker, *, allowed=OPERATIONS, writer=False
         except pair.AliasFenceRefused:
             send(sys.stdout.buffer, {"generation": generation, "verb": "fence-refused"})
             raise
+        if after_commit:
+            after_commit(plan["candidate"]["web"]["release"])
     done = {"generation": generation, "verb": "done"}
     if writer and op == "compare":
         done["backend"] = plan["prior"]["host"]["app"]["release"]

@@ -161,23 +161,48 @@ if [[ -z $receipt ]]; then
 fi
 
 phase=identity
-[[ $expected_manifest =~ ^[0-9a-f]{64}$ ]] || exit 1
-jq -e --arg sha "$GITHUB_SHA" --arg expectedManifest "$expected_manifest" '
-  .sourceSha == $sha and .platform == "linux/amd64" and .uid == 1000 and
-  .positive == "accepted" and .wrongDigest == "refused" and .playbackReceipts == true and
-  .manifestSha256 == $expectedManifest and
-  (.imageId | test("\\Asha256:[0-9a-f]{64}\\z")) and
-  (.manifestSha256 | test("\\A[0-9a-f]{64}\\z"))
-' "$receipt" >/dev/null
-id=$(jq -r .imageId "$receipt")
-manifest=$(jq -r .manifestSha256 "$receipt")
+if [[ $receipt == --app ]]; then
+  # Ordinary publication uses the same owner, package visibility and digest readback gates.
+  platform=$("${docker[@]}" version --format '{{.Server.Os}}/{{.Server.Arch}}')
+  [[ $platform == linux/amd64 || $platform == linux/arm64 ]]
+  "${docker[@]}" build --platform "$platform" --build-arg "RELEASE_SHA=$GITHUB_SHA" \
+    --label org.bili-watch-party.release="$GITHUB_SHA" --iidfile "$work/app.id" .
+  id=$(<"$work/app.id")
+  [[ $id =~ ^sha256:[0-9a-f]{64}$ ]]
+  app=$("${docker[@]}" run -d --pull=never --network none --env HOST_PASSWORD=ci-release-fixture-only "$id")
+  "${docker[@]}" exec "$app" node -e '
+    (async () => {
+      for (let i = 0; i < 30; i++) {
+        try { if ((await (await fetch("http://127.0.0.1:3000/api/release")).json()).sha === process.argv[1]) return } catch {}
+        await new Promise(r => setTimeout(r, 500))
+      }
+      process.exitCode = 1
+    })()' "$GITHUB_SHA"
+  "${docker[@]}" rm -f "$app"
+else
+  platform=linux/amd64
+  [[ $expected_manifest =~ ^[0-9a-f]{64}$ ]] || exit 1
+  jq -e --arg sha "$GITHUB_SHA" --arg expectedManifest "$expected_manifest" '
+    .sourceSha == $sha and .platform == "linux/amd64" and .uid == 1000 and
+    .positive == "accepted" and .wrongDigest == "refused" and .playbackReceipts == true and
+    .manifestSha256 == $expectedManifest and
+    (.imageId | test("\\Asha256:[0-9a-f]{64}\\z")) and
+    (.manifestSha256 | test("\\A[0-9a-f]{64}\\z"))
+  ' "$receipt" >/dev/null
+  id=$(jq -r .imageId "$receipt")
+  manifest=$(jq -r .manifestSha256 "$receipt")
+fi
 ref="$image:sha-$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-[[ $("${docker[@]}" image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}}' "$id") == "linux/amd64 $id" ]] || exit 1
+[[ $("${docker[@]}" image inspect --format '{{.Os}}/{{.Architecture}} {{.Id}}' "$id") == "$platform $id" ]] || exit 1
 "${docker[@]}" image inspect "$id" | jq -e '.[0].Config.Labels["org.opencontainers.image.source"] == null' >/dev/null
 "${docker[@]}" image tag "$id" "$ref"
 [[ $("${docker[@]}" image inspect --format '{{.Id}}' "$ref") == "$id" ]] || exit 1
 printf '%s\n' "$GHCR_PUBLISH_TOKEN" | "${docker[@]}" login ghcr.io --username "$owner" --password-stdin
 
+# A flattened export misses overwritten/deleted layer bytes. Measure each uncompressed
+# archive layer on the runner, including files hidden by later layers.
+size=$("${docker[@]}" image save "$id" | python3 scripts/image-layer-bytes.py)
+[[ $size =~ ^[1-9][0-9]{0,10}$ ]]
 phase=push
 main_current && check_destination || exit 1
 push_output=$("${docker[@]}" image push "$ref")
@@ -186,10 +211,18 @@ digest=$(sed -nE 's/^.*: digest: (sha256:[0-9a-f]{64}) size: [0-9]+$/\1/p' <<<"$
 
 phase=readback
 package_id=$(package_private "$expected") && repo_pull_denied || exit 1
-"${docker[@]}" manifest inspect "$image@$digest" | jq -e --arg id "$id" '
-  .schemaVersion == 2 and .config.digest == $id and (.layers | length > 0)
-' >/dev/null
+compressed=$("${docker[@]}" manifest inspect "$image@$digest" | jq -er --arg id "$id" '
+  select(.schemaVersion == 2 and .config.digest == $id and (.layers | length > 0)) |
+  [.layers[].size | select(type == "number" and . > 0)] | add')
+[[ $compressed =~ ^[1-9][0-9]{0,10}$ ]]
+if [[ $receipt == --app ]]; then
+  jq -cn --arg sourceSha "$GITHUB_SHA" --arg imageId "$id" --arg imageRef "$image@$digest" \
+    --arg platform "$platform" --argjson unpackedBytes "$size" --argjson compressedBytes "$compressed" \
+    '{$sourceSha,$imageId,$imageRef,$platform,$unpackedBytes,$compressedBytes}' | tee -a "$GITHUB_STEP_SUMMARY" >&3
+  exit 0
+fi
 result=$(jq -cn --arg sourceSha "$GITHUB_SHA" --arg imageId "$id" --arg manifestSha256 "$manifest" \
-  --arg imageRef "$image@$digest" --arg packageId "$package_id" '{$sourceSha,$imageId,$manifestSha256,$imageRef,$packageId}')
+  --arg imageRef "$image@$digest" --arg packageId "$package_id" --argjson unpackedBytes "$size" \
+  --argjson compressedBytes "$compressed" '{$sourceSha,$imageId,$manifestSha256,$imageRef,$packageId,$unpackedBytes,$compressedBytes}')
 printf '%s\n' "$result" >"${RUNNER_TEMP:?}/rtc-publication.json"
 printf 'rtc-image-published-v1 %s\n' "$result" | tee -a "${GITHUB_STEP_SUMMARY:?}" >&3

@@ -37,7 +37,10 @@ def commitment(binding):
 def validated(binding, files):
     trust.require(len(files) == 2 and all(0 < len(data) <= 2048 for data in files))
     build, pub = [json.loads(data, object_pairs_hook=trust.unique_object) for data in files]
-    trust.require(set(pub) == {"sourceSha", "imageId", "manifestSha256", "imageRef", "packageId"} and
+    sizes = {"unpackedBytes", "compressedBytes"}
+    if sizes.intersection(pub):
+        trust.require(all(type(pub.get(key)) is int and 0 < pub[key] < 10**11 for key in sizes))
+    trust.require(set(pub) - sizes == {"sourceSha", "imageId", "manifestSha256", "imageRef", "packageId"} and
                   pub["sourceSha"] == binding["head"] and pub["packageId"] == PACKAGE and
                   re.fullmatch("sha256:[0-9a-f]{64}", pub["imageId"]) and
                   re.fullmatch("[0-9a-f]{64}", pub["manifestSha256"]) and

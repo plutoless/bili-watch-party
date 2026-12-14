@@ -6,7 +6,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from rtc_candidate_snapshot import candidate_render
-from rtc_pair_recovery import private, read, require
+from rtc_pair_recovery import locked, private, read, require
 from rtc_pair_transport import private_record, receive, send, WebChannel
 from rtc_successor_plan import install, seal
 
@@ -31,7 +31,8 @@ def main(home):
     pin, data = seal(root, records, custody / ("cache-placement-" + generation + ".json"), stage,
                      raw.read_bytes(), web, lambda deployment: web.request("ready", deployment=deployment),
                      render, placement_sha256=request["placementSha256"], exclusive_writers=policy["exclusiveWriters"])
-    install(config / "rtc-pair-approvals", records, pin, data)
+    with locked(root):
+        install(config / "rtc-pair-approvals", records, pin, data)
     send(sys.stdout.buffer, {"generation": generation, "verb": "sealed", "digest": pin})
 
 

@@ -156,8 +156,9 @@ jobs:
           DEPLOY_SSH_KNOWN_HOSTS: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}
           DEPLOY_SSH_PORT: ${{ vars.DEPLOY_SSH_PORT }}
           BILI_RTC_RELEASE_APPROVAL_SHA256: ${{ secrets.BILI_RTC_RELEASE_APPROVAL_SHA256 }}
-          GHCR_PULL_USERNAME: ${{ secrets.BILI_RTC_RELEASE_APPROVAL_SHA256 != '' && !inputs.reuse_ghcr_publish_token && vars.GHCR_PULL_USERNAME || '' }}
-          GHCR_PULL_TOKEN: ${{ secrets.BILI_RTC_RELEASE_APPROVAL_SHA256 != '' && !inputs.reuse_ghcr_publish_token && secrets.GHCR_PULL_TOKEN || '' }}
+          BILI_APP_PUBLICATION: ${{ vars.BILI_APP_PUBLICATION }}
+          GHCR_PULL_USERNAME: ${{ !inputs.reuse_ghcr_publish_token && vars.GHCR_PULL_USERNAME || '' }}
+          GHCR_PULL_TOKEN: ${{ !inputs.reuse_ghcr_publish_token && secrets.GHCR_PULL_TOKEN || '' }}
           RTC_REUSE_GHCR_PUBLISH_TOKEN: ${{ inputs.reuse_ghcr_publish_token || 'false' }}
           GHCR_OWNER_PULL_TOKEN: ${{ github.event_name == 'workflow_dispatch' && inputs.reuse_ghcr_publish_token && secrets.BILI_RTC_RELEASE_APPROVAL_SHA256 != '' && secrets.GHCR_PUBLISH_TOKEN || '' }}
           AGORA_APP_ID: ${{ secrets.BILI_RTC_RELEASE_APPROVAL_SHA256 != '' && secrets.AGORA_APP_ID || '' }}
