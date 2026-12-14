@@ -1,13 +1,17 @@
 """Run the default dispatch coordinator against the managed layout on the disposable AMD64 Engine."""
 from contextlib import ExitStack
-import base64
 import importlib.util
 import json
 import os
 from pathlib import Path
 import shutil
+import runpy
+import sys
 import subprocess
 from unittest.mock import patch
+
+if __name__ == "__main__":
+    sys.path.insert(0, sys.argv.pop(1))
 
 import owner_release
 import rtc_cache_host
@@ -62,28 +66,19 @@ def rehearse_owner_update(root, journal, approvals, docker, image, ref, commit, 
     def command(args, **kwargs):
         if args[:2] == ["git", "rev-parse"]: return head+"\n"+tree+"\n"
         if args[:2] == ["git", "ls-remote"]: return head+"\trefs/heads/main\n"
+        if args[:2] == ["git", "show"]:
+            revision, path = args[2].split(":")
+            assert revision in (head, prior["web"]["release"])
+            return (source / path).read_bytes()
+        if args[:3] == ["git", "cat-file", "commit"]:
+            assert args[3] == head
+            return commit.encode()
         if args == ["bash", "scripts/release.sh", "--stage-web"]:
             assert kwargs["env"]["STAGE_PREDECESSOR"] == alias["id"]
             Path(kwargs["env"]["STAGE_WEB_HASHES"]).write_text("".join(v+"  "+k+"\n" for k,v in hashes.items()))
             events.append("stage")
             return candidate["web"]["id"]+"\n"
         return real_command(args, **kwargs)
-    def prepare(env, approval, sha, revision_tree, web, current, **keys):
-        current()
-        directory = config / "direct-123-fixture"
-        directory.mkdir()
-        raw = env["STAGE_APPROVAL"].encode()
-        request = dict(approval=base64.b64encode(raw).decode(), stage=approval["stage"], candidate=approval["candidate"],
-                       prior=approval["prior"], reader="plutoless", credential="publisher", token=env["CACHE_TOKEN"],
-                       commit=commit, composeHashes={"Caddyfile":pair.digest((wd/"Caddyfile").read_bytes())},
-                       serverHashes={k:"5"*64 for k in ("server","loader")})
-        # The local registry has already supplied the exact digest. Other fixtures exercise the private
-        # pull, loader, disk refusal and SSH callback framing. Run capture, seal and installation here.
-        with patch.object(rtc_cache_host, "place"), patch.object(web, "request", side_effect=lambda verb, deployment:
-                  web.immutable_ready(deployment)):
-            generation = rtc_direct_predecessor.prepare_direct(home, directory, docker, web, request, head=sha, tree=revision_tree)
-        events.append("placed")
-        return generation
     def promote(target):
         nonlocal alias
         assert target == candidate["web"] and pair.read(journal)["phase"] == "promoting"
@@ -108,14 +103,17 @@ def rehearse_owner_update(root, journal, approvals, docker, image, ref, commit, 
                                                                                 candidate["web"]["id"]:candidate["web"]}[d])
         replace(pair.VercelPair, "promote", side_effect=promote)
         replace(rtc_direct_tools, "deliver")
-        replace(writer.rtc_direct_coordinator, "prepare", side_effect=prepare)
+        def local_prepare(*args):
+            assert args[-1].endswith(f"/rtc_direct_predecessor.py\" {head} {tree} 123")
+            return ["env", "HOME="+str(home), sys.executable, "-B", __file__, str(source / "scripts"), head, tree, "123"]
+        replace(writer.rtc_direct_coordinator, "pinned_ssh", side_effect=local_prepare)
         # Use the exact private host program and stream protocol inside the already isolated namespace.
         replace(transport, "pinned_ssh", side_effect=lambda *a:["env", "HOME="+str(home), "bash", "-c", a[-1]])
         replace(rtc_live_checks, "backend", side_effect=lambda *_:events.append("backend"))
         replace(rtc_live_checks, "accepted", side_effect=accepted)
         owner_release.stage(env)
         writer.run(env)
-    assert events == ["stage", "placed", "backend", "promote", "live"]
+    assert events == ["stage", "backend", "promote", "live"]
     state = pair.read(journal)
     assert state["phase"] == "committed" and state["candidate"]["web"] == candidate["web"]
     assert state["candidate"]["host"]["app"]["ref"] == ref and inspect_preview() == preview_before
@@ -123,3 +121,24 @@ def rehearse_owner_update(root, journal, approvals, docker, image, ref, commit, 
     for name in ("app", "caddy"):
         assert state["candidate"]["host"][name]["mounts"] == prior["host"][name]["mounts"]
     print("Owner main staged, recreated and promoted the managed pair, kept configuration and retired the interrupted archive", flush=True)
+
+
+if __name__ == "__main__":
+    # This loopback registry already supplied the digest. The command fixture exercises token scopes,
+    # manifest, disk and loader failure cases. Exercise the complete SSH frame and placement journal here.
+    def fixture_reader(reader, token, credential):
+        assert (reader, token, credential) == ("plutoless", "synthetic", "publisher")
+    def already_placed(root, host, pub, image, login, token, check_before_pull):
+        check_before_pull()
+        assert pub["imageRef"] in json.loads(host.run("image", "inspect", pub["imageRef"]))[0]["RepoDigests"]
+    real_run = pair.ComposePair.run
+    def fixture_run(host, *args):
+        if args[0] == "run":
+            assert "--network" in args and args[args.index("--network")+1] == "none"
+            assert "--check-rtc-runtime --require-playback-receipts" in args[-5]
+            assert args[-3] == sys.argv[1]
+            return b""
+        return real_run(host, *args)
+    with patch.object(rtc_cache_host, "verify_reader", fixture_reader), patch.object(rtc_cache_host, "pull", already_placed), \
+         patch.object(pair.ComposePair, "run", fixture_run):
+        runpy.run_path(rtc_direct_predecessor.__file__, run_name="__main__")

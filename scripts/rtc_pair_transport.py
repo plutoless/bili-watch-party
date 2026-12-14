@@ -109,7 +109,7 @@ def host_session(root, approval_dir, docker, *, allowed=OPERATIONS, writer=False
     if direct is not None:
         approved_generation, head, tree, mode = direct
         pair.require(writer and generation == approved_generation and
-                     mode == "cutover" and
+                     mode in ("cutover", "owner-main") and
                      re.fullmatch("[0-9a-f]{40}", head) and re.fullmatch("[0-9a-f]{40}", tree) and
                      plan["candidate"]["host"]["app"]["release"] == plan["candidate"]["web"]["release"] == head and
                      plan["qualification"]["tree"] == tree, "Direct release approval mismatch")
@@ -131,6 +131,9 @@ def host_session(root, approval_dir, docker, *, allowed=OPERATIONS, writer=False
 
     guard = authorize if writer else None
     window = check_window if writer and direct is None else None
+    if direct and direct[-1] == "owner-main":
+        def window():
+            pair.require(web.request("current-main") is True, "Main advanced before cutover")
     if op == "compare":
         if writer:
             pair.require(request["apiOrigin"] == plan["stageReceipt"]["apiOrigin"], "Unapproved API origin")
@@ -162,7 +165,11 @@ def host_session(root, approval_dir, docker, *, allowed=OPERATIONS, writer=False
             raise
     done = {"generation": generation, "verb": "done"}
     if op == "promote" and after_commit:
-        done["cleanup"] = after_commit(plan["candidate"]["web"]["release"])
+        try:
+            done["cleanup"] = after_commit(plan["candidate"]["web"]["release"])
+        except Exception:
+            # The committed journal already records both verified revisions.
+            done["cleanup"] = "failed"
     if writer and op == "compare":
         done["backend"] = plan["prior"]["host"]["app"]["release"]
     send(sys.stdout.buffer, done)
@@ -179,12 +186,12 @@ def pinned_ssh(user, host, port, key, known_hosts, command):
             "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", user + "@" + host, command]
 
 
-def coordinate(operation, generation, prior_web, candidate_web, web, *, user, host, port, key, known_hosts, revision=None, writer=False, acceptance=None, api_origin=None, direct_mode=None):
+def coordinate(operation, generation, prior_web, candidate_web, web, *, user, host, port, key, known_hosts, revision=None, writer=False, acceptance=None, api_origin=None, direct_mode=None, current=None):
     pair.require(operation in OPERATIONS and re.fullmatch("[0-9a-f]{64}", generation), "Invalid operation")
     command = REMOTE
     if direct_mode is not None:
         head, tree = revision
-        pair.require(writer and direct_mode == "cutover" and
+        pair.require(writer and direct_mode in ("cutover", "owner-main") and
                      re.fullmatch("[0-9a-f]{40}", head) and re.fullmatch("[0-9a-f]{40}", tree),
                      "Invalid direct release command")
         command = (f'/usr/bin/python3 -IB "$HOME/.local/share/bili-watch-party-deploy/direct-tools/{head}/rtc_pair_host.py" '
@@ -209,6 +216,11 @@ def coordinate(operation, generation, prior_web, candidate_web, web, *, user, ho
                 verb = msg.get("verb")
                 if verb == "done" and writer and operation == "promote":
                     summary = msg.pop("cleanup", None)
+                    if summary == "failed":
+                        pair.require(msg == {"generation": generation, "verb": "done"}, "Unexpected cleanup reply")
+                        print(f"Release committed: backend {candidate_web['release']}, web {candidate_web['release']}. "
+                              "Artifact cleanup failed; measurements unconfirmed.", flush=True)
+                        raise RuntimeError("Post-release cleanup failed")
                     if summary is False or summary is None:
                         print("Release healthy; artifact cleanup unconfirmed. Operational acceptance is pending.")
                     else:
@@ -230,7 +242,11 @@ def coordinate(operation, generation, prior_web, candidate_web, web, *, user, ho
                     raise pair.AliasFenceRefused("Serving pair unconfirmed")
                 if verb == "done":
                     break
-                if verb == "accept":
+                if verb == "current-main":
+                    pair.require(direct_mode == "owner-main" and current, "Unexpected source check")
+                    current()
+                    result = True
+                elif verb == "accept":
                     pair.require(writer and operation == "promote" and acceptance, "Unexpected acceptance callback")
                     try:
                         acceptance(msg["checks"])
@@ -247,6 +263,8 @@ def coordinate(operation, generation, prior_web, candidate_web, web, *, user, ho
                 else:
                     pair.require(verb == "promote" and operation == "promote" and msg["target"] == candidate_web,
                                  "Unexpected web mutation")
+                    if direct_mode == "owner-main":
+                        current()
                     try:
                         web.promote(msg["target"])
                         result = True

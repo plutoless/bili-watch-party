@@ -27,7 +27,7 @@ def run(env, *, direct=False):
         head, tree = owner_release.dispatch(env)
         approval, raw = owner_release.staged_release(env, head, tree)
         env = dict(env, STAGE_APPROVAL=raw, CACHE_CREDENTIAL="publisher")
-        mode, direct, prepare_plan = "cutover", True, True
+        mode, direct, prepare_plan = "owner-main", True, True
     else:
         approval = json.loads(env["WRITER_APPROVAL"])
         head, tree = subprocess.check_output(["git", "rev-parse", "HEAD", "HEAD^{tree}"], text=True).splitlines()
@@ -69,7 +69,7 @@ def run(env, *, direct=False):
             return coordinate(operation,approval["generation"],prior,candidate,web,user=env["DEPLOY_SSH_USER"],
                        host=env["DEPLOY_SSH_HOST"],port=int(env["DEPLOY_SSH_PORT"] or 22),key=key,known_hosts=pins,
                        revision=(approval["head"], approval["tree"]) if direct else (head,tree),
-                       direct_mode=mode if direct else None, writer=True, api_origin=env.get("API_ORIGIN"), acceptance=lambda checks: rtc_live_checks.accepted(
+                       direct_mode=mode if direct else None, current=current, writer=True, api_origin=env.get("API_ORIGIN"), acceptance=lambda checks: rtc_live_checks.accepted(
                            env["API_ORIGIN"], candidate, checks))
         for operation in ("compare", "prepare", "recreate", "promote"):
             report(operation)

@@ -116,6 +116,8 @@ with TemporaryDirectory() as tmp:
         cache.retrieve(directory,head,tree,generation,81)
         assert verify.call_args.kwargs["current_main"] is False
         assert verify.call_args.kwargs["workflow_id"]==427756214
+        assert verify.call_args.kwargs["optional_skipped"] == ("historical_activation",)
+
         assert (directory/("cache-placement-"+generation+".json")).read_bytes()==exact
         try: cache.retrieve(directory,head,"0"*40,generation,81)
         except ValueError: pass

@@ -318,3 +318,24 @@ for actor in ("foreign", "plutoless"):
         except RuntimeError: assert actor == "foreign"
     assert calls == ([] if actor == "foreign" else ["compare", "prepare", "recreate", "promote"])
     assert delivery.call_count == int(actor == "plutoless")
+
+# Current main can advance after the coordinator starts its SSH operation and before the mutation.
+for op, callback in (("recreate", {"verb":"current-main"}), ("promote", {"verb":"promote", "target":candidate}),
+                     ("promote", {"verb":"done", "cleanup":"failed"})):
+    gen = "1"*64
+    reply = dict(callback, generation=gen)
+    process = MagicMock(stdin=io.BytesIO(), stdout=io.BytesIO(json.dumps(reply).encode()+b"\n"))
+    output = io.StringIO()
+    provider = Mock()
+    with patch.object(subprocess, "Popen") as ssh, patch.object(transport, "pinned_ssh"), redirect_stdout(output):
+        ssh.return_value.__enter__.return_value = process
+        try:
+            transport.coordinate(op, gen, prior_web, candidate, provider, user="fixture", host="fixture", port=22,
+                                 key=None, known_hosts=None, writer=True, direct_mode="owner-main", revision=(head,tree),
+                                 current=Mock(side_effect=RuntimeError("Main advanced")))
+        except RuntimeError as error:
+            assert str(error) == ("Post-release cleanup failed" if callback["verb"] == "done" else "Main advanced")
+        else: raise AssertionError("Unconfirmed release accepted")
+        provider.promote.assert_not_called()
+        if callback["verb"] == "done":
+            assert f"Release committed: backend {head}, web {head}" in output.getvalue()

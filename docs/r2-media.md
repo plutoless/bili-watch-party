@@ -54,9 +54,9 @@ Configure the backend in its private compose.env (0600), or use the following pr
 | `R2_ACCESS_KEY_ID` | Secret | Bucket-scoped S3 access key ID |
 | `R2_SECRET_ACCESS_KEY` | Secret | Bucket-scoped S3 secret access key |
 
-For CI, enter the two keys only as GitHub Actions `production` Environment secrets. Use Environment variables for the three non-secret values `MEDIA_ORIGIN`, `R2_ACCOUNT_ID`, and `R2_BUCKET`. The release sends the keys to the Vultr app over SSH. Vercel and the web build only need the public `MEDIA_ORIGIN` for media configuration.
+On the managed RTC installation, the routine owner release preserves the active private Compose snapshot, including its R2 settings. Use the production `MEDIA_ORIGIN` variable for the web CSP. Treat a bucket migration or credential rotation as a separate configuration change and preserve existing Rooms' access to their media.
 
-For initial CI setup, release MEDIA_ORIGIN alone before adding the four backend inputs and dispatching **Release production** on current main. CI checks the live CSP before enabling uploads. Leaving all four inputs empty preserves host settings. Before removing CI configuration, transfer the same bucket and media domain to the host or wait for affected Rooms to end.
+The historical SSH activation path accepted the four backend inputs from the production environment. For that path, release the media origin first, then provide the bucket and account as variables and the bucket-scoped keys as secrets. The web build needs only the public media origin.
 
 During the web-first release, check that the live page's `Content-Security-Policy` meta tag lists the exact `MEDIA_ORIGIN` in `media-src` before enabling backend uploads. Verify the live web and API revisions using the [release runbook](production-release.md#verify-deployed-revisions).
 

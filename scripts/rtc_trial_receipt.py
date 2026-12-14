@@ -130,7 +130,7 @@ def require_main(head):
 
 
 def verified_ciphertext(run_id, head, *, workflow=WORKFLOW, workflow_id=WORKFLOW_ID, job_name="metadata",
-                        current_main=True, skipped=(), artifact_prefix="rtc-trial-receipt", member=CIPHERTEXT,
+                        current_main=True, skipped=(), optional_skipped=(), artifact_prefix="rtc-trial-receipt", member=CIPHERTEXT,
                         steps=("Check the current main revision", "Install pinned age for receipt",
                                "Read bounded metadata over pinned SSH", "Check main before uploading receipt",
                                "Upload encrypted trial receipt")):
@@ -148,8 +148,10 @@ def verified_ciphertext(run_id, head, *, workflow=WORKFLOW, workflow_id=WORKFLOW
                 for key in ("repository", "head_repository")))
 
     jobs = github_json(f"actions/runs/{run_id}/attempts/1/jobs")
-    require(jobs["total_count"] == len(jobs["jobs"]) == 1 + len(skipped))
-    require(sorted(j["name"] for j in jobs["jobs"] if j["conclusion"] == "skipped") == sorted(skipped))
+    skipped_names = [j["name"] for j in jobs["jobs"] if j["conclusion"] == "skipped"]
+    expected = set(skipped) | (set(optional_skipped) & set(skipped_names))
+    require(jobs["total_count"] == len(jobs["jobs"]) == 1 + len(expected))
+    require(sorted(skipped_names) == sorted(expected))
     job, = [j for j in jobs["jobs"] if j["name"] == job_name]
     require(type(job["id"]) is int and job["id"] > 0 and job["name"] == job_name and
             job["run_id"] == run_id and job["run_attempt"] == 1 and
