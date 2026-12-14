@@ -94,7 +94,8 @@ with TemporaryDirectory() as tmp:
     labels = {direct.pair.PREFIX+"project.working_dir":str(wd), direct.pair.PREFIX+"project.config_files":",".join(paths)}
     def service(name):
         return dict(Id=name, HostConfig={"NetworkMode":"bridge"},Config=dict(Labels=labels,Image=name,
-                    Env=["RELEASE_SHA="+prior["release"], "BILI_RTC_RUNTIME=owned"]),
+                    Env=["RELEASE_SHA="+prior["release"], "BILI_RTC_RUNTIME=owned", "AGORA_APP_ID="+"a"*32,
+                         "AGORA_APP_CERTIFICATE="+"b"*32]),
                     Mounts=[dict(Destination="/data",Type="volume",Name=name)])
     app,caddy = service("app"),service("caddy")
     caddy_file = wd/"Caddyfile"
@@ -141,6 +142,12 @@ with TemporaryDirectory() as tmp:
         observed = direct.capture(root,config,storage,["docker"],web,prior,hashes)
         assert Path(observed["snapshot"]["path"]).read_bytes() == b"frozen prior"
         render.assert_not_called()
+        (storage/"predecessor.json").unlink()
+        app["Config"]["Env"].pop()
+        try: direct.capture(root,config,storage,["docker"],web,prior,hashes)
+        except RuntimeError as exc: assert str(exc) == "Serving RTC signing configuration unavailable"
+        else: raise AssertionError("Missing serving signer admitted")
+
 
     caddy_file.write_bytes(b"changed after admission")
     real = direct.pair.ComposePair("fixture", [])

@@ -81,6 +81,8 @@ def capture(root, config, directory, docker, web, expected_web, source_hashes):
             pair.require(pair.digest(retained) == retained_hash, "Predecessor snapshot changed")
         live_env = dict(value.split("=", 1) for value in app["Config"]["Env"])
         pair.require(live_env["RELEASE_SHA"] == expected_web["release"] or previous, "Unpaired predecessor")
+        pair.require(all(re.fullmatch("[0-9a-fA-F]{32}", live_env.get(key, "")) for key in
+                         ("AGORA_APP_ID", "AGORA_APP_CERTIFICATE")), "Serving RTC signing configuration unavailable")
         env = {key: live_env[key] for key in ENV_KEYS if key in live_env}
         env.update(PATH="/usr/bin:/bin", HOME=str(Path.home()), COMPOSE_PROJECT_NAME=project,
                    BILI_RTC_APP_IMAGE=app["Config"]["Image"])

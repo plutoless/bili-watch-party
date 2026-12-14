@@ -1,5 +1,6 @@
 """Protected single-generation writer. Window custody and the journal are enforced by the forced host command."""
 import json
+import owner_release
 import rtc_direct_coordinator
 import rtc_direct_tools
 import rtc_live_checks
@@ -22,19 +23,25 @@ def run(env, *, direct=False):
         print(f"Release {target_sha}: {step}. Last verified revisions: backend {backend}, web {web_revision}.", flush=True)
 
     report("verify approval and source")
-    approval = json.loads(env["WRITER_APPROVAL"])
-    head, tree = subprocess.check_output(["git", "rev-parse", "HEAD", "HEAD^{tree}"], text=True).splitlines()
-    mode = env["WRITER_MODE"]
-    prepare_plan = direct and "stage" in approval
-    require(mode == "cutover" and env["GITHUB_RUN_ATTEMPT"] == "1" and
-            int(env["GITHUB_RUN_NUMBER"]) == approval["dispatchNumber"] and mode == approval["operation"] and
-            env["GITHUB_SHA"] == head and (("generation" not in approval) if prepare_plan else re.fullmatch("[0-9a-f]{64}", approval["generation"])), "Dispatch refused")
-    if direct:
-        if env.get("DIRECT_ROUTE"):
-            require(approval.get("route") == env["DIRECT_ROUTE"] and "stage" in approval, "Unapproved direct dispatch")
-        require(env["GITHUB_EVENT_NAME"] == "workflow_dispatch" and env["GITHUB_REF"] == "refs/heads/main" and
-                env["GITHUB_REPOSITORY_ID"] == "1468252491" and env["GITHUB_ACTOR"] == "plutoless" and
-                env["GITHUB_TRIGGERING_ACTOR"] == "plutoless", "Direct writer requires owner dispatch")
+    if env["WRITER_MODE"] == "owner-main":
+        head, tree = owner_release.dispatch(env)
+        approval, raw = owner_release.staged_release(env, head, tree)
+        env = dict(env, STAGE_APPROVAL=raw, CACHE_CREDENTIAL="publisher")
+        mode, direct, prepare_plan = "cutover", True, True
+    else:
+        approval = json.loads(env["WRITER_APPROVAL"])
+        head, tree = subprocess.check_output(["git", "rev-parse", "HEAD", "HEAD^{tree}"], text=True).splitlines()
+        mode = env["WRITER_MODE"]
+        prepare_plan = direct and "stage" in approval
+        require(mode == "cutover" and env["GITHUB_RUN_ATTEMPT"] == "1" and
+                int(env["GITHUB_RUN_NUMBER"]) == approval["dispatchNumber"] and mode == approval["operation"] and
+                env["GITHUB_SHA"] == head and (("generation" not in approval) if prepare_plan else re.fullmatch("[0-9a-f]{64}", approval["generation"])), "Dispatch refused")
+        if direct:
+            if env.get("DIRECT_ROUTE"):
+                require(approval.get("route") == env["DIRECT_ROUTE"] and "stage" in approval, "Unapproved direct dispatch")
+            require(env["GITHUB_EVENT_NAME"] == "workflow_dispatch" and env["GITHUB_REF"] == "refs/heads/main" and
+                    env["GITHUB_REPOSITORY_ID"] == "1468252491" and env["GITHUB_ACTOR"] == "plutoless" and
+                    env["GITHUB_TRIGGERING_ACTOR"] == "plutoless", "Direct writer requires owner dispatch")
     prior, candidate = approval["prior"], approval["candidate"]
     def current():
         require(subprocess.check_output(["git", "ls-remote", "--exit-code", "origin", "refs/heads/main"],
@@ -85,10 +92,16 @@ def run(env, *, direct=False):
 
 if __name__ == "__main__":
     try:
-        mode = os.environ["WRITER_MODE"]
+        env = dict(os.environ)
+        # Git, SSH and public HTTPS probes inherit only the process environment.
+        # The writer passes each credential explicitly to its authenticated endpoint.
+        for name in ("CACHE_TOKEN", "VERCEL_TOKEN", "VERCEL_AUTOMATION_BYPASS_SECRET", "DEPLOY_SSH_KEY",
+                     "RTC_SUCCESSOR_WRITER_KEY", "WRITER_APPROVAL", "STAGE_APPROVAL"):
+            os.environ.pop(name, None)
+        mode = env["WRITER_MODE"]
         if mode == "direct-cutover":
-            run(dict(os.environ, WRITER_MODE="cutover", DIRECT_ROUTE=mode), direct=True)
+            run(dict(env, WRITER_MODE="cutover", DIRECT_ROUTE=mode), direct=True)
         else:
-            run(os.environ)
+            run(env)
     except Exception:
         raise SystemExit("Release stopped at the reported step. Current state unconfirmed; retry through the release workflow.") from None

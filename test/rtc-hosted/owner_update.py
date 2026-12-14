@@ -1,0 +1,125 @@
+"""Run the default dispatch coordinator against the managed layout on the disposable AMD64 Engine."""
+from contextlib import ExitStack
+import base64
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+from unittest.mock import patch
+
+import owner_release
+import rtc_cache_host
+import rtc_direct_predecessor
+import rtc_direct_tools
+import rtc_live_checks
+import rtc_pair_recovery as pair
+import rtc_pair_transport as transport
+from rtc_trial_receipt import write_private_bytes
+
+
+def rehearse_owner_update(root, journal, approvals, docker, image, ref, commit, tree, prior, snapshot, candidate,
+                          preview_before, inspect_preview):
+    head = image["sourceSha"]
+    home, source = Path.home(), Path(os.environ["SOURCE"])
+    config, deploy = approvals.parent, journal.parent
+    (config / "compose-project").write_text(prior["host"]["project"])
+    (config / "compose.env").write_text("HOST_PASSWORD=fixture-only\n")
+    (deploy / "r2-config").mkdir()
+    wd = Path(prior["host"]["app"]["directory"])
+    r2 = deploy / "r2-config" / (wd.name + ".env")
+    r2.write_text("R2_BUCKET=fixture\n")
+    for name in rtc_direct_predecessor.COMPOSE_FILES:
+        shutil.copyfile(source / name, wd / name)
+    (config / "rtc-release.json").write_text(json.dumps(dict(release=prior["web"]["release"], rollback=dict(directory=str(wd)))))
+    plan = dict(prior=prior, candidate=prior, snapshot=snapshot, candidateSnapshot=snapshot)
+    payload = json.dumps(plan).encode()
+    pin = pair.digest(payload)
+    write_private_bytes(approvals / pin, payload)
+    pair.durable(journal, dict(plan, generation=pin, phase="committed"))
+    retained = {path:path.read_bytes() for path in [r2, config / "compose.env", Path(snapshot["path"]), wd / "Caddyfile"]}
+    archive = deploy / ".rtc-archive.12345678"
+    archive.write_bytes(b"interrupted project archive")
+
+    stage = root / "owner-runner"
+    stage.mkdir()
+    published = dict(image, imageRef=ref, packageId="17650960", unpackedBytes=10000000, compressedBytes=3000000)
+    (stage / "rtc-image-receipt.json").write_text(json.dumps(dict(image, platform="linux/amd64", uid=1000,
+                                                                  positive="accepted", wrongDigest="refused", playbackReceipts=True)))
+    (stage / "rtc-publication.json").write_text(json.dumps(published))
+    env = dict(RUNNER_TEMP=str(stage), WRITER_MODE="owner-main", GITHUB_RUN_ID="123", GITHUB_SHA=head, RELEASE_SHA=head,
+               GITHUB_RUN_ATTEMPT="1", GITHUB_ACTOR="plutoless", GITHUB_TRIGGERING_ACTOR="plutoless",
+               GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REPOSITORY_ID="1468252491", GITHUB_REPOSITORY="plutoless/bili-watch-party",
+               GITHUB_REF="refs/heads/main", VERCEL_ORG_ID="team_fixture", VERCEL_PROJECT_ID=prior["web"]["project"],
+               WEB_ORIGIN=prior["web"]["origin"], API_ORIGIN="https://api.fixture.test", VERCEL_TOKEN="synthetic",
+               VERCEL_AUTOMATION_BYPASS_SECRET="", DEPLOY_SSH_HOST="localhost", DEPLOY_SSH_USER="root",
+               DEPLOY_SSH_PORT="2222", DEPLOY_SSH_KEY="synthetic", DEPLOY_SSH_KNOWN_HOSTS="synthetic", CACHE_TOKEN="synthetic")
+    alias = prior["web"]
+    events = []
+    hashes = {k:"0"*64 for k in ("index.html", "xgplayer.js", "assets/entry-a.js", "assets/room-rtc-b.js")}
+    real_command = subprocess.check_output
+    def command(args, **kwargs):
+        if args[:2] == ["git", "rev-parse"]: return head+"\n"+tree+"\n"
+        if args[:2] == ["git", "ls-remote"]: return head+"\trefs/heads/main\n"
+        if args == ["bash", "scripts/release.sh", "--stage-web"]:
+            assert kwargs["env"]["STAGE_PREDECESSOR"] == alias["id"]
+            Path(kwargs["env"]["STAGE_WEB_HASHES"]).write_text("".join(v+"  "+k+"\n" for k,v in hashes.items()))
+            events.append("stage")
+            return candidate["web"]["id"]+"\n"
+        return real_command(args, **kwargs)
+    def prepare(env, approval, sha, revision_tree, web, current, **keys):
+        current()
+        directory = config / "direct-123-fixture"
+        directory.mkdir()
+        raw = env["STAGE_APPROVAL"].encode()
+        request = dict(approval=base64.b64encode(raw).decode(), stage=approval["stage"], candidate=approval["candidate"],
+                       prior=approval["prior"], reader="plutoless", credential="publisher", token=env["CACHE_TOKEN"],
+                       commit=commit, composeHashes={"Caddyfile":pair.digest((wd/"Caddyfile").read_bytes())},
+                       serverHashes={k:"5"*64 for k in ("server","loader")})
+        # The local registry has already supplied the exact digest. Other fixtures exercise the private
+        # pull, loader, disk refusal and SSH callback framing. Run capture, seal and installation here.
+        with patch.object(rtc_cache_host, "place"), patch.object(web, "request", side_effect=lambda verb, deployment:
+                  web.immutable_ready(deployment)):
+            generation = rtc_direct_predecessor.prepare_direct(home, directory, docker, web, request, head=sha, tree=revision_tree)
+        events.append("placed")
+        return generation
+    def promote(target):
+        nonlocal alias
+        assert target == candidate["web"] and pair.read(journal)["phase"] == "promoting"
+        alias = target
+        events.append("promote")
+    def accepted(api, target, checks):
+        assert alias == target == candidate["web"] and checks == dict(apiOrigin=api, webHashes=hashes)
+        events.append("live")
+
+    module = importlib.util.spec_from_file_location("writer", source / "scripts/write-rtc-successor.py")
+    writer = importlib.util.module_from_spec(module)
+    module.loader.exec_module(writer)
+    tools = deploy / "direct-tools" / head
+    tools.mkdir(parents=True)
+    for name in rtc_direct_tools.MODULES:
+        shutil.copyfile(source / "scripts" / name, tools / name)
+    with ExitStack() as scope:
+        def replace(obj, name, **kw): return scope.enter_context(patch.object(obj, name, **kw))
+        replace(subprocess, "check_output", side_effect=command)
+        replace(pair.VercelPair, "observe", side_effect=lambda:alias)
+        replace(pair.VercelPair, "immutable_ready", side_effect=lambda d, *_: {prior["web"]["id"]:prior["web"],
+                                                                                candidate["web"]["id"]:candidate["web"]}[d])
+        replace(pair.VercelPair, "promote", side_effect=promote)
+        replace(rtc_direct_tools, "deliver")
+        replace(writer.rtc_direct_coordinator, "prepare", side_effect=prepare)
+        # Use the exact private host program and stream protocol inside the already isolated namespace.
+        replace(transport, "pinned_ssh", side_effect=lambda *a:["env", "HOME="+str(home), "bash", "-c", a[-1]])
+        replace(rtc_live_checks, "backend", side_effect=lambda *_:events.append("backend"))
+        replace(rtc_live_checks, "accepted", side_effect=accepted)
+        owner_release.stage(env)
+        writer.run(env)
+    assert events == ["stage", "placed", "backend", "promote", "live"]
+    state = pair.read(journal)
+    assert state["phase"] == "committed" and state["candidate"]["web"] == candidate["web"]
+    assert state["candidate"]["host"]["app"]["ref"] == ref and inspect_preview() == preview_before
+    assert all(path.read_bytes() == data for path, data in retained.items()) and not archive.exists()
+    for name in ("app", "caddy"):
+        assert state["candidate"]["host"][name]["mounts"] == prior["host"][name]["mounts"]
+    print("Owner main staged, recreated and promoted the managed pair, kept configuration and retired the interrupted archive", flush=True)
