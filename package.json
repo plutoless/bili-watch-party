@@ -8,6 +8,7 @@
     "build:web": "node scripts/build-web.js",
     "lint:web": "eslint web/src --max-warnings=0",
     "typecheck:web": "tsc -p web/tsconfig.json",
+    "test:browser:room": "npm run build:web:local && node --test test/mounted-room-browser.test.js",
     "test:browser:host": "node --test test/host-candidate-browser.test.js",
     "test:release": "node --test test/release.test.js",
     "test:release:compose": "bash test/compose-release.sh",
