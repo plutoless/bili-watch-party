@@ -53,13 +53,18 @@ test('release jobs route main pushes and protected manual dispatches', () => {
   assert.match(workflow, /^on:\n  push:\n    branches: \[main\]\n  workflow_dispatch:/m);
 });
 
-test('verification selects the landed SHA and preserves the pinned manual release', () => {
+test('push verification and manual deployment select the expected release SHA', () => {
   const workflow = readFileSync('.github/workflows/release.yml', 'utf8');
-  const expression = workflow.match(/^      RELEASE_SHA: \$\{\{ (.+) \}\}$/m)[1];
-  const releaseSha = Function('github', 'inputs', 'return (' + expression + ')');
   const sha = 'a'.repeat(40);
-  assert.equal(releaseSha({ event_name: 'push', event: {}, sha }, {}), sha);
-  assert.equal(releaseSha({ event_name: 'workflow_dispatch', sha }, {}), sha);
-  assert.equal(releaseSha({ event_name: 'workflow_dispatch', sha }, { reuse_ghcr_publish_token: true }),
-    '1ca1d5d51b844999d0be62986e5b000e7071e46c');
+  const [verify, deploy] = workflow.split('\n  deploy:\n');
+  function releaseSha(job, event_name, inputs = {}) {
+    const expression = job.match(/^ +RELEASE_SHA: \$\{\{ (.+) \}\}$/m)[1];
+    return Function('github', 'inputs', 'return (' + expression + ')')({ event_name, sha }, inputs);
+  }
+  assert.equal(releaseSha(verify, 'push'), sha);
+  for (const job of [verify, deploy]) {
+    assert.equal(releaseSha(job, 'workflow_dispatch'), sha);
+    assert.equal(releaseSha(job, 'workflow_dispatch', { reuse_ghcr_publish_token: true }),
+      '1ca1d5d51b844999d0be62986e5b000e7071e46c');
+  }
 });

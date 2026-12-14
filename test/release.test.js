@@ -76,6 +76,7 @@ test('release comparison trusts the landed merge and rejects uncertain or non-do
   git('commit', '--amend', '-q', '--no-edit');
   trackMain();
   classify(head(), base, /outside the regular Markdown allowlist/);
+  git('restore', '--source', prHead, '--staged', '--worktree', 'README.md');
   write('README.md\nunlisted');
   git('add', '.');
   git('commit', '--amend', '-q', '--no-edit');
