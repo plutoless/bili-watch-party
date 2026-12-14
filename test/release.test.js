@@ -12,8 +12,8 @@ test('release comparison trusts the landed merge and rejects uncertain or non-do
   t.after(() => rmSync(repo, { recursive: true, force: true }));
   const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
   const classifier = fileURLToPath(new URL('../scripts/release-change.js', import.meta.url));
-  function classify(landed, prHead, pattern, status = 1, event = 'pull_request_target') {
-    const result = spawnSync(process.execPath, [classifier, 'merged-pr', event, landed, prHead], {
+  function classify(landed, before, pattern, status = 1, event = 'push') {
+    const result = spawnSync(process.execPath, [classifier, 'main-push', event, landed, before], {
       cwd: repo, encoding: 'utf8',
     });
     assert.equal(result.status, status, result.stdout + result.stderr);
@@ -40,39 +40,56 @@ test('release comparison trusts the landed merge and rejects uncertain or non-do
   git('merge', '-q', '--no-ff', '-m', 'Land docs', prHead);
   const docsMerge = head();
   trackMain();
-  classify(docsMerge, prHead, /verified docs-only/, 0);
-  classify(docsMerge, prHead, /manual release/, 1, 'workflow_dispatch');
-  classify(docsMerge, base, /unproven merge boundary/);
+  classify(docsMerge, base, /verified docs-only/, 0);
+  classify(docsMerge, base, /manual release/, 1, 'workflow_dispatch');
+  classify(docsMerge, prHead, /unproven merge boundary/);
   classify(docsMerge, '', /missing or invalid/);
-  classify(prHead, prHead, /off main/);
+  classify(prHead, base, /off main/);
+
+  git('checkout', '-qb', 'batch', base);
+  write('server.js');
+  const code = commit('Earlier code in the same push');
+  git('merge', '-q', '--no-ff', '-m', 'Land docs after code', prHead);
+  trackMain();
+  classify(head(), code, /verified docs-only/, 0);
+  classify(head(), base, /unproven merge boundary/);
+
+  // The net tree is docs-only, but the extra parent makes the boundary ambiguous.
+  const octopus = git('commit-tree', docsMerge + '^{tree}', '-p', base, '-p', prHead, '-p', code, '-m', 'Octopus');
+  git('update-ref', 'refs/remotes/origin/main', octopus);
+  classify(octopus, base, /unproven merge boundary/);
 
   git('checkout', '-qb', 'other-main', base);
   git('merge', '-q', '--squash', prHead);
   const squash = commit('Squash or rebase tip');
   trackMain();
-  classify(squash, prHead, /unproven merge boundary/);
+  classify(squash, base, /unproven merge boundary/);
 
   git('checkout', '-qb', 'mixed-main', base);
   git('merge', '-q', '--no-ff', '--no-commit', prHead);
   write('package.json', '{}\n');
   const mixed = commit('Land docs plus runtime dependency change');
   trackMain();
-  classify(mixed, prHead, /outside the regular Markdown allowlist/);
+  classify(mixed, base, /outside the regular Markdown allowlist/);
   git('rm', '-q', 'package.json');
+  git('update-index', '--chmod=+x', 'README.md');
+  git('commit', '--amend', '-q', '--no-edit');
+  trackMain();
+  classify(head(), base, /outside the regular Markdown allowlist/);
   write('README.md\nunlisted');
   git('add', '.');
   git('commit', '--amend', '-q', '--no-edit');
   trackMain();
-  classify(head(), prHead, /outside the regular Markdown allowlist/);
+  classify(head(), base, /outside the regular Markdown allowlist/);
   git('update-ref', '-d', 'refs/remotes/origin/main');
-  classify(mixed, prHead, /Git evidence unavailable/, 2);
+  classify(mixed, base, /Git evidence unavailable/, 2);
 
   git('checkout', '-qb', 'empty-main', base);
   const emptyHead = commit('Empty PR');
   git('checkout', '-q', '--detach', base);
   git('merge', '-q', '--no-ff', '-m', 'Land empty PR', emptyHead);
   trackMain();
-  classify(head(), emptyHead, /empty change/);
+  classify(head(), base, /empty change/);
 });
 
 test('production release on isolated Git, SSH, Compose and Vercel command boundaries', t => {

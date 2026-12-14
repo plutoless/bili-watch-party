@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
-test('web stage dispatch cannot select any other release job', () => {
+test('release jobs route main pushes and protected manual dispatches', () => {
   const workflow = readFileSync('.github/workflows/release.yml', 'utf8');
   const stageJob = workflow.split('\n  stage_successor_web:\n')[1].split('\n  successor_writer:\n')[0];
   assert.match(stageJob, /^          VERCEL_TOKEN: \$\{\{ secrets\.VERCEL_TOKEN \}\}$/m);
@@ -10,7 +10,7 @@ test('web stage dispatch cannot select any other release job', () => {
   assert.deepEqual(conditions.map(match => match[1]), ['verify', 'deploy', 'pull_preflight', 'compare_successor', 'stage_successor_web', 'successor_writer', 'cache_successor']);
   const github = { event_name: 'workflow_dispatch', sha: 'a'.repeat(40), ref: 'refs/heads/main',
     repository: 'plutoless/bili-watch-party', actor: 'plutoless', triggering_actor: 'plutoless', run_attempt: 1,
-    event: { pull_request: { merged: true, base: { ref: 'main' } } } };
+    event: {} };
   function selected(inputs, changes = {}) {
     return conditions.filter(([, , folded, inline]) =>
       Function('github', 'inputs', 'needs', 'vars', 'return (' + (folded || inline) + ')')(
@@ -44,5 +44,22 @@ test('web stage dispatch cannot select any other release job', () => {
   for (const change of [{ run_attempt: 2 }, { actor: 'other' }, { triggering_actor: 'other' },
     { ref: 'refs/heads/other' }, { event_name: 'pull_request_target' }]) assert.deepEqual(selected(stage, change), []);
   assert.deepEqual(selected({ stage_successor_web: 'b'.repeat(40) }), []);
-  assert.deepEqual(selected({}, { event_name: 'pull_request_target' }), ['verify']);
+  assert.deepEqual(selected({}, { event_name: 'push', event: { before: 'b'.repeat(40) } }), ['verify']);
+  assert.deepEqual(selected({}, { event_name: 'push', ref: 'refs/heads/other' }), []);
+  assert.deepEqual(selected({}, { event_name: 'pull_request_target' }), []);
+  assert.deepEqual(selected({}), ['verify', 'deploy']);
+  assert.deepEqual(selected({ reuse_ghcr_publish_token: true }), ['verify', 'deploy']);
+  assert.deepEqual(selected({ reuse_ghcr_publish_token: true }, { actor: 'other' }).filter(job => job === 'verify'), []);
+  assert.match(workflow, /^on:\n  push:\n    branches: \[main\]\n  workflow_dispatch:/m);
+});
+
+test('verification selects the landed SHA and preserves the pinned manual release', () => {
+  const workflow = readFileSync('.github/workflows/release.yml', 'utf8');
+  const expression = workflow.match(/^      RELEASE_SHA: \$\{\{ (.+) \}\}$/m)[1];
+  const releaseSha = Function('github', 'inputs', 'return (' + expression + ')');
+  const sha = 'a'.repeat(40);
+  assert.equal(releaseSha({ event_name: 'push', event: {}, sha }, {}), sha);
+  assert.equal(releaseSha({ event_name: 'workflow_dispatch', sha }, {}), sha);
+  assert.equal(releaseSha({ event_name: 'workflow_dispatch', sha }, { reuse_ghcr_publish_token: true }),
+    '1ca1d5d51b844999d0be62986e5b000e7071e46c');
 });

@@ -1,9 +1,8 @@
 name: Release production
 
 on:
-  pull_request_target:
+  push:
     branches: [main]
-    types: [closed]
   workflow_dispatch:
     inputs:
       cache_successor:
@@ -51,12 +50,9 @@ permissions:
 
 jobs:
   verify:
-    # Fork PR closures use this trusted workflow. Never check out the PR head.
     if: >-
       !inputs.cache_successor && !inputs.successor_writer && !inputs.stage_successor_web && !inputs.inspect_successor && (!inputs.pull_preflight && !inputs.pull_cache_observation && !inputs.cached_loader_preflight && !inputs.cached_loader_first_start_diagnostic) && (
-      (github.event_name == 'pull_request_target' &&
-       github.event.pull_request.merged == true &&
-       github.event.pull_request.base.ref == 'main') ||
+      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
        (!inputs.reuse_ghcr_publish_token || (github.repository == 'plutoless/bili-watch-party' &&
         github.actor == 'plutoless' && github.triggering_actor == 'plutoless'))))
@@ -65,7 +61,7 @@ jobs:
     outputs:
       docs_only: ${{ steps.classify.outputs.docs_only }}
     env:
-      RELEASE_SHA: ${{ github.event_name == 'workflow_dispatch' && (inputs.reuse_ghcr_publish_token && '1ca1d5d51b844999d0be62986e5b000e7071e46c' || github.sha) || github.event.pull_request.merge_commit_sha }}
+      RELEASE_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.reuse_ghcr_publish_token && '1ca1d5d51b844999d0be62986e5b000e7071e46c' || github.sha }}
       API_ORIGIN: https://api-watch.example.org
     steps:
       - uses: actions/setup-node@v6
@@ -84,12 +80,12 @@ jobs:
         continue-on-error: true
         env:
           EVENT_NAME: ${{ github.event_name }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
           CLASSIFIER_SOURCE: ${{ steps.classifier_source.outcome }}
         run: |
           if [[ "$CLASSIFIER_SOURCE" != success ]]; then
             printf '%s\n' 'Release comparison: trusted classifier checkout unavailable.'
-          elif node scripts/release-change.js merged-pr "$EVENT_NAME" "$RELEASE_SHA" "$PR_HEAD_SHA"; then
+          elif node scripts/release-change.js main-push "$EVENT_NAME" "$RELEASE_SHA" "$PUSH_BEFORE"; then
             printf '%s\n' 'docs_only=true' >> "$GITHUB_OUTPUT"
           fi
       - uses: actions/checkout@v6
@@ -138,7 +134,7 @@ jobs:
           esac
       - uses: actions/checkout@v6
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.sha || github.event.pull_request.merge_commit_sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@v6
@@ -149,7 +145,7 @@ jobs:
       - name: Release backend then web
         run: bash scripts/release.sh
         env:
-          RELEASE_SHA: ${{ github.event_name == 'workflow_dispatch' && (inputs.reuse_ghcr_publish_token && '1ca1d5d51b844999d0be62986e5b000e7071e46c' || github.sha) || github.event.pull_request.merge_commit_sha }}
+          RELEASE_SHA: ${{ github.event_name == 'workflow_dispatch' && inputs.reuse_ghcr_publish_token && '1ca1d5d51b844999d0be62986e5b000e7071e46c' || github.sha }}
           DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
           DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
