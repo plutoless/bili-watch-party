@@ -165,7 +165,7 @@ if [[ $receipt == --app ]]; then
   # Ordinary publication uses the same owner, package visibility and digest readback gates.
   platform=$("${docker[@]}" version --format '{{.Server.Os}}/{{.Server.Arch}}')
   [[ $platform == linux/amd64 || $platform == linux/arm64 ]]
-  "${docker[@]}" build --platform "$platform" --build-arg "RELEASE_SHA=$GITHUB_SHA" \
+  "${docker[@]}" build --provenance=false --platform "$platform" --build-arg "RELEASE_SHA=$GITHUB_SHA" \
     --label org.bili-watch-party.release="$GITHUB_SHA" --iidfile "$work/app.id" .
   id=$(<"$work/app.id")
   [[ $id =~ ^sha256:[0-9a-f]{64}$ ]]
@@ -201,22 +201,29 @@ printf '%s\n' "$GHCR_PUBLISH_TOKEN" | "${docker[@]}" login ghcr.io --username "$
 
 # A flattened export misses overwritten/deleted layer bytes. Measure each uncompressed
 # archive layer on the runner, including files hidden by later layers.
-size=$("${docker[@]}" image save --platform "$platform" "$id" | python3 scripts/image-layer-bytes.py)
-[[ $size =~ ^[1-9][0-9]{0,10}$ ]]
+measurement=$("${docker[@]}" image save --platform "$platform" "$id" | python3 scripts/image-layer-bytes.py)
+read -r size config_id <<<"$measurement"
+[[ $size =~ ^[1-9][0-9]{0,10}$ && $config_id =~ ^sha256:[0-9a-f]{64}$ ]]
+push_args=()
+if [[ $receipt == --app ]]; then
+  push_args=(--platform "$platform")
+else
+  [[ $config_id == "$id" ]]  # The RTC build receipt binds the original OCI config.
+fi
 phase=push
 main_current && check_destination || exit 1
-push_output=$("${docker[@]}" image push "$ref")
+push_output=$("${docker[@]}" image push "${push_args[@]}" "$ref")
 digest=$(sed -nE 's/^.*: digest: (sha256:[0-9a-f]{64}) size: [0-9]+$/\1/p' <<<"$push_output")
 [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || exit 1
 
 phase=readback
 package_id=$(package_private "$expected") && repo_pull_denied || exit 1
-compressed=$("${docker[@]}" manifest inspect "$image@$digest" | jq -er --arg id "$id" '
+compressed=$("${docker[@]}" manifest inspect "$image@$digest" | jq -er --arg id "$config_id" '
   select(.schemaVersion == 2 and .config.digest == $id and (.layers | length > 0) and
     all(.layers[].size; type == "number" and . > 0 and . == floor)) | [.layers[].size] | add')
 [[ $compressed =~ ^[1-9][0-9]{0,10}$ ]]
 if [[ $receipt == --app ]]; then
-  jq -cn --arg sourceSha "$GITHUB_SHA" --arg imageId "$id" --arg imageRef "$image@$digest" \
+  jq -cn --arg sourceSha "$GITHUB_SHA" --arg imageId "$config_id" --arg imageRef "$image@$digest" \
     --arg platform "$platform" --argjson unpackedBytes "$size" --argjson compressedBytes "$compressed" \
     '{$sourceSha,$imageId,$imageRef,$platform,$unpackedBytes,$compressedBytes}' | tee -a "$GITHUB_STEP_SUMMARY" >&3
   exit 0

@@ -324,9 +324,9 @@ def retire_build_cache(config, project, refs):
                 owner["release"] in refs or key in refs or owner.get("createdAt") != row["CreatedAt"] or
                 row["Reclaimable"] is not True or row["Shared"] is not False or row["Mutable"] is not False):
             continue
-        match = "id==" + key
+        match = "id~=^" + key + "$"
         docker("buildx", "prune", "--builder", "default", "--force", "--filter", match,
-               "--filter", "private", "--filter", "immutable")
+               '--filter', 'private=""', '--filter', 'immutable=""')
         if not docker("buildx", "du", "--builder", "default", "--filter", match, "--format=json"):
             removed += 1
     return removed, len(records) - removed

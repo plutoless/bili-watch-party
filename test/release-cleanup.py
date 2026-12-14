@@ -70,9 +70,9 @@ def test(home):
     def inventory(*args, **kwargs):
         if args[0] == "info": return "fixture"
         if args[:2] == ("buildx", "du"):
-            return "\n".join(json.dumps(r) for r in cache_rows if "--filter" not in args or "id=="+r["ID"] in args)
+            return "\n".join(json.dumps(r) for r in cache_rows if "--filter" not in args or "id~=^"+r["ID"]+"$" in args)
         if args[:2] == ("buildx", "prune"):
-            assert "default" in args and "id=="+cache_id in args and "private" in args and "immutable" in args
+            assert "default" in args and "id~=^"+cache_id+"$" in args and 'private=""' in args and 'immutable=""' in args
             cache_rows.remove(cache)
             return ""
         if args[:2] == ("ps", "-aq"): return "app\ncaddy"
