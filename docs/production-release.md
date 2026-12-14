@@ -19,9 +19,9 @@ The historical pre-Pairing rollback fixture uses a backend that rejects `POST /a
 ## Initial setup
 
 1. Configure two HTTPS subdomains of the same registrable domain. Bind the frontend production domain to Vercel. Point the API domain at Vultr and allow TCP 80 and 443 for Caddy and browser traffic. SSH can use another address.
-2. Use a dedicated static Vercel project. Disconnect Git integration and deploy hooks, and retain the prior production deployment for recovery. The repository disables Git deployments with `git.deploymentEnabled: false`. Serve the site directly on its production domain. For protected candidates, create an automation protection bypass and store it in the Actions environment secret.
+2. Use a dedicated static Vercel project. Disconnect Git integration and deploy hooks, and verify the existing production domain binding. The repository disables Git deployments with `git.deploymentEnabled: false`. Serve the site directly on its production domain. For protected candidates, create an automation protection bypass and store it in the Actions environment secret.
 3. Install Docker Engine, Compose v2, Bash, tar, flock and jq on Vultr. Give a dedicated SSH account a private home, write access to `~/.local/share/bili-watch-party-deploy/`, read access to the configuration, and permission to run Compose. Docker access grants host-level privileges. Add the dedicated Actions public key to authorized_keys. The runner needs a trusted route to the SSH port; private networks may require a dedicated runner.
-4. Create `~/.config/bili-watch-party/` under the deployment account with mode 0700. Use mode 0600 for its two files. Put the Compose project name on one line in `compose-project` and set `PUBLIC_ORIGIN=https://api-watch.example.org` and `WEB_ORIGIN=https://watch.example.org` in `compose.env`. For an existing deployment, inspect `docker compose ls` and container mounts to preserve the project name, `WATCH_DATA_VOLUME`, and `WATCH_TLS_VOLUME`. Back up the current data and configuration and retain the previous source checkout for rollback. Preserve the previous backend’s private `HOST_PASSWORD` setting while that revision is a rollback target.
+4. Create `~/.config/bili-watch-party/` under the deployment account with mode 0700. Use mode 0600 for its two files. Put the Compose project name on one line in `compose-project` and set `PUBLIC_ORIGIN=https://api-watch.example.org` and `WEB_ORIGIN=https://watch.example.org` in `compose.env`. For an existing deployment, inspect `docker compose ls` and container mounts to preserve the project name, `WATCH_DATA_VOLUME`, and `WATCH_TLS_VOLUME`. Back up the current data and configuration.
 5. Verify the SSH host key fingerprint through the server console or another trusted channel. Record the actual host and port in OpenSSH known_hosts format (for example, `[ssh.example.org]:2222 ssh-ed25519 <public-key>` for a custom port). Reverify rotated keys before updating credentials.
 6. Create a GitHub Actions `production` environment restricted to `main`. Use HTTPS origins without trailing slashes. Ordinary PRs run on GitHub-hosted runners.
 
@@ -41,43 +41,17 @@ The historical pre-Pairing rollback fixture uses a backend that rejects `POST /a
 
 Leave all four R2 backend inputs unset to use the host compose.env. If any is set, supply all four and MEDIA_ORIGIN. First [release the web configuration](r2-media.md#application-configuration).
 
-## Failure and recovery
+## Failed updates and retries
 
-- **Configuration or SSH failure.** Check environment settings, deployment identity, network reachability and the verified host key. Source transfer follows the SSH identity check.
-- **Test, staging or image build failure.** The existing containers and web deployment continue serving. Fix the problem and retry current main. Actions records the SHA, stage and outcome. Reproduce detailed failures in a private terminal.
-- **Compose or backend HTTPS failure.** The frontend stays on its prior deployment. Inspect Compose, Caddy certificates and private logs before retrying. For urgent recovery with compatible volumes, stop releases, enter the last healthy backend directory under `~/.local/share/bili-watch-party-deploy/releases/<SHA>.<suffix>/` and restart the saved image with the same configuration and project. For an older installation without a release SHA, use its original checkout, project, configuration and Compose command.
+The release stops at the failed step. A backend failure stops web promotion. A failed promotion or live check can leave the backend and frontend on different revisions. Treat a missing response as an unconfirmed result, even if the provider accepted the request. Use the live checks below to establish what is serving.
 
-  Verify that the old image supports media already published for active Rooms. Preserve access to their R2 origin, bucket and credentials, including private configuration first introduced by the failed release. Select `R2_ROLLBACK_CONFIG=host` only when the old release lacks a .ci-r2 marker and the host configuration is compatible. Otherwise supply the verified absolute private configuration path. Resolve unknown compatibility before proceeding.
+Fix the reported problem and run the eligible release on current main through the normal workflow. For an emergency revert, land a source revert on main and release it with the usual checks. Keep the Compose project, app and TLS volumes, and the private R2 configuration needed by existing Rooms when retrying.
 
-  ```bash
-  export COMPOSE_PROJECT_NAME=$(cat "$HOME/.config/bili-watch-party/compose-project")
-  export RELEASE_SHA='<full SHA of the last healthy backend>'
-  env_files=(--env-file "$HOME/.config/bili-watch-party/compose.env")
-  # Select host or the verified absolute private configuration path.
-  : "${R2_ROLLBACK_CONFIG:?Select a backend configuration compatible with existing Rooms}"
-  unset MEDIA_ORIGIN R2_ACCOUNT_ID R2_BUCKET R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY
-  if [[ $R2_ROLLBACK_CONFIG == host ]]; then
-    [[ ! -e .ci-r2 ]] || exit 1
-  else
-    r2_dir=${R2_ROLLBACK_CONFIG%/*}
-    private_mode() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1" 2>/dev/null; }
-    [[ $R2_ROLLBACK_CONFIG == /* && -f $R2_ROLLBACK_CONFIG && ! -L $R2_ROLLBACK_CONFIG &&
-       -O $R2_ROLLBACK_CONFIG && $(private_mode "$R2_ROLLBACK_CONFIG") == 600 &&
-       -d $r2_dir && ! -L $r2_dir && -O $r2_dir && $(private_mode "$r2_dir") == 700 ]] || exit 1
-    env_files+=(--env-file "$R2_ROLLBACK_CONFIG")
-  fi
-  docker compose --project-name "$COMPOSE_PROJECT_NAME" "${env_files[@]}" \
-    -f compose.yaml -f compose.release.yaml \
-    up -d --no-build --pull never --force-recreate --wait
-  ```
-
-- **Vercel promotion failure.** The workflow attempts to restore the previous web deployment and checks the domain. The verified new backend continues serving. If restoration is unconfirmed, inspect the current domain assignment, promote the previous compatible deployment and verify HTTPS. On first deployment, check the assignment, correct DNS, certificates or deployment errors, and retry. Any manually restored backend must support the current frontend.
-
-The deployment account owns the release root, releases and r2-config directories (0700). Private CI R2 files use the release directory name plus .env (0600). The .ci-r2 marker identifies releases using CI settings. Before cleanup, inspect running containers, Caddy mount sources and the previous healthy release. Retain their release directories, compatible private configurations and images. Preserve persistent volumes during upgrades and recovery.
+Managed RTC deployments also retain the approved identities and deployment journal. See [managed successor updates](rtc-successor-admission.md) for the scope of a new cutover approval.
 
 ## Verify deployed revisions
 
-- Run `npm run check`, `npm test` and `npm run test:release`. The local Git, SSH, Compose and Vercel fixtures cover SSH ports and identity, missing settings, connection, build and health failures, promotion, rollback, same-SHA retries and skipping stale releases.
+- Run `npm run check`, `npm test` and `npm run test:release`. The local Git, SSH, Compose and Vercel fixtures cover SSH ports and identity, missing settings, connection, build and health failures, promotion, partial deployment, same-SHA retries and skipping stale releases.
 - Run `npm run test:release:compose` on an isolated Linux Docker Engine with Compose v2, curl, jq and loopback TCP 18443. The fixture exercises initial activation and two upgrades, checking HTTPS with the local Caddy CA and confirming volume reuse.
 - Use the existing split HTTPS desktop WebKit fixtures for the React candidate. For historical ordinary Room compatibility, the separate legacy invitation harness covers guest approval, authorized `206`, playback, and seeking. That harness needs the pre-Pairing web checkout and runs only when the project owner explicitly requests Chromium for the current work. [Split deployment validation](split-deployment.md#isolated-desktop-webkit-validation)
 
@@ -105,36 +79,3 @@ The environment secret pins the SHA-256 of the deployment account's mode-0600 `~
 For the planned locked pull, set the approved reader account in the `production` variable `GHCR_PULL_USERNAME` and use the separate classic PAT secret `GHCR_PULL_TOKEN` scoped to `read:packages`. After the digest-checked GHCR approval requests the reader, the release job verifies the account and exact token scope with GitHub before forwarding it over pinned SSH. Docker reads the password from stdin and uses a private login config only through the verified Linux AMD64 digest and image-ID check. Remove that config before running the receipt-required loader and recreating the service. The production overlay selects the verified image ID, the baked runtime, the approved manifest digest and the existing private 192 MiB scratch tmpfs. Confirm the rendered App and Caddy configuration, retained volumes and signing boundary. Verify that mounts leave `/opt/bili-rtc` visible from the image. Preserve both rollback images and the running RTC-off tag, including during a same-SHA activation. [GHCR authentication](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry) · [Docker pull by digest](https://docs.docker.com/reference/cli/docker/image/pull/#pull-an-image-by-digest-immutable-identifier)
 
 Proceed only when all checks pass. Keep the existing Compose health and owned-runtime readback, backend HTTPS revision and CORS checks, then Vercel promotion and web revision checks. Record `Owned RTC verified` for the running image and manifest alongside the HTTPS result. For the approved trial, use the owner and fixed partner on separate devices with a qualified clip, confirm playback and the existing host controls, and keep private room and media details out of the receipt. RTC applies to the pair's eligible rooms. Ordinary public BV/P support remains a separate activation gate. [Issue #44](https://github.com/plutoless/bili-watch-party/issues/44) · [PRD #36](https://github.com/plutoless/bili-watch-party/issues/36)
-
-### Recover the approved RTC-off backend
-
-Pause releases and use the verified private approval record. Enter its `rollback.directory` and run the earlier recovery setup through the construction of `env_files`, using `rollback.release` as `RELEASE_SHA` and the retained host or CI R2 configuration in the record. Verify the configuration digests and volume names against the approval before running Compose. Use the command below in place of the final Compose invocation.
-
-Set `BILI_RTC_ROLLBACK_APP_IMAGE` and `BILI_RTC_ROLLBACK_CADDY_IMAGE` from the record's `image` and `caddyImage` fields. Set `RTC_ROLLBACK_OVERLAY` to the absolute path of `compose.rtc.rollback.yaml` from the release archive prepared for RTC activation. Preserve both exact local images for recovery.
-
-```bash
-(
-  set +x
-  set -euo pipefail
-  export BILI_RTC_ROLLBACK_APP_IMAGE BILI_RTC_ROLLBACK_CADDY_IMAGE
-  [[ ${RTC_ROLLBACK_OVERLAY:-} == /* && -r $RTC_ROLLBACK_OVERLAY ]] || exit 1
-  for image in "${BILI_RTC_ROLLBACK_APP_IMAGE:-}" "${BILI_RTC_ROLLBACK_CADDY_IMAGE:-}"; do
-    if [[ ! $image =~ ^sha256:[0-9a-f]{64}$ ||
-          $(docker image inspect --format '{{.Id}}' "$image" 2>/dev/null) != "$image" ]]; then
-      printf '%s\n' 'An approved RTC rollback image is unavailable.'
-      exit 1
-    fi
-  done
-  rollback=(docker compose --project-name "$COMPOSE_PROJECT_NAME" "${env_files[@]}"
-    -f compose.yaml -f compose.release.yaml -f "$RTC_ROLLBACK_OVERLAY")
-  "${rollback[@]}" config --format json 2>/dev/null |
-    jq -e --arg app "$BILI_RTC_ROLLBACK_APP_IMAGE" --arg caddy "$BILI_RTC_ROLLBACK_CADDY_IMAGE" '
-      .services.app.image == $app and .services.caddy.image == $caddy and
-      (.services.app.environment | has("BILI_RTC_RUNTIME") | not)
-    ' >/dev/null 2>&1 || { printf '%s\n' 'RTC rollback Compose identity is invalid.'; exit 1; }
-  "${rollback[@]}" up -d --no-build --pull never --force-recreate --wait >/dev/null 2>&1 ||
-    { printf '%s\n' 'RTC rollback did not pass Compose health checks.'; exit 1; }
-)
-```
-
-Verify the backend HTTPS release SHA and confirm that the public web domain serves the approved rollback deployment.

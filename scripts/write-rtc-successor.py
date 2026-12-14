@@ -9,19 +9,29 @@ import re
 import subprocess
 from tempfile import TemporaryDirectory
 
-from rtc_pair_recovery import AliasFenceRefused, VercelPair, require
+from rtc_pair_recovery import VercelPair, require
 from rtc_pair_transport import coordinate
 
 
 def run(env, *, direct=False):
+    claimed = env.get("GITHUB_SHA", "")
+    target_sha = claimed if re.fullmatch("[0-9a-f]{40}", claimed) else "unconfirmed"
+    backend = web_revision = "unconfirmed"
+
+    def report(step):
+        print(f"Release {target_sha}: {step}. Last verified revisions: backend {backend}, web {web_revision}.", flush=True)
+
+    report("verify approval and source")
     approval = json.loads(env["WRITER_APPROVAL"])
     head, tree = subprocess.check_output(["git", "rev-parse", "HEAD", "HEAD^{tree}"], text=True).splitlines()
     mode = env["WRITER_MODE"]
-    prepare_plan = direct and mode == "cutover" and "stage" in approval
-    require(mode in ("cutover", "recover") and env["GITHUB_RUN_ATTEMPT"] == "1" and
+    prepare_plan = direct and "stage" in approval
+    require(mode == "cutover" and env["GITHUB_RUN_ATTEMPT"] == "1" and
             int(env["GITHUB_RUN_NUMBER"]) == approval["dispatchNumber"] and mode == approval["operation"] and
             env["GITHUB_SHA"] == head and (("generation" not in approval) if prepare_plan else re.fullmatch("[0-9a-f]{64}", approval["generation"])), "Dispatch refused")
     if direct:
+        if env.get("DIRECT_ROUTE"):
+            require(approval.get("route") == env["DIRECT_ROUTE"] and "stage" in approval, "Unapproved direct dispatch")
         require(env["GITHUB_EVENT_NAME"] == "workflow_dispatch" and env["GITHUB_REF"] == "refs/heads/main" and
                 env["GITHUB_REPOSITORY_ID"] == "1468252491" and env["GITHUB_ACTOR"] == "plutoless" and
                 env["GITHUB_TRIGGERING_ACTOR"] == "plutoless", "Direct writer requires owner dispatch")
@@ -29,9 +39,8 @@ def run(env, *, direct=False):
     def current():
         require(subprocess.check_output(["git", "ls-remote", "--exit-code", "origin", "refs/heads/main"],
                                         text=True) == head + "\trefs/heads/main\n", "Main changed")
-    if mode == "cutover":
-        rtc_live_checks.validate_api_origin(env["API_ORIGIN"])
-        require(approval["head"] == candidate["release"] == head and approval["tree"] == tree, "Source changed")
+    rtc_live_checks.validate_api_origin(env["API_ORIGIN"])
+    require(approval["head"] == candidate["release"] == head and approval["tree"] == tree, "Source changed")
     web = VercelPair(env["VERCEL_PROJECT_ID"], env["VERCEL_ORG_ID"], env["WEB_ORIGIN"], env["VERCEL_TOKEN"])
     require(prior["id"] != candidate["id"] and all(t["project"] == web.project and t["origin"] == web.origin
             for t in (prior,candidate)), "Web scope changed")
@@ -41,50 +50,45 @@ def run(env, *, direct=False):
             require(env[var].strip(), "Missing writer identity")
             path.write_text(env[var]+"\n")
             path.chmod(0o600)
-        if direct and mode == "cutover":
+        if direct:
+            report("deliver deployment tools")
             current()
             rtc_direct_tools.deliver(head, tree, user=env["DEPLOY_SSH_USER"], host=env["DEPLOY_SSH_HOST"],
                                      port=int(env["DEPLOY_SSH_PORT"] or 22), key=key, known_hosts=pins)
             if prepare_plan:
+                report("prepare direct deployment")
                 approval["generation"] = rtc_direct_coordinator.prepare(env, approval, head, tree, web, current, key=key, pins=pins)
         def invoke(operation):
-            coordinate(operation,approval["generation"],prior,candidate,web,user=env["DEPLOY_SSH_USER"],
+            return coordinate(operation,approval["generation"],prior,candidate,web,user=env["DEPLOY_SSH_USER"],
                        host=env["DEPLOY_SSH_HOST"],port=int(env["DEPLOY_SSH_PORT"] or 22),key=key,known_hosts=pins,
                        revision=(approval["head"], approval["tree"]) if direct else (head,tree),
                        direct_mode=mode if direct else None, writer=True, api_origin=env.get("API_ORIGIN"), acceptance=lambda checks: rtc_live_checks.accepted(
                            env["API_ORIGIN"], candidate, checks))
-        if mode == "recover":
-            invoke("recover")
-            return
-        armed = False
-        try:
-            for operation in ("compare","prepare","recreate","promote"):
-                current()
-                for target in (prior,candidate):
-                    require(web.immutable_ready(target["id"],env.get("VERCEL_AUTOMATION_BYPASS_SECRET","")) == target,
-                            "Immutable web target changed")
-                if operation == "promote":
-                    rtc_live_checks.backend(env["API_ORIGIN"],candidate)
-                if operation == "prepare":
-                    armed = True
-                invoke(operation)
-        except AliasFenceRefused:
-            raise
-        except Exception:
-            if armed:
-                invoke("recover")
-            raise
+        for operation in ("compare", "prepare", "recreate", "promote"):
+            report(operation)
+            current()
+            for target in (prior, candidate):
+                require(web.immutable_ready(target["id"], env.get("VERCEL_AUTOMATION_BYPASS_SECRET", "")) == target,
+                        "Immutable web target changed")
+            if operation == "promote":
+                rtc_live_checks.backend(env["API_ORIGIN"], candidate)
+                backend = head
+                report("promote web and verify live release")
+            result = invoke(operation)
+            if operation == "compare":
+                backend = result or "unconfirmed"
+                web_revision = prior["release"]
+            elif operation == "recreate":
+                backend = head
+        print(f"Release verified: backend {head}, web {head}", flush=True)
 
 
 if __name__ == "__main__":
     try:
         mode = os.environ["WRITER_MODE"]
-        if mode in ("direct-cutover", "direct-recover"):
-            approval = json.loads(os.environ["WRITER_APPROVAL"])
-            require(approval["route"] == mode and (mode == "direct-recover" or "stage" in approval),
-                    "Unapproved direct dispatch")
-            run(dict(os.environ, WRITER_MODE=mode.removeprefix("direct-")), direct=True)
+        if mode == "direct-cutover":
+            run(dict(os.environ, WRITER_MODE="cutover", DIRECT_ROUTE=mode), direct=True)
         else:
             run(os.environ)
     except Exception:
-        raise SystemExit("Writer incomplete; reconcile the approved journal before retry") from None
+        raise SystemExit("Release stopped at the reported step. Current state unconfirmed; retry through the release workflow.") from None

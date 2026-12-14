@@ -28,7 +28,7 @@ def prepare(env, approval, head, tree, web, current, *, key, pins):
     prior, candidate = approval["prior"], approval["candidate"]
     run = env["GITHUB_RUN_ID"]
     require(re.fullmatch("[1-9][0-9]{0,19}", run) and re.fullmatch("[0-9a-f]{40}", prior["release"]) and
-            candidate["release"] == head and prior["release"] != head,
+            candidate["release"] == head and prior["id"] != candidate["id"],
             "Unapproved predecessor")
     observed_prior(web, prior)
     raw = env["STAGE_APPROVAL"].encode()

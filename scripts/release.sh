@@ -45,7 +45,15 @@ unset AGORA_APP_ID AGORA_APP_CERTIFICATE
 umask 077
 export LC_ALL=C
 
-fail() { printf '%s\n' "$1" >&2; exit 1; }
+last_backend=unconfirmed
+last_web=unconfirmed
+fail() {
+  printf '%s\n' "$1" >&2
+  if [[ ${RELEASE_SHA:-} =~ ^[0-9a-f]{40}$ ]]; then
+    printf 'Target %s; last verified revisions: backend %s, web %s.\n' "$RELEASE_SHA" "$last_backend" "$last_web" >&2
+  fi
+  exit 1
+}
 
 # Rechecking inside the production concurrency group covers queued runs and old retries.
 checkout_sha=$(git rev-parse HEAD)
@@ -119,6 +127,7 @@ current_main() {
   head=$(git rev-parse --verify FETCH_HEAD) || fail '无法核对已获取的 main。'
   node scripts/release-change.js intervening "$RELEASE_SHA" "$head" || result=$?
   if [[ $result == 1 ]]; then
+    [[ $last_backend == unconfirmed ]] || fail 'Main changed after backend verification; web promotion stopped.'
     printf '跳过 %s，main 已变化。\n' "$RELEASE_SHA"
     exit 0
   fi
@@ -1004,9 +1013,25 @@ printf '%s\n' 'Vercel 正式域名配置检查与候选网页部署'
 [[ $(vercel_api "/v9/projects/$VERCEL_PROJECT_ID/domains/$web_host") == 200 ]] &&
   jq -e '.verified == true and .redirect == null and .gitBranch == null' \
     "$work/vercel-response" >/dev/null 2>&1 || fail 'Vercel 正式域名未验证或未绑定到项目的生产环境。'
+# A previous workflow may have exited while its provider request was still running.
+for ((attempt = 0; attempt < 25; attempt++)); do
+  [[ $(vercel_api "/v9/projects/$VERCEL_PROJECT_ID") == 200 ]] ||
+    fail 'Could not read the project promotion status.'
+  promotion_status=$(jq -er --arg project "$VERCEL_PROJECT_ID" '
+    select(.id == $project and (.rollingRelease | not)) |
+    if .lastAliasRequest == null then "idle" else .lastAliasRequest.jobStatus end' "$work/vercel-response") ||
+    fail 'Project promotion status unconfirmed.'
+  case "$promotion_status" in
+    idle|succeeded|failed|skipped) break ;;
+    in-progress|pending)
+      (( attempt < 24 )) || fail 'Previous web promotion is still active.'
+      sleep 5 ;;
+    *) fail 'Project promotion status unconfirmed.' ;;
+  esac
+done
 prior=$(active_web) || fail '无法读取上一个正式网页部署。'
 if [[ $ci_r2 == 1 ]]; then
-  # A failed promotion restores this page while the new backend remains active.
+  # The current page must support media published by the new backend before promotion.
   [[ -n $prior && $(curl_request -H 'Cache-Control: no-cache' -o "$work/prior-page" \
     -w '%{http_code}' "$WEB_ORIGIN/") == 200 ]] &&
     media_origin_allowed "$work/prior-page" ||
@@ -1046,11 +1071,11 @@ if [[ $ci_r2 == 1 && $(active_web) != "$prior" ]]; then
 fi
 if [[ -n $rtc_approval ]]; then
   [[ $prior =~ ^dpl_[A-Za-z0-9]+$ ]] && current_prior=$(active_web) && [[ $current_prior == "$prior" ]] ||
-    fail 'RTC release requires a stable web rollback deployment.'
+    fail 'RTC release requires a stable predecessor web deployment.'
   prior_status=$(vercel_api "/v13/deployments/$prior") && [[ $prior_status == 200 ]] &&
     jq -e --arg id "$prior" --arg project "$VERCEL_PROJECT_ID" \
       '.id == $id and .projectId == $project and .target == "production" and .readyState == "READY"' \
-      "$work/vercel-response" >/dev/null 2>&1 || fail 'RTC web rollback deployment is unavailable.'
+      "$work/vercel-response" >/dev/null 2>&1 || fail 'RTC predecessor web deployment is unavailable.'
 fi
 
 remote_command='set +x
@@ -1200,6 +1225,7 @@ retry_check() {
 
 printf '%s\n' '后台正式 HTTPS 检查'
 retry_check 6 check_backend || fail '后台 HTTPS、版本或跨源检查失败，正式网页未切换。'
+last_backend=$RELEASE_SHA
 printf '后台正式 HTTPS 检查通过 %s\n' "$RELEASE_SHA"
 current_main
 
@@ -1218,21 +1244,9 @@ check_promoted_web() {
   [[ $(active_web) == "$staged_id" ]] && check_web "$WEB_ORIGIN"
 }
 
-check_previous_web() {
-  [[ $(active_web) == "$prior" &&
-     $(curl_request -o /dev/null -w '%{http_code}' "$WEB_ORIGIN/") == 200 ]]
-}
-
 printf '%s\n' '切换 Vercel 正式网页并检查 HTTPS'
-if ! promote "$staged_id" || ! retry_check 12 check_promoted_web; then
-  if [[ -n $prior ]]; then
-    promote "$prior" || true
-    if retry_check 12 check_previous_web; then
-      fail 'Vercel 切换或正式 HTTPS 检查失败，上一个正式网页部署已恢复。后台保留通过检查的版本。'
-    fi
-    fail 'Vercel 切换或正式 HTTPS 检查失败，自动恢复未确认，请按发布文档检查域名。'
-  fi
-  fail '首次 Vercel 切换或正式 HTTPS 检查失败，请按发布文档检查域名后重试。'
-fi
-retry_check 6 check_backend || fail '网页 HTTPS 已通过，后台复查失败，请按发布文档恢复。'
+promote "$staged_id" || fail "网页切换失败；目标及最后确认的后台版本 $RELEASE_SHA，网页当前版本未确认。"
+retry_check 12 check_promoted_web || fail "网页 HTTPS 验证失败；目标及最后确认的后台版本 $RELEASE_SHA，网页当前版本未确认。"
+last_web=$RELEASE_SHA
+retry_check 6 check_backend || fail "后台复查失败；目标及最后确认的网页版本 $RELEASE_SHA，后台当前版本未确认。"
 printf '发布通过，后台 %s，网页 %s。\n' "$RELEASE_SHA" "$RELEASE_SHA"

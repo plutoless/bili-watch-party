@@ -135,7 +135,7 @@ def preview_boundary(prior, candidate, rollback, forward, compose, ref, nonce, p
     else:
         raise AssertionError("Accepted a second Compose replica")
     run([*compose, "up", "-d", "--no-build", "--pull", "never", "--scale", "app=1"])
-    host.restore(prior["host"], rollback)
+    run([*compose, "up", "-d", "--no-build", "--pull", "never", "--force-recreate", "--wait"])
     src = run([*docker, "create", "--entrypoint", "/node", ref, "/app/src/server.js"]).strip()
     changes = [arg for key, val in (("project", project), ("service", "app"), ("version", "2.40.3"))
                for arg in ("--change", "LABEL com.docker.compose." + key + "=" + val)]
@@ -182,26 +182,19 @@ def preview_boundary(prior, candidate, rollback, forward, compose, ref, nonce, p
     record = json.loads(journal.read_bytes())
     assert record["generation"] == generation and record["phase"] == "recreating"
     assert preview_identity() == before
-    (root / "lose-rm").touch()
-    missing_reply("recover")
-    pending = json.loads(journal.read_bytes())
-    assert pending["phase"] == "recreating" and len(pending["cleanup"]) == 64
-    assert pending["cleanup"] not in run([*docker, "ps", "-aq", "--no-trunc"]).split()
-    operate("recover")
-    verify(prior)
-    ids = run([*compose, "ps", "-q"])
-    operate("recover")
-    verify(prior)
-    assert run([*compose, "ps", "-q"]) == ids and json.loads(journal.read_bytes())["phase"] == "restored"
-    journal.unlink()
+    # The interrupted Compose operation may leave a replacement container.
+    # An unknown inventory must stay untouched, including the independent preview.
+    ids = run([*docker, "ps", "-aq", "--no-trunc"])
     try:
-        operate("prepare")
-    except RuntimeError:
-        assert not journal.exists() and run([*compose, "ps", "-q"]) == ids
+        inspected = pair.ComposePair(project, docker, host.snapshots, marked["recoveryIntent"])
+        inspected.observe()
+    except RuntimeError as error:
+        assert str(error) == "Ambiguous live service"
     else:
-        raise AssertionError("Replayed retired intent nonce")
-    print("Verified marked replacement cleanup after fixed SSH recreate interruption, lost removal reply, "
-          "same-generation paired restore, stable retry IDs, preview and three retained volume markers", flush=True)
+        raise AssertionError("Accepted ambiguous inventory")
+    assert run([*docker, "ps", "-aq", "--no-trunc"]) == ids
+    assert preview_identity() == before
+    print("Verified interrupted recreation preserves inventory and preview", flush=True)
 
 
 def main():
@@ -235,7 +228,7 @@ def main():
     enact("recreate")
     assert host.observe() == candidate["host"] and json.loads(journal.read_bytes())["phase"] == "recreated"
     print("Verified forward recreation", candidate_ref, config_id, candidate["host"]["app"]["image"], flush=True)
-    # Lose the reply after alias promotion. A fresh endpoint must compensate the committed side effect.
+    # Lose the reply after promotion and retain the served deployment.
     def lose(target):
         alias.value = target
         raise ConnectionError("synthetic lost alias reply")
@@ -247,12 +240,14 @@ def main():
     else:
         raise AssertionError("Missing promotion fault")
     del alias.promote
-    enact("recover")
-    assert host.observe() == prior["host"] and alias.value == prior["web"]
-    assert json.loads(journal.read_bytes())["phase"] == "restored"
+    assert host.observe() == candidate["host"] and alias.value == candidate["web"]
+    assert json.loads(journal.read_bytes())["phase"] == "promoting"
     for name in ("app", "caddy"):
         assert run([*compose, "exec", "-T", name, "/node", "read"]).strip() == name
-    print("Verified exact paired recovery and both retained volume markers", flush=True)
+    print("Verified failed promotion preserved the new pair and both volumes", flush=True)
+    # Reset only the disposable fixture before the independent preview test.
+    run([*compose, "up", "-d", "--no-build", "--pull", "never", "--force-recreate", "--wait"])
+    alias.value = prior["web"]
     cache = dict(prior=prior["host"], snapshot=rollback, published=qualification["published"], release=release,
                  store="containerd")
     _, projection, forward = candidate_render(approvals, approvals, cache, docker, nonce,

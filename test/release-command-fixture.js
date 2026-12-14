@@ -374,7 +374,9 @@ switch (command) {
       const candidateId = 'dpl_' + process.env.RELEASE_SHA;
       const promotePath = '/v10/projects/' + project + '/promote/';
       assert.equal(url.searchParams.get('teamId'), org.startsWith('team_') ? org : null);
-      if (url.pathname.startsWith('/v9/projects/')) {
+      if (url.pathname === '/v9/projects/' + project) {
+        body = JSON.stringify({ id: project, lastAliasRequest: null });
+      } else if (url.pathname.startsWith('/v9/projects/')) {
         body = JSON.stringify({ verified: true });
       } else if (url.pathname === '/v13/deployments/staged-fixture.vercel.app') {
         const projectId = stage('candidate-project') ? 'prj_other' : project;
@@ -386,6 +388,7 @@ switch (command) {
         assert.equal(value('--data'), '{}');
         const target = url.pathname.slice(promotePath.length);
         if (target === candidateId) {
+          if (state.failure === 'unapplied-timeout') process.exit(28);
           if (stage('promote')) {
             status = 403;
             body = JSON.stringify({ error: { code: 'forbidden' } });

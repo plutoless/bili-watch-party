@@ -96,9 +96,9 @@ def place(root, records, docker, request, web):
                  request["operation"] == "cache", "Invalid placement operation")
     pair.private(records, 0o700)
     with pair.locked(root) as (journal, _):
-        pair.require(not journal.exists(), "Deployment generation active")
         pair.require(pair.read(records / "active") == request["generation"], "Inactive placement approval")
         approval = private_record(records, request["generation"])
+        pair.verify_previous_run(journal, dict(host=approval["prior"], web=approval["web"]))
         head, tree = request["release"], request["tree"]
         commit = approval["commit"].encode()
         pair.require(approval["operation"] == "cache" and approval["release"] == head and
