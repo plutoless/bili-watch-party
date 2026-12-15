@@ -224,7 +224,7 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
       again = true;
       return running;
     }
-    running = (async () => {
+    const pass = async () => {
       do {
         again = false;
         for (const entry of entries.all()) {
@@ -238,7 +238,11 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
           }
         }
       } while (again);
-    })().finally(() => { running = undefined; });
+    };
+    // Local unlinking is synchronous. A subsequent request can see new releases
+    // even in the same turn; only network maintenance needs coalescing.
+    if (!store) return pass();
+    running = pass().finally(() => { running = undefined; });
     return running;
   }
 

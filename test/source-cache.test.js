@@ -340,8 +340,9 @@ test('upgrade retains the original Parked deadline, unconfirmed closures and hel
   await f.restart();
   assert.equal(f.rooms.getPaired(queued).status, 'expired');
   assert.equal(await readFile(path, 'utf8'), 'prepared part 1');
+  const stillHeld = f.rooms.cleanSources();
   f.rooms.releaseSource(held, token);
-  await f.rooms.cleanSources();
+  await Promise.all([stillHeld, f.rooms.cleanSources()]);
   await assert.rejects(readFile(path), { code: 'ENOENT' });
 });
 
