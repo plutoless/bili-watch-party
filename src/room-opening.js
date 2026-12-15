@@ -2,7 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const emptyRoomMs = 60_000;
-const resumeWindowMs = 24 * 60 * 60_000;
+export function resumeDeadline(stoppedAt) {
+  return stoppedAt + 24 * 60 * 60_000;
+}
 
 function scheduleDeadline(callback, delay) {
   const timer = setTimeout(callback, delay).unref();
@@ -46,7 +48,7 @@ export function createRoomOpening(id, {
     if (typeof adapter?.execute === 'function' && typeof adapter.completion?.then === 'function') return adapter;
   }
 
-  const expired = () => parked && now() >= parked.stoppedAt + resumeWindowMs;
+  const expired = () => parked && now() >= resumeDeadline(parked.stoppedAt);
   const unsupportedSource = () => attempt !== undefined && unsupportedAttempt === attempt;
   const parkedRoomPhase = () => expired() ? 'expired' : parked && !resuming ? 'parked' : undefined;
 
@@ -263,6 +265,7 @@ export function createRoomOpening(id, {
     void Promise.resolve().then(() => current() && opening.publication.release(current, dispatch)).then(receipt => {
       if (active !== opening) return;
       if (receipt === true && current()) {
+        opening.control.measuredAt = monotonic();
         phase = 'playing';
         watchAbsence();
         controls(opening)?.completion.then(result => {
@@ -313,6 +316,7 @@ export function createRoomOpening(id, {
       revision, phase: terminal ?? (retiring?.parking ? 'parking' : parkedPhase ?? phase), failure,
       ...(parked && parkedPhase !== 'expired' && !terminal && {
         savedPosition: parked.position,
+        resumeUntil: resumeDeadline(parked.stoppedAt),
         canResume: canResume(role, owns, parkedPhase),
       }),
       unsupportedSource: unsupportedSource(),
@@ -324,6 +328,11 @@ export function createRoomOpening(id, {
         active?.receivers[role]?.ready ? 'ready' : seats[role] ? 'confirmed' : 'idle'])),
       ...(receiver && { receiver }),
       ...(owns && released() && slot?.seat === binding && slot.binding && { receiving: true }),
+      // Display-only interpolation. Retirement and commands still use native receipts.
+      ...(released() && !control.pending && control.failure !== 'unconfirmed' && {
+        displayPosition: Math.min(room().duration, control.position +
+          (phase === 'playing' ? (monotonic() - control.measuredAt) / 1000 : 0)),
+      }),
       ...(released() && controls(active) && { control: {
         revision: control.revision, position: control.position, pending: control.pending?.action, failure: control.failure,
       } }),
@@ -378,6 +387,7 @@ export function createRoomOpening(id, {
       } else if (result.outcome === 'applied' && result.playing === playing &&
           Number.isFinite(result.position) && result.position >= 0 && result.position < room()?.duration) {
         state.position = result.position;
+        state.measuredAt = monotonic();
         if (active === opening) phase = playing ? 'playing' : 'paused';
         if (action === 'seek') {
           state.lastSeek = operation;

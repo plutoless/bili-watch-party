@@ -58,7 +58,7 @@ export function PairingDialog({ dialog, open, onClose, onUnauthorized }: {
     action.mutate(change);
   }
 
-  const pendingAction = action.isPending ? action.variables?.action : null;
+  const busy = action.isPending;
   const state = pairing.data;
   const pending = state?.state === 'pending' ? state : null;
   const link = state?.state === 'invited' ? location.origin + '/pair#' + state.token
@@ -68,21 +68,22 @@ export function PairingDialog({ dialog, open, onClose, onUnauthorized }: {
     void client.cancelQueries({ queryKey: pairingKey });
     onClose();
   }}>
-    <form method="dialog"><Button variant="text" type="submit" aria-label="关闭搭档管理">关闭</Button></form>
-    <h2 id="pairing-title">搭档管理</h2>
+    <div className="sheet-bar"><b id="pairing-title">搭档管理</b><form method="dialog"><Button variant="text" type="submit" aria-label="关闭搭档管理">关闭</Button></form></div>
+    <h2>{!state ? '正在读取配对状态…' : { unpaired: '邀请搭档', invited: '把邀请发给搭档', pending: '核对配对申请', paired: '你们已配对' }[state.state]}</h2>
     <p id="pairing-status" role="status">{state && (state.state === 'pending'
-      ? '申请编号 ' + state.requestId.slice(0, 8) + '，请核对后批准。'
+      ? '请和搭档核对申请编号。'
       : labels[state.state])}</p>
+    {pending && <strong className="request-code">{pending.requestId.slice(0, 8)}</strong>}
     <p id="pairing-error" className="error" role="alert">{error ? messageOf(error) : ''}</p>
-    <PairingLink key={link} link={link} />
+    <PairingLink key={link} link={link} paired={state?.state === 'paired'} />
     <div className="actions">
-      <Button id="invite-pairing" hidden={!state || state.state === 'paired'} disabled={pendingAction === 'invite'}
+      <Button id="invite-pairing" hidden={!state || state.state === 'paired'} className={state?.state === 'unpaired' ? undefined : 'secondary'} disabled={busy}
         onClick={() => submit({ action: 'invite' })}>
         {state?.state === 'unpaired' ? '生成配对邀请' : '更换配对邀请'}
       </Button>
-      <Button id="approve-pairing" hidden={!pending} disabled={pendingAction === 'approve'}
+      <Button id="approve-pairing" hidden={!pending} disabled={busy}
         onClick={() => { if (pending) submit({ action: 'approve', requestId: pending.requestId }); }}>批准配对</Button>
-      <Button id="revoke-pairing" hidden={!state || state.state === 'unpaired'} disabled={pendingAction === 'revoke'}
+      <Button id="revoke-pairing" hidden={!state || state.state === 'unpaired'} disabled={busy}
         className="secondary" onClick={() => submit({ action: 'revoke' })}>
         {state?.state === 'paired' ? '撤销配对' : '撤销邀请'}
       </Button>
@@ -90,7 +91,7 @@ export function PairingDialog({ dialog, open, onClose, onUnauthorized }: {
   </dialog>;
 }
 
-function PairingLink({ link }: { link: string }) {
+function PairingLink({ link, paired }: { link: string; paired: boolean }) {
   const input = useRef<HTMLInputElement>(null);
   const [status, setStatus] = useState('');
   async function copy() {
@@ -105,9 +106,9 @@ function PairingLink({ link }: { link: string }) {
   }
 
   return <div id="pairing-link" hidden={!link}>
-    <label htmlFor="pairing-url">搭档链接</label>
+    <label htmlFor="pairing-url">{paired ? '搭档固定入口' : '专属邀请链接'}</label>
     <Input id="pairing-url" ref={input} type="text" readOnly spellCheck={false} value={link} />
-    <Button id="copy-pairing" onClick={() => void copy()}>复制链接</Button>
+    <Button id="copy-pairing" onClick={() => void copy()}>{paired ? '复制固定入口' : '复制邀请链接'}</Button>
     <p id="pairing-copy-status" className="hint" role="status">{status}</p>
   </div>;
 }

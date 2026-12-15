@@ -1,5 +1,8 @@
-import type { FormEvent, ReactNode, Ref } from 'react';
+import type { ReactNode, Ref } from 'react';
 import { Button } from './components/ui/button';
+import { WatchHeader } from './watch-header';
+import { formatRoomTime as clockTime } from '../../public/app.js';
+import { RoomPlayer } from './room-player';
 import './room-presentation.css';
 
 type Control = 'enabled' | 'disabled';
@@ -19,6 +22,9 @@ type RoomCopy = {
   error: string;
   duration?: number;
   position?: number;
+  savedPosition?: number;
+  resumeUntil?: number;
+  seats?: Record<Role, 'idle' | 'confirmed' | 'ready'>;
   openingLabel?: string;
   hasVideo: boolean;
 };
@@ -35,98 +41,83 @@ export type RoomView = (RoomCopy & RoomPhase & RoomAccess)
   | { phase: 'terminal'; status: TerminalStatus; label: string; title: string; role?: Role; error?: string }
   | { phase: 'loading'; error?: string };
 
-function Preview({ active, videoRef, receiverFeedback }: {
-  active?: RoomCopy; videoRef: Ref<HTMLVideoElement>; receiverFeedback?: ReactNode;
-}) {
-  const seconds = active?.duration === undefined ? undefined : Math.floor(active.duration);
-  return (
-    <div id="room-preview" hidden={!active} className={active?.hasVideo ? 'has-video' : undefined}
-      role="region" aria-label="房间视频">
-      <video id="rtc-video" ref={videoRef} hidden={!active?.hasVideo} playsInline
-        disablePictureInPicture disableRemotePlayback aria-label="房间视频" />
-      <p id="presence-status" role="status">{receiverFeedback ?? active?.feedback}</p>
-      {seconds !== undefined && (
-        <span id="room-duration">{Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, '0')}</span>
-      )}
-    </div>
-  );
+const terminalTitles: Record<TerminalStatus, string> = {
+  unauthorized: '需要访问权限', superseded: '已在另一页打开', missing: '找不到房间',
+  ended: '房间已结束', ending: '正在结束…', 'end-unconfirmed': '已关闭房间访问',
+  finished: '影片已播完', 'room-expired': '续播期限已过', 'playback-failed': '本场播放中断',
+};
+
+function SeatRows({ seats, role }: { seats: NonNullable<RoomCopy['seats']>; role: Role }) {
+  return <dl className="rows" aria-label="两人准备状态">
+    {(['host', 'guest'] as const).map(seat => {
+      const state = seats[seat];
+      const label = state === 'ready' ? '播放器就绪' : state === 'confirmed' ? '已准备'
+        : seat === 'host' ? '待就绪' : '待加入';
+      return <div key={seat}><dt>{seat === 'host' ? '房主' : role === 'guest' ? '你' : '搭档'}</dt>
+        <dd><i className={'dot' + (state === 'idle' ? '' : ' on')} />{label}</dd></div>;
+    })}
+  </dl>;
 }
+
+const cutoffFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
 
 export function RoomPresentation({ view, videoRef, onAction, receiverFeedback }: {
   view: RoomView; videoRef: Ref<HTMLVideoElement>; onAction: (action: RoomAction, position?: number) => void;
   receiverFeedback?: ReactNode;
 }) {
   const active = 'actions' in view ? view : undefined;
-  const { role, title = '观影房间', status, label = '正在连接服务…' } = view.phase === 'loading' ? {} : view;
+  const terminal = view.phase === 'terminal' ? view : undefined;
+  const role = view.phase === 'loading' ? undefined : view.role;
   const host = role === 'host';
-  const viewing = view.phase === 'viewing';
   const actions = active?.actions;
-  const toggle = actions?.play ? 'play' : 'pause';
-  const toggleState = actions?.[toggle];
-  // Keep the same video node across opening, playback and rejoin.
-  const preview = <Preview key="preview" active={active} videoRef={videoRef} receiverFeedback={receiverFeedback} />;
-  const heading = (
-    <div key="heading" className="room-heading">
-      <h1 id="title">{title}</h1>
-      <p id="status" role="status" data-status={status}>{label}</p>
-      {active?.detail && active.detail !== title && <p id="source-detail" className="hint">{active.detail}</p>}
-    </div>
-  );
-
-  function action(id: RoomAction, text: string, availability: Control | undefined, secondary = false) {
-    if (!availability) return null;
-    return (
-      <Button id={id === 'retry' ? 'retry' : undefined} className={secondary ? 'secondary' : undefined}
-        disabled={availability === 'disabled'} onClick={() => onAction(id)}>{text}</Button>
-    );
+  function action(id: RoomAction, text: string, availability?: Control, secondary = false) {
+    return availability && <Button id={id === 'retry' ? 'retry' : undefined} className={secondary ? 'secondary' : 'primary'}
+      disabled={availability === 'disabled'} onClick={() => onAction(id)}>{text}</Button>;
   }
-
-  function seek(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const position = event.currentTarget.querySelector('input')?.valueAsNumber;
-    if (position !== undefined && Number.isFinite(position)) onAction('seek', position);
-  }
-
-  return (
-    <section className="panel room-panel paired-room room-presentation" aria-labelledby="title">
-      {role && (
-        <div className="viewing-banner">
-          <a href={host ? '/' : '/pair'}>一起看</a>
-          <span id="room-role">{host ? '房主' : '访客'}</span>
-        </div>
-      )}
-      {viewing ? [preview, heading] : [heading, preview]}
-      {active && actions && (actions.confirm || actions.allow || (host && (actions.resume || actions.cancel))) && (
-        <div id="room-opening-actions" className="actions">
-          {action('confirm', active.openingLabel ?? (host ? '开始一起看' : '加入观看'), actions.confirm)}
-          {host && action('resume', active.openingLabel ?? '继续播放', actions.resume)}
-          {action('allow', '允许播放', actions.allow)}
-          {host && action('cancel', '取消开播', actions.cancel, true)}
-        </div>
-      )}
-      {active && host && actions && (actions.play || actions.pause || actions.seek || actions.end) && (
-        <div id="rtc-controls" className="actions">
-          {toggleState && (
-            <Button id="rtc-toggle" aria-disabled={toggleState === 'disabled'}
-              onClick={() => { if (toggleState === 'enabled') onAction(toggle); }}>
-              {toggle === 'play' ? '播放' : '暂停'}
-            </Button>
-          )}
-          {actions.seek && (
-            <form id="rtc-seek-form" className="actions" onSubmit={seek}>
-              <label htmlFor="rtc-seek">跳转至（秒）</label>
-              <input id="rtc-seek" type="number" min={0} max={active.duration} step="any" required
-                placeholder={active.position === undefined ? undefined : String(active.position)} />
-              <Button id="rtc-seek-button" type="submit" disabled={actions.seek === 'disabled'}>跳转</Button>
-            </form>
-          )}
-          {action('end', '结束房间', actions.end, true)}
-        </div>
-      )}
-      <p id="room-error" className="error" role="alert">{view.error}</p>
-      {host && action('retry', '重试导入', actions?.retry)}
-      {status === 'unauthorized' && action('sign-in', '房主登录', 'enabled', true)}
-      {(host || (!role && status === 'missing')) && <a href="/" className="back">返回首页</a>}
-    </section>
-  );
+  return <section className="room-presentation" aria-labelledby="title">
+    <WatchHeader href={role ? host ? '/' : '/pair' : undefined}>
+      <span id="room-role">{host ? '房主' : role ? '搭档' : terminal ? '访客' : ''}</span>
+    </WatchHeader>
+    <RoomPlayer view={active} videoRef={videoRef} onAction={onAction} feedback={receiverFeedback} />
+    {active ? <>
+      <div className="room-heading">
+        <h1 id="title">{active.title}</h1>
+        {active.duration !== undefined && <span className="time">{clockTime(active.duration)}</span>}
+      </div>
+      {active.detail && active.detail !== active.title && <p id="source-detail" className="hint">{active.detail}</p>}
+      <div className="room-data">
+        <div className="status-row"><span>{active.phase === 'viewing' ? '播放状态' : '房间状态'}</span>
+          <b id="status" role="status" data-status={active.status}>{active.label}</b></div>
+        {view.phase === 'opening' && active.seats && <SeatRows seats={active.seats} role={active.role} />}
+        {active.savedPosition !== undefined && <dl className="rows">
+          <div><dt>保存进度</dt><dd>{clockTime(active.savedPosition)}</dd></div>
+          {active.resumeUntil !== undefined && <div><dt>续播截止</dt><dd>
+            <time dateTime={new Date(active.resumeUntil).toISOString()}>{cutoffFormat.format(active.resumeUntil)}</time>
+          </dd></div>}
+        </dl>}
+        <p id="presence-status" role="status">{receiverFeedback ?? active.feedback}</p>
+      </div>
+    </> : <div className="entry-block">
+      <p id="title" className="kicker">{terminal?.title ?? '观影房间'}</p>
+      <h1>{terminal ? terminalTitles[terminal.status] : '正在连接房间…'}</h1>
+      <p id="status" data-status={terminal?.status} role="status">{terminal?.label ?? '正在获取房间和席位状态。'}</p>
+    </div>}
+    <p id="room-error" className="error" role="alert">{view.error}</p>
+    <footer className="room-actions">
+      {active && <>
+        {action('allow', '允许播放', actions?.allow)}
+        {action('confirm', active.openingLabel ?? (host ? '开始一起看' : '加入观看'), actions?.confirm)}
+        {host && <>
+          {action('resume', active.openingLabel ?? '继续播放', actions?.resume)}
+          {action('cancel', '取消开播', actions?.cancel, true)}
+          {action('retry', '重试导入', actions?.retry)}
+          {action('end', '结束房间', actions?.end, true)}
+        </>}
+      </>}
+      {terminal?.status === 'unauthorized' && action('sign-in', '房主登录', 'enabled')}
+      {terminal?.status === 'superseded' && <Button className="primary" onClick={() => location.reload()}>刷新此页</Button>}
+      {terminal && role === 'guest' && <a className="back" href="/pair">返回搭档入口</a>}
+      {(host || terminal?.status === 'missing') && <a className="back" href="/">返回首页</a>}
+    </footer>
+  </section>;
 }

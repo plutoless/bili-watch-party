@@ -436,6 +436,7 @@ test('an empty RTC Room retires after uninterrupted absence and resumes at its s
   const guest = await r.observe('guest');
   assert.equal(guest.playback.phase, 'parked');
   assert.equal(guest.playback.savedPosition, 16.25);
+  assert.equal(guest.playback.resumeUntil, r.now() + 86_400_000);
   assert.equal(guest.playback.canResume, false);
   const host = await r.open('host');
   assert.equal(host.id, r.room.id);
@@ -443,7 +444,9 @@ test('an empty RTC Room retires after uninterrupted absence and resumes at its s
   assert.equal(host.playback.canResume, true);
   assert.equal((await r.command('guest', 'resume', { revision: guest.playback.revision })).status, 403);
   assert.equal((await r.command('host', 'resume')).status, 200);
-  assert.equal((await r.observe('guest')).playback.phase, 'waiting');
+  const resuming = (await r.observe('guest')).playback;
+  assert.equal(resuming.phase, 'waiting');
+  assert.equal(resuming.resumeUntil, guest.playback.resumeUntil);
   assert.equal((await r.command('host', 'resume')).status, 409);
   await r.command('guest', 'confirm', { revision: (await r.observe('guest')).playback.revision });
   const [successor, hostReceiver, guestReceiver] = await r.prepare();
@@ -555,6 +558,7 @@ test('an RTC Parked Room survives restart and expires at the original stop deadl
   assert.equal((await r.command('host', 'resume')).status, 409);
   const guest = await r.open('guest');
   assert.equal(guest.playback.phase, 'expired');
+  assert.equal((await (await r.app.request(guestEntry, { cookie: r.guest })).json()).roomId, null);
   assert.equal(guest.playback.savedPosition, undefined);
   assert.equal((await r.observe('host')).playback.phase, 'expired');
   assert.equal(r.rtcMedia.publications.length, 1);
@@ -693,6 +697,7 @@ test('RTC controls acknowledge one current host command across refresh and rebin
     const host = await r.observe('host');
     assert.equal(host.playback.publication, r.pub.id);
     assert.equal(host.presence.host, true);
+    assert.equal(host.playback.displayPosition, 4);
   }
   const seekResponse = await r.command('host', 'seek', { ...r.fields(paused), position: 12 });
   assert.equal(seekResponse.status, 200);
@@ -713,6 +718,8 @@ test('RTC controls acknowledge one current host command across refresh and rebin
   play.reply.resolve({ operation: play.operation, outcome: 'applied', position: 12, playing: true });
   const resumed = (await r.observe('guest')).playback;
   assert.equal(resumed.phase, 'playing');
+  r.advance(2_000);
+  assert.equal((await r.observe('guest')).playback.displayPosition, 14);
   assert.equal((await r.command('host', 'seek', { ...r.fields(resumed), position: 3 })).status, 200);
   const playingSeek = r.operations[3];
   assert.equal(playingSeek.operation.playing, true);
@@ -804,6 +811,7 @@ for (const exact of [true, false]) {
     await setImmediate();
     const result = await r.observe('guest');
     assert.equal(result.playbackTerminal, exact ? 'ended' : 'end-unconfirmed');
+    assert.equal((await (await r.app.request(guestEntry, { cookie: r.guest })).json()).roomId, null);
     assert.equal(result.playback.retiring, !exact);
     assert.equal(result.playback.failure, exact ? undefined : 'cleanup');
     assert.equal(result.playback.receiver, undefined);

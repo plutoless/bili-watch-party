@@ -1,13 +1,37 @@
-.room-presentation #room-preview.has-video {
-  margin-bottom: .75rem;
-}
-
-.room-presentation #room-duration {
-  flex-shrink: 0;
-  margin-inline-start: auto;
-}
-
-.room-presentation #rtc-toggle[aria-disabled="true"] {
-  opacity: .62;
-  cursor: wait;
+.player { position: relative; margin-top: 1rem; isolation: isolate; }
+.poster { aspect-ratio: 2.65; background: repeating-linear-gradient(125deg, #e5e6df 0 1px, #eceee7 1px 10px); }
+.viewing { aspect-ratio: 16 / 9; background: #111310; color: white; }
+#rtc-video { display: block; width: 100%; height: 100%; position: absolute; inset: 0; object-fit: contain; }
+.screen-tap { position: absolute; inset: 0; width: 100%; background: transparent; }
+.screen-tap:focus-visible { outline-offset: -4px; }
+.player-bar { position: absolute; inset: auto 0 0; display: flex; gap: .45rem; align-items: center; padding: .25rem .65rem; background: #141612e6; }
+.player-bar button { padding-inline: .35rem; color: white; background: transparent; white-space: nowrap; }
+.player-bar progress { min-width: 1rem; flex: 1; height: 3px; border: 0; accent-color: white; }
+.player-bar progress::-webkit-progress-bar { background: #73756e; }
+.player-bar progress::-webkit-progress-value { background: #fff; }
+.time { font: .8rem/1.3 ui-monospace, monospace; white-space: nowrap; }
+.player-bar .time { margin-right: auto; }
+.player-bar dialog button { color: var(--ink); }
+.player-bar dialog .primary { color: var(--paper); background: var(--ink); padding-inline: .9rem; }
+.seek-sheet input { accent-color: var(--ink); }
+.fullscreen-feedback, .display-error { position: absolute; top: .65rem; left: .65rem; background: #141612dc; padding: .35rem .5rem; }
+.fullscreen-feedback:empty { display: none; }
+.player:fullscreen { width: 100%; height: 100%; margin: 0; background: black; }
+.player:fullscreen .player-bar { padding: .25rem max(.75rem, env(safe-area-inset-right)) max(.25rem, env(safe-area-inset-bottom)) max(.75rem, env(safe-area-inset-left)); }
+.room-heading, .status-row, .rows > div { display: flex; align-items: baseline; justify-content: space-between; gap: .8rem; }
+.room-heading { margin: .9rem 0 .6rem; }
+.room-heading h1 { font-size: clamp(1.5rem, 5vw, 2rem); min-width: 0; }
+.room-heading .time, .status-row > span, .rows dt { color: var(--muted); }
+.room-data { margin-top: .8rem; }
+.status-row, .rows > div { border-top: 1px solid var(--line); padding: .55rem 0; }
+.rows dd { display: inline-flex; align-items: center; gap: .45rem; font-weight: 650; font-variant-numeric: tabular-nums; }
+#presence-status { margin-top: .65rem; }
+.room-actions { margin-top: auto; padding-top: 1.3rem; display: grid; gap: .25rem; }
+@media (orientation: landscape) and (max-height: 36rem) {
+  main:has(.viewing) { max-width: 68rem; }
+  .room-presentation:has(.viewing) { display: grid; grid-template-columns: minmax(0, 3fr) minmax(14rem, 2fr); align-content: start; align-items: start; column-gap: 1.25rem; }
+  .room-presentation:has(.viewing) .viewing-banner { grid-column: 1 / -1; min-height: 44px; }
+  .viewing { grid-column: 1; grid-row: 2 / span 5; }
+  .room-presentation:has(.viewing) > :is(.room-heading, .room-data, .hint, .error, .room-actions) { grid-column: 2; }
+  .room-presentation:has(.viewing) .room-actions { padding-top: .35rem; }
 }
