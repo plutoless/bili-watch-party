@@ -136,6 +136,7 @@ if [[ $qualification == --check-decoded-rates ]]; then
   checks=()
   mounts=(--mount "type=bind,src=$work/source/test/rtc-decoded-rates.mjs,dst=/app/test/rtc-decoded-rates.mjs,readonly")
   if [[ -n $expected_manifest ]]; then
+    phase=offline-witness-build
     # Keep the SDK connection witness outside the production build and image.
     # Reproduce the sealed bundle, then rebuild just the publisher with the
     # existing offline connection callbacks and the same toolchain and inputs.
@@ -152,12 +153,14 @@ if [[ $qualification == --check-decoded-rates ]]; then
         go_command build -trimpath -buildvcs=false -mod=mod -tags agora_native,raw_opening_trial,bili_decoded_production,bili_amd64_witness -o /build/witness .
         cat /build/witness
       ' bash "$manifest" >"$work/publisher-witness"
+    phase=offline-witness-mode
     chmod 0555 "$work/publisher-witness"
     checks+=(--require-playback-receipts)
     mounts+=(--mount "type=bind,src=$work/publisher-witness,dst=/proof/publisher-witness,readonly")
   fi
+  phase=offline-source-and-controls
   "${docker[@]}" run --init "${isolation[@]}" --tmpfs /tmp:rw,exec,nosuid,nodev,size=192m,mode=1777 \
-    "${mounts[@]}" --entrypoint node "$image" /app/test/rtc-decoded-rates.mjs "${checks[@]}" >&3
+    "${mounts[@]}" --entrypoint /usr/bin/timeout "$image" --kill-after=3s 90s node /app/test/rtc-decoded-rates.mjs "${checks[@]}" >&3
 fi
 phase=receipt
 jq -n --arg sourceSha "$release" --arg imageId "$image" --arg manifestSha256 "$manifest" \

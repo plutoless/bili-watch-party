@@ -15,6 +15,11 @@ import { launchOpeningReader, openingSourceIdentity } from '../src/opening-nativ
 import { readOpeningRecord } from '../src/opening-reader-frame.js';
 import { startRtcProfile } from '../src/rtc-profile.js';
 
+// Only synthetic test summaries go to the Actions log; the SDK log stays local.
+let stage = 'loader';
+process.on('uncaughtExceptionMonitor', error => {
+  console.log('Synthetic qualification failed at', stage, error.code ?? error.name);
+});
 const bundle = '/opt/bili-rtc';
 const manifest = JSON.parse(readFileSync(join(bundle, 'runtime.json')));
 const artifacts = Object.fromEntries(Object.keys(manifest.files).map(name => [name, join(bundle, name)]));
@@ -75,10 +80,13 @@ async function checkControls(mediaPath) {
   const publication = media.prepare({ roomId, attempt: 1, revision: randomUUID(),
     source: { path: mediaPath, duration: 1 }, isCurrent: () => true, onLoss() {} });
   try {
+    stage = 'witness preparation';
     await publication.prepared;
+    stage = 'witness opening';
     assert.equal(await publication.release(() => true, () => true), true, 'FD6 opening Release');
     for (const [action, playing] of [['pause', false], ['seek', false], ['play', true]]) {
       const operation = { action, playing, roomId, publication: publication.id, position: 0.5 };
+      stage = action;
       const result = await publication.controls.execute(operation, () => true);
       assert.equal(result.outcome, 'applied', action);
       assert.equal(result.playing, playing, action);
@@ -87,16 +95,20 @@ async function checkControls(mediaPath) {
         publication.controls.acknowledgeSeek(operation);
       }
     }
+    stage = 'terminal';
     const terminal = await publication.controls.completion;
     assert.equal(terminal.outcome, 'finished');
     assert.equal(terminal.seek.action, 'seek');
     assert.deepEqual(witness, new Set(['V', 'A']));
   } finally {
     witness = undefined;
-    assert.equal(await publication.retire(), true, 'FD6 retire');
+    const retired = await publication.retire();
+    if (!retired) console.log('Witness retirement did not confirm cleanup at', stage);
+    assert.equal(retired, true, 'FD6 retire');
   }
 }
 async function check(rate, secondPTS) {
+  stage = 'profile ' + rate;
   const mediaPath = join(directory, rate.replace('/', '-') + '.mp4');
   execFileSync('/usr/bin/ffmpeg', ['-nostdin', '-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=852x480:r=' + rate,
     '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', '1', '-map', '0:v', '-map', '1:a',
