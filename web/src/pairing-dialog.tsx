@@ -31,8 +31,8 @@ export function PairingDialog({ dialog, open, onClose, onUnauthorized }: {
       const previous = client.getQueryData<HostPairing>(pairingKey);
       // A poll started before this action must not overwrite the new server state.
       await client.cancelQueries({ queryKey: pairingKey });
-      if (change.action === 'invite' && (previous?.state === 'unpaired' || previous?.state === 'invited')) {
-        setInviteFrom(previous);
+      if (change.action === 'invite') {
+        if (previous?.state === 'unpaired' || previous?.state === 'invited') setInviteFrom(previous);
         return previous;
       }
     },
@@ -68,7 +68,8 @@ export function PairingDialog({ dialog, open, onClose, onUnauthorized }: {
   const inviteRetry = awaitingInvite && !(action.isPending && action.variables.action === 'invite');
   const inviteWarning = replacing ? '尚未确认邀请链接是否已更换。请暂缓分享旧链接，你可以重试更换。'
     : '尚未确认配对邀请是否已生成。你可以重新生成邀请。';
-  const actionError = statusOf(action.error) === 401 || (!action.context && pairing.dataUpdatedAt <= action.submittedAt)
+  const hasInviteFeedback = action.context?.state === 'unpaired' || action.context?.state === 'invited';
+  const actionError = statusOf(action.error) === 401 || (!hasInviteFeedback && pairing.dataUpdatedAt <= action.submittedAt)
     ? action.error : null;
   const error = actionError ?? pairing.error;
 

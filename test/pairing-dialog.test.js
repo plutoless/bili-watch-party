@@ -145,18 +145,20 @@ test('a successful retry survives an older status read made while the dialog was
   assert.equal(server.invites, 2);
 });
 
-test('a delayed invitation reply preserves a pending request already seen by the homepage', { timeout: 20_000 }, async t => {
-  const { page, server, dialog, invite } = await openDialog(t, inviteA);
-  const response = Promise.withResolvers();
-  server.invite = response.resolve;
-  await invite.click();
-  const request = await response.promise;
-  server.state = { state: 'pending', requestId: '12345678-abcd-4000-8000-000000000001' };
-  await dialog.getByRole('button', { name: '关闭搭档管理' }).click();
-  await page.waitForFunction(() => !document.querySelector('#approve-pairing').hidden);
-  server.read = () => {}; // Hold the next refresh to inspect the state already received.
-  await request.fulfill({ json: { state: 'invited', token: 'synthetic-b' } });
-  await page.getByRole('button', { name: '房主 · 搭档管理' }).click();
-  assert.equal(await dialog.getByRole('button', { name: '批准配对' }).isVisible(), true);
-  assert.equal(await dialog.getByRole('textbox').count(), 0);
-});
+for (const initial of [inviteA, { state: 'pending', requestId: 'aaaaaaaa-abcd-4000-8000-000000000002' }]) {
+  test('a delayed replacement from ' + initial.state + ' preserves a newer pending request', { timeout: 20_000 }, async t => {
+    const { page, server, dialog, invite } = await openDialog(t, initial);
+    const response = Promise.withResolvers();
+    server.invite = response.resolve;
+    await invite.click();
+    const request = await response.promise;
+    server.state = { state: 'pending', requestId: '12345678-abcd-4000-8000-000000000001' };
+    await dialog.getByRole('button', { name: '关闭搭档管理' }).click();
+    await page.waitForFunction(() => document.querySelector('.request-code')?.textContent === '12345678');
+    server.read = () => {}; // Hold the next refresh to inspect the state already received.
+    await request.fulfill({ json: { state: 'invited', token: 'synthetic-b' } });
+    await page.getByRole('button', { name: '房主 · 搭档管理' }).click();
+    assert.equal(await dialog.getByRole('button', { name: '批准配对' }).isVisible(), true);
+    assert.equal(await dialog.getByRole('textbox').count(), 0);
+  });
+}
