@@ -273,7 +273,7 @@ async function receivingRoom(t) {
   const fixture = await mediaFixture(t);
   const room = createRoomOpening('synthetic-room', {
     media: fixture.media, room: () => ({ attempt: 1, status: 'ready', duration: 30 }),
-    source: () => fixture.source, guestEligible: () => true,
+    source: () => fixture.source,
     seatCurrent: (role, seat) => seat === role + '-seat',
   });
   t.after(() => room.close());
@@ -419,7 +419,6 @@ async function fd6Room(t, { playbackReceipts = true, closeProfile = () => true, 
     room: () => ({ attempt: 1, status: 'ready', duration: 30 }),
     source: () => ({ path, duration: 30 }),
     seatCurrent: (role, binding) => seats[role] === binding,
-    guestEligible: () => true,
     saveTerminal: outcome => terminalStates.push(outcome),
     saveParked(position, stoppedAt) {
       parkedWrites.push({ position, stoppedAt });

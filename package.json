@@ -9,10 +9,10 @@
     "lint:web": "eslint web/src --max-warnings=0",
     "typecheck:web": "tsc -p web/tsconfig.json",
     "test:browser:room": "npm run build:web:local && node --test test/mounted-room-browser.test.js",
-    "test:browser:host": "node --test test/host-candidate-browser.test.js test/pairing-dialog.test.js",
+    "test:browser:host": "node --test test/host-candidate-browser.test.js test/room-links-candidate-browser.test.js",
     "test:release": "node --test test/release.test.js",
     "test:release:compose": "bash test/compose-release.sh",
-    "check": "node --check src/server.js && node --check src/importer.js && node --check src/rooms.js && node --check src/admission.js && node --check src/presence.js && node --check public/app.js && node --check scripts/build-web.js && node --check src/room-opening.js && node --check src/rtc-media.js && node --check src/rtc-runtime.js && node --check public/rtc-receiver.js && bash -n scripts/release.sh && bash -n scripts/deploy-backend.sh && bash -n test/compose-release.sh",
+    "check": "node --check src/server.js && node --check src/importer.js && node --check src/rooms.js && node --check src/presence.js && node --check public/app.js && node --check scripts/build-web.js && node --check src/room-opening.js && node --check src/rtc-media.js && node --check src/rtc-runtime.js && node --check public/rtc-receiver.js && bash -n scripts/release.sh && bash -n scripts/deploy-backend.sh && bash -n test/compose-release.sh",
     "prestart": "npm run build:web:local",
     "build:web:local": "node scripts/build-web.js --same-origin"
   },

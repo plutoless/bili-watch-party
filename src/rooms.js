@@ -1,11 +1,9 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync, rmSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { openPairing } from './admission.js';
 import { ImportError, probeLegacySource } from './importer.js';
-import { resumeDeadline } from './room-opening.js';
 import { openSourceCache } from './source-cache.js';
 import { createPresence } from './presence.js';
 
@@ -77,7 +75,7 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   const lock = new DatabaseSync(join(dataDir, 'worker.sqlite'));
   let db;
-  let pairing;
+  let links;
   let presence;
   let paired;
   let cache;
@@ -107,12 +105,25 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
     `);
     // An interrupted process cannot recover an exact retirement receipt.
     db.exec("UPDATE paired_room_terminals SET outcome = 'end-unconfirmed' WHERE outcome = 'ending'");
-    pairing = openPairing(db, now);
+
     presence = createPresence(db, now === Date.now ? () => performance.now() : now);
     transaction(db, () => {
       migrateFirstPlayback(db);
       paired = openImportQueue(db, dataDir);
       cache = openSourceCache(db, paired, now, privateStore, probeLegacy);
+      if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'room_links'").get()) {
+        // Old rows remain solely as source-retention and publisher-closure evidence.
+        // Only Rooms with a new link row can be visited. Never restart a legacy import.
+        db.exec(`UPDATE paired_rooms SET status = 'expired'
+          WHERE status IN ('queued','downloading','preparing');
+          DELETE FROM room_creations;
+          DELETE FROM room_pages;
+          DROP TABLE IF EXISTS pairing;
+          CREATE TABLE room_links (
+            roomId TEXT PRIMARY KEY REFERENCES paired_rooms(id), manager TEXT NOT NULL, viewer TEXT NOT NULL
+          );`);
+      }
+      links = db.prepare('SELECT manager, viewer FROM room_links WHERE roomId = ?');
     });
     for (const { id } of db.prepare("SELECT id FROM paired_rooms WHERE error = 'interrupted'").all()) {
       rmSync(paired.mediaPath(id), { force: true });
@@ -123,13 +134,9 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
     throw error;
   }
 
-  // A deployment has one host account. Keep its request keys even after End.
+  // Creation retries return the original links even after a lost response.
   const findCreation = db.prepare('SELECT roomId, bvid, part FROM room_creations WHERE requestId = ?');
   const insertCreation = db.prepare('INSERT INTO room_creations VALUES (?, ?, ?, ?)');
-  const newestEligibleRoom = db.prepare(`
-    SELECT id FROM paired_rooms WHERE pairingId = ? ORDER BY rowid DESC LIMIT 1
-  `);
-  const ownsGuestSeat = db.prepare('SELECT 1 FROM paired_rooms WHERE id = ? AND pairingId = ?');
   const pairedTerminal = db.prepare('SELECT outcome FROM paired_room_terminals WHERE roomId = ?');
   const parkedRoom = db.prepare('SELECT position, stoppedAt FROM parked_rooms WHERE roomId = ?');
   const saveParkedRoom = db.prepare(`
@@ -143,12 +150,13 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
     WHERE paired_room_terminals.outcome IN ('ending', 'end-unconfirmed')
       AND excluded.outcome IN ('ended', 'end-unconfirmed')
   `);
-  // Approval may admit a guest to the viewing the host just created while unpaired.
-  const assignLatestUnpairedRoom = db.prepare(`
-    UPDATE paired_rooms SET pairingId = ?
-    WHERE id = (SELECT roomId FROM room_creations ORDER BY rowid DESC LIMIT 1) AND pairingId IS NULL
-  `);
-  const insertPaired = db.prepare('INSERT INTO paired_rooms (id, bvid, part, pairingId) VALUES (?, ?, ?, ?)');
+  const insertRoom = db.prepare('INSERT INTO paired_rooms (id, bvid, part) VALUES (?, ?, ?)');
+  const insertLinks = db.prepare('INSERT INTO room_links VALUES (?, ?, ?)');
+  const link = (id, token) => '/rooms/' + id + '#' + token;
+  function creation(room, created) {
+    const { manager, viewer } = links.get(room.id);
+    return { created, room: { ...room, managementLink: link(room.id, manager), viewingLink: link(room.id, viewer) } };
+  }
   const setFirstDeadline = db.prepare('UPDATE paired_rooms SET firstPlaybackUntil = ? WHERE id = ?');
   const claimPlaybackDispatch = db.prepare(`UPDATE paired_rooms SET firstPlaybackUntil = NULL
     WHERE id = ? AND status = 'ready' AND (firstPlaybackUntil IS NULL OR firstPlaybackUntil > ?)`);
@@ -243,22 +251,12 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
     claimPlaybackDispatch: id => Boolean(claimPlaybackDispatch.run(id, now()).changes),
     holdSource: cache.hold,
     releaseSource: cache.release,
-    pairing,
     presence,
-    latestRoom(pairingId) {
-      const id = newestEligibleRoom.get(pairingId)?.id;
-      const room = id && getPaired(id);
-      if (!room || room.status === 'expired' || room.playbackTerminal) return null;
-      const parked = parkedRoom.get(id);
-      return parked && now() >= resumeDeadline(parked.stoppedAt) ? null : id;
-    },
-    guestEligible: (id, pairingId) => Boolean(pairingId && ownsGuestSeat.get(id, pairingId)),
-    approvePairing(requestId) {
-      return transaction(db, () => {
-        if (!pairing.approve(requestId)) return false;
-        assignLatestUnpairedRoom.run(requestId);
-        return true;
-      });
+    access(id, token) {
+      if (!token) return;
+      const pair = links.get(id);
+      if (pair?.manager === token) return { role: 'host', viewingLink: link(id, pair.viewer) };
+      if (pair?.viewer === token) return { role: 'guest' };
     },
     getPaired,
     savePairedTerminal: (id, outcome) => transaction(db, () => {
@@ -289,15 +287,16 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
       const existing = findCreation.get(requestId);
       if (existing) {
         if (existing.bvid !== bvid || existing.part !== part) return null;
-        return { created: false, room: getPaired(existing.roomId) ?? { id: existing.roomId, status: 'ended' } };
+        return creation(getPaired(existing.roomId), false);
       }
       const id = randomUUID();
       transaction(db, () => {
-        insertPaired.run(id, bvid, part, pairing.active() ?? null);
+        insertRoom.run(id, bvid, part);
+        insertLinks.run(id, randomBytes(32).toString('base64url'), randomBytes(32).toString('base64url'));
         insertCreation.run(requestId, id, bvid, part);
       });
       schedule();
-      return { created: true, room: getPaired(id) };
+      return creation(getPaired(id), true);
     },
     retryPaired(id, attempt) {
       const room = getPaired(id);

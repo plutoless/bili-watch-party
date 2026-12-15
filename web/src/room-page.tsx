@@ -44,8 +44,11 @@ export function RoomPage() {
         };
       },
     });
+    const changeLink = () => location.reload();
+    window.addEventListener('hashchange', changeLink);
     workflow.current = room;
     return () => {
+      window.removeEventListener('hashchange', changeLink);
       mounted = false;
       workflow.current = null;
       room.dispose();

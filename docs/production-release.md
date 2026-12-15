@@ -23,7 +23,7 @@ For releases that reach production, a successful CI run covers the build, deploy
 
 The web checks compare the homepage, `/index.html`, `/pair`, stable Room URLs, the stylesheet, the React entry and the RTC bundle with the candidate artifact.
 
-Fresh installations use a new data directory. Hosts enroll, issue a Pairing invitation and approve the guest browser before watching together. Historical ordinary Room URLs and per-Room invitations are retired. To investigate an older release, use its matching checkout and runbook.
+Fresh installations use a new data directory. Public creation issues separate management and viewing links. The first role-link startup retires pre-upgrade Rooms and Pairings. Back up the data volume before cutover. Restoring pre-upgrade access requires its matching private backup and release. To investigate an older release, use its matching checkout and runbook.
 
 ## Initial setup and historical configurations
 
@@ -82,7 +82,7 @@ Managed RTC deployments retain the verified identities and deployment journal ac
 
 - Run `npm run check`, `npm test` and `npm run test:release`. The local Git, SSH, Compose and Vercel fixtures cover SSH ports and identity, missing settings, connection, build and health failures, promotion, partial deployment, same-SHA retries and skipping stale releases.
 - Run `npm run test:release:compose` on an isolated Linux Docker Engine with Compose v2, curl, jq and loopback TCP 18443. The fixture exercises initial activation and two upgrades, checking HTTPS with the local Caddy CA and confirming volume reuse.
-- Use the existing split HTTPS desktop WebKit fixtures for host enrollment, Pairing and stable Room entry. [Split deployment validation](split-deployment.md#isolated-desktop-webkit-validation)
+- Use the existing split HTTPS desktop WebKit fixtures for public creation, role-link entry and seat transfer. [Split deployment validation](split-deployment.md#isolated-desktop-webkit-validation)
 
 For the first production release, verify domains, credentials and volumes before dispatching current main. Check both HTTPS revisions, then verify sign-in, approval, playback and seeking with a public source in an isolated Room. Record the Actions run, date, revisions, HTTPS and browser results, and volume reuse. Keep credentials, invitations, media URLs, videos and raw logs private.
 

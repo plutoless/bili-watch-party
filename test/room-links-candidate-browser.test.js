@@ -1,0 +1,75 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { webkit } from 'playwright';
+import { startServer } from '../src/server.js';
+import { startSplitFixture } from './split-browser-fixture.js';
+
+const source = 'https://www.bilibili.com/video/BV1TDyazeEuY';
+const releaseSha = execFileSync('git', ['rev-parse', 'HEAD'], {
+  cwd: new URL('../', import.meta.url), encoding: 'utf8',
+}).trim();
+
+test('the split HTTPS frontend shares and transfers Room roles in independent desktop WebKit sessions',
+  { timeout: 45_000 }, async t => {
+    const directory = await mkdtemp(join(tmpdir(), 'watch-party-pairing-candidate-'));
+    let fixture;
+    let app;
+    let browser;
+    t.after(async () => {
+      try {
+        await browser?.close();
+        await fixture?.close();
+        await app?.close();
+      } finally {
+        await rm(directory, { recursive: true, force: true });
+      }
+    });
+
+    fixture = await startSplitFixture(directory, releaseSha);
+    const { apiOrigin, webOrigin } = fixture;
+    app = await startServer({
+      dataDir: join(directory, 'data'), port: 0, webOrigin, publicOrigin: apiOrigin,
+      async importVideo({ output, update }) {
+        update({ title: 'Synthetic film' });
+        await writeFile(output, 'Synthetic protected media');
+        return 24;
+      },
+    });
+    fixture.bind(app);
+    browser = await webkit.launch();
+    const options = { ignoreHTTPSErrors: true, viewport: { width: 1280, height: 800 } };
+    const host = await (await browser.newContext(options)).newPage();
+    const guest = await (await browser.newContext(options)).newPage();
+    await host.addInitScript(() => Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: async value => { window.copied = value; } },
+    }));
+    await host.goto(webOrigin);
+    await host.getByLabel('粘贴 B 站视频链接').fill(source);
+    await host.getByRole('button', { name: '新建观影' }).click();
+    const copy = async label => {
+      await host.getByRole('button', { name: label }).click();
+      return host.evaluate(() => window.copied);
+    };
+    const manager = await copy('保存管理链接');
+    const viewer = await copy('邀请搭档');
+    assert.ok(manager === host.url());
+    assert.ok(manager !== viewer);
+    await guest.goto(viewer);
+    await guest.locator('#room-role').filter({ hasText: '搭档' }).waitFor();
+    assert.equal(await guest.getByRole('button', { name: '保存管理链接' }).count(), 0);
+    for (const [owner, link, role] of [[host, manager, '房主'], [guest, viewer, '搭档']]) {
+      const second = await owner.context().newPage();
+      await second.goto(link);
+      const transfer = second.getByRole('button', { name: '在这台设备继续' });
+      await transfer.waitFor();
+      assert.equal(await owner.locator('#room-role').innerText(), role);
+      await transfer.click();
+      await second.locator('#room-role').filter({ hasText: role }).waitFor();
+      await owner.locator('#status[data-status="superseded"]').waitFor();
+    }
+    t.diagnostic('Desktop WebKit ' + browser.version() + ', copied links and confirmed both same-browser transfers');
+  });

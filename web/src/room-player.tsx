@@ -75,14 +75,14 @@ export function RoomPlayer({ view, videoRef, onAction, feedback }: {
       <button className="screen-tap" aria-label={showControls ? '隐藏播放控件' : '显示播放控件'}
         onClick={() => setConcealed(!concealed)} />
       <div className="player-bar" hidden={!showControls}>
-        {view.role === 'host' && view.actions[toggle] && <Button id="rtc-toggle"
+        {view.actions[toggle] && <Button id="rtc-toggle"
           aria-label={toggle === 'play' ? '播放' : '暂停'} aria-disabled={view.actions[toggle] === 'disabled'}
           onClick={() => { if (view.actions[toggle] === 'enabled') onAction(toggle); }}>
           {toggle === 'play' ? '▶' : 'Ⅱ'}</Button>}
         {view.position !== undefined && <span className="time">{clockTime(view.position)}{view.duration !== undefined && ' / ' + clockTime(view.duration)}</span>}
         {view.duration !== undefined && view.duration > 0 && view.position !== undefined &&
           <progress aria-label="播放进度" value={view.position} max={view.duration} />}
-        {view.role === 'host' && view.actions.seek && <Seek view={view} onAction={onAction} />}
+        {view.actions.seek && <Seek view={view} onAction={onAction} />}
         {document.fullscreenEnabled && <Button onClick={() => void toggleFullscreen()}>{full ? '退出全屏' : '全屏'}</Button>}
       </div>
       {full && <div className="fullscreen-feedback">

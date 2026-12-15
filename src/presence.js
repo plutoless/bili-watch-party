@@ -35,13 +35,14 @@ export function createPresence(db, now) {
   return {
     owns,
     current: (id, role, binding) => owns(id, role, binding) && (leases.get(id)?.[role] ?? -Infinity) > now(),
-    open(id, role, { tabId, pageId, generation }) {
+    open(id, role, { tabId, pageId, generation, takeover }) {
       const previous = tab.get(id, role, tabId);
       if (previous && generation <= previous.generation) {
         if (!previous.binding || pageId !== previous.pageId || generation !== previous.generation) return null;
         occupy(id, role);
-        return previous.binding;
+        return { binding: previous.binding };
       }
+      if ((leases.get(id)?.[role] ?? -Infinity) > now() && takeover !== true) return { occupied: true };
       const binding = randomUUID();
       db.exec('BEGIN');
       try {
@@ -53,7 +54,7 @@ export function createPresence(db, now) {
         throw error;
       }
       occupy(id, role);
-      return binding;
+      return { binding };
     },
     renew(id, role, binding) {
       if (!owns(id, role, binding)) return false;
@@ -61,16 +62,16 @@ export function createPresence(db, now) {
       return true;
     },
     // Once both leases expire, the last expiry is the start of continuous absence.
-    lastLeaseExpiry(id, guestEligible) {
+    lastLeaseExpiry(id) {
       const room = leases.get(id);
-      return Math.max(room?.host ?? -Infinity, guestEligible ? room?.guest ?? -Infinity : -Infinity);
+      return Math.max(room?.host ?? -Infinity, room?.guest ?? -Infinity);
     },
-    view(id, guestEligible) {
+    view(id) {
       const room = leases.get(id);
       const time = now();
       return {
         host: (room?.host ?? -Infinity) > time,
-        guest: guestEligible && (room?.guest ?? -Infinity) > time,
+        guest: (room?.guest ?? -Infinity) > time,
       };
     },
   };

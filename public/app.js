@@ -1,7 +1,6 @@
 import { createRtcReceiver } from './rtc-receiver.js';
 
 const apiOrigin = document.querySelector('meta[name="watch-api-origin"]')?.content ?? '';
-const uuidPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 
 const statusLabels = {
   queued: '等待导入',
@@ -23,19 +22,21 @@ const statusLabels = {
   'room-expired': '此房间的续播期限已过。',
   'playback-failed': '本场播放中断。',
   missing: '找不到房间。',
-  unauthorized: '请使用已配对的浏览器，或以房主身份登录。',
-  superseded: '此席位已在另一个页面打开。刷新可重新进入。',
+  unauthorized: '请使用此房间的管理链接或观看链接。',
+  occupied: '此席位正在另一台设备或标签页使用。',
+  superseded: '此席位已在另一个页面打开。',
 };
 
-async function requestHeaders(path, body) {
+async function requestHeaders(path, body, token) {
   try {
     const deadline = AbortSignal.timeout(12_000);
     return await fetch(apiOrigin + path, {
-      credentials: 'include',
+      credentials: 'omit',
+      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
       // A sent Pause must survive full-document Room navigation.
       keepalive: body?.action === 'pause',
       ...(body !== undefined && {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+        method: 'POST', body: JSON.stringify(body),
       }),
       signal: deadline,
     });
@@ -51,39 +52,8 @@ async function readResponse(response) {
   const message = payload?.error?.message;
   const error = new Error(message || '请求失败，请稍后重试。');
   error.status = response.status;
+  error.occupied = payload?.occupied === true;
   throw error;
-}
-
-async function request(path, body) {
-  return readResponse(await requestHeaders(path, body));
-}
-
-function readTabState(key) {
-  try {
-    return JSON.parse(sessionStorage.getItem(key));
-  } catch {
-    return null;
-  }
-}
-
-function writeTabState(key, value) {
-  try {
-    if (value) sessionStorage.setItem(key, JSON.stringify(value));
-    else sessionStorage.removeItem(key);
-  } catch {
-    // The room remains usable in browsers that block local storage.
-  }
-}
-
-function createPageClaim(path) {
-  const key = 'watch-party-seat:' + path;
-  const previous = readTabState(key);
-  const recoverable = typeof previous?.tabId === 'string' && uuidPattern.test(previous.tabId) &&
-    Number.isSafeInteger(previous.generation) && previous.generation > 0 && previous.generation < Number.MAX_SAFE_INTEGER;
-  const tabId = recoverable ? previous.tabId : crypto.randomUUID();
-  const generation = recoverable ? previous.generation + 1 : 1;
-  writeTabState(key, { tabId, generation });
-  return { tabId, generation, pageId: crypto.randomUUID() };
 }
 
 function rtcActive(state) {
@@ -133,7 +103,9 @@ function startRoom(roomPresentation) {
   let roomViewError;
   let suspended = false;
   let disposed = false;
-  const claim = createPageClaim(path);
+  const token = location.hash?.slice(1) ?? '';
+  const claim = { tabId: crypto.randomUUID(), pageId: crypto.randomUUID(), generation: 1 };
+  const request = async (path, body) => readResponse(await requestHeaders(path, body, token));
 
   function pairedTerminal(state, room) {
     rtcState = undefined;
@@ -270,7 +242,6 @@ function startRoom(roomPresentation) {
       : retiring ? (failure === 'cleanup' ? '无法确认播放器已关闭。' : '正在关闭播放器…')
       : failure === 'cancelled' ? '已取消开播。'
       : failure === 'seat-changed' && local === 'idle' ? '席位已更换，请确认本端已准备好。'
-      : failure === 'revoked' ? '配对已撤销。'
       : failure === 'unavailable' ? '播放器暂时无法准备，请重试。'
       : room.status === 'failed' ? (room.error?.retryable ? host ? '可以重新导入这部视频。' : '等待房主重试导入。' : '请房主另选视频。')
       : phase === 'releasing' ? '两端已就绪，正在开播…'
@@ -297,12 +268,12 @@ function startRoom(roomPresentation) {
     if (room.role === 'host') {
       if (failedAttempt) actions.retry = availability();
       if (state?.canCancel) actions.cancel = availability();
-      if (state?.control) {
-        const blocked = Boolean(state.control.pending) || state.control.failure === 'unconfirmed';
-        actions[state.phase === 'paused' ? 'play' : 'pause'] = availability(blocked);
-        actions.seek = availability(blocked);
-        actions.end = availability();
-      }
+      if (state?.control) actions.end = availability();
+    }
+    if (state?.control) {
+      const blocked = Boolean(state.control.pending) || state.control.failure === 'unconfirmed';
+      actions[state.phase === 'paused' ? 'play' : 'pause'] = availability(blocked);
+      actions.seek = availability(blocked);
     }
     return actions;
   }
@@ -321,7 +292,7 @@ function startRoom(roomPresentation) {
     const commandLabel = uncertain ? '操作结果未确认' : applying ? '操作待确认' : undefined;
     roomPresentation.show({
       phase: viewing ? 'viewing' : parkingPhase ?? 'opening',
-      role: room.role, title: room.title || room.bvid + ' · P' + room.part,
+      role: room.role, viewingLink: room.viewingLink, title: room.title || room.bvid + ' · P' + room.part,
       detail: room.partTitle, status, label: commandLabel ?? statusLabels[status],
       feedback: !viewing && rtcSelection?.lost ? '本端播放器连接已中断。' : roomFeedback(room),
       error: roomViewError || room.error?.message || '',
@@ -345,14 +316,14 @@ function startRoom(roomPresentation) {
     schedulePoll(rtcReport && !rtcActive(rtcState) ? 0 : opening ? 200 : 1000);
   }
 
-  async function refreshRoom(open = false) {
+  async function refreshRoom(open = false, takeover = false) {
     if (suspended) return;
     clearTimeout(pollTimer);
     const version = ++pollVersion;
     try {
       const report = open ? undefined : rtcReport;
       const action = open ? '/open' : report ? '/playback' : '/presence';
-      const room = await request(roomPath + action, open ? claim : { ...report, binding });
+      const room = await request(roomPath + action, open ? { ...claim, takeover } : { ...report, binding });
       if (version !== pollVersion) return;
       if (rtcReport === report) rtcReport = undefined;
       if (room.binding) binding = room.binding;
@@ -361,7 +332,7 @@ function startRoom(roomPresentation) {
     } catch (error) {
       if (version !== pollVersion) return;
       if (error.status === 401) return pairedTerminal('unauthorized');
-      if (error.status === 409) return pairedTerminal('superseded');
+      if (error.status === 409) return pairedTerminal(error.occupied ? 'occupied' : 'superseded');
       if (error.status === 404) return pairedTerminal('missing');
       if (pairedRoom) publishPairedRoom(error.message);
       else roomPresentation.show(terminalRoom
@@ -426,8 +397,8 @@ function startRoom(roomPresentation) {
     if (rtcSelection && !rtcActive(rtcState)) {
       rtcLost(rtcSelection);
       if (rtcReport) void fetch(apiOrigin + roomPath + '/playback', {
-        method: 'POST', credentials: 'include', keepalive: true,
-        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...rtcReport, binding }),
+        method: 'POST', credentials: 'omit', keepalive: true,
+        headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, body: JSON.stringify({ ...rtcReport, binding }),
       }).catch(() => {});
     }
     detachRtc();
@@ -449,8 +420,8 @@ function startRoom(roomPresentation) {
 
   function performRoomAction(action, position) {
     if (suspended) return;
-    if (action === 'sign-in' && terminalRoom?.status === 'unauthorized') {
-      location.assign('/');
+    if (action === 'takeover' && terminalRoom?.status === 'occupied') {
+      void refreshRoom(true, true);
       return;
     }
     if (!pairedRoom || roomActions(pairedRoom)[action] !== 'enabled') return;

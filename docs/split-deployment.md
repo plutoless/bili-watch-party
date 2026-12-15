@@ -4,10 +4,10 @@ Use this procedure for an independent instance. For a GitHub Actions deployment,
 
 | Endpoint | Example | Purpose |
 | --- | --- | --- |
-| Vercel frontend | `https://watch.example.org` | Host sign-in, Pairing and Room links |
+| Vercel frontend | `https://watch.example.org` | Public creation and Room role links |
 | Vultr backend | `https://api-watch.example.org` | Room API, imports, seat authorization and RTC playback |
 
-Use two HTTPS subdomains under the same registrable domain. They are distinct origins but same-site. The backend issues host-only Secure, HttpOnly, SameSite=Strict cookies and permits credentialed requests from the exact production frontend origin. Open and share links on the production domain. Preview and vercel.app domains cannot use production sessions.
+Use two HTTPS subdomains under the same registrable domain. The browser sends the credential from the Room link’s fragment to the API in the Authorization header. The backend accepts browser requests from the configured frontend origin. Open and share links on the production frontend domain.
 
 ## Set up Vultr
 
@@ -47,17 +47,16 @@ Use two HTTPS subdomains under the same registrable domain. They are distinct or
    ```
 
    See [Vercel local builds](https://vercel.com/docs/cli/build) and [prebuilt deployments](https://vercel.com/docs/cli/deploy#prebuilt).
-3. Check that the deployment serves the homepage, `/pair`, and Room deep links with the expected API origin and security policy. Use the isolated desktop WebKit fixtures below to verify sign-in, creation, and Pairing.
+3. Check that the deployment serves the homepage, `/pair`, and Room deep links with the expected API origin and security policy. Use the isolated desktop WebKit fixtures below to verify creation, invitation copying, and seat takeover.
 
 ## Isolated desktop WebKit validation
 
-Run the existing candidate fixtures from the candidate checkout. They build the React entry and start isolated HTTPS web and API origins with synthetic data. The host fixture covers sign-in, session refresh, creation, and Room navigation. The Pairing fixture uses independent browser contexts for guest links, approvals, and refresh.
+Run the existing candidate fixtures from the candidate checkout. They build the React entry and start isolated HTTPS web and API origins with synthetic data. The host fixture covers creation in fresh contexts and Room navigation. The role-link fixture checks the copied management and viewing links and explicit takeover for each seat.
 
 ```sh
 npm ci
 npx playwright install webkit
 npm run test:browser:host
-node --test test/pairing-candidate-browser.test.js
 ```
 
 ### Serve the candidate on loopback HTTPS

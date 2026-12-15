@@ -1,7 +1,5 @@
 export {};
 
-const index = location.pathname === '/index.html';
-const openPairing = index && new URLSearchParams(location.search).get('manage') === 'pairing';
-if (index) history.replaceState(history.state, '', '/' + location.search + location.hash);
+if (location.pathname === '/index.html') history.replaceState(history.state, '', '/');
 const { mountApp } = await import('./main');
-await mountApp(openPairing);
+await mountApp();

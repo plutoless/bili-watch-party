@@ -1,7 +1,5 @@
-import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
-import { openHostEnrollment } from './host-enrollment.js';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -9,14 +7,11 @@ import { createImporter, ImportError, parseSource, probeLegacySource } from './i
 import { configuredPrivateStore } from './private-store.js';
 import { openRooms } from './rooms.js';
 import { configuredAgoraRtc, mediaProcessEnv } from './agora-rtc.js';
-import { createRoomOpening, hostPlaybackActions } from './room-opening.js';
+import { createRoomOpening, playbackActions } from './room-opening.js';
 import { createRtcMedia } from './rtc-media.js';
 import { loadPackagedRtcRuntime } from './rtc-runtime.js';
 import { rtcConnect } from './rtc-web.js';
 
-const lifetime = 12 * 60 * 60;
-const cookieName = 'watch_party_host';
-const pairingCookieName = id => 'watch_party_pairing_' + id;
 const uuid = '[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}';
 const uuidPattern = new RegExp('^' + uuid + '$');
 const isUuid = value => typeof value === 'string' && uuidPattern.test(value);
@@ -59,37 +54,11 @@ async function readJson(req) {
   }
 }
 
-function getCookie(req, name) {
-  return req.headers.cookie?.split(';').map(value => value.trim())
-    .find(value => value.startsWith(name + '='))?.slice(name.length + 1);
-}
-
-function sessionCookie(name, token, secure) {
-  return name + '=' + token + '; Path=/; HttpOnly; SameSite=Strict' + (secure ? '; Secure' : '');
-}
-
 function validateHttpsOrigin(value, name) {
   const origin = URL.parse(value);
   if (origin?.protocol !== 'https:' || origin.origin !== value) {
     throw new Error(name + ' 必须是 HTTPS 源地址，且无结尾斜杠。');
   }
-}
-
-function hostSession(now) {
-  const secret = randomBytes(32);
-  const sign = payload => createHmac('sha256', secret).update(payload).digest('base64url');
-  return {
-    issue(secure) {
-      const payload = Math.floor(now() / 1000 + lifetime) + '.' + randomBytes(16).toString('hex');
-      return sessionCookie(cookieName, payload + '.' + sign(payload), secure) + '; Max-Age=' + lifetime;
-    },
-    verify(req) {
-      const cookie = getCookie(req, cookieName);
-      const token = /^(\d{1,12}\.[a-f0-9]{32})\.([\w-]{43})$/.exec(cookie ?? '');
-      return token && Number(token[1].split('.')[0]) > now() / 1000 &&
-        timingSafeEqual(Buffer.from(token[2]), Buffer.from(sign(token[1])));
-    },
-  };
 }
 
 export async function startServer({
@@ -112,81 +81,22 @@ export async function startServer({
       throw new Error('拆分部署需要不同的 WEB_ORIGIN 和 PUBLIC_ORIGIN。');
     }
   }
-  const secure = Boolean(publicOrigin);
-  const sessions = hostSession(now);
   const rooms = openRooms(dataDir, importVideo, { now, privateStore, probeLegacy });
-  const enrollment = openHostEnrollment(dataDir);
-  const { pairing, presence } = rooms;
+  const { presence } = rooms;
   const openings = new Map();
   const playbackNow = now === Date.now ? () => performance.now() : now;
   let origin = publicOrigin;
 
-  const hostRequests = new WeakSet();
-  function requireHost(req) {
-    if (!hostRequests.has(req)) throw new HttpError(401, '请先以房主身份登录。');
-  }
-
-  function pairingToken(req) {
-    const id = pairing.requestId();
-    return id ? getCookie(req, pairingCookieName(id)) : null;
-  }
-
-  async function pairingEntry(req, res) {
-    let token = pairingToken(req);
-    if (req.method === 'POST') {
-      const body = await readJson(req);
-      if (!isUuid(body?.attemptId)) throw new HttpError(400, '缺少配对请求标识。');
-      const result = pairing.redeem(body.token, body.attemptId);
-      if (!result) throw new HttpError(409, '此配对邀请已使用、过期或被撤销。');
-      token = result.token;
-      const name = pairingCookieName(result.requestId);
-      const oldCookies = (req.headers.cookie ?? '').split(';').map(cookie => cookie.trim().split('=')[0])
-        .filter(cookie => cookie !== name && cookie.startsWith(pairingCookieName('')) &&
-          isUuid(cookie.slice(pairingCookieName('').length)));
-      res.setHeader('Set-Cookie', [
-        sessionCookie(name, token, secure) + '; Max-Age=34560000',
-        ...oldCookies.map(cookie => sessionCookie(cookie, '', secure) + '; Max-Age=0'),
-      ]);
-    }
-    const guest = pairing.guest(token);
-    return send(res, 200, guest.state === 'paired'
-      ? { state: 'paired', roomId: rooms.latestRoom(guest.requestId) } : guest);
-  }
-
-  async function managePairing(req, res) {
-    if (req.method === 'POST') {
-      const body = await readJson(req);
-      requireHost(req);
-      switch (body?.action) {
-        case 'invite':
-          if (!pairing.generate()) throw new HttpError(409, '请先撤销当前配对。');
-          break;
-        case 'approve':
-          if (!isUuid(body.requestId) || !rooms.approvePairing(body.requestId)) {
-            throw new HttpError(409, '此配对申请已失效。');
-          }
-          break;
-        case 'revoke':
-          pairing.revoke();
-          for (const opening of openings.values()) opening.refresh();
-          break;
-        default: throw new HttpError(400, '请选择配对操作。');
-      }
-    } else requireHost(req);
-    return send(res, 200, pairing.hostView());
-  }
-
   async function pairedRoom(req, res, id, action) {
-    const guest = pairing.identity(pairingToken(req));
-    const role = hostRequests.has(req) ? 'host' : rooms.guestEligible(id, guest) ? 'guest' : null;
-    if (!role) throw new HttpError(401, '请使用已配对的浏览器，或以房主身份登录。');
+    const access = rooms.access(id, /^Bearer ([\w-]{43})$/.exec(req.headers.authorization)?.[1]);
+    if (!access) throw new HttpError(401, '请使用此房间的管理链接或观看链接。');
+    const { role } = access;
     if (action && !['open', 'presence', 'retry'].includes(action) && !(action === 'playback' && rtcMedia)) {
       throw new HttpError(404, '此房间不支持该操作。');
     }
     const body = action ? await readJson(req) : null;
-    const guestEligible = () => rooms.guestEligible(id, pairing.active());
     const view = (binding, includeReceiver = true) => ({
-      ...rooms.getPaired(id), role, presence: presence.view(id, guestEligible()),
+      ...rooms.getPaired(id), ...access, presence: presence.view(id),
       ...(openings.has(id) && { playback: openings.get(id).observe(role, binding, includeReceiver) }),
     });
     const room = rooms.getPaired(id);
@@ -200,9 +110,9 @@ export async function startServer({
       if (rtcMedia && !openings.has(id)) {
         openings.set(id, createRoomOpening(id, {
           media: rtcMedia, room: () => rooms.getPaired(id), source: attempt => rooms.pairedSource(id, attempt),
-          seatCurrent: (role, binding) => (role !== 'guest' || guestEligible()) && presence.current(id, role, binding),
-          guestEligible, now, monotonic: playbackNow, schedule: scheduleRoomDeadline,
-          emptySince: () => presence.lastLeaseExpiry(id, guestEligible()),
+          seatCurrent: (role, binding) => presence.current(id, role, binding),
+          now, monotonic: playbackNow, schedule: scheduleRoomDeadline,
+          emptySince: () => presence.lastLeaseExpiry(id),
           parkedRoom: rooms.parkedRoom(id),
           claimPlaybackDispatch: () => rooms.claimPlaybackDispatch(id),
           holdSource: () => rooms.holdSource(id),
@@ -221,8 +131,10 @@ export async function startServer({
         throw new HttpError(400, '房间页面标识无效。');
       }
       openings.get(id)?.refresh();
-      const binding = presence.open(id, role, body);
-      if (!binding) return send(res, 409, view());
+      const claim = presence.open(id, role, body);
+      if (!claim) return send(res, 409, view());
+      if (claim.occupied) return send(res, 409, { occupied: true });
+      const { binding } = claim;
       opening();
       return send(res, 200, { ...view(binding), binding });
     }
@@ -233,8 +145,8 @@ export async function startServer({
       throw new HttpError(400, '缺少导入次数。请刷新房间后重试。');
     }
     if (!presence.owns(id, role, body.binding)) return send(res, 409, view());
-    if (action === 'playback' && hostPlaybackActions.includes(body.action)) {
-      if (role !== 'host') throw new HttpError(403, '只有房主可以操作共享播放。');
+    if (action === 'playback' && playbackActions.includes(body.action)) {
+      if (body.action === 'end' && role !== 'host') throw new HttpError(403, '只有房主可以结束房间。');
       if (![body.commandId, body.publication, body.controlRevision].every(isUuid) ||
           (body.action === 'seek' ? !Number.isFinite(body.position) : body.position !== undefined)) {
         throw new HttpError(400, '观影操作无效。');
@@ -282,7 +194,7 @@ export async function startServer({
         res.setHeader('Access-Control-Expose-Headers', 'Accept-Ranges, Content-Range');
         if (method === 'OPTIONS') {
           res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, POST');
-          res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Range');
+          res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, Range');
           return send(res, 204);
         }
       }
@@ -293,41 +205,20 @@ export async function startServer({
     if (path === '/api/release' && method === 'GET' && releaseSha) {
       return send(res, 200, { sha: releaseSha });
     }
-    if (path === '/api/session' && method === 'POST') {
-      const body = await readJson(req);
-      const device = enrollment.redeem(body?.enrollment, now());
-      if (!device) throw new HttpError(401, '授权链接已失效，请向管理员索取新的房主授权链接。');
-      res.setHeader('Set-Cookie', [sessions.issue(secure),
-        sessionCookie('watch_party_device', device, secure) + '; Max-Age=34560000']);
-      return send(res, 204);
-    }
-
-    if (path.startsWith('/api/')) {
-      if (sessions.verify(req)) hostRequests.add(req);
-      else if (enrollment.enrolled(getCookie(req, 'watch_party_device'))) {
-        hostRequests.add(req);
-        res.setHeader('Set-Cookie', sessions.issue(secure));
-      }
-    }
-    if (path === '/api/pairing/entry' && ['GET', 'POST'].includes(method)) return pairingEntry(req, res);
-    if (path === '/api/pairing' && ['GET', 'POST'].includes(method)) return managePairing(req, res);
+    // Older release probes expect a denied session on this retired endpoint.
+    if (path === '/api/session' && method === 'GET') throw new HttpError(401, '请使用房间链接。');
     const match = roomRoute.exec(path);
     if (match) {
       const [, id, action] = match;
       if (method !== (action ? 'POST' : 'GET')) throw new HttpError(405, '此房间不支持该请求方式。');
       return pairedRoom(req, res, id, action);
     }
-    if (path.startsWith('/api/')) {
-      requireHost(req);
-      if (path === '/api/session' && method === 'GET') return send(res, 204);
-      if (path === '/api/paired-rooms' && method === 'POST') {
-        const body = await readJson(req);
-        requireHost(req);
-        if (!isUuid(body?.requestId)) throw new HttpError(400, '缺少新建观影请求标识。');
-        const result = rooms.submit(parseSource(body.url), body.requestId);
-        if (!result) throw new HttpError(409, '此请求已用于其他影片。请重新提交。');
-        return send(res, result.created ? 201 : 200, result.room);
-      }
+    if (path === '/api/rooms' && method === 'POST') {
+      const body = await readJson(req);
+      if (!isUuid(body?.requestId)) throw new HttpError(400, '缺少新建观影请求标识。');
+      const result = rooms.submit(parseSource(body.url), body.requestId);
+      if (!result) throw new HttpError(409, '此请求已用于其他影片。请重新提交。');
+      return send(res, result.created ? 201 : 200, result.room);
     }
 
     const asset = path === '/' || path === '/pair' || pageRoute.test(path) ? '/index.html' : path;
@@ -368,7 +259,6 @@ export async function startServer({
       server.listen(port, '127.0.0.1', resolve);
     });
   } catch (error) {
-    enrollment.close();
     await rooms.close();
     throw error;
   }
@@ -386,7 +276,6 @@ export async function startServer({
       }).then(async () => {
         const closed = await Promise.all([...openings.values()].map(opening => opening.close()));
         if (closed.includes(false)) throw new Error('RTC reader or publisher cleanup remains unconfirmed');
-        enrollment.close();
         await rooms.close();
       }).catch(error => {
         shutdown = undefined;
@@ -435,7 +324,7 @@ if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.m
   }
 } else if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
   const app = await startService(process.env);
-  console.log('房主入口已启动。');
+  console.log('观影服务已启动。');
   function shutdown() {
     app.close().catch(() => { process.exitCode = 1; });
   }

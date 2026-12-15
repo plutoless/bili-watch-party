@@ -1,4 +1,4 @@
-import type { ReactNode, Ref } from 'react';
+import { useState, type ReactNode, type Ref } from 'react';
 import { Button } from './components/ui/button';
 import { WatchHeader } from './watch-header';
 import { formatRoomTime as clockTime } from '../../public/app.js';
@@ -8,14 +8,15 @@ import './room-presentation.css';
 type Control = 'enabled' | 'disabled';
 type OpeningActions = { confirm?: Control; allow?: Control };
 type HostActions = { resume?: Control; cancel?: Control; retry?: Control; play?: Control; pause?: Control; seek?: Control; end?: Control };
-export type RoomAction = keyof (OpeningActions & HostActions) | 'sign-in';
+export type RoomAction = keyof (OpeningActions & HostActions) | 'takeover';
 
 type RoomStatus = 'queued' | 'downloading' | 'preparing' | 'publishing' | 'ready' | 'failed' | 'media-expired';
-type TerminalStatus = 'unauthorized' | 'superseded' | 'missing' | 'ended' | 'ending' |
+type TerminalStatus = 'occupied' | 'unauthorized' | 'superseded' | 'missing' | 'ended' | 'ending' |
   'end-unconfirmed' | 'finished' | 'expired' | 'room-expired' | 'playback-failed';
 type Role = 'host' | 'guest';
 type RoomCopy = {
   title: string;
+  viewingLink?: string;
   detail?: string;
   label: string;
   feedback: string;
@@ -35,14 +36,14 @@ type RoomPhase =
   | { phase: 'parked'; status: 'parked' };
 type RoomAccess =
   | { role: 'host'; actions: OpeningActions & HostActions }
-  | { role: 'guest'; actions: OpeningActions & Partial<Record<keyof HostActions, never>> };
+  | { role: 'guest'; actions: OpeningActions & Pick<HostActions, 'play' | 'pause' | 'seek'> & Partial<Record<'resume' | 'cancel' | 'retry' | 'end', never>> };
 
 export type RoomView = (RoomCopy & RoomPhase & RoomAccess)
   | { phase: 'terminal'; status: TerminalStatus; label: string; title: string; role?: Role; error?: string }
   | { phase: 'loading'; error?: string };
 
 const terminalTitles: Record<TerminalStatus, string> = {
-  unauthorized: '需要访问权限', superseded: '已在另一页打开', missing: '找不到房间',
+  occupied: '此席位正在使用', unauthorized: '需要访问权限', superseded: '已在另一页打开', missing: '找不到房间',
   ended: '房间已结束', ending: '正在结束…', 'end-unconfirmed': '已关闭房间访问',
   expired: '房间已过期', finished: '影片已播完', 'room-expired': '续播期限已过', 'playback-failed': '本场播放中断',
 };
@@ -61,6 +62,27 @@ function SeatRows({ seats, role }: { seats: NonNullable<RoomCopy['seats']>; role
 
 const cutoffFormat = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' });
 
+function RoomLinks({ viewingLink }: { viewingLink: string }) {
+  const [feedback, setFeedback] = useState('');
+  const [manualLink, setManualLink] = useState('');
+  async function copy(link: string, label: string) {
+    try {
+      await navigator.clipboard.writeText(link);
+      setManualLink('');
+      setFeedback(label + '已复制');
+    } catch {
+      setManualLink(link);
+      setFeedback('请手动复制' + label);
+    }
+  }
+  return <div className="room-links">
+    <Button onClick={() => void copy(new URL(viewingLink, location.origin).href, '观看链接')}>邀请搭档</Button>
+    <Button onClick={() => void copy(location.href, '管理链接')}>保存管理链接</Button>
+    <p role="status">{feedback}</p>
+    {manualLink && <input aria-label={feedback} value={manualLink} readOnly onFocus={e => e.target.select()} />}
+  </div>;
+}
+
 export function RoomPresentation({ view, videoRef, onAction, receiverFeedback }: {
   view: RoomView; videoRef: Ref<HTMLVideoElement>; onAction: (action: RoomAction, position?: number) => void;
   receiverFeedback?: ReactNode;
@@ -75,7 +97,7 @@ export function RoomPresentation({ view, videoRef, onAction, receiverFeedback }:
       disabled={availability === 'disabled'} onClick={() => onAction(id)}>{text}</Button>;
   }
   return <section className="room-presentation" aria-labelledby="title">
-    <WatchHeader href={role ? host ? '/' : '/pair' : undefined}>
+    <WatchHeader href="/">
       <span id="room-role">{host ? '房主' : role ? '搭档' : terminal ? '访客' : ''}</span>
     </WatchHeader>
     <RoomPlayer view={active} videoRef={videoRef} onAction={onAction} feedback={receiverFeedback} />
@@ -108,15 +130,14 @@ export function RoomPresentation({ view, videoRef, onAction, receiverFeedback }:
         {action('allow', '允许播放', actions?.allow)}
         {action('confirm', active.openingLabel ?? (host ? '开始一起看' : '加入观看'), actions?.confirm)}
         {host && <>
+          {active.viewingLink && <RoomLinks viewingLink={active.viewingLink} />}
           {action('resume', active.openingLabel ?? '继续播放', actions?.resume)}
           {action('cancel', '取消开播', actions?.cancel, true)}
           {action('retry', '重试导入', actions?.retry)}
           {action('end', '结束房间', actions?.end, true)}
         </>}
       </>}
-      {terminal?.status === 'unauthorized' && action('sign-in', '房主登录', 'enabled')}
-      {terminal?.status === 'superseded' && <Button className="primary" onClick={() => location.reload()}>刷新此页</Button>}
-      {terminal && role === 'guest' && <a className="back" href="/pair">返回搭档入口</a>}
+      {terminal?.status === 'occupied' && action('takeover', '在这台设备继续', 'enabled')}
       {(host || terminal?.status === 'missing') && <a className="back" href="/">返回首页</a>}
     </footer>
   </section>;

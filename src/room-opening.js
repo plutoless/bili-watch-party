@@ -14,12 +14,12 @@ function scheduleDeadline(callback, delay) {
 
 const roles = ['host', 'guest'];
 const terminalReconciliationDelays = [100, 250, 500];
-export const hostPlaybackActions = ['pause', 'play', 'seek', 'end'];
+export const playbackActions = ['pause', 'play', 'seek', 'end'];
 
 // Mutate room authority synchronously. Native outcomes return against the exact
 // publication reserved before calling the adapter.
 export function createRoomOpening(id, {
-  media, room, source, seatCurrent, guestEligible, saveTerminal, claimPlaybackDispatch,
+  media, room, source, seatCurrent, saveTerminal, claimPlaybackDispatch,
   now = Date.now, monotonic = () => performance.now(), schedule = scheduleDeadline,
   emptySince = () => Infinity, parkedRoom, saveParked, clearParked, holdSource, releaseSource,
 }) {
@@ -56,7 +56,7 @@ export function createRoomOpening(id, {
 
   function canResume(role, ownsSeat, parkedPhase) {
     return role === 'host' && ownsSeat === true && parkedPhase === 'parked' &&
-      !terminal && !retiring && !unsupportedSource() && guestEligible();
+      !terminal && !retiring && !unsupportedSource();
   }
 
   function watchAbsence() {
@@ -163,7 +163,7 @@ export function createRoomOpening(id, {
   }
 
   function bothCurrent() {
-    return guestEligible() && roles.every(role => seats[role] && seatCurrent(role, seats[role]));
+    return roles.every(role => seats[role] && seatCurrent(role, seats[role]));
   }
 
   function publicationFailed(opening, reason) {
@@ -187,15 +187,14 @@ export function createRoomOpening(id, {
   function refresh() {
     if (terminal) return;
     const current = room();
-    if (resuming && (expired() || !guestEligible() || !seatCurrent('host', seats.host))) {
+    if (resuming && (expired() || !seatCurrent('host', seats.host))) {
       reset();
     }
     const old = retiring;
     if (old && !old.cleanup) settleRetirement(old, () => old.publication.reconcileClose(old.parking));
     if (released()) {
       // Ordinary presence changes leave a healthy publication running.
-      if (!guestEligible()) reset('revoked');
-      else watchAbsence();
+      watchAbsence();
       return;
     }
     if (current?.status === 'ready' && media.supportsDuration?.(current.duration) === false) {
@@ -352,7 +351,7 @@ export function createRoomOpening(id, {
   }
 
   function control(role, binding, { action, commandId, publication, controlRevision: expected, position: target }) {
-    if (role !== 'host' || !seatCurrent(role, binding)) return false;
+    if (!seatCurrent(role, binding) || (action === 'end' && role !== 'host')) return false;
     if (terminal) return action === 'end' && acceptedEnd?.commandId === commandId &&
       acceptedEnd.binding === binding && acceptedEnd.publication === publication && acceptedEnd.revision === expected;
     const opening = active;
