@@ -37,7 +37,11 @@ Use a dedicated private S3-compatible bucket with public access disabled. For R2
 
 Set `PRIVATE_SOURCE_S3_ENDPOINT` to the HTTPS S3 API origin, `PRIVATE_SOURCE_S3_BUCKET` to the bucket name, and `PRIVATE_SOURCE_S3_ACCESS_KEY_ID` and `PRIVATE_SOURCE_S3_SECRET_ACCESS_KEY` in the server environment. Set `PRIVATE_SOURCE_S3_REGION` to the signing region (default `auto` for R2). For the normal managed release, set these values once in the deployment account’s private `compose.env` as described in the [release guide](docs/production-release.md#release-current-main-to-managed-rtc-production). For a manual Compose deployment from this checkout, add `-f compose.private-sources.yaml` after the base Compose files. Historical public R2 delivery settings are documented separately in the [historical guide](docs/r2-media.md).
 
-The server reads back the private backup and checks its length and SHA-256 before releasing local media. Active Rooms, resumable Rooms and publishers with outstanding close receipts keep their files. With storage disabled or verification unavailable, the server retains the local copy. Cleanup runs at startup and every minute. A private object becomes eligible 24 hours after the latest viewing end, once all users of that source have released it. Room records and results are retained.
+Each Room has 24 hours from video readiness to start its first playback, including when it reuses a local file. An expired Room keeps its URL and shows “房间已过期”. Create a fresh Room to watch. A Parked Room keeps its separate 24-hour window from the saved stop.
+
+On upgrade, a ready Room that could never have started expires immediately. Older versions kept no first-playback receipt. If both seats had entered, a waiting Room can look identical to one that played and closed its publisher. These Rooms, outstanding readers, Parked Rooms and recorded outcomes are preserved.
+
+Cleanup runs at startup and every minute. On local-only installations, a never-played MP4 can be removed when its last waiting Room expires. Watched files remain for 24 hours after the latest viewing end for that BV and part. Pending imports, readers, active and resumable Rooms, and unconfirmed publisher closures protect the file. With private storage configured, the server checks the backup's length and SHA-256 before releasing local media. A verified backup remains reusable through the retention window. Room URLs and results survive file removal.
 
 ## Single-host HTTPS on Linux
 

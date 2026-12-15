@@ -412,6 +412,17 @@ test('RTC closing view polls for confirmation and stops polling when closure is 
   assert.deepEqual(client.delays, []);
 });
 
+test('an expired waiting Room shows 房间已过期 on the original URL for either seat', async () => {
+  for (const role of ['host', 'guest']) {
+    const page = roomPage({ path: '/rooms/synthetic' });
+    await page.reply(0, { id: 'synthetic', title: 'Synthetic', status: 'expired', role, presence: { host: false, guest: false }, binding: randomUUID() });
+    assert.equal(page.view.phase, 'terminal');
+    assert.equal(page.view.label, '房间已过期');
+    assert.equal(page.view.actions, undefined);
+    assert.deepEqual(page.delays, []);
+  }
+});
+
 test('parked Room shows the saved time and requires an explicit host Resume', async () => {
   const createRtcReceiver = () => ({ prime: async () => {} });
   const host = roomPage({ path: '/rooms/synthetic', createRtcReceiver });

@@ -4,6 +4,7 @@ import { ReadStream } from 'node:fs';
 import { mkdtemp, readFile, rename, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
@@ -49,7 +50,12 @@ async function fixture(t, { localOnly = false, media = part => 'prepared part ' 
     get rooms() { return rooms; }, get imports() { return imports; }, objects, gets, root, store,
     submit: (source = video) => rooms.submit(source, randomUUID()).room.id, ready,
     setTime(value) { time = value; },
-    async restart() { await rooms.close(); start(); },
+    async restart(whileStopped, options = {}) {
+      await rooms.close();
+      localOnly = options.localOnly ?? localOnly;
+      whileStopped?.();
+      start();
+    },
   };
 }
 
@@ -230,6 +236,150 @@ test('shutdown cancels the shared local read and a reopened Room retries', async
   assert.deepEqual(reads.sizes(), [0, bytes.length]);
 });
 
+test('local cleanup leaves an in-flight Room source read intact through expiry', async t => {
+  const { f, first, path, bytes } = await sharedRooms(t);
+  const reads = observeReads(t, path);
+  const opening = f.rooms.pairedSource(first, 1);
+  await reads.entered;
+  f.setTime(monday + day);
+  try {
+    await f.rooms.cleanSources();
+    assert.deepEqual(await readFile(path), bytes);
+  } finally { reads.resume(); }
+  assert.equal(await opening, undefined);
+  await f.rooms.cleanSources();
+  await assert.rejects(readFile(path), { code: 'ENOENT' });
+});
+
+test('switching to local-only reclaims eligible bytes and keeps the private deletion journal', async t => {
+  const f = await fixture(t);
+  const id = f.submit();
+  const path = await f.ready(id);
+  await f.rooms.cleanSources();
+  assert.equal(f.objects.size, 1);
+  f.rooms.savePairedTerminal(id, 'ended');
+  f.setTime(monday + day);
+  await f.restart(undefined, { localOnly: true });
+  await assert.rejects(readFile(path), { code: 'ENOENT' });
+  assert.equal(f.objects.size, 1);
+  await f.restart(undefined, { localOnly: false });
+  await f.rooms.cleanSources();
+  assert.equal(f.objects.size, 0);
+});
+
+test('periodic local cleanup uses the latest viewing end and preserves completed Room URLs', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const f = await fixture(t, { localOnly: true });
+  const first = f.submit();
+  const path = await f.ready(first);
+  const second = f.submit();
+  assert.equal(await f.ready(second), path);
+  f.rooms.savePairedTerminal(first, 'ended');
+  f.setTime(monday + day / 2);
+  f.rooms.savePairedTerminal(second, 'finished');
+  f.setTime(monday + day * 1.5 - 1);
+  await f.restart();
+  assert.equal(await readFile(path, 'utf8'), 'prepared part 1');
+  f.setTime(monday + day * 1.5);
+  t.mock.timers.tick(60_000);
+  await assert.rejects(readFile(path), { code: 'ENOENT' });
+  await f.rooms.cleanSources();
+  await f.restart();
+  assert.equal(f.rooms.getPaired(first).playbackTerminal, 'ended');
+  assert.equal(f.rooms.getPaired(second).playbackTerminal, 'finished');
+});
+
+test('a pending local acquisition protects the last reusable source during cleanup', async t => {
+  const { f, first, second, path } = await sharedRooms(t);
+  f.rooms.savePairedTerminal(first, 'ended');
+  f.rooms.savePairedTerminal(second, 'finished');
+  f.setTime(monday + day - 1);
+  const reads = observeReads(t, path);
+  const next = f.submit();
+  await reads.entered;
+  f.setTime(monday + day);
+  try {
+    await f.rooms.cleanSources();
+    assert.ok((await readFile(path)).length);
+  } finally { reads.resume(); }
+  assert.equal(await f.ready(next), path);
+  assert.equal(f.imports, 1);
+});
+
+test('upgrade retains the original Parked deadline, unconfirmed closures and held publishers', async t => {
+  const f = await fixture(t, { localOnly: true });
+  const parked = f.submit(), uncertain = f.submit(), held = f.submit(), finished = f.submit();
+  const path = await f.ready(parked);
+  for (const id of [uncertain, held, finished]) assert.equal(await f.ready(id), path);
+  f.rooms.saveParkedRoom(parked, 16.25, monday);
+  f.rooms.savePairedTerminal(uncertain, 'ending');
+  f.rooms.savePairedTerminal(finished, 'finished');
+  const token = f.rooms.holdSource(held);
+  const queued = randomUUID();
+  f.setTime(monday + day - 1);
+  await f.restart(() => {
+    const db = new DatabaseSync(join(f.root, 'rooms.sqlite'));
+    try {
+      db.exec('ALTER TABLE paired_rooms DROP COLUMN firstPlaybackUntil');
+      db.prepare("INSERT INTO paired_rooms (id,bvid,part,status) VALUES (?,?,?, 'queued')")
+        .run(queued, video.bvid, 2);
+    } finally { db.close(); }
+  });
+  assert.deepEqual({ ...f.rooms.parkedRoom(parked) }, { position: 16.25, stoppedAt: monday });
+  assert.equal((await f.rooms.pairedSource(parked, 1)).path, path);
+  assert.equal(f.rooms.getPaired(uncertain).playbackTerminal, 'end-unconfirmed');
+  assert.equal(f.rooms.getPaired(finished).playbackTerminal, 'finished');
+  assert.equal(f.rooms.getPaired(held).status, 'ready');
+  await f.ready(queued);
+  f.setTime(monday + day);
+  await f.rooms.cleanSources();
+  assert.equal(await readFile(path, 'utf8'), 'prepared part 1');
+  f.rooms.savePairedTerminal(held, 'finished');
+  f.rooms.savePairedTerminal(uncertain, 'ended');
+  f.setTime(monday + 2 * day);
+  await f.restart();
+  assert.equal(f.rooms.getPaired(queued).status, 'expired');
+  assert.equal(await readFile(path, 'utf8'), 'prepared part 1');
+  const stillHeld = f.rooms.cleanSources();
+  f.rooms.releaseSource(held, token);
+  await Promise.all([stillHeld, f.rooms.cleanSources()]);
+  await assert.rejects(readFile(path), { code: 'ENOENT' });
+});
+
+test('local cleanup reclaims never-played bytes as soon as the last waiting Room expires', async t => {
+  const f = await fixture(t, { localOnly: true });
+  const first = f.submit();
+  const path = await f.ready(first);
+  const unrelated = join(f.root, 'paired', 'media', randomUUID() + '.mp4');
+  await writeFile(unrelated, 'untracked');
+  const unowned = join(f.root, 'paired', 'media', 'manual.mp4');
+  await writeFile(unowned, 'manual');
+  f.setTime(monday + day / 2);
+  const second = f.submit();
+  assert.equal(await f.ready(second), path);
+  f.setTime(monday + day);
+  await f.rooms.cleanSources();
+  assert.equal(f.rooms.getPaired(first).status, 'expired');
+  assert.equal(f.rooms.getPaired(second).status, 'ready');
+  assert.equal(await readFile(path, 'utf8'), 'prepared part 1');
+  f.setTime(monday + day * 1.5);
+  await f.restart(() => {
+    const db = new DatabaseSync(join(f.root, 'rooms.sqlite'));
+    try {
+      db.prepare('INSERT INTO private_sources (id,bvid,part,duration,latestEnd) VALUES (?,?,?,?,?)')
+        .run('manual', video.bvid, 1, 30, monday);
+    } finally { db.close(); }
+  });
+  await assert.rejects(readFile(path), { code: 'ENOENT' });
+  await f.rooms.cleanSources();
+  assert.equal(f.rooms.getPaired(second).status, 'expired');
+  assert.equal(await readFile(unrelated, 'utf8'), 'untracked');
+  assert.equal(await readFile(unowned, 'utf8'), 'manual');
+  const successor = f.submit();
+  assert.notEqual(await f.ready(successor), path);
+  assert.equal(f.imports, 2);
+});
+
 test('verified private backup restores a new Room and expires 24 hours from the latest viewing end', async t => {
   const f = await fixture(t);
   const first = f.submit();
@@ -375,7 +525,6 @@ test('a committed remote deletion cannot consume a successor, including after an
 });
 
 test('normal service startup backs up, verifies and reclaims a pre-cache Room using only private S3 settings', async t => {
-  const { DatabaseSync } = await import('node:sqlite');
   const { mkdir } = await import('node:fs/promises');
   const { S3Client } = await import('@aws-sdk/client-s3');
   const { startService } = await import('../src/server.js');

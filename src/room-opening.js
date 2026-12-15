@@ -19,7 +19,7 @@ export const hostPlaybackActions = ['pause', 'play', 'seek', 'end'];
 // Mutate room authority synchronously. Native outcomes return against the exact
 // publication reserved before calling the adapter.
 export function createRoomOpening(id, {
-  media, room, source, seatCurrent, guestEligible, saveTerminal,
+  media, room, source, seatCurrent, guestEligible, saveTerminal, claimPlaybackDispatch,
   now = Date.now, monotonic = () => performance.now(), schedule = scheduleDeadline,
   emptySince = () => Infinity, parkedRoom, saveParked, clearParked, holdSource, releaseSource,
 }) {
@@ -263,7 +263,8 @@ export function createRoomOpening(id, {
       return !expired() && currentRoom?.attempt === attempt && currentRoom.status === 'ready' && bothCurrent();
     };
     const dispatch = () => {
-      if (!current()) return false;
+      // A dispatched release can start real playback even if its receipt is lost.
+      if (!current() || claimPlaybackDispatch?.() === false) return false;
       if (opening.resume) {
         // Dispatch can release real media even if the receipt is lost.
         clearParked();
@@ -322,7 +323,7 @@ export function createRoomOpening(id, {
     const slot = canAttach && includeReceiver ? receiverFor(role, binding) : active?.receivers[role];
     const receiver = active && canAttach && includeReceiver && slot?.seat === binding ? slot.binding : undefined;
     const control = active?.control;
-    const parkedPhase = parkedRoomPhase();
+    const parkedPhase = room()?.status === 'expired' ? 'expired' : parkedRoomPhase();
     return {
       revision, phase: terminal ?? (retiring?.parking ? 'parking' : parkedPhase ?? phase), failure,
       ...(parked && parkedPhase !== 'expired' && !terminal && {
@@ -431,7 +432,7 @@ export function createRoomOpening(id, {
         prepare();
         return true;
       }
-      if (terminal || parkedPhase || !ownsSeat) return false;
+      if (terminal || room()?.status === 'expired' || parkedPhase || !ownsSeat) return false;
       if (released()) {
         const slot = active.receivers[role];
         if (action !== 'lost' || active.publication.id !== publication || slot?.seat !== binding ||

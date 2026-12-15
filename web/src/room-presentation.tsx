@@ -12,7 +12,7 @@ export type RoomAction = keyof (OpeningActions & HostActions) | 'sign-in';
 
 type RoomStatus = 'queued' | 'downloading' | 'preparing' | 'publishing' | 'ready' | 'failed' | 'media-expired';
 type TerminalStatus = 'unauthorized' | 'superseded' | 'missing' | 'ended' | 'ending' |
-  'end-unconfirmed' | 'finished' | 'room-expired' | 'playback-failed';
+  'end-unconfirmed' | 'finished' | 'expired' | 'room-expired' | 'playback-failed';
 type Role = 'host' | 'guest';
 type RoomCopy = {
   title: string;
@@ -44,7 +44,7 @@ export type RoomView = (RoomCopy & RoomPhase & RoomAccess)
 const terminalTitles: Record<TerminalStatus, string> = {
   unauthorized: '需要访问权限', superseded: '已在另一页打开', missing: '找不到房间',
   ended: '房间已结束', ending: '正在结束…', 'end-unconfirmed': '已关闭房间访问',
-  finished: '影片已播完', 'room-expired': '续播期限已过', 'playback-failed': '本场播放中断',
+  expired: '房间已过期', finished: '影片已播完', 'room-expired': '续播期限已过', 'playback-failed': '本场播放中断',
 };
 
 function SeatRows({ seats, role }: { seats: NonNullable<RoomCopy['seats']>; role: Role }) {

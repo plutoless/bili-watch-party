@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -69,9 +69,10 @@ async function setup(t, importVideo, { prepareData, ...options } = {}) {
     request, login, submit, create, status,
     dataDir,
     cleanSources: () => app.cleanSources(),
-    async restart() {
+    async restart(whileStopped) {
       await app.close();
       app = null;
+      whileStopped?.(dataDir);
       await start();
     },
   };
@@ -193,6 +194,49 @@ async function setupOpening(t, {
     app, host, guest, room, url, rtcMedia, open, observe, command, report, importSource, prepare,
     advance, current, now: () => time,
   };
+}
+
+test('first playback expires at the ready deadline on the original URL before a sweep', async t => {
+  const r = await setupOpening(t);
+  r.advance(3_600_000);
+  await r.importSource();
+  r.advance(86_400_000 - 1);
+  await r.app.restart();
+  assert.equal((await r.open('guest')).status, 'ready');
+  r.advance(1);
+  const expired = await r.app.request(r.url, { cookie: r.guest }).then(res => res.json());
+  assert.equal(expired.status, 'expired');
+  assert.equal(expired.playback.phase, 'expired');
+  const refused = await r.command('guest', 'confirm');
+  assert.equal(refused.status, 409);
+  assert.equal((await refused.json()).status, 'expired');
+  assert.equal(r.rtcMedia.publications.length, 0);
+});
+
+for (const remaining of [0, 1]) {
+  test(`first playback dispatch with ${remaining} ms left in the ready window`, async t => {
+    const r = await setupOpening(t);
+    await r.importSource();
+    r.advance(86_400_000 - 2);
+    await r.open('host', await r.app.login());
+    await r.open('guest');
+    await r.command('host', 'confirm');
+    await r.command('guest', 'confirm');
+    const [pub, host, guest] = await r.prepare();
+    await r.command('host', 'ready', r.report(host, 'ready'));
+    await r.command('guest', 'ready', r.report(guest, 'ready'));
+    await pub.releaseEntered.promise;
+    r.advance(2 - remaining);
+    pub.dispatchAllowed.resolve();
+    await setImmediate();
+    assert.equal(pub.releases, remaining);
+    r.advance(remaining);
+    pub.receipt.resolve(true);
+    const result = await r.observe('guest');
+    assert.equal(result.playback.phase, remaining ? 'playing' : 'expired');
+    await r.app.restart();
+    assert.equal((await r.open('guest')).status, remaining ? 'ready' : 'expired');
+  });
 }
 
 for (const first of ['host', 'guest']) {
@@ -411,6 +455,105 @@ async function releaseControlledRoom(t, { enabled = true, retireExactly, private
   });
   return { ...r, pub, playing, fields, operations, completions, completion: completions.get(pub.id) };
 }
+
+for (const phase of ['playing', 'paused']) {
+  test(`expiry of a waiting sibling preserves the same ${phase} RTC Publication and local file`, async t => {
+    const r = await setupOpening(t, { controls: () => ({
+      completion: new Promise(() => {}),
+      execute: async operation => ({ operation, outcome: 'applied', position: 7, playing: false }),
+    }) });
+    await r.importSource();
+    const [, sibling] = await r.app.create(r.host);
+    await r.app.status(r.host, sibling.id, 'ready');
+    assert.equal((await readdir(join(r.app.dataDir, 'paired', 'media'))).length, 1);
+    r.advance(86_400_000 - 1);
+    await r.open('host', await r.app.login());
+    await r.open('guest');
+    await r.command('host', 'confirm');
+    await r.command('guest', 'confirm');
+    const [pub, host, guest] = await r.prepare();
+    await r.command('host', 'ready', r.report(host, 'ready'));
+    await r.command('guest', 'ready', r.report(guest, 'ready'));
+    await pub.releaseEntered.promise;
+    pub.dispatchAllowed.resolve();
+    pub.receipt.resolve(true);
+    const playing = (await r.observe('host')).playback;
+    if (phase === 'paused') {
+      assert.equal((await r.command('host', 'pause', {
+        commandId: randomUUID(), publication: pub.id, controlRevision: playing.control.revision,
+      })).status, 200);
+    }
+    assert.equal((await r.observe('host')).playback.phase, phase);
+    r.advance(1);
+    await r.app.cleanSources();
+    assert.equal((await r.app.request('/api/rooms/' + sibling.id, { cookie: r.guest }).then(res => res.json())).status, 'expired');
+    const after = (await r.observe('guest')).playback;
+    assert.equal(after.phase, phase);
+    assert.equal(after.publication, pub.id);
+    assert.equal(pub.retirements, 0);
+    assert.equal(await readFile(pub.request.source.path, 'utf8'), 'private synthetic source');
+  });
+}
+
+test('upgrade expires a provably waiting legacy Room and preserves both ambiguous seat histories', async t => {
+  const r = await releaseControlledRoom(t, {
+    retireExactly: (park, pub) => park ? { publication: pub.id, position: 9, stoppedAt: r.now() } : true,
+  });
+  await r.command('host', 'pause', r.fields(r.playing));
+  const pause = r.operations[0];
+  pause.reply.resolve({ operation: pause.operation, outcome: 'applied', position: 9, playing: false });
+  assert.equal((await r.observe('host')).playback.phase, 'paused');
+
+  const [, waiting] = await r.app.create(r.host);
+  const [, bothEntered] = await r.app.create(r.host);
+  for (const room of [waiting, bothEntered]) await r.app.status(r.host, room.id, 'ready');
+  for (const cookie of [r.host, r.guest]) {
+    assert.equal((await post(r.app, '/api/rooms/' + bothEntered.id + '/open', cookie, {
+      tabId: randomUUID(), pageId: randomUUID(), generation: 1,
+    })).status, 200);
+  }
+  await r.app.restart(dataDir => {
+    // Remove the new column to reproduce the previous schema after a graceful close.
+    const db = new DatabaseSync(join(dataDir, 'rooms.sqlite'));
+    try {
+      db.exec('ALTER TABLE paired_rooms DROP COLUMN firstPlaybackUntil');
+      for (const id of [r.room.id, bothEntered.id]) {
+        assert.equal(db.prepare('SELECT count(DISTINCT role) n FROM room_pages WHERE roomId = ?').get(id).n, 2);
+        for (const table of ['parked_rooms', 'source_readers', 'paired_room_terminals']) {
+          assert.equal(db.prepare('SELECT count(*) n FROM ' + table + ' WHERE roomId = ?').get(id).n, 0);
+        }
+      }
+    } finally { db.close(); }
+  });
+  const roomAt = id => r.app.request('/api/rooms/' + id, { cookie: r.guest }).then(res => res.json());
+  assert.equal((await roomAt(waiting.id)).status, 'expired');
+  assert.equal((await roomAt(bothEntered.id)).status, 'ready');
+  const renewedHost = await r.app.login();
+  assert.equal((await r.open('host', renewedHost)).status, 'ready');
+  await r.open('guest');
+  await r.command('host', 'confirm');
+  await r.command('guest', 'confirm');
+  for (let i = 0; i < 100 && r.rtcMedia.publications.length < 2; i++) await setTimeout(5);
+  assert.equal(r.rtcMedia.publications.length, 2);
+  const [pub, host, guest] = await r.prepare();
+  assert.equal(pub.request.source.path, r.pub.request.source.path);
+  await r.command('host', 'ready', r.report(host, 'ready'));
+  await r.command('guest', 'ready', r.report(guest, 'ready'));
+  await pub.releaseEntered.promise;
+  pub.dispatchAllowed.resolve();
+  pub.receipt.resolve(true);
+  assert.equal((await r.observe('host')).playback.phase, 'playing');
+  r.advance(68_000);
+  await setImmediate();
+  const parked = await r.open('host');
+  assert.equal(parked.playback.savedPosition, 9);
+  assert.equal((await r.command('host', 'resume')).status, 200);
+  const [, fresh] = await r.app.create(renewedHost);
+  await r.app.status(renewedHost, fresh.id, 'ready');
+  await r.app.restart();
+  assert.equal((await roomAt(fresh.id)).status, 'ready');
+  assert.equal((await roomAt(waiting.id)).status, 'expired');
+});
 
 test('an empty RTC Room retires after uninterrupted absence and resumes at its saved position', async t => {
   const stop = Promise.withResolvers();

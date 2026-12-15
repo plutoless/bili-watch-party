@@ -25,6 +25,7 @@ async function fingerprint(stream, { output, limit = Infinity, signal } = {}) {
   return { size, digest: hash.digest('hex') };
 }
 
+const sourceIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const objectKey = entry => `bwp/private-sources/v1/${entry.bvid}/${entry.part}/${entry.id}.mp4`;
 const matches = (actual, entry) => actual.size === entry.size && actual.digest === entry.digest;
 
@@ -32,7 +33,7 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
   const localIdentities = new Map();
   const localReads = new Map();
   const restorations = new Map();
-  const acquisitions = new Set();
+  const acquisitions = new Map();
   const legacy = !db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'private_sources'").get();
   db.exec(`
     CREATE TABLE IF NOT EXISTS private_sources (
@@ -57,18 +58,19 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
   const forRoom = db.prepare('SELECT sourceId FROM room_sources WHERE roomId = ?');
   const candidates = db.prepare('SELECT * FROM private_sources WHERE bvid = ? AND part = ? AND deleting = 0 ORDER BY rowid DESC');
   const clients = db.prepare(`
-    SELECT 1 FROM room_sources r
+    SELECT 1 FROM room_sources r JOIN paired_rooms room ON room.id = r.roomId
     LEFT JOIN paired_room_terminals t ON t.roomId = r.roomId
     LEFT JOIN parked_rooms p ON p.roomId = r.roomId
     WHERE r.sourceId = ? AND (
       EXISTS (SELECT 1 FROM source_readers h WHERE h.roomId = r.roomId)
       OR t.outcome IN ('ending','end-unconfirmed')
-      OR (t.outcome IS NULL AND (p.stoppedAt IS NULL OR p.stoppedAt > ?))
+      OR (t.outcome IS NULL AND room.status != 'expired' AND (p.stoppedAt IS NULL OR p.stoppedAt > ?))
     ) LIMIT 1`);
   const pending = db.prepare("SELECT 1 FROM paired_rooms WHERE bvid = ? AND part = ? AND status IN ('queued','downloading','preparing') LIMIT 1");
   const needsFile = entry => Boolean(clients.get(entry.id, now() - resumeWindowMs));
-  const withinRetention = entry => entry.latestEnd === null || now() < resumeDeadline(entry.latestEnd);
-  const busy = entry => restorations.has(entry.id) || needsFile(entry) || pending.get(entry.bvid, entry.part);
+  const withinRetention = entry => entry.latestEnd !== null && now() < resumeDeadline(entry.latestEnd);
+  const busy = entry => restorations.has(entry.id) || [...acquisitions.values()].includes(entry.id) ||
+    needsFile(entry) || pending.get(entry.bvid, entry.part);
   const ended = db.prepare(`
     UPDATE private_sources SET latestEnd = max(coalesce(latestEnd, ?), ?)
     WHERE deleting = 0 AND (bvid, part) = (SELECT bvid, part FROM paired_rooms WHERE id = ?)
@@ -88,11 +90,11 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     // and fingerprint it lazily. Historical closure without a receipt stays pinned.
     for (const r of db.prepare(`SELECT r.*, p.stoppedAt, t.outcome FROM paired_rooms r
       LEFT JOIN parked_rooms p ON p.roomId = r.id LEFT JOIN paired_room_terminals t ON t.roomId = r.id
-      WHERE r.status = 'ready'`).all()) {
-      if (!/^[0-9a-f-]{36}$/.test(r.id) || !existsSync(mediaPath(r.id))) continue;
+      WHERE r.status IN ('ready', 'expired')`).all()) {
+      if (!sourceIdPattern.test(r.id) || !existsSync(mediaPath(r.id))) continue;
       insert.run(r.id, r.bvid, r.part, r.title, r.partTitle, r.duration, null, null, r.stoppedAt ?? (r.outcome ? now() : null));
       attach.run(r.id, r.id);
-      if (r.outcome === 'failed' || r.outcome === 'finished' || (!r.outcome && r.stoppedAt == null)) {
+      if (r.outcome === 'failed' || r.outcome === 'finished' || (r.status === 'ready' && !r.outcome && r.stoppedAt == null)) {
         hold.run(randomUUID(), r.id);
       }
     }
@@ -158,6 +160,17 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     return transfer;
   }
 
+  function reclaimLocal(entry) {
+    // Keep local recovery bytes for an unfinished PUT or repair until the store returns.
+    if (entry.destination && entry.backup !== 'verified') return;
+    if (withinRetention(entry) || busy(entry)) return;
+    if (candidates.all(entry.bvid, entry.part).some(other => withinRetention(other) || needsFile(other))) return;
+    // No await between checking references and unlinking this registered generation.
+    rmSync(mediaPath(entry.id), { force: true });
+    localIdentities.delete(entry.id);
+    if (!entry.destination) forget.run(entry.id);
+  }
+
   async function maintain(entry, signal) {
     if (entry.destination && entry.destination !== store.identity) return;
     const path = mediaPath(entry.id);
@@ -206,23 +219,30 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
   let again = false;
   const stop = new AbortController();
   function clean() {
-    if (!store || stop.signal.aborted) return Promise.resolve();
+    if (stop.signal.aborted) return Promise.resolve();
     if (running) {
       again = true;
       return running;
     }
-    running = (async () => {
+    const pass = async () => {
       do {
         again = false;
         for (const entry of entries.all()) {
           if (stop.signal.aborted) return;
-          try { await maintain(entry, stop.signal); }
-          catch {
+          if (!sourceIdPattern.test(entry.id)) continue;
+          try {
+            if (store) await maintain(entry, stop.signal);
+            else reclaimLocal(entry);
+          } catch {
             if (!stop.signal.aborted) console.warn('Private source maintenance deferred; will retry.');
           }
         }
       } while (again);
-    })().finally(() => { running = undefined; });
+    };
+    // Local unlinking is synchronous. A subsequent request can see new releases
+    // even in the same turn; only network maintenance needs coalescing.
+    if (!store) return pass();
+    running = pass().finally(() => { running = undefined; });
     return running;
   }
 
@@ -230,7 +250,7 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     clean,
     async close() {
       stop.abort();
-      await Promise.allSettled([running, ...acquisitions, ...restorations.values()]);
+      await Promise.allSettled([running, ...acquisitions.keys(), ...restorations.values()]);
       store?.close?.();
     },
     pathForRoom(id) {
@@ -244,7 +264,7 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
       const acquisition = (async () => {
         if (await localMatch(entry, stop.signal).catch(() => false) || await restore(entry)) return mediaPath(entry.id);
       })().finally(() => acquisitions.delete(acquisition));
-      acquisitions.add(acquisition);
+      acquisitions.set(acquisition, entry.id);
       return acquisition;
     },
     viewingEnded: (id, at) => ended.run(at, at, id),
