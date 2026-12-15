@@ -74,7 +74,7 @@ function observeReads(t, path) {
     if (this.path === path && !streams.has(this)) {
       streams.add(this);
       if (streams.size === 1) {
-        entered.resolve();
+        entered.resolve(this);
         void release.promise.then(() => { if (!this.destroyed) read.call(this, size); });
         return;
       }
@@ -130,6 +130,19 @@ test('both Rooms reject in-place corruption and retry with repaired bytes', asyn
   assert.deepEqual(reads.sizes(), [bytes.length, bytes.length, bytes.length]);
 });
 
+test('a transient local read failure allows a retry of the unchanged file', async t => {
+  const { f, first, second, path, bytes } = await sharedRooms(t);
+  const reads = observeReads(t, path);
+  const a = f.rooms.pairedSource(first, 1);
+  const stream = await reads.entered;
+  const b = f.rooms.pairedSource(second, 1);
+  stream.destroy(new Error('Interrupted fixture read'));
+  reads.resume();
+  assert.deepEqual(await Promise.all([a, b]), [undefined, undefined]);
+  assert.equal((await f.rooms.pairedSource(second, 1)).path, path);
+  assert.deepEqual(reads.sizes(), [0, bytes.length]);
+});
+
 test('different prepared generations of the same BV and part can finish independently', async t => {
   let media = 'original generation';
   const f = await fixture(t, { localOnly: true, media: () => media });
@@ -176,25 +189,26 @@ test('withdrawing one Room during verification preserves the other Room’s Resu
     return { command, state, prepared: prepared.promise };
   }
   const reads = observeReads(t, path);
-  const a = enterRoom(first), b = enterRoom(second);
-  a.command('host', 'confirm');
-  a.command('guest', 'confirm');
+  const firstOpening = enterRoom(first);
+  const resumingOpening = enterRoom(second);
+  firstOpening.command('host', 'confirm');
+  firstOpening.command('guest', 'confirm');
   await reads.entered;
-  b.command('host', 'resume');
-  b.command('guest', 'confirm');
-  a.command('host', 'cancel');
+  resumingOpening.command('host', 'resume');
+  resumingOpening.command('guest', 'confirm');
+  firstOpening.command('host', 'cancel');
   reads.resume();
-  await b.prepared;
+  await resumingOpening.prepared;
   assert.deepEqual(publications, [{ roomId: second, startPosition: 16.25, path }]);
-  assert.equal(a.state('host').failure, 'cancelled');
-  const resumed = b.state('host').publication;
+  assert.equal(firstOpening.state('host').failure, 'cancelled');
+  const resumed = resumingOpening.state('host').publication;
   assert.ok(resumed);
-  a.command('host', 'confirm');
-  a.command('guest', 'confirm');
-  await a.prepared;
+  firstOpening.command('host', 'confirm');
+  firstOpening.command('guest', 'confirm');
+  await firstOpening.prepared;
   assert.deepEqual(publications[1], { roomId: first, startPosition: 0, path });
-  assert.notEqual(a.state('host').publication, resumed);
-  assert.equal(b.state('host').publication, resumed);
+  assert.notEqual(firstOpening.state('host').publication, resumed);
+  assert.equal(resumingOpening.state('host').publication, resumed);
   assert.deepEqual(reads.sizes(), [bytes.length]);
 });
 
