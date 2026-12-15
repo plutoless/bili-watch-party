@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { getEventListeners } from 'node:events';
 import { readFile } from 'node:fs/promises';
 import { setImmediate as turn } from 'node:timers/promises';
 import test from 'node:test';
@@ -10,11 +11,14 @@ function roomPage({ path = '/rooms/synthetic', createRtcReceiver, presentation }
   const timers = new Map();
   const requests = [];
   const window = new EventTarget();
+  const document = Object.assign(new EventTarget(), { querySelector: () => null });
   let now = 0;
-  let view;
-  presentation ??= { show(next) { view = next; }, video: {} };
-  const workflow = runInNewContext(source + '\n({ startRoom, performRoomAction });', {
-    window, location: { pathname: path }, document: Object.assign(new EventTarget(), { querySelector: () => null }),
+  const location = { pathname: path };
+  const storage = new Map();
+  const startRoom = runInNewContext(source + '\nstartRoom', {
+    window, location,
+    sessionStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => storage.set(key, value) },
+    document,
     AbortSignal, crypto: { randomUUID }, createRtcReceiver,
     setTimeout(fn, delay) {
       const key = Symbol();
@@ -28,10 +32,23 @@ function roomPage({ path = '/rooms/synthetic', createRtcReceiver, presentation }
       return record.reply.promise;
     },
   });
+  function mount(path, presentation) {
+    location.pathname = path;
+    let view;
+    presentation ??= { show(next) { view = next; }, video: {} };
+    const room = startRoom(presentation);
+    return { act: room.performRoomAction, dispose: room.dispose, get view() { return view; } };
+  }
+  const first = mount(path, presentation);
   return {
-    requests, act: workflow.performRoomAction, start: workflow.startRoom, dispose: workflow.startRoom(presentation),
-    get view() { return view; },
+    requests, act: first.act, dispose: first.dispose, mount,
+    get view() { return first.view; },
     pageEvent(type) { window.dispatchEvent(Object.assign(new Event(type), { persisted: true })); },
+    get pendingTimers() { return [...timers.keys()]; },
+    get listeners() {
+      return [...getEventListeners(window, 'pageshow'), ...getEventListeners(window, 'pagehide'),
+        ...getEventListeners(document, 'visibilitychange')];
+    },
     get delays() { return [...timers.values()].map(timer => timer.at - now); },
     async reply(index, body, status = 200) {
       requests[index].reply.resolve(new Response(JSON.stringify(body), { status }));
@@ -89,6 +106,7 @@ test('a restored candidate publishes reconnecting before presence returns and re
   assert.equal(page.requests.length, 1, 'live teardown does not send a playback command');
   page.pageEvent('pageshow');
   assert.match(page.requests[1].path, /\/presence$/);
+  assert.deepEqual(JSON.parse(page.requests[1].options.body), { binding: room.binding });
   assert.equal(views.at(-1).hasVideo, false);
   assert.equal(views.at(-1).feedback, '正在重新连接…');
   const playback = { ...room.playback, phase: 'paused' };
@@ -99,7 +117,7 @@ test('a restored candidate publishes reconnecting before presence returns and re
   page.act('allow');
   page.dispose();
   const next = makePresentation();
-  const stop = page.start(next);
+  const remount = page.mount('/rooms/synthetic', next);
   await page.reply(2, room);
   assert.equal(attachments[1].detached, true);
   assert.equal(attachments[2].loadSdk, next.loadSdk);
@@ -113,7 +131,14 @@ test('a restored candidate publishes reconnecting before presence returns and re
   await turn();
   assert.equal(views.at(-1).feedback, '');
   assert.equal(views.at(-1).hasVideo, true);
-  stop();
+  page.pageEvent('pagehide');
+  page.pageEvent('pageshow');
+  assert.deepEqual(JSON.parse(page.requests[3].options.body), { binding: room.binding });
+  await page.reply(3, {}, 409);
+  assert.equal(views.at(-1).status, 'superseded');
+  assert.equal(views.at(-1).label, '此席位已在另一个页面打开。刷新可重新进入。');
+  assert.deepEqual(page.delays, []);
+  remount.dispose();
 });
 
 test('the candidate Room projects role actions and fences stale Ready after host cancellation', async () => {
@@ -522,4 +547,120 @@ test('candidate guest sees the parked position and stops polling at Room expiry'
   assert.equal(views.at(-1).actions, undefined);
   assert.deepEqual(page.delays, []);
   page.dispose();
+});
+
+for (const accepted of [true, false]) {
+  test(`a delayed ${accepted ? 'accepted' : 'failed'} Pause stays in the Room that sent it`, async () => {
+    const a = playingRoom('A');
+    const b = playingRoom('B');
+    const page = roomPage({ path: '/rooms/A' });
+    await page.reply(0, a);
+    page.act('pause');
+    const command = page.requests[1];
+    const { commandId, ...payload } = JSON.parse(command.options.body);
+    assert.ok(commandId);
+    assert.deepEqual(payload, { action: 'pause', binding: a.binding, publication: a.playback.publication,
+      controlRevision: a.playback.control.revision });
+    page.dispose();
+    assert.deepEqual(page.delays, []);
+    assert.equal(command.options.signal.aborted, false);
+
+    const next = page.mount('/rooms/B');
+    assert.equal(page.requests[2].path, '/api/rooms/B/open');
+    await page.reply(2, b);
+    const before = next.view;
+    const timers = page.pendingTimers;
+    assert.equal(before.title, 'B');
+    assert.equal(before.status, 'playing');
+    const currentA = accepted ? { ...a, playback: { ...a.playback, phase: 'paused' } } : a;
+    await page.reply(1, accepted ? currentA : { error: { message: 'Rejected Pause' } }, accepted ? 200 : 409);
+    page.act('pause'); // A's retired control cannot act on B.
+    assert.equal(next.view, before);
+    assert.deepEqual(page.pendingTimers, timers);
+    assert.deepEqual(page.delays, [1000]);
+    await page.tick();
+    assert.deepEqual(page.requests.map(r => r.path), [
+      '/api/rooms/A/open', '/api/rooms/A/playback', '/api/rooms/B/open', '/api/rooms/B/presence',
+    ]);
+    assert.deepEqual(JSON.parse(page.requests[3].options.body), { binding: b.binding });
+    next.dispose();
+    const back = page.mount('/rooms/A');
+    assert.equal(page.requests[4].path, '/api/rooms/A/open');
+    const originalClaim = JSON.parse(page.requests[0].options.body);
+    const returningClaim = JSON.parse(page.requests[4].options.body);
+    assert.equal(returningClaim.tabId, originalClaim.tabId);
+    assert.equal(returningClaim.generation, originalClaim.generation + 1);
+    assert.notEqual(returningClaim.pageId, originalClaim.pageId);
+    assert.equal(back.view.phase, 'loading');
+    await page.reply(4, currentA);
+    assert.equal(back.view.title, 'A');
+    assert.equal(back.view.status, accepted ? 'paused' : 'playing');
+    back.dispose();
+  });
+}
+
+function playingRoom(id) {
+  return { id, title: id, role: 'host', status: 'ready', binding: randomUUID(),
+    presence: { host: true, guest: true }, playback: { revision: randomUUID(), publication: randomUUID(),
+      phase: 'playing', seats: { host: 'ready', guest: 'ready' },
+      control: { revision: randomUUID(), position: 12 } } };
+}
+
+test('a retired Room poll and media authorization cannot reach the next mounted Room', async () => {
+  function receivingRoom(id, phase) {
+    const room = playingRoom(id);
+    room.attempt = 1;
+    const scope = { roomId: id, attempt: 1, epoch: room.playback.revision, version: 0, generation: room.playback.publication };
+    room.playback = { ...room.playback, phase, receiving: true, receiver: { scope, proof: randomUUID() } };
+    return room;
+  }
+  const a = receivingRoom('A', 'receiving');
+  const b = receivingRoom('B', 'playing');
+  const permission = Promise.withResolvers();
+  const attachments = [];
+  const page = roomPage({
+    path: '/rooms/A',
+    createRtcReceiver: () => ({
+      canAttach: () => true,
+      attach({ scope, video, onLoss }) {
+        const attachment = { scope, video, onLoss, detached: false };
+        attachments.push(attachment);
+        return {
+          tracksReady: Promise.resolve(), tracksPresent: () => true,
+          authorize: () => scope.roomId === 'A' ? permission.promise : Promise.resolve(),
+          detach() { attachment.detached = true; },
+        };
+      },
+    }),
+  });
+  await page.reply(0, a);
+  await page.tick(); // Hold A's presence reply while its media authorization is pending.
+  page.dispose();
+  assert.deepEqual(page.listeners, []);
+  assert.deepEqual(page.pendingTimers, []);
+  assert.equal(attachments[0].detached, true);
+  assert.equal(JSON.parse(page.requests[2].options.body).action, 'lost');
+  assert.equal(page.requests[2].options.keepalive, true);
+
+  const next = page.mount('/rooms/B');
+  await page.reply(3, b);
+  const view = next.view;
+  assert.equal(view.title, 'B');
+  assert.equal(view.status, 'playing');
+  assert.equal(view.hasVideo, true);
+  const timers = page.pendingTimers;
+  assert.equal(timers.length, 1);
+  permission.resolve();
+  attachments[0].onLoss();
+  await page.reply(1, a);
+  assert.equal(next.view, view);
+  assert.deepEqual(attachments.map(({ scope, detached }) => [scope.roomId, detached]), [['A', true], ['B', false]]);
+  assert.notEqual(attachments[0].video, attachments[1].video);
+  assert.deepEqual(page.pendingTimers, timers);
+  await page.tick();
+  assert.deepEqual(page.requests.map(r => r.path), [
+    '/api/rooms/A/open', '/api/rooms/A/presence', '/api/rooms/A/playback', '/api/rooms/B/open', '/api/rooms/B/presence',
+  ]);
+  assert.deepEqual(JSON.parse(page.requests[4].options.body), { binding: b.binding });
+  next.dispose();
 });

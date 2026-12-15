@@ -24,6 +24,7 @@ async function appRouter(openPairing: boolean) {
   const roomRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: '/rooms/$roomId',
+    remountDeps: ({ params }) => params.roomId,
     component: () => roomModule && <roomModule.RoomPage />,
   });
   const router = createRouter({ routeTree: rootRoute.addChildren([homeRoute, pairingRoute, roomRoute]) });
