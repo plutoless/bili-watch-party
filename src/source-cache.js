@@ -160,13 +160,14 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
   }
 
   function reclaimLocal(entry) {
-    // A configured backup remains journaled for its original store on reconfiguration.
-    if (entry.destination || withinRetention(entry) || busy(entry)) return;
+    // Keep local recovery bytes for an unfinished PUT or repair until the store returns.
+    if (entry.destination && entry.backup !== 'verified') return;
+    if (withinRetention(entry) || busy(entry)) return;
     if (candidates.all(entry.bvid, entry.part).some(other => withinRetention(other) || needsFile(other))) return;
     // No await between checking references and unlinking this registered generation.
     rmSync(mediaPath(entry.id), { force: true });
     localIdentities.delete(entry.id);
-    forget.run(entry.id);
+    if (!entry.destination) forget.run(entry.id);
   }
 
   async function maintain(entry, signal) {

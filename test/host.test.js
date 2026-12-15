@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -454,6 +454,45 @@ async function releaseControlledRoom(t, { enabled = true, retireExactly, private
     commandId: randomUUID(), publication: state.publication, controlRevision: state.control?.revision,
   });
   return { ...r, pub, playing, fields, operations, completions, completion: completions.get(pub.id) };
+}
+
+for (const phase of ['playing', 'paused']) {
+  test(`expiry of a waiting sibling preserves the same ${phase} RTC Publication and local file`, async t => {
+    const r = await setupOpening(t, { controls: () => ({
+      completion: new Promise(() => {}),
+      execute: async operation => ({ operation, outcome: 'applied', position: 7, playing: false }),
+    }) });
+    await r.importSource();
+    const [, sibling] = await r.app.create(r.host);
+    await r.app.status(r.host, sibling.id, 'ready');
+    assert.equal((await readdir(join(r.app.dataDir, 'paired', 'media'))).length, 1);
+    r.advance(86_400_000 - 1);
+    await r.open('host', await r.app.login());
+    await r.open('guest');
+    await r.command('host', 'confirm');
+    await r.command('guest', 'confirm');
+    const [pub, host, guest] = await r.prepare();
+    await r.command('host', 'ready', r.report(host, 'ready'));
+    await r.command('guest', 'ready', r.report(guest, 'ready'));
+    await pub.releaseEntered.promise;
+    pub.dispatchAllowed.resolve();
+    pub.receipt.resolve(true);
+    const playing = (await r.observe('host')).playback;
+    if (phase === 'paused') {
+      assert.equal((await r.command('host', 'pause', {
+        commandId: randomUUID(), publication: pub.id, controlRevision: playing.control.revision,
+      })).status, 200);
+    }
+    assert.equal((await r.observe('host')).playback.phase, phase);
+    r.advance(1);
+    await r.app.cleanSources();
+    assert.equal((await r.app.request('/api/rooms/' + sibling.id, { cookie: r.guest }).then(res => res.json())).status, 'expired');
+    const after = (await r.observe('guest')).playback;
+    assert.equal(after.phase, phase);
+    assert.equal(after.publication, pub.id);
+    assert.equal(pub.retirements, 0);
+    assert.equal(await readFile(pub.request.source.path, 'utf8'), 'private synthetic source');
+  });
 }
 
 test('upgrade expires a provably waiting legacy Room and preserves both ambiguous seat histories', async t => {

@@ -204,7 +204,7 @@ export async function startServer({
           guestEligible, now, monotonic: playbackNow, schedule: scheduleRoomDeadline,
           emptySince: () => presence.lastLeaseExpiry(id, guestEligible()),
           parkedRoom: rooms.parkedRoom(id),
-          startPlayback: () => rooms.startPlayback(id),
+          claimPlaybackDispatch: () => rooms.claimPlaybackDispatch(id),
           holdSource: () => rooms.holdSource(id),
           releaseSource: token => rooms.releaseSource(id, token),
           saveParked: (position, stoppedAt) => rooms.saveParkedRoom(id, position, stoppedAt),

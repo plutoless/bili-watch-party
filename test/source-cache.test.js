@@ -50,8 +50,9 @@ async function fixture(t, { localOnly = false, media = part => 'prepared part ' 
     get rooms() { return rooms; }, get imports() { return imports; }, objects, gets, root, store,
     submit: (source = video) => rooms.submit(source, randomUUID()).room.id, ready,
     setTime(value) { time = value; },
-    async restart(whileStopped) {
+    async restart(whileStopped, options = {}) {
       await rooms.close();
+      localOnly = options.localOnly ?? localOnly;
       whileStopped?.();
       start();
     },
@@ -248,6 +249,22 @@ test('local cleanup leaves an in-flight Room source read intact through expiry',
   assert.equal(await opening, undefined);
   await f.rooms.cleanSources();
   await assert.rejects(readFile(path), { code: 'ENOENT' });
+});
+
+test('switching to local-only reclaims eligible bytes and keeps the private deletion journal', async t => {
+  const f = await fixture(t);
+  const id = f.submit();
+  const path = await f.ready(id);
+  await f.rooms.cleanSources();
+  assert.equal(f.objects.size, 1);
+  f.rooms.savePairedTerminal(id, 'ended');
+  f.setTime(monday + day);
+  await f.restart(undefined, { localOnly: true });
+  await assert.rejects(readFile(path), { code: 'ENOENT' });
+  assert.equal(f.objects.size, 1);
+  await f.restart(undefined, { localOnly: false });
+  await f.rooms.cleanSources();
+  assert.equal(f.objects.size, 0);
 });
 
 test('periodic local cleanup uses the latest viewing end and preserves completed Room URLs', async t => {

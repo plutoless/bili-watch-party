@@ -150,7 +150,7 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
   `);
   const insertPaired = db.prepare('INSERT INTO paired_rooms (id, bvid, part, pairingId) VALUES (?, ?, ?, ?)');
   const setFirstDeadline = db.prepare('UPDATE paired_rooms SET firstPlaybackUntil = ? WHERE id = ?');
-  const startPlayback = db.prepare(`UPDATE paired_rooms SET firstPlaybackUntil = NULL
+  const claimPlaybackDispatch = db.prepare(`UPDATE paired_rooms SET firstPlaybackUntil = NULL
     WHERE id = ? AND status = 'ready' AND (firstPlaybackUntil IS NULL OR firstPlaybackUntil > ?)`);
   const expireDue = db.prepare(`UPDATE paired_rooms SET status = 'expired', firstPlaybackUntil = NULL
     WHERE status = 'ready' AND firstPlaybackUntil <= ?`);
@@ -240,7 +240,7 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
   const sweep = setInterval(cleanSources, 60_000).unref();
   return {
     cleanSources,
-    startPlayback: id => Boolean(startPlayback.run(id, now()).changes),
+    claimPlaybackDispatch: id => Boolean(claimPlaybackDispatch.run(id, now()).changes),
     holdSource: cache.hold,
     releaseSource: cache.release,
     pairing,
@@ -277,16 +277,13 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
     }),
     clearParkedRoom: id => clearParkedRoom.run(id),
     pairedSource(id, attempt) {
+      const eligible = room => room?.status === 'ready' && room.attempt === attempt && !room.playbackTerminal;
       const room = getPaired(id);
-      if (room?.status === 'ready' && room.attempt === attempt && !room.playbackTerminal) {
-        const describe = path => path && { path, duration: room.duration };
-        const path = cache.pathForRoom(id);
-        if (!path?.then) return describe(path);
-        return path.then(resolved => {
-          const current = getPaired(id);
-          if (current?.status === 'ready' && !current.playbackTerminal && current.attempt === attempt) return describe(resolved);
-        });
-      }
+      if (!eligible(room)) return;
+      const describe = path => path && { path, duration: room.duration };
+      const path = cache.pathForRoom(id);
+      if (!path?.then) return describe(path);
+      return path.then(resolved => eligible(getPaired(id)) ? describe(resolved) : undefined);
     },
     submit({ bvid, part }, requestId) {
       const existing = findCreation.get(requestId);

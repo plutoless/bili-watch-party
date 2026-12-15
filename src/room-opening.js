@@ -19,7 +19,7 @@ export const hostPlaybackActions = ['pause', 'play', 'seek', 'end'];
 // Mutate room authority synchronously. Native outcomes return against the exact
 // publication reserved before calling the adapter.
 export function createRoomOpening(id, {
-  media, room, source, seatCurrent, guestEligible, saveTerminal, startPlayback,
+  media, room, source, seatCurrent, guestEligible, saveTerminal, claimPlaybackDispatch,
   now = Date.now, monotonic = () => performance.now(), schedule = scheduleDeadline,
   emptySince = () => Infinity, parkedRoom, saveParked, clearParked, holdSource, releaseSource,
 }) {
@@ -264,7 +264,7 @@ export function createRoomOpening(id, {
     };
     const dispatch = () => {
       // A dispatched release can start real playback even if its receipt is lost.
-      if (!current() || startPlayback?.() === false) return false;
+      if (!current() || claimPlaybackDispatch?.() === false) return false;
       if (opening.resume) {
         // Dispatch can release real media even if the receipt is lost.
         clearParked();
