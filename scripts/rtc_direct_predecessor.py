@@ -9,6 +9,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import rtc_pair_recovery as pair
+from rtc_private_sources import PrivateSourceConfigError, requested_settings
 from rtc_cache_host import PLACEMENT_PHASES, PlacementFailure, placement_check, verify_prior
 from rtc_trial_receipt import write_private_bytes
 
@@ -175,6 +176,7 @@ def prepare_direct(home, directory, docker, web, request, *, head, tree):
     receipts = [base64.b64decode(approved[k], validate=True) for k in ("build", "publication")]
     root = home / ".local/share/bili-watch-party-deploy"
     config = home / ".config/bili-watch-party"
+    sources = requested_settings(config, docker) if request.get("configurePrivateSources") is True else None
     placement = capture_and_place(root, config, directory, docker, web, prior, request["composeHashes"],
                                   head=head, tree=tree, commit=request["commit"], server_hashes=request["serverHashes"],
                                   receipts=receipts, reader=request["reader"], credential=request["credential"], token=request.pop("token"))
@@ -183,14 +185,17 @@ def prepare_direct(home, directory, docker, web, request, *, head, tree):
     with placement_check("receipt"):
         write_private_bytes(path, data)
     cache = pair.read(directory / placement["generation"])
-    render = partial(candidate_render, directory, directory, cache, docker)
+    render = partial(candidate_render, directory, directory, cache, docker, private_sources=sources)
     generation, payload = seal(root, directory, path, stage, raw, web, lambda d: web.request("ready", deployment=d),
                                render, placement_sha256=pair.digest(data), exclusive_writers=False, production_queue=True)
     destination = config / "rtc-pair-approvals"
     destination.mkdir(mode=0o700, exist_ok=True)
     with pair.locked(root):
         install(destination, directory, generation, payload)
-    return generation
+    result = {"digest": generation}
+    if sources is not None:
+        result["privateSourceMode"] = json.loads(payload)["candidateSnapshot"]["privateSourceMode"]
+    return result
 
 
 if __name__ == "__main__":
@@ -208,9 +213,12 @@ if __name__ == "__main__":
         pair.private(config, 0o700)
         # Snapshot bytes here must survive lost replies and same-generation recovery.
         directory = Path(tempfile.mkdtemp(prefix="direct-" + run + "-", dir=config))
-        generation = prepare_direct(home, directory, ["/usr/bin/docker", "--host", "unix:///var/run/docker.sock"],
+        result = prepare_direct(home, directory, ["/usr/bin/docker", "--host", "unix:///var/run/docker.sock"],
                                     WebChannel(run), json.loads(frame), head=head, tree=tree)
-        send(sys.stdout.buffer, dict(generation=run, verb="sealed", digest=generation))
+        send(sys.stdout.buffer, dict(generation=run, verb="sealed", **result))
+    except PrivateSourceConfigError:
+        send(sys.stdout.buffer, dict(generation=run, verb="private-source-config-error"))
+        raise SystemExit("Invalid private source configuration") from None
     except PlacementFailure as exc:
         if str(exc) in PLACEMENT_PHASES:
             send(sys.stdout.buffer, dict(generation=run, verb="placement-failure", phase=str(exc)))

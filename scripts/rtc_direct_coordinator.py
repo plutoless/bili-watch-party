@@ -50,6 +50,9 @@ def prepare(env, approval, head, tree, web, current, *, key, pins):
                  composeHashes={"Caddyfile": caddy_hash, **{k:blob_hash(prior["release"],k) for k in COMPOSE_FILES}},
                  serverHashes={k:blob_hash(head,path) for k,path in (("server","src/server.js"),("loader","src/rtc-runtime.js"))},
                  commit=subprocess.check_output(["git","cat-file","commit",head]).decode(), token=env["CACHE_TOKEN"])
+    owner_release = env.get("WRITER_MODE") == "owner-main"
+    if owner_release:
+        frame["configurePrivateSources"] = True
     current()
     cmd = f'/usr/bin/python3 -IB "$HOME/.local/share/bili-watch-party-deploy/direct-tools/{head}/rtc_direct_predecessor.py" {head} {tree} {run}'
     args = pinned_ssh(env["DEPLOY_SSH_USER"],env["DEPLOY_SSH_HOST"],int(env["DEPLOY_SSH_PORT"] or 22),key,pins,cmd)
@@ -65,16 +68,26 @@ def prepare(env, approval, head, tree, web, current, *, key, pins):
                     raise
                 require(reply.get("generation") == run, "Foreign direct preparation")
                 verb = reply["verb"]
+                if verb == "private-source-config-error":
+                    require(owner_release and set(reply) == {"generation", "verb"}, "Unexpected configuration error")
+                    print("Candidate private source backup configuration is incomplete or invalid.", file=sys.stderr)
+                    raise RuntimeError("Private source configuration refused")
                 if verb == "placement-failure":
                     require(set(reply) == {"generation","verb","phase"} and reply["phase"] in PLACEMENT_PHASES,
                             "Unknown placement failure")
                     print("Direct placement check failed:", reply["phase"], file=sys.stderr)
                     raise RuntimeError("Placement refused")
                 if verb == "sealed":
-                    require(set(reply) == {"generation","verb","digest"} and re.fullmatch("[0-9a-f]{64}",reply["digest"]),
+                    fields = {"generation", "verb", "digest"}
+                    if owner_release:
+                        fields.add("privateSourceMode")
+                        require(reply.get("privateSourceMode") in ("local-only", "private-s3"), "Invalid private source mode")
+                    require(set(reply) == fields and re.fullmatch("[0-9a-f]{64}",reply["digest"]),
                             "Invalid direct plan")
                     ssh.stdin.close()
                     require(ssh.stdout.read(1) == b"" and ssh.wait() == 0, "Unconfirmed direct plan")
+                    if owner_release:
+                        print("Candidate source backup mode:", reply["privateSourceMode"], flush=True)
                     return reply["digest"]
                 if verb == "ready":
                     require(set(reply) == {"generation","verb","deployment"} and

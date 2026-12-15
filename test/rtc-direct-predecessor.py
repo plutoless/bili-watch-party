@@ -69,7 +69,7 @@ for mismatch in (True, False):
                 seal.assert_not_called()
                 install.assert_not_called()
             else:
-                assert not mismatch and result == "e"*64 and placement.call_args.kwargs["receipts"] == [b"a",b"b"]
+                assert not mismatch and result == {"digest": "e"*64} and placement.call_args.kwargs["receipts"] == [b"a",b"b"]
                 assert seal.call_args.args[3:5] == (stage,raw)
                 install.assert_called_once()
 print("Direct stage validation, placement and sealed-plan handoff passed with synthetic dependencies")
@@ -207,7 +207,7 @@ def check_reply(reply, expected, *, alias_failure=False):
     approval_bytes = json.dumps(meta)
     direct_approval = dict(prior=prior, candidate=candidate, credential="publisher", reader="plutoless",
                            stage=dict(stage, approvalSha256=direct.pair.digest(approval_bytes.encode())))
-    env = dict(VERCEL_AUTOMATION_BYPASS_SECRET="synthetic", GITHUB_RUN_ID="76", STAGE_APPROVAL=approval_bytes, CACHE_CREDENTIAL="publisher",
+    env = dict(WRITER_MODE="owner-main", VERCEL_AUTOMATION_BYPASS_SECRET="synthetic", GITHUB_RUN_ID="76", STAGE_APPROVAL=approval_bytes, CACHE_CREDENTIAL="publisher",
                CACHE_TOKEN="synthetic", DEPLOY_SSH_USER="fixture", DEPLOY_SSH_HOST="fixture", DEPLOY_SSH_PORT="")
     with patch.object(coordinator, "validated"), patch.object(coordinator, "pinned_ssh"), \
          patch.object(coordinator.subprocess, "check_output", return_value=b"fixture"), \
@@ -221,6 +221,8 @@ def check_reply(reply, expected, *, alias_failure=False):
             raise AssertionError("Unexpected direct preparation success")
     assert stream.getvalue().strip() == expected
 
+check_reply(b'{"generation":"76","verb":"private-source-config-error"}\n',
+            "Candidate private source backup configuration is incomplete or invalid.")
 for phase in coordinator.PLACEMENT_PHASES:
     check_reply(json.dumps(dict(generation="76", verb="placement-failure", phase=phase)).encode()+b"\n",
                 "Direct placement check failed: "+phase)

@@ -44,7 +44,14 @@ with TemporaryDirectory() as tmp:
         if "--format" in args:
             return Path(args[args.index("-f")+1]).read_bytes()
         return (args[-1]+" "+"0"*64).encode()
-    with patch.object(pair.ComposePair,"run",side_effect=docker), \
+    real_run = subprocess.run
+    def run_app_check(args, **kwargs):
+        assert args[:2] == ["docker", "run"] and "--network=none" in args and "--pull=never" in args
+        assert args[args.index("--entrypoint")+1:args.index("--input-type=module")] == ["node", ref]
+        assert b"synthetic-id" not in kwargs["input"] and b"fixture$secret" not in kwargs["input"]
+        return real_run(["node", *args[args.index("--input-type=module"):]], cwd=scripts.parent, **kwargs)
+    with patch("rtc_private_sources.subprocess.run", side_effect=run_app_check), \
+         patch.object(pair.ComposePair,"run",side_effect=docker), \
          patch.object(pair.ComposePair,"verify_placed_image") as placed, \
          patch.object(pair.ComposePair,"render_snapshot",return_value=(["compose","-f","previous"],model)), \
          patch.object(pair.ComposePair,"rollback_command"), patch.object(pair.ComposePair,"validate_marker"):
@@ -55,6 +62,22 @@ with TemporaryDirectory() as tmp:
         assert artifact["services"]["caddy"] == dict(image="caddy-digest", network_mode="service:app",
             depends_on={"app":{"condition":"service_healthy","required":True}})
         placed.assert_called_once()
+        model["services"]["app"]["environment"]["R2_BUCKET"] = "public-fixture"
+        _, _, local = candidate_render(root, root, cache, ["docker"], "2"*64, {"nonce":"2"*64}, private_sources={})
+        assert local["privateSourceMode"] == "local-only"
+        local_env = json.loads(Path(local["path"]).read_bytes())["services"]["app"]["environment"]
+        assert local_env["R2_BUCKET"] == "public-fixture" and not any(k.startswith("PRIVATE_SOURCE_") for k in local_env)
+        private = {"PRIVATE_SOURCE_S3_ENDPOINT":"https://s3.fixture.invalid", "PRIVATE_SOURCE_S3_BUCKET":"private-fixture",
+                   "PRIVATE_SOURCE_S3_ACCESS_KEY_ID":"synthetic-id", "PRIVATE_SOURCE_S3_SECRET_ACCESS_KEY":"fixture$$secret"}
+        _, _, enabled = candidate_render(root, root, cache, ["docker"], "3"*64, {"nonce":"3"*64}, private_sources=private)
+        assert enabled["privateSourceMode"] == "private-s3"
+        saved = json.loads(Path(enabled["path"]).read_bytes())
+        assert all(saved["services"]["app"]["environment"].get(k) == v for k, v in private.items())
+        assert "PRIVATE_SOURCE_S3_SECRET_ACCESS_KEY" not in saved["services"]["caddy"].get("environment", {})
+        with patch.object(pair.ComposePair, "render_snapshot", return_value=(["compose","-f","previous"], saved)):
+            _, _, retained = candidate_render(root, root, cache, ["docker"], "4"*64, {"nonce":"4"*64}, private_sources={})
+        assert retained["privateSourceMode"] == "private-s3"
+        assert json.loads(Path(retained["path"]).read_bytes())["services"]["app"]["environment"] == saved["services"]["app"]["environment"]
 site=pair.VercelPair("prj_fixture","team_fixture","https://fixture.invalid","fixture-token")
 prior_web=dict(id="dpl_prior",release="1"*40,origin=site.origin,project=site.project)
 candidate=dict(prior_web,id="dpl_candidate",release=head)
