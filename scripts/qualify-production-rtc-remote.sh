@@ -93,10 +93,10 @@ input="$job/rtc/inputs" recipe="$job/rtc/recipe"
 [[ $(find "$job/rtc" -type f | wc -l) -eq 45 && $(find "$recipe" -type f | wc -l) -eq 8 ]]
 (cd "$recipe"; sha256sum --strict -c - <<'SHA256'
 6e85df3fbdfef4dd81cf34a296675056175dcebafd794c392bfd365e91978e5b  AGORA-INPUT-SHA256SUMS
-24ec3049c3f21abe8074b2d5dfdbb3e17a38795046ffb01c99dd889dd84e1776  BILI-SOURCE-ONLY-SHA256SUMS
+86401f31b47e382cec8769d30884f171c5362824b6c6ef88b83adcb225fa8fb1  BILI-SOURCE-ONLY-SHA256SUMS
 aeb10a4a659f8b96a15e08132707525379a613c11793fd8acf6202b571667f52  acquire-agora.py
 54c7b7539533a58b2e47519c2eef2f38777964f4d4a3a984908829b6926b58f0  build-source-only.sh
-ae9510ed1113d326b0281820c96918de626718506eae884fea055427f78c76df  production-pins.mjs
+eac9592ce7f51df4369a22b120103a9ce617e5741a91e0e6e45ece4d43b0dbfb  production-pins.mjs
 5c8525139a8c1bc316b078eeef6d648bcaf072fea55a687962c7f8aee47e58ea  publisher.go.mod
 a11f63b6f2f24ee3252b5ea400c466fc842caff5062a98145bd857c07a9f3c59  Dockerfile.toolchain
 1bdf567cf211694171aceb527759fabf1848b70f4f28acdac118619b7215c346  TOOLCHAIN-INPUTS.tsv

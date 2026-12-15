@@ -9,6 +9,8 @@ unset DOCKER_CONTEXT DOCKER_HOST
 release=${1:?exact source SHA required}
 receipt=${2:?private receipt path required}
 expected_manifest=${3-}
+qualification=${4-}
+[[ -z $qualification || $qualification == --check-decoded-rates ]] || exit 1
 phase=placement
 exec 3>&2
 diagnostics=$(mktemp -d "${receipt%/*}/rtc-image-diagnostics.XXXXXXXX")
@@ -126,6 +128,39 @@ if [[ $wrong_exit != 1 ]] ||
    ! grep -Fq 'at loadPackagedRtcRuntime' "$diagnostics/wrong.stderr"; then
   printf 'Wrong-digest control failed with exit %s.\n' "$wrong_exit" >&2
   exit 1
+fi
+if [[ $qualification == --check-decoded-rates ]]; then
+  phase=decoded-rate-qualification
+  git archive "$release" -- test/rtc-decoded-rates.mjs native/rtc/witness-116/plan/zz_amd64_witness.go |
+    tar --extract --no-same-owner --same-permissions --directory "$work/source"
+  checks=()
+  mounts=(--mount "type=bind,src=$work/source/test/rtc-decoded-rates.mjs,dst=/app/test/rtc-decoded-rates.mjs,readonly")
+  if [[ -n $expected_manifest ]]; then
+    phase=offline-witness-build
+    # Keep the SDK connection witness outside the production build and image.
+    # Reproduce the sealed bundle, then rebuild just the publisher with the
+    # existing offline connection callbacks and the same toolchain and inputs.
+    "${docker[@]}" run "${isolation[@]}" \
+      --tmpfs /build:rw,exec,nosuid,nodev,size=2g,uid=1000,gid=1000,mode=0700 \
+      --tmpfs /tmp:rw,exec,nosuid,nodev,size=256m,uid=1000,gid=1000,mode=0700 \
+      --tmpfs /output:rw,exec,nosuid,nodev,size=256m,uid=1000,gid=1000,mode=0700 \
+      --mount "type=bind,src=$input,dst=/input,readonly" --mount "type=bind,src=$recipe,dst=/recipe,readonly" \
+      --mount "type=bind,src=$rtc/witness-116/plan/zz_amd64_witness.go,dst=/witness.go,readonly" \
+      --entrypoint /bin/bash "$builder" -ec '
+        source /recipe/build-source-only.sh >&2
+        [[ $(cat /output/runtime.sha256) == "$1" ]]
+        cp /witness.go zz_amd64_witness.go
+        go_command build -trimpath -buildvcs=false -mod=mod -tags agora_native,raw_opening_trial,bili_decoded_production,bili_amd64_witness -o /build/witness .
+        cat /build/witness
+      ' bash "$manifest" >"$work/publisher-witness"
+    phase=offline-witness-mode
+    chmod 0555 "$work/publisher-witness"
+    checks+=(--require-playback-receipts)
+    mounts+=(--mount "type=bind,src=$work/publisher-witness,dst=/proof/publisher-witness,readonly")
+  fi
+  phase=offline-source-and-controls
+  "${docker[@]}" run --init "${isolation[@]}" --tmpfs /tmp:rw,exec,nosuid,nodev,size=192m,mode=1777 \
+    "${mounts[@]}" --entrypoint /usr/bin/timeout "$image" --kill-after=3s 90s node /app/test/rtc-decoded-rates.mjs "${checks[@]}" >&3
 fi
 phase=receipt
 jq -n --arg sourceSha "$release" --arg imageId "$image" --arg manifestSha256 "$manifest" \

@@ -24,6 +24,7 @@ const playbackReceiptManifests = new Set([
   'cc20551bb9ae38de6b446fe6a44ff875f447cb0031c653c468e9e6bdb25c434a',
   '97bb51f83e7ae520f3868075a474f5325480eecdbd23fe3a10cdae73fc0c3c3b',
   '5fbf4e31ac6d9e57511ba8daf7bedd327a8f9631b531bd7ba91acd2dc4322437',
+  'b424c6850e3367483b3c2915d5d5c3a115a1b20ccdb2e63a851e387990a23975',
 ]);
 const required = ['profile.mjs', 'clock-binding.node', 'reader', 'publisher'];
 const immutable = stat => (stat.mode & 0o222) === 0;
@@ -166,6 +167,15 @@ export async function loadPackagedRtcRuntime(env, {
           sample, initialRecordCount, rawOpening, playbackReceipts, positionedOpening: playbackReceipts && decodedInput,
           publisherVideo: { width: profile.width, height: profile.height }, readerExecutable: artifacts.reader,
           readerLibraryDirectory: snapshot,
+          async classifyReaderFailure(input) {
+            if (closing || profileJob || profile.name !== 'decoded-source-x64' || !isCurrent()) return;
+            try {
+              profileJob = startRtcProfile({ input, artifacts, profile, classifyOnly: true });
+              await profileJob.result;
+            } catch (error) {
+              if (error.code === 'unsupported-source' && isCurrent()) throw error;
+            }
+          },
           async prepareProfile(input, records) {
             if (closing || profileJob || input.roomId !== scope.roomId || input.attempt !== scope.attempt ||
                 !isCurrent()) {

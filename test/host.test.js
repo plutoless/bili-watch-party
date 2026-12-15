@@ -1112,6 +1112,10 @@ for (const permanent of [true, false]) {
     assert.equal(view.status, 'ready');
     assert.equal(view.mediaUrl, null);
     assert.equal(view.playback.unsupportedSource, permanent);
+    const guest = await r.observe('guest');
+    assert.equal(guest.status, 'ready');
+    assert.equal(guest.playback.unsupportedSource, permanent);
+    assert.equal(guest.playback.failure, view.playback.failure);
     assert.equal((await r.command('host', 'confirm')).status, permanent ? 409 : 200);
   });
 }

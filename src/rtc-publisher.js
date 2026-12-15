@@ -77,14 +77,23 @@ export function createRtcPublisher({ root, acquire, cleanupWaitMs = 15_000 }) {
         });
         inputDir = await mkdtemp(join(root, 'rtc-opening-'));
         signal.throwIfAborted();
-        await native.openingPreparation.prepare({
+        const readerInput = {
           roomId: scope.roomId, attempt: scope.attempt, mediaPath,
           sourceIdentity: identity, sourceFd: descriptor.fd, inputDir, signal,
           ownCursor(stop) { readerStop = stop; },
           onReaderClose() {
             if (parking) void reconcileOnClosure().catch(() => {});
           },
-        });
+        };
+        try {
+          await native.openingPreparation.prepare(readerInput);
+        } catch (error) {
+          if (!signal.aborted && isCurrent()) {
+            await transport.classifyReaderFailure?.({ mediaPath, sourceIdentity: identity,
+              signal: AbortSignal.any([signal, AbortSignal.timeout(openingWindowMs)]) });
+          }
+          throw error;
+        }
         if (!isCurrent()) throw new Error('Retired RTC preparation');
         const request = {
           roomId: scope.roomId, attempt: scope.attempt, mediaPath, inputDir,

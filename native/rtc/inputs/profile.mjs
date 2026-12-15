@@ -93,7 +93,7 @@ export function prepareProfile({ input, records, artifacts, profile, duration })
   const audio = streams.filter(stream => stream.codec_type === 'audio');
   if (video.length !== 1 || audio.length !== 1 || video[0].codec_name !== 'h264' ||
       video[0].width !== profile.width || video[0].height !== profile.height ||
-      video[0].pix_fmt !== 'yuv420p' || video[0].r_frame_rate !== approved.sourceFrameRate ||
+      video[0].pix_fmt !== 'yuv420p' || !(approved.sourceFrameRates ?? [approved.sourceFrameRate]).includes(video[0].r_frame_rate) ||
       video[0].side_data_list?.some(side => side.side_data_type === 'Display Matrix') ||
       video[0].start_pts !== 0 || audio[0].start_pts !== 0 || !stillSame()) refuse();
   const declared = video[0].sample_aspect_ratio;
