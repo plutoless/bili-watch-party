@@ -14,6 +14,9 @@ on:
         options:
           - qualify
           - publish
+      playback_manifest:
+        description: Optional reviewed manifest to require in qualification, including playback receipts
+        type: string
       receipt_recipient:
         description: Authorized one-use public age recipient for publication
         type: string
@@ -56,8 +59,10 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(git ls-remote --exit-code https://github.com/plutoless/bili-watch-party.git "$GITHUB_REF" | cut -f1)" = "$GITHUB_SHA"
       - name: Native App loader checks without publication
+        env:
+          REVIEWED_MANIFEST: ${{ inputs.playback_manifest }}
         run: |
-          bash scripts/build-rtc-image.sh "$GITHUB_SHA" "$RUNNER_TEMP/rtc-image-receipt.json"
+          bash scripts/build-rtc-image.sh "$GITHUB_SHA" "$RUNNER_TEMP/rtc-image-receipt.json" "$REVIEWED_MANIFEST"
           image=$(jq -er .imageId "$RUNNER_TEMP/rtc-image-receipt.json")
           docker run --rm --network none --read-only --entrypoint sha256sum "$image" \
             /opt/bili-rtc/{runtime.json,publisher,raw-profile.json,profile.mjs,reader}
@@ -83,8 +88,8 @@ jobs:
       contents: read
       packages: read
     env:
-      # Startup-only successor to the manifest witnessed in Actions 47637282468 attempt 1.
-      EXPECTED_PLAYBACK_MANIFEST: 5fbf4e31ac6d9e57511ba8daf7bedd327a8f9631b531bd7ba91acd2dc4322437
+      # Decoded 30/1 and 30000/1001 source profile for the sealed AMD64 publisher.
+      EXPECTED_PLAYBACK_MANIFEST: b424c6850e3367483b3c2915d5d5c3a115a1b20ccdb2e63a851e387990a23975
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
