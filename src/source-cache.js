@@ -63,7 +63,7 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
   const insert = db.prepare('INSERT INTO private_sources (id,bvid,part,title,partTitle,duration,size,digest,latestEnd,prepared) VALUES (?,?,?,?,?,?,?,?,?,?)');
   const attach = db.prepare('INSERT INTO room_sources VALUES (?,?)');
   const forRoom = db.prepare('SELECT sourceId FROM room_sources WHERE roomId = ?');
-  const candidates = db.prepare('SELECT * FROM private_sources WHERE bvid = ? AND part = ? AND deleting = 0 ORDER BY rowid DESC');
+  const candidates = db.prepare('SELECT * FROM private_sources WHERE bvid = ? AND part = ? AND deleting = 0 ORDER BY prepared DESC, rowid DESC');
   const clients = db.prepare(`
     SELECT 1 FROM room_sources r JOIN paired_rooms room ON room.id = r.roomId
     LEFT JOIN paired_room_terminals t ON t.roomId = r.roomId
@@ -269,13 +269,13 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
       const directory = await mkdtemp(join(workRoot, 'prepare-'));
       try {
         const output = join(directory, 'prepared.mp4');
-        const duration = await prepareCached(mediaPath(entry.id), output, entry.duration, signal);
+        const result = await prepareCached(mediaPath(entry.id), output, entry.duration, signal, { bvid: entry.bvid, part: entry.part });
         signal.throwIfAborted();
-        if (duration === false) {
+        if (result.reuse) {
           markPrepared.run(entry.id);
           return entry;
         }
-        const replacement = await install(entry, output, duration, signal);
+        const replacement = await install(entry, output, result.duration, signal);
         // A historical unconfirmed reader retains its original bytes. All eligible
         // Rooms switch together after the new immutable generation is complete.
         upgradeRefs.run(replacement.id, entry.id);
@@ -316,13 +316,16 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     async find(room, signal) {
       const reusable = candidates.all(room.bvid, room.part).filter(entry =>
         withinRetention(entry) || needsFile(entry));
-      for (const entry of reusable) {
-        if (await localMatch(entry, signal).catch(() => false)) return preparedEntry(entry, signal);
-        signal.throwIfAborted();
-      }
-      for (const entry of reusable) {
-        if (await restore(entry)) return preparedEntry(entry, signal);
-        signal.throwIfAborted();
+      const tried = new Set();
+      for (const acquire of [entry => localMatch(entry, signal), restore]) {
+        for (const entry of reusable) {
+          if (tried.has(entry.id)) continue;
+          signal.throwIfAborted();
+          if (!await Promise.resolve(acquire(entry)).catch(() => false)) continue;
+          tried.add(entry.id);
+          try { return await preparedEntry(entry, signal); }
+          catch { signal.throwIfAborted(); }
+        }
       }
     },
     install,

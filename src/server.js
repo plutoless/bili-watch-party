@@ -164,7 +164,7 @@ export async function startServer({
         if (!token) return send(res, 409, { playbackConflict: true });
         return send(res, 200, { token });
       }
-      const receiverActions = ['ready', 'lost', 'permission-pending'];
+      const receiverActions = ['ready', 'lost', 'permission-pending', 'audience-expired', 'audience-renewal-failed', 'audience-renewed'];
       if (!isUuid(body.revision) || !['confirm', 'cancel', 'resume', 'retry-renewal', ...receiverActions].includes(body.action) ||
           (receiverActions.includes(body.action) && (!isUuid(body.publication) || !isUuid(body.proof)))) {
         throw new HttpError(400, '观影操作无效。');

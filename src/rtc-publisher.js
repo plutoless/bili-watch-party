@@ -252,6 +252,7 @@ export function createRtcPublisher({ root, acquire, cleanupWaitMs = 15_000 }) {
       return {
         prepared,
         get controls() { return playbackControls(); },
+        get credentialRemainingMs() { return transport?.credentialRemainingMs; },
         get renewPublisher() { return transport?.renewPublisher; },
         renewAudience(role, binding, seatCurrent) {
           if (bindingRoles.get(binding) !== role) return;

@@ -224,7 +224,8 @@ async function mediaFixture(t, renewable = false) {
   const renewals = [], replies = [];
   const pipe = Object.assign(new EventEmitter(), { write(line) {
     renewals.push(line.trim());
-    queueMicrotask(() => pipe.emit('data', Buffer.from([replies.shift() ?? 1])));
+    const next = replies.shift() ?? 1;
+    Promise.resolve(next).then(value => pipe.emit('data', Buffer.from([value])));
   } });
   const rtc = configuredAgoraRtc({
     BILI_RTC_RUNTIME: 'owned', AGORA_APP_ID: '0'.repeat(32), AGORA_APP_CERTIFICATE: '1'.repeat(32),
@@ -1091,4 +1092,27 @@ test('a refused publisher renewal keeps the old grant until a successful retry',
   await turn();
   assert.equal(pub.renewalFailed, false);
   assert.equal(f.renewals.length, 2);
+});
+
+test('a delayed renewal receipt preserves playback and can confirm only its original grant', async t => {
+  const f = await mediaFixture(t, true);
+  const failures = [];
+  const pub = f.media.prepare({ roomId: 'late', attempt: 1, revision: 'revision', source: f.source,
+    isCurrent: () => true, onLoss: error => failures.push(error) });
+  t.after(() => pub.retire());
+  await pub.prepared;
+  assert.ok(await pub.release(() => true, () => true));
+  f.advanceTo(10_000 + credentialLifetimeMs / 2);
+  const ack = Promise.withResolvers();
+  f.replies.push(ack.promise);
+  await f.fireDeadline();
+  assert.deepEqual(failures, []);
+  assert.equal(pub.renewalFailed, true);
+  assert.equal(pub.retryRenewal(), true);
+  ack.resolve(1);
+  await turn();
+  assert.equal(f.renewals.length, 1);
+  assert.equal(pub.renewalFailed, false);
+  f.advanceTo(10_000 + credentialLifetimeMs + 1);
+  assert.ok(pub.bind('guest', () => true).audience.token);
 });

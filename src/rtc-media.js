@@ -86,7 +86,7 @@ export function createRtcMedia(agora, {
           if (retiring || stop.signal.aborted) return;
           if (error?.code === 'rtc-service' && native.credentialsCurrent()) {
             renewalFailed = true;
-            scheduleRenewal(30_000);
+            scheduleRenewal(Math.min(30_000, native.credentialRemainingMs?.() ?? 30_000));
           } else lost(Object.assign(new Error('RTC renewal failed'), { code: 'rtc-service' }));
         }
       }

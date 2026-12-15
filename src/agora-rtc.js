@@ -69,7 +69,7 @@ export function configuredAgoraRtc(env, runtime, { wallNow = Date.now } = {}) {
             Number.isSafeInteger(expiry) && expiry > issued && remaining > 0) return { issued, expiry };
       }
       let publisherTaken = false;
-      let renewalPipe, renewing = false;
+      let renewalPipe, pendingRenewal;
       function issue(uid, publishes = false, seatCurrent, issuedDeadline) {
         // Audience issuance requires a current publisher and starts its own lifetime.
         let launchDeadline, time;
@@ -124,28 +124,39 @@ export function configuredAgoraRtc(env, runtime, { wallNow = Date.now } = {}) {
           if (typeof seatCurrent !== 'function' || !seatCurrent()) throw new Error('RTC audience seat is no longer current');
           return issue(uid, false, seatCurrent);
         },
-        ...(transport.renewableAccess && { async renewPublisher(signal) {
-          if (renewing || !renewalPipe || !isCurrent() || !times(wallNow(), clockNow())) {
-            throw new Error('RTC renewal unavailable');
-          }
-          renewing = true;
-          try {
-            const pending = {};
-            const token = issue(publisher, true, undefined, pending);
-            const until = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
-            until.throwIfAborted();
-            const acknowledged = once(renewalPipe, 'data', { signal: until });
-            renewalPipe.write(token + '\n');
-            const [reply] = await acknowledged;
-            if (reply.length === 1 && reply[0] === 0) {
-              throw Object.assign(new Error('RTC service refused renewal'), { code: 'rtc-service' });
+        ...(transport.renewableAccess && {
+          credentialRemainingMs() {
+            return Math.max(0, Math.min(publisherDeadline.monotonic - clockNow(),
+              Math.floor(publisherDeadline.wall / 1000) * 1000 - wallNow()));
+          },
+          async renewPublisher(signal) {
+            signal.throwIfAborted();
+            if (!renewalPipe || !isCurrent() || !times(wallNow(), clockNow())) throw new Error('RTC renewal unavailable');
+            // An unacknowledged write may have reached the SDK. Wait on its own
+            // reply across retries so a late acknowledgement cannot extend a different grant.
+            if (!pendingRenewal) {
+              const issued = {};
+              const token = issue(publisher, true, undefined, issued);
+              pendingRenewal = once(renewalPipe, 'data', { signal }).then(([reply]) => {
+                if (reply.length === 1 && reply[0] === 0) return false;
+                if (reply.length !== 1 || reply[0] !== 1 || !isCurrent() || signal.aborted) {
+                  throw new Error('RTC renewal unconfirmed');
+                }
+                publisherDeadline = issued.value;
+                return true;
+              });
+              renewalPipe.write(token + '\n');
             }
-            if (reply.length !== 1 || reply[0] !== 1 || !isCurrent() || signal.aborted) {
-              throw new Error('RTC renewal unconfirmed');
-            }
-            publisherDeadline = pending.value;
-          } finally { renewing = false; }
-        } }),
+            let timer;
+            try {
+              const accepted = await Promise.race([pendingRenewal, new Promise(resolve => {
+                timer = setTimeout(resolve, 5000, undefined);
+              })]);
+              if (accepted !== undefined) pendingRenewal = undefined;
+              if (!accepted) throw Object.assign(new Error('RTC renewal pending or refused'), { code: 'rtc-service' });
+            } finally { clearTimeout(timer); }
+          },
+        }),
         launchPublisher(request, cursor, sourceFd) {
           if (publisherTaken || request.generation !== generation || request.startup?.generation !== generation ||
               request.roomId !== scope.roomId || request.attempt !== scope.attempt) {

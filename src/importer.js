@@ -1,10 +1,12 @@
 import { execFile } from 'node:child_process';
 import { createWriteStream } from 'node:fs';
 import { rm, stat } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
+
+import { knownProperty, needsColorConversion, videoMismatch } from './decoded-video.js';
 
 const run = promisify(execFile);
 const bilibiliApi = 'https://api.bilibili.com';
@@ -18,6 +20,7 @@ const failures = {
   invalid: ['请输入 B 站投稿视频链接，例如 https://www.bilibili.com/video/BV1TDyazeEuY。', false],
   part: ['该视频没有这个分 P，请在 B 站确认分 P 后重新提交。', false],
   access: ['B 站未开放此视频的公开访问。请在未登录的浏览器中确认可看正片，或换一条公开链接。', true],
+  codec: ['播放器无法解码这段视频的音频或画面格式。', false],
   'missing-tracks': ['该分 P 没有可用的完整音轨和画面。', false],
   format: ['该视频未提供完整、兼容的音画。请选择能公开播放的普通投稿。', false],
   limit: ['视频文件超出导入大小上限。', false],
@@ -103,12 +106,13 @@ export const probeLegacySource = (path, duration, signal, options) =>
 
 const rateMatches = rate => ['30', '30/1', '29.970', '29.97', '30000/1001'].includes(String(rate));
 
+const importProfile = { width: 852, height: 480, videoCodec: 'h264',
+  rates: ['30/1', '30000/1001'], sampleAspects: ['1:1', '640:639'] };
+
 function directVideo(stream) {
-  return stream?.codec_name === 'h264' && stream.pix_fmt === 'yuv420p' &&
-    stream.width === 852 && stream.height === 480 && rateMatches(stream.r_frame_rate) &&
-    stream.r_frame_rate === stream.avg_frame_rate && stream.start_pts === 0 &&
-    [undefined, '1:1', '640:639'].includes(stream.sample_aspect_ratio) &&
-    !stream.side_data_list?.some(side => side.side_data_type === 'Display Matrix');
+  return stream?.codec_name === importProfile.videoCodec && stream.pix_fmt === 'yuv420p' &&
+    stream.width > 0 && stream.height > 0 && stream.start_pts === 0 && importProfile.rates.includes(stream.r_frame_rate) &&
+    stream.r_frame_rate === stream.avg_frame_rate && !videoMismatch(stream, importProfile);
 }
 
 function videoPriority(track) {
@@ -222,8 +226,13 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     // DAR includes non-square samples and FFmpeg's automatic display rotation.
     // Fit the entire image inside a square-pixel canvas, rounding chroma to even sizes.
     const fit = "scale=w='max(2,trunc(min(852,480*dar)/2)*2)':h='max(2,trunc(min(480,852/dar)/2)*2)'";
-    const encode = ['-vf', fit + ',setsar=1,pad=852:480:(ow-iw)/2:(oh-ih)/2,fps=30:start_time=0',
-      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-threads:v', '2', '-preset', 'veryfast', '-crf', '23', '-bf', '0'];
+    const convertColor = needsColorConversion(video);
+    const color = ['colorspace=all=bt709', ...(!knownProperty(video.color_space) ? ['ispace=bt709'] : []),
+      ...(!knownProperty(video.color_transfer) ? ['itrc=bt709'] : []),
+      ...(!knownProperty(video.color_primaries) ? ['iprimaries=bt709'] : [])].join(':');
+    const encode = ['-vf', (convertColor ? color + ',' : '') + fit + ',setsar=1,pad=852:480:(ow-iw)/2:(oh-ih)/2,fps=30:start_time=0',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-threads:v', '2', '-preset', 'veryfast', '-crf', '23', '-bf', '0',
+      ...(convertColor ? ['-x264-params', 'colorprim=bt709:transfer=bt709:colormatrix=bt709'] : [])];
     const audioArgs = audio.codec_name === 'aac' && audio.start_pts === 0 ? ['-c:a', 'copy'] :
       ['-af', 'aresample=48000:async=1:first_pts=0', '-c:a', 'aac'];
     await run(ffmpeg, ['-nostdin', '-v', 'error', '-xerror', '-copyts', '-filter_threads', '1',
@@ -235,13 +244,21 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     return await probePreparedSource(output, duration, signal, { ffprobe, env });
   }
 
-  async function prepareCached(path, output, duration, signal) {
-    const tracks = await streams(path, signal);
-    const video = tracks.find(stream => stream.codec_type === 'video');
-    const audio = tracks.find(stream => stream.codec_type === 'audio');
-    if (!video || !audio) throw new ImportError('missing-tracks');
-    if (directVideo(video) && audio.codec_name === 'aac' && audio.start_pts === 0) return false;
-    return prepare(video, audio, path, path, output, duration, signal);
+  async function prepareCached(path, output, duration, signal, source) {
+    try {
+      const tracks = await streams(path, signal);
+      const video = tracks.find(stream => stream.codec_type === 'video');
+      const audio = tracks.find(stream => stream.codec_type === 'audio');
+      if (!video || !audio) throw new ImportError('missing-tracks');
+      if (directVideo(video) && audio.codec_name === 'aac' && audio.start_pts === 0) return { reuse: true };
+      return { duration: await prepare(video, audio, path, path, output, duration, signal) };
+    } catch (error) {
+      signal.throwIfAborted();
+      if (['ENOSPC', 'EACCES', 'EROFS', 'ENOENT'].includes(error.code)) throw error;
+      await rm(output, { force: true });
+      // Old Rooms may be attached to a complete rendition that this decoder cannot read.
+      return { duration: await importVideo({ source, output, workDir: dirname(output), signal, update() {} }) };
+    }
   }
 
   async function importVideo({ source, workDir, output, update, signal }) {
@@ -264,7 +281,15 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
         (videoPriority(a) === 3 ? a.id - b.id : b.id - a.id));
     const audios = (playback.dash?.audio ?? []).filter(track => /^(mp4a\.|opus$)/i.test(track.codecs))
       .sort((a, b) => Number(b.codecs === 'mp4a.40.2') - Number(a.codecs === 'mp4a.40.2') || b.bandwidth - a.bandwidth);
-    if (!videos.length || !audios.length || !(duration > 0)) throw new ImportError('missing-tracks');
+    if (!playback.dash?.video?.length || !playback.dash?.audio?.length || !(duration > 0)) {
+      throw new ImportError('missing-tracks');
+    }
+    if (!videos.length || !audios.length) {
+      const present = track => typeof track.codecs === 'string' && track.codecs.length > 0;
+      const confirmed = (!videos.length && playback.dash.video.every(present)) ||
+        (!audios.length && playback.dash.audio.every(present));
+      throw new ImportError(confirmed ? 'codec' : 'missing-tracks');
+    }
 
     const videoFile = join(workDir, 'video.m4s');
     const audioFile = join(workDir, 'audio.m4s');
@@ -289,7 +314,9 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
       if (!failure || !failure.retryable && next.retryable) failure = next;
     }
     for await (const video of candidates(videos, videoFile, 'video')) {
+      let foundAudio = false;
       for await (const audio of candidates(audios, audioFile, 'audio')) {
+        foundAudio = true;
         update({ status: 'preparing' });
         try {
           return await prepare(video, audio, videoFile, audioFile, output, duration, signal);
@@ -300,6 +327,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
           await rm(output, { force: true });
         }
       }
+      if (!foundAudio) break;
     }
     throw failure ?? new ImportError('missing-tracks');
   }

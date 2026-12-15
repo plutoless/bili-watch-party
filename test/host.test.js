@@ -457,6 +457,13 @@ for (const role of ['host', 'guest']) {
     pause.reply.resolve({ operation: pause.operation, outcome: 'applied', position: 7, playing: false });
     const next = await r.open(role, r[role], page);
     assert.notEqual(next.binding, original);
+    const problem = r.report(next.playback.receiver, 'audience-renewal-failed');
+    assert.equal((await r.command(role, problem.action, problem)).status, 200);
+    assert.equal((await r.observe(peer)).playback.error.code, 'rtc-service');
+    assert.equal((await r.observe(peer)).playback.canRetryAudience, false);
+    assert.equal((await r.observe(role)).playback.canRetryAudience, true);
+    assert.equal((await r.command(role, 'audience-renewed', { ...problem, action: 'audience-renewed' })).status, 200);
+    assert.equal((await r.observe(peer)).playback.error, undefined);
     const renew = r.report(next.playback.receiver, 'renew');
     assert.equal((await r.command(role, 'renew', { ...renew, binding: original })).status, 409);
     assert.deepEqual(await (await r.command(role, 'renew', renew)).json(), { token: 'renewed-for-' + role });
@@ -1599,6 +1606,9 @@ test('public access, missing part, and unsupported format have distinct actionab
   const options = [
     ['access', 1, () => ({ code: -403 })],
     ['part', 2, () => ({ code: 0, data: { title: '验收影片', pages: [{ page: 1, cid: 123 }] } })],
+    ['codec', 1, url => ({ code: 0, data: url.pathname.endsWith('/view')
+      ? { title: 'Synthetic', pages: [{ page: 1, cid: 123, duration: 818 }] }
+      : { dash: { video: [{ codecs: 'theora' }], audio: [{ codecs: 'mp4a.40.2' }] } } })],
     ['missing-tracks', 1, url => ({ code: 0, data: url.pathname.endsWith('/view')
       ? { title: '验收影片', pages: [{ page: 1, cid: 123, duration: 818 }] }
       : { dash: { video: [{ id: 32, codecs: 'hvc1.1.6.L120.90' }] } },
@@ -1735,4 +1745,25 @@ test('public part conversion is shared by concurrent Rooms and a new Room after 
   assert.equal(new Set(media.publications.map(pub => pub.request.source.path)).size, 1);
   assert.equal(downloads.length, 2);
   assert.deepEqual(await readdir(join(app.dataDir, 'paired/work')), []);
+});
+
+test('an oversized public track fails both Room views and cleans the private import directory', async t => {
+  const importer = createImporter({ fetch: async url => {
+    if (url.pathname.endsWith('/view')) return Response.json({ code: 0, data: { title: 'Limit',
+      pages: [{ page: 1, cid: 123, duration: 30 }] } });
+    if (url.pathname.endsWith('/playurl')) return Response.json({ code: 0, data: { dash: {
+      video: [{ id: 32, codecs: 'avc1.42', baseUrl: 'https://public.bilivideo.com/video' }],
+      audio: [{ codecs: 'mp4a.40.2', baseUrl: 'https://public.bilivideo.com/audio' }],
+    } } });
+    return new Response('x', { headers: { 'Content-Length': String(512 * 1024 * 1024 + 1) } });
+  } });
+  const app = await setup(t, importer);
+  const [, room] = await app.create();
+  for (const link of [room.managementLink, room.viewingLink]) {
+    const failed = await app.status(roleToken(link), room.id, 'failed');
+    assert.equal(failed.error.code, 'limit');
+    assert.equal(failed.error.retryable, false);
+  }
+  assert.deepEqual(await readdir(join(app.dataDir, 'paired/work')), []);
+  assert.deepEqual(await readdir(join(app.dataDir, 'paired/media')), []);
 });

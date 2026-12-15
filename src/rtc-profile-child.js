@@ -5,6 +5,8 @@ import { isMainThread, parentPort, Worker, workerData } from 'node:worker_thread
 import { openingDescriptorIdentity, openingSourceIdentity } from './opening-native.js';
 import { inspectOpeningAudio } from './rtc-opening-audio.js';
 
+import { knownProperty, videoMismatch } from './decoded-video.js';
+
 function decodedSourceContract(artifacts, profile) {
   if (!['decoded-source-arm64', 'decoded-source-x64'].includes(profile.name) || profile.publisherInput !== 'decoded-fd' ||
       !artifacts['raw-profile.json']) return;
@@ -39,20 +41,9 @@ function incompatibleDecodedSource(artifacts, profile, source) {
     const mismatch = (reason, observed) => ({ code: 'unsupported-source', reason, observed });
     if (videos.length !== 1 || audio.length !== 1) return mismatch('missing-tracks');
     const [video] = videos;
-    const known = value => typeof value === 'string' && !['', 'unknown', 'N/A', 'none'].includes(value);
-    if (known(video.codec_name) && video.codec_name !== profile.videoCodec ||
-        known(audio[0].codec_name) && audio[0].codec_name !== 'aac' ||
-        known(video.pix_fmt) && video.pix_fmt !== 'yuv420p') return mismatch('codec');
-    if (video.side_data_list?.some(side => side.side_data_type === 'Display Matrix') ||
-        /^[1-9]\d*:[1-9]\d*$/.test(video.sample_aspect_ratio) && !contract.sampleAspects.includes(video.sample_aspect_ratio)) {
-      return mismatch('aspect-orientation');
-    }
-    if (video.width > 0 && video.width !== profile.width || video.height > 0 && video.height !== profile.height) {
-      return mismatch('resolution', { width: video.width, height: video.height });
-    }
-    if (/^[1-9]\d*\/[1-9]\d*$/.test(video.r_frame_rate) && !contract.rates.includes(video.r_frame_rate)) {
-      return mismatch('frame-rate', { frameRate: video.r_frame_rate });
-    }
+    if (knownProperty(audio[0].codec_name) && audio[0].codec_name !== 'aac') return mismatch('codec');
+    const videoFailure = videoMismatch(video, { ...profile, ...contract });
+    if (videoFailure) return videoFailure;
     if ([video, ...audio].some(stream => Number.isSafeInteger(stream.start_pts) && stream.start_pts !== 0)) {
       return mismatch('timing');
     }

@@ -6,7 +6,7 @@ import { createRtcReceiver } from '../public/rtc-receiver.js';
 const scope = { roomId: 'room', attempt: 1, epoch: 1, version: 1, generation: 'g1' };
 const binding = { scope, proof: 'selected-receiver', rtc: { app: 'app', channel: 'channel', token: 'token', uid: 21, publisher: 20 } };
 
-async function selectedReceiver(t, opening, renew) {
+async function selectedReceiver(t, opening, renew, onRenewal) {
   const handler = new Map();
   const calls = [];
   const pending = new Map();
@@ -44,7 +44,7 @@ async function selectedReceiver(t, opening, renew) {
     mediaStream: track => ({ track }), audio });
   const oldDocument = globalThis.document;
   globalThis.document = { hidden: false };
-  const attachment = receiver.attach({ binding, scope, video, opening, renew, onLoss() { losses++; } });
+  const attachment = receiver.attach({ binding, scope, video, opening, renew, onRenewal, onLoss() { losses++; } });
   t.after(async () => {
     attachment.detach();
     join.resolve(binding.rtc.uid);
@@ -322,4 +322,21 @@ test('selected Web SDK client renews its own live audience token once and fences
   responses[1].resolve('stale-audience');
   await setImmediate();
   assert.deepEqual(tokens, ['renewed-audience']);
+});
+
+test('an audience renewal refusal keeps healthy tracks and retries the selected SDK client', async t => {
+  const outcomes = [];
+  const r = await selectedReceiver(t, () => false, async () => 'replacement', ok => outcomes.push(ok));
+  await attachPublishedPair(r);
+  r.sdk.renewToken = async () => { throw new Error('synthetic refusal'); };
+  r.emit('token-privilege-will-expire');
+  await setImmediate();
+  assert.deepEqual(outcomes, [false]);
+  assert.equal(r.losses(), 0);
+  assert.equal(r.attachment.tracksPresent(), true);
+  r.sdk.renewToken = async () => {};
+  r.attachment.retryRenewal();
+  await setImmediate();
+  assert.deepEqual(outcomes, [false, true]);
+  assert.equal(r.closes(), 0);
 });

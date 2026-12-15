@@ -2,6 +2,7 @@ const causes = {
   'frame-rate': '播放器无法处理这段视频的帧率。',
   resolution: '播放器无法处理这段视频的画面尺寸。',
   'aspect-orientation': '播放器无法正确还原画面比例或方向。',
+  color: '播放器无法还原这段视频的色彩格式。',
   codec: '播放器无法解码这段视频的音频或画面格式。',
   'missing-tracks': '这段视频缺少完整、可用的音轨和画面。',
   timing: '这段视频的音画时间戳不兼容。',

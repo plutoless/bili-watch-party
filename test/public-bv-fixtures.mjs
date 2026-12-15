@@ -9,7 +9,7 @@ export const mediaCases = [
   ['native-30', '852x480', '30'], ['high-rate', '852x480', '60'], ['standard', '640x480', '30000/1001'],
   ['portrait', '480x852', '30000/1001'], ['hd', '1280x720', '30000/1001'],
   ['film-wide', '1920x800', '24000/1001'], ['square', '480x480', '50'],
-  ['hevc', '640x360', '25'], ['full-hd', '1920x1080', '60000/1001'], ['rotated', '640x360', '25'], ['variable', '854x480', '30'],
+  ['p3', '852x480', '30'], ['hevc', '640x360', '25'], ['full-hd', '1920x1080', '60000/1001'], ['rotated', '640x360', '25'], ['variable', '854x480', '30'],
 ];
 
 export function publicTracks(directory, [name, size, rate]) {
@@ -20,6 +20,7 @@ export function publicTracks(directory, [name, size, rate]) {
   ffmpeg(['-f', 'lavfi', '-i', 'testsrc2=size=' + size + ':rate=' + rate, '-t', '1',
     '-vf', [...corners, ...(name === 'variable' ? ["select='not(eq(mod(n,5),2))'"] : [])].join(','),
     ...(name === 'variable' ? ['-fps_mode', 'vfr'] : []),
+    ...(name === 'p3' ? ['-x264-params', 'colorprim=smpte432:transfer=bt709:colormatrix=bt709'] : []),
     ...(name === 'hevc' ? ['-c:v', 'libx265', '-x265-params', 'pools=1:frame-threads=1:log-level=error'] :
       ['-c:v', 'libx264']), '-threads:v', '1', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', file('sample.mp4')]);
   if (name === 'rotated') {
@@ -61,6 +62,7 @@ export async function syntheticImport(directory, row) {
   assert.deepEqual(downloads, ['/selected-video', '/selected-audio']);
   const streams = JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-show_streams', '-of', 'json', output])).streams;
   const picture = streams.find(s => s.codec_type === 'video');
+  if (name === 'p3') assert.equal(picture.color_primaries, 'bt709');
   assert.deepEqual([picture.width, picture.height], [852, 480], name);
   assert.ok(['30/1', '30000/1001'].includes(picture.r_frame_rate), name + ' rate ' + picture.r_frame_rate);
   assert.ok(!picture.side_data_list?.some(side => side.rotation), name);

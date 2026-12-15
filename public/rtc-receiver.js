@@ -1,7 +1,7 @@
 const publicationFlags = { audio: 'hasAudio', video: 'hasVideo' };
 
 // Attach only the two tracks of this room's publisher to the selected elements.
-async function joinAudience({ sdk, binding, video, audio, mediaStream, signal, closed, lost, opening, renew }) {
+async function joinAudience({ sdk, binding, video, audio, mediaStream, signal, closed, lost, opening, renew, onRenewal }) {
   let client;
   try {
     signal.throwIfAborted();
@@ -18,10 +18,10 @@ async function joinAudience({ sdk, binding, video, audio, mediaStream, signal, c
   let selectionPublished = false;
   let closing, joining, joined = false, connected = false, tracksObserved = false, qualified = false;
 
-  function cease() {
+  function cease(reason) {
     if (closing) return;
     void close().catch(() => {});
-    lost();
+    lost(reason);
   }
 
   function state(value) {
@@ -64,12 +64,19 @@ async function joinAudience({ sdk, binding, video, audio, mediaStream, signal, c
   }
 
   const selectedLost = user => { if (user.uid === binding.publisher) cease(); };
-  let renewal;
+  let renewal, retryTimer;
   function renewAccess() {
     if (closing || signal.aborted || renewal) return;
+    clearTimeout(retryTimer);
     renewal = Promise.resolve().then(renew).then(token => {
       if (!closing && !signal.aborted) return client.renewToken(token);
-    }).catch(cease).finally(() => { renewal = undefined; });
+    }).then(() => {
+      if (!closing && !signal.aborted) onRenewal?.(true);
+    }).catch(() => {
+      if (closing || signal.aborted) return;
+      onRenewal?.(false);
+      retryTimer = setTimeout(renewAccess, 3000);
+    }).finally(() => { renewal = undefined; });
   }
   const events = {
     'user-published': published,
@@ -77,12 +84,13 @@ async function joinAudience({ sdk, binding, video, audio, mediaStream, signal, c
     'user-left': selectedLost,
     'connection-state-change': state,
     'token-privilege-will-expire': renewAccess,
-    'token-privilege-did-expire': cease,
+    'token-privilege-did-expire': () => cease('rtc-credentials-expired'),
   };
   const abort = () => { void close().catch(() => {}); };
 
   function close() {
     closing ??= Promise.resolve().then(async () => {
+      clearTimeout(retryTimer);
       signal.removeEventListener('abort', abort);
       if (selectionPublished) {
         try { sdk.onClient(client, false); } catch { /* Provider feedback never owns Leave. */ }
@@ -150,7 +158,7 @@ async function joinAudience({ sdk, binding, video, audio, mediaStream, signal, c
     }
     earlyPublications.clear();
     return {
-      live, reconcile, close,
+      live, reconcile, close, renewAccess,
       observeTracks() { return tracksObserved = live(); },
       qualify() { return qualified = live(); },
     };
@@ -179,19 +187,19 @@ export function createRtcReceiver({
     prime(video) {
       return Promise.all([video.play(), audio.play()]);
     },
-    attach({ binding, scope, video, onLoss, renew, opening = () => true, loadSdk: loadSelectedSdk = loadSdk }) {
+    attach({ binding, scope, video, onLoss, renew, onRenewal, opening = () => true, loadSdk: loadSelectedSdk = loadSdk }) {
       if (!canAttach() || !['roomId', 'attempt', 'epoch', 'version', 'generation'].every(
         key => scope[key] === binding.scope?.[key])) throw new Error('Invalid selected audience');
       const controller = owned = new AbortController();
       outstanding.add(controller);
       const closed = () => outstanding.delete(controller);
       const same = () => owned === controller && !controller.signal.aborted;
-      const lost = () => { if (same()) onLoss(); };
+      const lost = reason => { if (same()) onLoss(reason); };
 
       video.muted = true;
       let remote;
       const joined = Promise.resolve().then(() => loadSelectedSdk()).then(sdk =>
-        joinAudience({ sdk, binding: binding.rtc, video, audio, mediaStream, signal: controller.signal, closed, lost, opening, renew }), error => {
+        joinAudience({ sdk, binding: binding.rtc, video, audio, mediaStream, signal: controller.signal, closed, lost, opening, renew, onRenewal }), error => {
         closed();
         throw error;
       });
@@ -227,6 +235,7 @@ export function createRtcReceiver({
 
       return {
         tracksReady: tracks,
+        retryRenewal() { if (same()) remote?.renewAccess(); },
         tracksPresent: () => same() && remote?.live() === true,
         authorize({ gesture }) {
           // A retry calls both native play methods within the actual user action.

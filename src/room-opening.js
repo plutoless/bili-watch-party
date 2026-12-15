@@ -224,7 +224,7 @@ export function createRoomOpening(id, {
     failure = undefined;
     const startPosition = resuming ? parked.position : 0;
     const opening = active = {
-      receivers: {}, resume: resuming,
+      receivers: {}, audienceFailures: new Set(), resume: resuming,
       control: { revision: randomUUID(), position: startPosition, accepted: new Map() },
     };
     const current = () => {
@@ -330,6 +330,8 @@ export function createRoomOpening(id, {
     const parkedPhase = room()?.status === 'expired' ? 'expired' : parkedRoomPhase();
     return {
       ...(error && { error }),
+      ...(active?.audienceFailures.size && { error: playbackError({ code: 'rtc-service' }),
+        audienceFailures: [...active.audienceFailures], canRetryAudience: Boolean(owns && active.audienceFailures.has(role)) }),
       ...(active?.publication?.renewalFailed && { error: playbackError({ code: 'rtc-service' }),
         canRetryRenewal: role === 'host' && Boolean(owns) }),
       revision, phase: terminal ?? (retiring?.parking ? 'parking' : parkedPhase ?? phase), failure,
@@ -453,9 +455,12 @@ export function createRoomOpening(id, {
         if (action === 'retry-renewal') return role === 'host' && publication === active.publication.id &&
           active.publication.retryRenewal?.() === true;
         const slot = active.receivers[role];
-        if (action !== 'lost' || active.publication.id !== publication || slot?.seat !== binding ||
+        if (!['lost', 'audience-expired', 'audience-renewal-failed', 'audience-renewed'].includes(action) ||
+            active.publication.id !== publication || slot?.seat !== binding ||
             !slot.binding || !active.publication.verify(role, slot.binding, proof, true)) return false;
-        delete active.receivers[role];
+        if (action === 'audience-renewed') active.audienceFailures.delete(role);
+        else if (action !== 'lost') active.audienceFailures.add(role);
+        if (action === 'lost' || action === 'audience-expired') delete active.receivers[role];
         return true;
       }
       if (action === 'cancel') {

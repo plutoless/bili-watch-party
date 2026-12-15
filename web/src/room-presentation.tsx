@@ -7,7 +7,7 @@ import './room-presentation.css';
 
 type Control = 'enabled' | 'disabled';
 type OpeningActions = { confirm?: Control; allow?: Control };
-type PlaybackActions = { play?: Control; pause?: Control; seek?: Control };
+type PlaybackActions = { renewAudience?: Control; play?: Control; pause?: Control; seek?: Control };
 type HostActions = { renew?: Control; resume?: Control; cancel?: Control; retry?: Control; end?: Control };
 export type RoomAction = keyof (OpeningActions & PlaybackActions & HostActions) | 'takeover';
 
@@ -129,6 +129,7 @@ export function RoomPresentation({ view, videoRef, onAction, receiverFeedback }:
     <footer className="room-actions">
       {active && <>
         {action('allow', '允许播放', actions?.allow)}
+        {action('renewAudience', '重试本端播放授权', actions?.renewAudience)}
         {action('confirm', active.openingLabel ?? (host ? '开始一起看' : '加入观看'), actions?.confirm)}
         {host && <>
           {active.viewingLink && <RoomLinks viewingLink={active.viewingLink} />}

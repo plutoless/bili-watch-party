@@ -139,18 +139,18 @@ function startRoom(roomPresentation) {
   }
 
   function queueRtcReport(selected, action) {
-    if (rtcSelection !== selected || (rtcActive(rtcState) && action !== 'lost')) return;
+    if (rtcSelection !== selected || (rtcActive(rtcState) && ['ready', 'permission-pending'].includes(action))) return;
     const { scope, proof } = selected.receiver;
     rtcReport = { action, revision: rtcState.revision, publication: scope.generation, proof };
     if (!pendingRoomAction) scheduleRoomPoll();
   }
 
-  function rtcLost(selected) {
+  function rtcLost(selected, reason) {
     if (rtcSelection !== selected || selected.lost) return;
     selected.lost = true;
     selected.connection?.detach();
     publishPairedRoom();
-    queueRtcReport(selected, 'lost');
+    queueRtcReport(selected, reason === 'rtc-credentials-expired' ? 'audience-expired' : 'lost');
   }
 
   async function authorizeRtc(selected, gesture) {
@@ -162,7 +162,8 @@ function startRoom(roomPresentation) {
       if (rtcSelection !== selected || selected.lost) return;
       rtcNeedsGesture = false;
       selected.authorized = true;
-      queueRtcReport(selected, 'ready');
+      queueRtcReport(selected, rtcActive(rtcState) && rtcState.audienceFailures?.includes(pairedRoom?.role) ?
+        'audience-renewed' : 'ready');
     } catch (error) {
       if (rtcSelection !== selected || selected.lost) return;
       if (error.name === 'NotAllowedError' && selected.connection.tracksPresent()) {
@@ -206,7 +207,8 @@ function startRoom(roomPresentation) {
             if (!token || rtcSelection !== selected) throw new Error('播放授权已失效。');
             return token;
           },
-          onLoss: () => rtcLost(selected), opening: () => !rtcActive(rtcState), loadSdk: roomPresentation.loadSdk,
+          onRenewal: ok => queueRtcReport(selected, ok ? 'audience-renewed' : 'audience-renewal-failed'),
+          onLoss: reason => rtcLost(selected, reason), opening: () => !rtcActive(rtcState), loadSdk: roomPresentation.loadSdk,
         });
         void selected.connection.tracksReady.then(() => {
           if (rtcSelection !== selected || selected.lost) return;
@@ -227,6 +229,9 @@ function startRoom(roomPresentation) {
     const otherRole = host ? 'guest' : 'host';
     const other = host ? '访客' : '房主';
     const state = room.playback;
+    if (state?.audienceFailures?.length) {
+      return state.audienceFailures.includes(room.role) ? '本端播放授权更新失败，正在重试。' : other + '的播放授权更新失败，正在重试。';
+    }
     const error = state?.error ?? room.error;
     if (error) {
       const detail = error.observed?.frameRate ? '（' + error.observed.frameRate + ' fps）' :
@@ -273,6 +278,7 @@ function startRoom(roomPresentation) {
     const state = room.playback;
     const availability = (blocked = false) => pendingRoomAction || blocked ? 'disabled' : 'enabled';
     const actions = {};
+    if (state?.canRetryAudience && rtcSelection?.connection && !rtcSelection.lost) actions.renewAudience = availability();
     if (canConfirm(room)) actions.confirm = availability();
     if (canResume(room)) actions.resume = availability();
     if (rtcNeedsGesture && state) {
@@ -448,6 +454,9 @@ function startRoom(roomPresentation) {
       case 'resume':
       case 'cancel':
         sendRtcOpening(action);
+        break;
+      case 'renewAudience':
+        rtcSelection?.connection?.retryRenewal();
         break;
       case 'renew':
         void roomAction('playback', { action: 'retry-renewal', revision: rtcState.revision, publication: rtcState.publication });
