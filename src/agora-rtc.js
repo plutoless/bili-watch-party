@@ -121,6 +121,7 @@ export function configuredAgoraRtc(env, runtime, { wallNow = Date.now } = {}) {
           return { app, channel, publisher, uid, token };
         },
         renewAudience(uid, seatCurrent) {
+          if (typeof seatCurrent !== 'function' || !seatCurrent()) throw new Error('RTC audience seat is no longer current');
           return issue(uid, false, seatCurrent);
         },
         ...(transport.renewableAccess && { async renewPublisher(signal) {
@@ -136,6 +137,9 @@ export function configuredAgoraRtc(env, runtime, { wallNow = Date.now } = {}) {
             const acknowledged = once(renewalPipe, 'data', { signal: until });
             renewalPipe.write(token + '\n');
             const [reply] = await acknowledged;
+            if (reply.length === 1 && reply[0] === 0) {
+              throw Object.assign(new Error('RTC service refused renewal'), { code: 'rtc-service' });
+            }
             if (reply.length !== 1 || reply[0] !== 1 || !isCurrent() || signal.aborted) {
               throw new Error('RTC renewal unconfirmed');
             }

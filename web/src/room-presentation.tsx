@@ -8,7 +8,7 @@ import './room-presentation.css';
 type Control = 'enabled' | 'disabled';
 type OpeningActions = { confirm?: Control; allow?: Control };
 type PlaybackActions = { play?: Control; pause?: Control; seek?: Control };
-type HostActions = { resume?: Control; cancel?: Control; retry?: Control; end?: Control };
+type HostActions = { renew?: Control; resume?: Control; cancel?: Control; retry?: Control; end?: Control };
 export type RoomAction = keyof (OpeningActions & PlaybackActions & HostActions) | 'takeover';
 
 type RoomStatus = 'queued' | 'downloading' | 'preparing' | 'publishing' | 'ready' | 'failed' | 'media-expired';
@@ -135,6 +135,7 @@ export function RoomPresentation({ view, videoRef, onAction, receiverFeedback }:
           {action('resume', active.openingLabel ?? '继续播放', actions?.resume)}
           {action('cancel', '取消开播', actions?.cancel, true)}
           {action('retry', '重试导入', actions?.retry)}
+          {action('renew', '重试播放授权', actions?.renew)}
           {action('end', '结束房间', actions?.end, true)}
         </>}
       </>}

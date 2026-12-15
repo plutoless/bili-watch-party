@@ -71,23 +71,36 @@ export function createRtcMedia(agora, {
         },
       });
       armWindow();
-      let cancelRenewal;
-      function scheduleRenewal() {
-        if (!native.renewPublisher) return;
-        cancelRenewal = schedule(async () => {
-          if (!current() || stop.signal.aborted) return;
-          try {
-            await native.renewPublisher(stop.signal);
-            if (current() && !stop.signal.aborted) scheduleRenewal();
-          } catch {
-            lost(Object.assign(new Error('RTC renewal failed'), { code: 'rtc-service' }));
-          }
-        }, credentialLifetimeMs / 2);
+      let cancelRenewal, renewalFailed = false, retiring = false;
+      function scheduleRenewal(delay = credentialLifetimeMs / 2) {
+        cancelRenewal?.();
+        if (native.renewPublisher && !retiring) cancelRenewal = schedule(renew, delay);
+      }
+      async function renew() {
+        if (retiring || !current() || stop.signal.aborted) return;
+        renewalFailed = false;
+        try {
+          await native.renewPublisher(stop.signal);
+          scheduleRenewal();
+        } catch (error) {
+          if (retiring || stop.signal.aborted) return;
+          if (error?.code === 'rtc-service' && native.credentialsCurrent()) {
+            renewalFailed = true;
+            scheduleRenewal(30_000);
+          } else lost(Object.assign(new Error('RTC renewal failed'), { code: 'rtc-service' }));
+        }
       }
       const authorized = () => !authorityReason(undefined, publicationTime);
       return {
         id: generation,
         prepared: native.prepared,
+        get renewalFailed() { return renewalFailed; },
+        retryRenewal() {
+          if (!renewalFailed || retiring || !current()) return false;
+          cancelRenewal?.();
+          void renew();
+          return true;
+        },
         get controls() { return native.controls; },
         bind: (role, seatCurrent) => native.bind(role === 'guest' ? 'visitor' : role, seatCurrent),
         renewAudience: (role, binding, seatCurrent) => released && authorized() &&
@@ -111,6 +124,7 @@ export function createRtcMedia(agora, {
           return true;
         },
         async retire(savePosition) {
+          retiring = true;
           cancelRenewal?.();
           cancelDeadline();
           if (!savePosition) stop.abort();

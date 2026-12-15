@@ -165,11 +165,11 @@ export async function startServer({
         return send(res, 200, { token });
       }
       const receiverActions = ['ready', 'lost', 'permission-pending'];
-      if (!isUuid(body.revision) || !['confirm', 'cancel', 'resume', ...receiverActions].includes(body.action) ||
+      if (!isUuid(body.revision) || !['confirm', 'cancel', 'resume', 'retry-renewal', ...receiverActions].includes(body.action) ||
           (receiverActions.includes(body.action) && (!isUuid(body.publication) || !isUuid(body.proof)))) {
         throw new HttpError(400, '观影操作无效。');
       }
-      if (role !== 'host' && ['cancel', 'resume'].includes(body.action)) {
+      if (role !== 'host' && ['cancel', 'resume', 'retry-renewal'].includes(body.action)) {
         throw new HttpError(403, '只有房主可以操作观影。');
       }
       if (!opening().command(role, body.binding, body)) {

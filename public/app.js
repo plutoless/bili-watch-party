@@ -280,6 +280,7 @@ function startRoom(roomPresentation) {
         ? 'enabled' : 'disabled';
     }
     if (room.role === 'host') {
+      if (state?.canRetryRenewal) actions.renew = availability();
       if (failedAttempt) actions.retry = availability();
       if (state?.canCancel) actions.cancel = availability();
       if (state?.control) actions.end = availability();
@@ -447,6 +448,9 @@ function startRoom(roomPresentation) {
       case 'resume':
       case 'cancel':
         sendRtcOpening(action);
+        break;
+      case 'renew':
+        void roomAction('playback', { action: 'retry-renewal', revision: rtcState.revision, publication: rtcState.publication });
         break;
       case 'retry':
         void roomAction('retry', { attempt: failedAttempt });

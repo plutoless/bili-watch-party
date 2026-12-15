@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -212,7 +212,7 @@ test('RTC publisher and both audience roles receive separate 24-hour credentials
 });
 
 
-async function mediaFixture(t) {
+async function mediaFixture(t, renewable = false) {
   const inputDir = await temporaryDirectory(t);
   const path = join(inputDir, 'source');
   await writeFile(path, 'synthetic private source');
@@ -221,11 +221,17 @@ async function mediaFixture(t) {
   let atSigning;
   const deadlines = new Set();
   const publications = [];
+  const renewals = [], replies = [];
+  const pipe = Object.assign(new EventEmitter(), { write(line) {
+    renewals.push(line.trim());
+    queueMicrotask(() => pipe.emit('data', Buffer.from([replies.shift() ?? 1])));
+  } });
   const rtc = configuredAgoraRtc({
     BILI_RTC_RUNTIME: 'owned', AGORA_APP_ID: '0'.repeat(32), AGORA_APP_CERTIFICATE: '1'.repeat(32),
   }, {
     clockNow: () => now,
-    acquirePublisher: () => ({ publisherVideo: { width: 852, height: 480 }, launchPublisher() {} }),
+    acquirePublisher: () => ({ publisherVideo: { width: 852, height: 480 }, renewableAccess: renewable,
+      launchPublisher() { return { stdio: { 10: pipe } }; } }),
   }, { wallNow() {
     const next = atSigning;
     atSigning = undefined;
@@ -249,19 +255,20 @@ async function mediaFixture(t) {
           cutoff, bound: [], retired: 0, writes: 0, exact: true,
           loseTransport: authority.onLoss,
           prepared: Promise.resolve(),
-          credentialsCurrent: owner.credentialsCurrent,
+          renewPublisher: owner.renewPublisher, credentialsCurrent: owner.credentialsCurrent,
+          renewAudience: (_role, binding, current) => owner.renewAudience(binding.audience.uid, current),
           bind(role, seatCurrent) {
             publication.bindStarted = now;
             try {
               const audience = owner.audience(role, seatCurrent);
               publication.bound.push(role);
-              return { scope, proof: role + '-proof', audience };
+              return { scope, proof: renewable ? randomUUID() : role + '-proof', audience };
             } catch (error) {
               publication.lastRefusal = error;
               throw error;
             }
           },
-          verify(role, binding, proof) { return binding.proof === proof && proof === role + '-proof'; },
+          verify(role, binding, proof) { return binding.proof === proof && (renewable || proof === role + '-proof'); },
           async release(grant) {
             await publication.beforeWrite?.promise;
             if (!grant.dispatch()) return;
@@ -279,7 +286,7 @@ async function mediaFixture(t) {
     },
   });
   return {
-    media, publications, source: { path, duration: 30 },
+    media, publications, renewals, replies, source: { path, duration: renewable ? 100000 : 30 },
     advanceTo(value) { now = value; },
     shiftWall(value) { wallShift = value; },
     whenSigning(callback) { atSigning = callback; },
@@ -287,7 +294,7 @@ async function mediaFixture(t) {
       assert.equal(deadlines.size, 1);
       const [callback] = deadlines;
       deadlines.delete(callback);
-      callback();
+      return callback();
     },
   };
 }
@@ -991,4 +998,97 @@ test('RTC timer rollover requires track evidence from both current receivers', a
   await turn();
   assert.equal(r.observe('guest').failure, 'unavailable');
   assert.equal(r.publications.length, 2);
+});
+
+for (const phase of ['playing', 'paused']) {
+  test('released ' + phase + ' Room renews authorized UIDs across grant expiry', async t => {
+    const f = await mediaFixture(t, true);
+    const { AccessToken2, ServiceRtc } = createRequire(import.meta.url)('agora-token/src/AccessToken2');
+    const seats = { host: 'h', guest: 'g' };
+    const terminal = Promise.withResolvers(), finish = Promise.withResolvers();
+    let position = 0, seek;
+    const room = createRoomOpening('long-room', {
+      media: { prepare(args) {
+        const publication = f.media.prepare(args);
+        f.publications[0].controls = { completion: finish.promise,
+          async execute(operation) {
+            if (operation.action === 'pause') position = 9;
+            if (operation.action === 'seek') { position = operation.position; seek = operation; }
+            return { operation, outcome: 'applied', playing: operation.playing, position };
+          } };
+        return publication;
+      } },
+      room: () => ({ attempt: 1, status: 'ready', duration: 100000 }), source: () => f.source,
+      seatCurrent: (role, seat) => seats[role] === seat, saveTerminal: terminal.resolve,
+    });
+    t.after(() => room.close());
+    const view = role => room.observe(role, seats[role]);
+    for (const role of ['host', 'guest']) room.command(role, seats[role], { action: 'confirm', revision: view(role).revision });
+    await turn();
+    const claim = role => {
+      const state = view(role);
+      return { revision: state.revision, publication: state.publication, proof: state.receiver.proof };
+    };
+    for (const role of ['host', 'guest']) room.command(role, seats[role], { action: 'ready', ...claim(role) });
+    await turn();
+    const control = async (action, target) => {
+      const state = view('host');
+      assert.equal(room.control('host', seats.host, { action, position: target, publication: state.publication,
+        controlRevision: state.control.revision, commandId: randomUUID() }), true);
+      await turn();
+    };
+    if (phase === 'paused') await control('pause');
+    f.advanceTo(10_000 + credentialLifetimeMs / 2);
+    await f.fireDeadline();
+    assert.equal(f.renewals.length, 1);
+    const readToken = serialized => {
+      const token = new AccessToken2();
+      assert.ok(token.from_string(serialized));
+      assert.equal(token.verifySignature('1'.repeat(32)), true);
+      return token;
+    };
+    const publisher = readToken(f.renewals[0]);
+    assert.ok(publisher.services[0].__privileges[ServiceRtc.kPrivilegePublishVideoStream]);
+    f.advanceTo(10_000 + credentialLifetimeMs + 1000);
+    assert.equal(view('host').phase, phase);
+    if (phase === 'paused') assert.equal(view('guest').control.position, 9);
+    for (const role of ['host', 'guest']) {
+      const original = view(role).receiver.audience;
+      const token = readToken(room.renew(role, seats[role], claim(role)));
+      assert.equal(token.services[0].__channel_name.toString(), original.channel);
+      assert.equal(token.services[0].__uid.toString(), String(original.uid));
+      assert.equal(token.services[0].__privileges[ServiceRtc.kPrivilegePublishVideoStream], undefined);
+      assert.ok(token.issueTs >= readToken(original.token).issueTs + 86400);
+    }
+    const previous = claim('guest');
+    seats.guest = 'replacement';
+    assert.equal(room.renew('guest', 'g', previous), undefined);
+    assert.equal(room.renew('guest', seats.guest, previous), undefined);
+    assert.notEqual(view('guest').receiver.proof, previous.proof);
+    assert.equal(room.renew('guest', seats.guest, previous), undefined);
+    if (phase === 'paused') await control('play');
+    await control('seek', 99999.5);
+    assert.equal(view('guest').control.position, 99999.5);
+    finish.resolve({ publication: view('host').publication, outcome: 'finished', position: 100000, seek });
+    assert.equal(await terminal.promise, 'finished');
+  });
+}
+
+test('a refused publisher renewal keeps the old grant until a successful retry', async t => {
+  const f = await mediaFixture(t, true);
+  const failures = [];
+  const pub = f.media.prepare({ roomId: 'renewal', attempt: 1, revision: 'revision', source: f.source,
+    isCurrent: () => true, onLoss: error => failures.push(error) });
+  t.after(() => pub.retire());
+  await pub.prepared;
+  assert.equal(await pub.release(() => true, () => true), true);
+  f.advanceTo(10_000 + credentialLifetimeMs / 2);
+  f.replies.push(0);
+  await f.fireDeadline();
+  assert.equal(failures.length, 0);
+  assert.equal(pub.renewalFailed, true);
+  assert.equal(pub.retryRenewal(), true);
+  await turn();
+  assert.equal(pub.renewalFailed, false);
+  assert.equal(f.renewals.length, 2);
 });

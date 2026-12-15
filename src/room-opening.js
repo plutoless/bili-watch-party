@@ -330,6 +330,8 @@ export function createRoomOpening(id, {
     const parkedPhase = room()?.status === 'expired' ? 'expired' : parkedRoomPhase();
     return {
       ...(error && { error }),
+      ...(active?.publication?.renewalFailed && { error: playbackError({ code: 'rtc-service' }),
+        canRetryRenewal: role === 'host' && Boolean(owns) }),
       revision, phase: terminal ?? (retiring?.parking ? 'parking' : parkedPhase ?? phase), failure,
       ...(parked && parkedPhase !== 'expired' && !terminal && {
         savedPosition: parked.position,
@@ -448,6 +450,8 @@ export function createRoomOpening(id, {
       }
       if (terminal || room()?.status === 'expired' || parkedPhase || !ownsSeat) return false;
       if (released()) {
+        if (action === 'retry-renewal') return role === 'host' && publication === active.publication.id &&
+          active.publication.retryRenewal?.() === true;
         const slot = active.receivers[role];
         if (action !== 'lost' || active.publication.id !== publication || slot?.seat !== binding ||
             !slot.binding || !active.publication.verify(role, slot.binding, proof, true)) return false;

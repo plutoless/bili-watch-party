@@ -394,7 +394,7 @@ func (o *preparedNativeConnection) serveRenewals(renew func(string) int) {
 				return
 			}
 			code, returned := invokeSDK(func() int { return renew(token) })
-			if !returned || code != 0 {
+			if !returned {
 				o.requestStop(errNativeConnectionLost)
 				return
 			}
@@ -402,7 +402,12 @@ func (o *preparedNativeConnection) serveRenewals(renew func(string) int) {
 				o.requestStop(errNativeConnectionLost)
 				return
 			}
-			if _, err := pipe.Write([]byte{1}); err != nil {
+			// A refused replacement leaves the prior grant in force.
+			var reply byte
+			if code == 0 {
+				reply = 1
+			}
+			if _, err := pipe.Write([]byte{reply}); err != nil {
 				o.requestStop(errNativeConnectionLost)
 				return
 			}
