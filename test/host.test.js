@@ -6,7 +6,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { PassThrough, Writable } from 'node:stream';
+import { PassThrough, Readable, Writable } from 'node:stream';
 import { setImmediate, setTimeout } from 'node:timers/promises';
 import test from 'node:test';
 import { createDetachedOpeningOwner } from '../src/detached-opening-owner.js';
@@ -68,6 +68,7 @@ async function setup(t, importVideo, { prepareData, ...options } = {}) {
   return {
     request, login, submit, create, status,
     dataDir,
+    cleanSources: () => app.cleanSources(),
     async restart() {
       await app.close();
       app = null;
@@ -124,7 +125,7 @@ function openingMedia(retireExactly, controls) {
 }
 
 async function setupOpening(t, {
-  retireExactly, supportsDuration, controls, media = openingMedia(retireExactly, controls),
+  retireExactly, supportsDuration, controls, privateStore, media = openingMedia(retireExactly, controls),
 } = {}) {
   let time = 1000;
   const deadlines = new Map();
@@ -149,7 +150,7 @@ async function setupOpening(t, {
     await Promise.race([finishImport.promise, setTimeout(30_000, undefined, { signal, ref: false })]);
     await writeFile(output, 'private synthetic source');
     return 30;
-  }, { rtcMedia, now: () => time, scheduleRoomDeadline });
+  }, { rtcMedia, privateStore, now: () => time, scheduleRoomDeadline });
   const host = await app.login();
   const guest = await approvePairing(app, host);
   const [, room] = await app.create(host);
@@ -378,10 +379,10 @@ test('RTC reentry replaces either receiver on the same publication and fences ob
   assert.equal(r.rtcMedia.publications.length, 1);
 });
 
-async function releaseControlledRoom(t, { enabled = true, retireExactly } = {}) {
+async function releaseControlledRoom(t, { enabled = true, retireExactly, privateStore } = {}) {
   const operations = [];
   const completions = new Map();
-  const r = await setupOpening(t, { retireExactly, controls: enabled ? publication => {
+  const r = await setupOpening(t, { retireExactly, privateStore, controls: enabled ? publication => {
     const completion = Promise.withResolvers();
     completions.set(publication.id, completion);
     return {
@@ -442,6 +443,23 @@ test('an empty RTC Room retires after uninterrupted absence and resumes at its s
   assert.equal(host.id, r.room.id);
   assert.equal(host.playback.savedPosition, 16.25);
   assert.equal(host.playback.canResume, true);
+  const [, other] = await r.app.create(r.host, source + '?p=01');
+  assert.notEqual(other.id, r.room.id);
+  await r.app.status(r.host, other.id, 'ready');
+  const url = '/api/rooms/' + other.id;
+  for (const cookie of [r.host, r.guest]) {
+    const { binding, playback } = await (await post(r.app, url + '/open', cookie, {
+      tabId: randomUUID(), pageId: randomUUID(), generation: 1,
+    })).json();
+    assert.equal((await post(r.app, url + '/playback', cookie, {
+      action: 'confirm', binding, revision: playback.revision,
+    })).status, 200);
+  }
+  const repeat = r.rtcMedia.publications.at(-1);
+  assert.equal(repeat.request.roomId, other.id);
+  assert.equal(repeat.request.source.path, r.pub.request.source.path);
+  assert.equal(repeat.request.startPosition, 0);
+  assert.notEqual(repeat.id, r.pub.id);
   assert.equal((await r.command('guest', 'resume', { revision: guest.playback.revision })).status, 403);
   assert.equal((await r.command('host', 'resume')).status, 200);
   const resuming = (await r.observe('guest')).playback;
@@ -872,6 +890,26 @@ for (const outcome of ['finished', 'failed']) {
     assert.equal(r.pub.retirements, 1);
   });
 }
+
+test('Finish keeps its source until the same RTC Publication confirms closure', async t => {
+  const close = Promise.withResolvers();
+  let bytes;
+  const privateStore = {
+    identity: 'test/private',
+    async put(key, path) { bytes = await readFile(path); },
+    async get() { return Readable.from([bytes]); },
+  };
+  const r = await releaseControlledRoom(t, { privateStore, retireExactly: () => close.promise });
+  const path = r.pub.request.source.path;
+  r.completion.resolve({ publication: r.pub.id, outcome: 'finished', position: 30 });
+  assert.equal((await r.open('guest')).playbackTerminal, 'finished');
+  await r.app.cleanSources();
+  assert.deepEqual(await readFile(path), bytes);
+  close.resolve(true);
+  await setImmediate();
+  await r.app.cleanSources();
+  await assert.rejects(readFile(path), { code: 'ENOENT' });
+});
 
 test('RTC timeout keeps the last acknowledged state and allows End without redispatch', async t => {
   const r = await releaseControlledRoom(t);
@@ -1304,11 +1342,17 @@ test('supported links normalize for one create key; unsupported links fail befor
   assert.equal((await app.status(cookie, id, 'ready')).part, 1);
   assert.deepEqual(jobs, [{ bvid: 'BV1TDyazeEuY', part: 1 }]);
 
+  const [, repeat] = await app.create(cookie, 'http://m.bilibili.com/video/BV1TDyazeEuY/?p=01');
+  assert.notEqual(repeat.id, id);
+  assert.equal((await app.status(cookie, repeat.id, 'ready')).duration, 5);
+  assert.equal(jobs.length, 1, 'a deliberate repeat uses the prepared local source');
+
   assert.equal((await app.create(cookie, source + '?p=2', requestId))[0], 409);
   const [status, otherPart] = await app.create(cookie, source + '?p=2');
   assert.equal(status, 201);
   assert.notEqual(otherPart.id, id);
   assert.equal((await app.status(cookie, otherPart.id, 'ready')).part, 2);
+  assert.deepEqual(jobs.map(job => job.part), [1, 2]);
 });
 
 function post(app, path, cookie, body) {

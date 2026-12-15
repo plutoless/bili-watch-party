@@ -20,7 +20,7 @@ export const hostPlaybackActions = ['pause', 'play', 'seek', 'end'];
 export function createRoomOpening(id, {
   media, room, source, seatCurrent, guestEligible, saveTerminal,
   now = Date.now, monotonic = () => performance.now(), schedule = scheduleDeadline,
-  emptySince = () => Infinity, parkedRoom, saveParked, clearParked,
+  emptySince = () => Infinity, parkedRoom, saveParked, clearParked, holdSource, releaseSource,
 }) {
   let revision = randomUUID();
   let attempt;
@@ -96,9 +96,7 @@ export function createRoomOpening(id, {
       if (park) await old.controlSettled;
       return old.publication.retire(park && !terminal);
     };
-    if (park) {
-      void old.publication.retirementConfirmed?.then(result => commitRetirement(old, result));
-    }
+    void old.publication.retirementConfirmed?.then(result => commitRetirement(old, result));
     settleRetirement(old, stop, Boolean(terminal) || park);
   }
 
@@ -124,6 +122,7 @@ export function createRoomOpening(id, {
   function commitRetirement(opening, result) {
     if (retiring !== opening) return true;
     if (result !== true && result?.publication !== opening.publication.id) return false;
+    releaseSource?.(opening.sourceHold);
     if (opening.parking && !terminal) {
       if (usableStop(result)) {
         saveParked(result.position, result.stoppedAt);
@@ -220,7 +219,7 @@ export function createRoomOpening(id, {
     failure = undefined;
     const startPosition = resuming ? parked.position : 0;
     const opening = active = {
-      receivers: {}, resume: resuming,
+      receivers: {}, resume: resuming, sourceHold: holdSource?.(),
       control: { revision: randomUUID(), position: startPosition, accepted: new Map() },
     };
     const current = () => {

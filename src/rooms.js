@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, rmSync } from 'node:fs';
-import { mkdtemp, rename, rm } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { openPairing } from './admission.js';
 import { ImportError } from './importer.js';
 import { resumeDeadline } from './room-opening.js';
+import { openSourceCache } from './source-cache.js';
 import { createPresence } from './presence.js';
 
 const roomColumns = 'id, bvid, part, title, partTitle, status, attempt, error, duration';
@@ -57,13 +58,14 @@ function openImportQueue(db, dataDir) {
   };
 }
 
-export function openRooms(dataDir, importVideo, { now }) {
+export function openRooms(dataDir, importVideo, { now, privateStore }) {
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   const lock = new DatabaseSync(join(dataDir, 'worker.sqlite'));
   let db;
   let pairing;
   let presence;
   let paired;
+  let cache;
   try {
     // A second server must not recover or process the same local queue.
     lock.exec('BEGIN IMMEDIATE');
@@ -92,6 +94,7 @@ export function openRooms(dataDir, importVideo, { now }) {
     db.exec("UPDATE paired_room_terminals SET outcome = 'end-unconfirmed' WHERE outcome = 'ending'");
     pairing = openPairing(db, now);
     paired = openImportQueue(db, dataDir);
+    cache = transaction(db, () => openSourceCache(db, paired.mediaPath, now, privateStore));
     presence = createPresence(db, now === Date.now ? () => performance.now() : now);
     for (const { id } of db.prepare("SELECT id FROM paired_rooms WHERE error = 'interrupted'").all()) {
       rmSync(paired.mediaPath(id), { force: true });
@@ -146,26 +149,33 @@ export function openRooms(dataDir, importVideo, { now }) {
   async function process(room, signal) {
     let workDir;
     const { id } = room;
-    const { setStatus, setMetadata, workRoot, mediaPath } = paired;
+    const { setStatus, setMetadata, workRoot } = paired;
     try {
       setStatus.run('downloading', null, null, id);
       workDir = await mkdtemp(join(workRoot, 'import-'));
       const output = join(workDir, 'ready.mp4');
-      const duration = await importVideo({
-        source: { bvid: room.bvid, part: room.part },
-        workDir,
-        output,
-        update(metadata) {
-          if (metadata.status === 'preparing') setStatus.run('preparing', null, null, id);
-          else setMetadata.run(metadata.title ?? null, metadata.partTitle ?? null, id);
-        },
-        signal,
+      let entry = await cache.find(room, output, signal);
+      if (!entry) {
+        const duration = await importVideo({
+          source: { bvid: room.bvid, part: room.part },
+          workDir,
+          output,
+          update(metadata) {
+            if (metadata.status === 'preparing') setStatus.run('preparing', null, null, id);
+            else setMetadata.run(metadata.title ?? null, metadata.partTitle ?? null, id);
+          },
+          signal,
+        });
+        signal.throwIfAborted();
+        entry = await cache.install(paired.find.get(id), output, duration, signal);
+      }
+      signal.throwIfAborted();
+      transaction(db, () => {
+        cache.attach(id, entry);
+        setMetadata.run(entry.title, entry.partTitle, id);
+        setStatus.run('ready', null, entry.duration, id);
       });
-      signal.throwIfAborted();
-      await rename(output, mediaPath(id));
-      // Room end or shutdown can race the asynchronous rename.
-      signal.throwIfAborted();
-      setStatus.run('ready', null, duration, id);
+      void cache.clean();
     } catch (error) {
       const failure = signal.aborted ? 'interrupted' : error instanceof ImportError ? error.code : 'processing';
       setStatus.run('failed', failure, null, id);
@@ -192,7 +202,12 @@ export function openRooms(dataDir, importVideo, { now }) {
   }
 
   schedule();
+  void cache.clean();
+  const sweep = privateStore && setInterval(cache.clean, 60_000).unref();
   return {
+    cleanSources: cache.clean,
+    holdSource: cache.hold,
+    releaseSource: cache.release,
     pairing,
     presence,
     latestRoom(pairingId) {
@@ -211,16 +226,22 @@ export function openRooms(dataDir, importVideo, { now }) {
     },
     getPaired,
     savePairedTerminal: (id, outcome) => transaction(db, () => {
-      savePairedTerminal.run(id, outcome);
+      const prior = pairedTerminal.get(id)?.outcome;
+      if (savePairedTerminal.run(id, outcome).changes && prior !== outcome && ['finished', 'failed', 'ended'].includes(outcome)) {
+        cache.viewingEnded(id, now());
+      }
       clearParkedRoom.run(id);
     }),
     parkedRoom: id => parkedRoom.get(id),
-    saveParkedRoom: (id, position, stoppedAt) => saveParkedRoom.run(id, position, stoppedAt),
+    saveParkedRoom: (id, position, stoppedAt) => transaction(db, () => {
+      saveParkedRoom.run(id, position, stoppedAt);
+      cache.viewingEnded(id, stoppedAt);
+    }),
     clearParkedRoom: id => clearParkedRoom.run(id),
     pairedSource(id, attempt) {
       const room = paired.find.get(id);
       if (room?.status === 'ready' && room.attempt === attempt && !pairedTerminal.get(id)) {
-        return { path: paired.mediaPath(id), duration: room.duration };
+        return { path: cache.pathForRoom(id), duration: room.duration };
       }
     },
     submit({ bvid, part }, requestId) {
@@ -246,7 +267,9 @@ export function openRooms(dataDir, importVideo, { now }) {
       closing = true;
       job?.abort();
       clearImmediate(scheduled);
+      clearInterval(sweep);
       await active;
+      await cache.close();
       db.close();
       lock.close();
     },

@@ -23,7 +23,7 @@ function readerPath({ launchReader, readerExecutable }) {
 }
 
 export function withoutAgoraCredentials(env = process.env) {
-  const { AGORA_APP_ID, AGORA_APP_CERTIFICATE, ...rest } = env;
+  const { AGORA_APP_ID, AGORA_APP_CERTIFICATE, PRIVATE_SOURCE_S3_ACCESS_KEY_ID, PRIVATE_SOURCE_S3_SECRET_ACCESS_KEY, ...rest } = env;
   return rest;
 }
 

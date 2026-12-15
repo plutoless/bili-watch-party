@@ -6,6 +6,7 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createImporter, ImportError, parseSource } from './importer.js';
+import { configuredPrivateStore } from './private-store.js';
 import { openRooms } from './rooms.js';
 import { configuredAgoraRtc, withoutAgoraCredentials } from './agora-rtc.js';
 import { createRoomOpening, hostPlaybackActions } from './room-opening.js';
@@ -100,6 +101,7 @@ export async function startServer({
   releaseSha,
   importVideo = createImporter(),
   rtcMedia,
+  privateStore,
   scheduleRoomDeadline,
 } = {}) {
   if (publicOrigin) validateHttpsOrigin(publicOrigin, 'PUBLIC_ORIGIN');
@@ -111,7 +113,7 @@ export async function startServer({
   }
   const secure = Boolean(publicOrigin);
   const sessions = hostSession(now);
-  const rooms = openRooms(dataDir, importVideo, { now });
+  const rooms = openRooms(dataDir, importVideo, { now, privateStore });
   const enrollment = openHostEnrollment(dataDir);
   const { pairing, presence } = rooms;
   const openings = new Map();
@@ -201,6 +203,8 @@ export async function startServer({
           guestEligible, now, monotonic: playbackNow, schedule: scheduleRoomDeadline,
           emptySince: () => presence.lastLeaseExpiry(id, guestEligible()),
           parkedRoom: rooms.parkedRoom(id),
+          holdSource: () => rooms.holdSource(id),
+          releaseSource: token => rooms.releaseSource(id, token),
           saveParked: (position, stoppedAt) => rooms.saveParkedRoom(id, position, stoppedAt),
           clearParked: () => rooms.clearParkedRoom(id),
           saveTerminal: outcome => rooms.savePairedTerminal(id, outcome),
@@ -372,6 +376,7 @@ export async function startServer({
   return {
     origin,
     localOrigin,
+    cleanSources: rooms.cleanSources,
     close() {
       shutdown ??= new Promise(resolve => {
         server.close(resolve);
@@ -390,7 +395,7 @@ export async function startServer({
   };
 }
 
-async function startService(env) {
+export async function startService(env) {
   const runtime = await loadPackagedRtcRuntime(env, { serviceStartup: true });
   try {
     const agora = configuredAgoraRtc(env, runtime);
@@ -401,6 +406,7 @@ async function startService(env) {
       webOrigin: env.WEB_ORIGIN,
       releaseSha: env.RELEASE_SHA,
       importVideo: createImporter({ ffmpeg: env.FFMPEG_PATH, ffprobe: env.FFPROBE_PATH, env: withoutAgoraCredentials(env) }),
+      privateStore: configuredPrivateStore(env),
       rtcMedia: agora && createRtcMedia(agora),
     });
     return { async close() { await app.close(); await runtime?.close(); } };

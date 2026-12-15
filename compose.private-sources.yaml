@@ -1,0 +1,8 @@
+services:
+  app:
+    environment:
+      PRIVATE_SOURCE_S3_ENDPOINT: ${PRIVATE_SOURCE_S3_ENDPOINT:?Set the private bucket API endpoint}
+      PRIVATE_SOURCE_S3_BUCKET: ${PRIVATE_SOURCE_S3_BUCKET:?Set the dedicated private bucket name}
+      PRIVATE_SOURCE_S3_REGION: ${PRIVATE_SOURCE_S3_REGION:-auto}
+      PRIVATE_SOURCE_S3_ACCESS_KEY_ID: ${PRIVATE_SOURCE_S3_ACCESS_KEY_ID:?Set the bucket-scoped access key ID}
+      PRIVATE_SOURCE_S3_SECRET_ACCESS_KEY: ${PRIVATE_SOURCE_S3_SECRET_ACCESS_KEY:?Set the bucket-scoped secret key}
