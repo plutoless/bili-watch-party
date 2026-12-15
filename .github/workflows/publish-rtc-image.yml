@@ -62,16 +62,10 @@ jobs:
         env:
           REVIEWED_MANIFEST: ${{ inputs.playback_manifest }}
         run: |
-          bash scripts/build-rtc-image.sh "$GITHUB_SHA" "$RUNNER_TEMP/rtc-image-receipt.json" "$REVIEWED_MANIFEST"
+          bash scripts/build-rtc-image.sh "$GITHUB_SHA" "$RUNNER_TEMP/rtc-image-receipt.json" "$REVIEWED_MANIFEST" --check-decoded-rates
           image=$(jq -er .imageId "$RUNNER_TEMP/rtc-image-receipt.json")
           docker run --rm --network none --read-only --entrypoint sha256sum "$image" \
             /opt/bili-rtc/{runtime.json,publisher,raw-profile.json,profile.mjs,reader}
-          checks=()
-          if [[ -n $REVIEWED_MANIFEST ]]; then checks+=(--require-playback-receipts); fi
-          docker run --rm --init --network none --read-only --cap-drop ALL --security-opt no-new-privileges \
-            --tmpfs /tmp:rw,exec,nosuid,nodev,size=192m,mode=1777 \
-            --mount "type=bind,src=$PWD/test/rtc-decoded-rates.mjs,dst=/app/test/rtc-decoded-rates.mjs,readonly" \
-            --entrypoint node "$image" /app/test/rtc-decoded-rates.mjs "${checks[@]}"
           cat "$RUNNER_TEMP/rtc-image-receipt.json"
           jq -r '"Source SHA: \(.sourceSha)\nImage ID: \(.imageId)\nRTC manifest SHA-256: \(.manifestSha256)\n\(.platform), UID \(.uid). Loader positive: \(.positive). Wrong digest: \(.wrongDigest)."' \
             "$RUNNER_TEMP/rtc-image-receipt.json" >>"$GITHUB_STEP_SUMMARY"

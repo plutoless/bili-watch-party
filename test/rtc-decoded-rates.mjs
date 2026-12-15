@@ -7,6 +7,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { withPublisherInput } from '../src/publisher-input.js';
 import { configuredAgoraRtc } from '../src/agora-rtc.js';
 import { createRtcMedia } from '../src/rtc-media.js';
 import { loadPackagedRtcRuntime } from '../src/rtc-runtime.js';
@@ -21,16 +22,28 @@ const directory = await mkdtemp(join(tmpdir(), 'rtc-rates-'));
 const env = { BILI_RTC_RUNTIME: 'owned', BILI_RTC_RUNTIME_SHA256: createHash('sha256')
   .update(readFileSync(join(bundle, 'runtime.json'))).digest('hex'),
   AGORA_APP_ID: '1'.repeat(32), AGORA_APP_CERTIFICATE: '2'.repeat(32) };
-let onPrimed;
+let onPrimed, witness;
+const witnessInput = Buffer.from(JSON.stringify({ appId: '1'.repeat(32), token: 'offline-constructor-only',
+  channel: 'offline-only', uid: '1', width: 852, height: 480 }));
 const runtime = await loadPackagedRtcRuntime(env, {
   spawnPublisher(executable, args, options) {
     const stdio = [...options.stdio];
     stdio[2] = 'pipe';
-    const child = spawn(executable, args, { ...options, stdio });
+    const observe = witness;
+    const child = observe ? withPublisherInput(join(directory, 'witness.input'), witnessInput, fd => {
+      stdio[7] = fd;
+      return spawn('/proof/publisher-witness', args, { ...options, cwd: directory,
+        env: { ...options.env, LD_LIBRARY_PATH: bundle }, stdio });
+    }) : spawn(executable, args, { ...options, stdio });
     createInterface({ input: child.stderr }).on('line', line => {
       // The production executable emits this only after validating its grant
       // and decoding the protected video and audio at the requested position.
-      if (line.startsWith('{') && line.includes('"kind":"raw-source-primed"')) onPrimed?.();
+      if (!line.startsWith('{')) return;
+      let row;
+      try { row = JSON.parse(line); } catch { return; }
+      if (row.kind === 'raw-source-primed') onPrimed?.();
+      if (observe && row.kind === 'real-local-sdk' && row.phase === 'source' &&
+          (row.track === 'V' && row.code === 1 || row.track === 'A' && row.code === 0)) observe.add(row.track);
     });
     return child;
   },
@@ -54,6 +67,33 @@ async function preparePlayback(mediaPath, startPosition, expected) {
   } finally {
     onPrimed = undefined;
     await publication.retire();
+  }
+}
+async function checkControls(mediaPath) {
+  const roomId = randomUUID();
+  witness = new Set();
+  const publication = media.prepare({ roomId, attempt: 1, revision: randomUUID(),
+    source: { path: mediaPath, duration: 1 }, isCurrent: () => true, onLoss() {} });
+  try {
+    await publication.prepared;
+    assert.equal(await publication.release(() => true, () => true), true, 'FD6 opening Release');
+    for (const [action, playing] of [['pause', false], ['seek', false], ['play', true]]) {
+      const operation = { action, playing, roomId, publication: publication.id, position: 0.5 };
+      const result = await publication.controls.execute(operation, () => true);
+      assert.equal(result.outcome, 'applied', action);
+      assert.equal(result.playing, playing, action);
+      if (action === 'seek') {
+        assert.equal(result.position, 0.5);
+        publication.controls.acknowledgeSeek(operation);
+      }
+    }
+    const terminal = await publication.controls.completion;
+    assert.equal(terminal.outcome, 'finished');
+    assert.equal(terminal.seek.action, 'seek');
+    assert.deepEqual(witness, new Set(['V', 'A']));
+  } finally {
+    witness = undefined;
+    assert.equal(await publication.retire(), true, 'FD6 retire');
   }
 }
 async function check(rate, secondPTS) {
@@ -93,6 +133,8 @@ async function check(rate, secondPTS) {
     await preparePlayback(mediaPath, 0);
     if (process.argv.includes('--require-playback-receipts')) {
       await preparePlayback(mediaPath, 0.5);
+      await checkControls(mediaPath);
+      console.log(rate, 'offline SDK witness accepted source audio/video, pause, seek, continue, Finish and Retire');
       console.log(rate, 'production publisher primed opening and positioned recovery through the App');
     }
     const fd = openSync(mediaPath, 'r');
