@@ -692,6 +692,9 @@ test('RTC controls acknowledge one current host command across refresh and rebin
   const paused = (await r.observe('host')).playback;
   assert.equal(paused.phase, 'paused');
   assert.equal(paused.control.position, 4);
+  const partner = (await r.observe('guest')).playback;
+  assert.equal(partner.phase, 'paused');
+  assert.equal(partner.publication, r.pub.id);
   for (let poll = 0; poll < 10; poll++) {
     r.advance(7_000);
     const host = await r.observe('host');

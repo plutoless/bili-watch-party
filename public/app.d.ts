@@ -1,6 +1,4 @@
-import type { RoomWorkflow } from '../web/src/room-workflow';
+import type { RoomPresentationPort, RoomWorkflow } from '../web/src/room-workflow';
 
-export const startRoom: RoomWorkflow['startRoom'];
-export const performRoomAction: RoomWorkflow['performRoomAction'];
-
+export function startRoom(presentation: RoomPresentationPort): RoomWorkflow;
 export function formatRoomTime(seconds: number): string;
