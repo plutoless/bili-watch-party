@@ -19,6 +19,7 @@ const statusLabels = {
   ending: '正在结束房间…',
   'end-unconfirmed': '房间已关闭访问，尚无法确认播放器已停止。',
   finished: '已播完。',
+  expired: '房间已过期',
   'room-expired': '此房间的续播期限已过。',
   'playback-failed': '本场播放中断。',
   missing: '找不到房间。',
@@ -111,7 +112,7 @@ function canConfirm(room) {
 }
 
 function roomKeepsPolling(room) {
-  return room.status !== 'ended' && room.playback?.phase !== 'expired' && (!room.playbackTerminal || room.playbackTerminal === 'ending');
+  return room.status !== 'ended' && room.status !== 'expired' && room.playback?.phase !== 'expired' && (!room.playbackTerminal || room.playbackTerminal === 'ending');
 }
 
 function startRoom(roomPresentation) {
@@ -146,7 +147,7 @@ function startRoom(roomPresentation) {
   }
 
   function renderPairedRoom(room) {
-    if (room.status === 'ended') return pairedTerminal('ended', room);
+    if (room.status === 'ended' || room.status === 'expired') return pairedTerminal(room.status, room);
     if (room.playback?.phase === 'expired') return pairedTerminal('room-expired', room);
     if (room.playbackTerminal) {
       return pairedTerminal(room.playbackTerminal === 'failed' ? 'playback-failed' : room.playbackTerminal, room);

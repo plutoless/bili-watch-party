@@ -9,6 +9,7 @@ import { resumeDeadline } from './room-opening.js';
 import { openSourceCache } from './source-cache.js';
 import { createPresence } from './presence.js';
 
+const firstPlaybackWindowMs = 24 * 60 * 60_000;
 const roomColumns = 'id, bvid, part, title, partTitle, status, attempt, error, duration';
 const roomColumnsSchema = `
   id TEXT PRIMARY KEY,
@@ -47,7 +48,7 @@ function openImportQueue(db, dataDir) {
   return {
     workRoot,
     mediaPath,
-    find: db.prepare(`SELECT ${roomColumns} FROM paired_rooms WHERE id = ?`),
+    find: db.prepare(`SELECT ${roomColumns}, firstPlaybackUntil FROM paired_rooms WHERE id = ?`),
     next: db.prepare(`SELECT ${roomColumns} FROM paired_rooms WHERE status = 'queued' ORDER BY rowid LIMIT 1`),
     requeue: db.prepare(`
       UPDATE paired_rooms SET status = 'queued', error = NULL, duration = NULL, attempt = attempt + 1
@@ -56,6 +57,20 @@ function openImportQueue(db, dataDir) {
     setStatus: db.prepare(`UPDATE paired_rooms SET status = ?, error = ?, duration = ? WHERE id = ?`),
     setMetadata: db.prepare(`UPDATE paired_rooms SET title = ?, partTitle = ? WHERE id = ?`),
   };
+}
+
+function migrateFirstPlayback(db) {
+  if (db.prepare('PRAGMA table_info(paired_rooms)').all().some(column => column.name === 'firstPlaybackUntil')) return;
+  db.exec('ALTER TABLE paired_rooms ADD COLUMN firstPlaybackUntil INTEGER');
+  // Both seats were required to release media. Once they entered, a confirmed
+  // close leaves the same legacy rows for paused playback and a waiting Room.
+  const trackedReaders = db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'source_readers'").get();
+  db.exec(`UPDATE paired_rooms SET status = 'expired' WHERE status = 'ready'
+    AND NOT EXISTS (SELECT 1 FROM paired_room_terminals WHERE roomId = paired_rooms.id)
+    AND NOT EXISTS (SELECT 1 FROM parked_rooms WHERE roomId = paired_rooms.id)
+    ${trackedReaders ? 'AND NOT EXISTS (SELECT 1 FROM source_readers WHERE roomId = paired_rooms.id)' : ''}
+    AND (SELECT count(DISTINCT role) FROM room_pages WHERE roomId = paired_rooms.id
+      AND role IN ('host','guest')) < 2`);
 }
 
 export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy = probeLegacySource }) {
@@ -93,9 +108,12 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
     // An interrupted process cannot recover an exact retirement receipt.
     db.exec("UPDATE paired_room_terminals SET outcome = 'end-unconfirmed' WHERE outcome = 'ending'");
     pairing = openPairing(db, now);
-    paired = openImportQueue(db, dataDir);
-    cache = transaction(db, () => openSourceCache(db, paired, now, privateStore, probeLegacy));
     presence = createPresence(db, now === Date.now ? () => performance.now() : now);
+    transaction(db, () => {
+      migrateFirstPlayback(db);
+      paired = openImportQueue(db, dataDir);
+      cache = openSourceCache(db, paired, now, privateStore, probeLegacy);
+    });
     for (const { id } of db.prepare("SELECT id FROM paired_rooms WHERE error = 'interrupted'").all()) {
       rmSync(paired.mediaPath(id), { force: true });
     }
@@ -131,14 +149,29 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
     WHERE id = (SELECT roomId FROM room_creations ORDER BY rowid DESC LIMIT 1) AND pairingId IS NULL
   `);
   const insertPaired = db.prepare('INSERT INTO paired_rooms (id, bvid, part, pairingId) VALUES (?, ?, ?, ?)');
+  const setFirstDeadline = db.prepare('UPDATE paired_rooms SET firstPlaybackUntil = ? WHERE id = ?');
+  const startPlayback = db.prepare(`UPDATE paired_rooms SET firstPlaybackUntil = NULL
+    WHERE id = ? AND status = 'ready' AND (firstPlaybackUntil IS NULL OR firstPlaybackUntil > ?)`);
+  const expireDue = db.prepare(`UPDATE paired_rooms SET status = 'expired', firstPlaybackUntil = NULL
+    WHERE status = 'ready' AND firstPlaybackUntil <= ?`);
+  function cleanSources() {
+    expireDue.run(now());
+    return cache.clean();
+  }
   let job;
   let active;
   let scheduled;
   let closing = false;
 
   function getPaired(id) {
-    const room = paired.find.get(id);
-    if (!room) return null;
+    const stored = paired.find.get(id);
+    if (!stored) return null;
+    const { firstPlaybackUntil, ...room } = stored;
+    const time = now();
+    if (firstPlaybackUntil != null && time >= firstPlaybackUntil) {
+      expireDue.run(time);
+      room.status = 'expired';
+    }
     const playbackTerminal = pairedTerminal.get(id)?.outcome;
     return {
       ...room, error: room.error ? new ImportError(room.error).toJSON() : null, mediaUrl: null,
@@ -174,8 +207,9 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
         cache.attach(id, entry);
         setMetadata.run(entry.title, entry.partTitle, id);
         setStatus.run('ready', null, entry.duration, id);
+        setFirstDeadline.run(now() + firstPlaybackWindowMs, id);
       });
-      void cache.clean();
+      void cleanSources();
     } catch (error) {
       const failure = signal.aborted ? 'interrupted' : error instanceof ImportError ? error.code : 'processing';
       setStatus.run('failed', failure, null, id);
@@ -202,17 +236,19 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
   }
 
   schedule();
-  void cache.clean();
-  const sweep = privateStore && setInterval(cache.clean, 60_000).unref();
+  void cleanSources();
+  const sweep = setInterval(cleanSources, 60_000).unref();
   return {
-    cleanSources: cache.clean,
+    cleanSources,
+    startPlayback: id => Boolean(startPlayback.run(id, now()).changes),
     holdSource: cache.hold,
     releaseSource: cache.release,
     pairing,
     presence,
     latestRoom(pairingId) {
       const id = newestEligibleRoom.get(pairingId)?.id;
-      if (!id || pairedTerminal.get(id)) return null;
+      const room = id && getPaired(id);
+      if (!room || room.status === 'expired' || room.playbackTerminal) return null;
       const parked = parkedRoom.get(id);
       return parked && now() >= resumeDeadline(parked.stoppedAt) ? null : id;
     },
@@ -230,20 +266,26 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
       if (savePairedTerminal.run(id, outcome).changes && prior !== outcome && ['finished', 'failed', 'ended'].includes(outcome)) {
         cache.viewingEnded(id, now());
       }
+      setFirstDeadline.run(null, id);
       clearParkedRoom.run(id);
     }),
     parkedRoom: id => parkedRoom.get(id),
     saveParkedRoom: (id, position, stoppedAt) => transaction(db, () => {
+      setFirstDeadline.run(null, id);
       saveParkedRoom.run(id, position, stoppedAt);
       cache.viewingEnded(id, stoppedAt);
     }),
     clearParkedRoom: id => clearParkedRoom.run(id),
     pairedSource(id, attempt) {
-      const room = paired.find.get(id);
-      if (room?.status === 'ready' && room.attempt === attempt && !pairedTerminal.get(id)) {
+      const room = getPaired(id);
+      if (room?.status === 'ready' && room.attempt === attempt && !room.playbackTerminal) {
         const describe = path => path && { path, duration: room.duration };
         const path = cache.pathForRoom(id);
-        return path?.then ? path.then(describe) : describe(path);
+        if (!path?.then) return describe(path);
+        return path.then(resolved => {
+          const current = getPaired(id);
+          if (current?.status === 'ready' && !current.playbackTerminal && current.attempt === attempt) return describe(resolved);
+        });
       }
     },
     submit({ bvid, part }, requestId) {
