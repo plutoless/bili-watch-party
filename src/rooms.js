@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { openPairing } from './admission.js';
-import { ImportError } from './importer.js';
+import { ImportError, probeLegacySource } from './importer.js';
 import { resumeDeadline } from './room-opening.js';
 import { openSourceCache } from './source-cache.js';
 import { createPresence } from './presence.js';
@@ -58,7 +58,7 @@ function openImportQueue(db, dataDir) {
   };
 }
 
-export function openRooms(dataDir, importVideo, { now, privateStore }) {
+export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy = probeLegacySource }) {
   mkdirSync(dataDir, { recursive: true, mode: 0o700 });
   const lock = new DatabaseSync(join(dataDir, 'worker.sqlite'));
   let db;
@@ -94,7 +94,7 @@ export function openRooms(dataDir, importVideo, { now, privateStore }) {
     db.exec("UPDATE paired_room_terminals SET outcome = 'end-unconfirmed' WHERE outcome = 'ending'");
     pairing = openPairing(db, now);
     paired = openImportQueue(db, dataDir);
-    cache = transaction(db, () => openSourceCache(db, paired.mediaPath, now, privateStore));
+    cache = transaction(db, () => openSourceCache(db, paired, now, privateStore, probeLegacy));
     presence = createPresence(db, now === Date.now ? () => performance.now() : now);
     for (const { id } of db.prepare("SELECT id FROM paired_rooms WHERE error = 'interrupted'").all()) {
       rmSync(paired.mediaPath(id), { force: true });
@@ -154,7 +154,7 @@ export function openRooms(dataDir, importVideo, { now, privateStore }) {
       setStatus.run('downloading', null, null, id);
       workDir = await mkdtemp(join(workRoot, 'import-'));
       const output = join(workDir, 'ready.mp4');
-      let entry = await cache.find(room, output, signal);
+      let entry = await cache.find(room, signal);
       if (!entry) {
         const duration = await importVideo({
           source: { bvid: room.bvid, part: room.part },
@@ -241,7 +241,9 @@ export function openRooms(dataDir, importVideo, { now, privateStore }) {
     pairedSource(id, attempt) {
       const room = paired.find.get(id);
       if (room?.status === 'ready' && room.attempt === attempt && !pairedTerminal.get(id)) {
-        return { path: cache.pathForRoom(id), duration: room.duration };
+        const describe = path => path && { path, duration: room.duration };
+        const path = cache.pathForRoom(id);
+        return path?.then ? path.then(describe) : describe(path);
       }
     },
     submit({ bvid, part }, requestId) {

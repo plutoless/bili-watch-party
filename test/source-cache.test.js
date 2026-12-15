@@ -20,7 +20,7 @@ async function fixture(t) {
     async put(key, path) { objects.set(key, await readFile(path)); },
     async get(key) {
       gets.push(key);
-      assert.ok(objects.has(key));
+      if (!objects.has(key)) throw Object.assign(new Error('Missing'), { name: 'NoSuchKey' });
       return Readable.from([objects.get(key)]);
     },
     async remove(key) { objects.delete(key); },
@@ -38,7 +38,7 @@ async function fixture(t) {
   t.after(async () => { await rooms.close(); await rm(root, { recursive: true, force: true }); });
   async function ready(id) {
     for (let i = 0; i < 200; i++) {
-      if (rooms.getPaired(id).status === 'ready') return rooms.pairedSource(id, 1).path;
+      if (rooms.getPaired(id).status === 'ready') return (await rooms.pairedSource(id, 1)).path;
       await delay(5);
     }
     assert.fail('Room did not become ready');
@@ -98,13 +98,16 @@ test('a truncated, wrong, or unreadable remote copy protects local bytes and mis
   await f.rooms.cleanSources();
   const [[key, original]] = f.objects;
   f.rooms.savePairedTerminal(id, 'ended');
+  const get = f.store.get;
   for (const bad of [Buffer.from('partial'), Buffer.alloc(original.length, 1), null]) {
-    if (bad) f.objects.set(key, bad);
-    else f.objects.delete(key);
+    f.store.get = async () => {
+      if (!bad) throw new Error('Unreadable');
+      return Readable.from([bad]);
+    };
     await f.rooms.cleanSources();
     assert.deepEqual(await readFile(path), original);
   }
-  f.objects.set(key, original);
+  f.store.get = get;
   await f.rooms.cleanSources();
   await assert.rejects(readFile(path), { code: 'ENOENT' });
   f.objects.set(key, Buffer.alloc(original.length, 2));
@@ -186,8 +189,8 @@ test('a committed remote deletion cannot consume a successor, including after an
   await f.restart();
   await f.rooms.cleanSources();
   assert.equal(f.imports, 2);
-  assert.equal(await readFile(f.rooms.pairedSource(next, 1).path, 'utf8'), 'prepared part 1');
-  assert.equal(f.rooms.pairedSource(next, 1).path, path);
+  assert.equal(await readFile((await f.rooms.pairedSource(next, 1)).path, 'utf8'), 'prepared part 1');
+  assert.equal((await f.rooms.pairedSource(next, 1)).path, path);
   assert.equal(f.objects.size, 1);
   assert.ok(!f.objects.has(oldKey));
 });
@@ -208,12 +211,25 @@ test('normal service startup backs up, verifies and reclaims a pre-cache Room us
   db.prepare('INSERT INTO paired_rooms VALUES (?,?,?,?,?,?,?,?,?,?)')
     .run(id, video.bvid, 1, 'Legacy Room', null, 'ready', 1, null, 30, null);
   db.prepare('INSERT INTO paired_room_terminals VALUES (?,?)').run(id, 'ended');
+  const incomplete = randomUUID();
+  db.prepare('INSERT INTO paired_rooms VALUES (?,?,?,?,?,?,?,?,?,?)')
+    .run(incomplete, video.bvid, 2, 'Incomplete legacy source', null, 'ready', 1, null, 30, null);
   db.close();
   const media = join(root, 'paired', 'media');
   await mkdir(media, { recursive: true });
   const path = join(media, id + '.mp4');
   await writeFile(path, 'legacy bytes');
-  const env = { DATA_DIR: root, PORT: '0', MEDIA_ORIGIN: 'https://historical.example',
+  await writeFile(join(media, incomplete + '.mp4'), 'truncated');
+  // Offline FFprobe boundary: one complete two-packet file, one truncated file.
+  const probe = join(root, 'fixture-ffprobe');
+  await writeFile(probe, `#!${process.execPath}
+const { readFileSync } = require('node:fs');
+if (!process.argv.includes('-count_packets')) process.exit(1);
+const packets = readFileSync(process.argv.at(-1), 'utf8') === 'legacy bytes' ? '2' : '1';
+console.log(JSON.stringify({format:{duration:'30'}, streams:[['video','h264'],['audio','aac']].map(
+  ([codec_type,codec_name]) => ({codec_type,codec_name,duration:'30',nb_frames:'2',nb_read_packets:packets}))}));
+`, { mode: 0o700 });
+  const env = { DATA_DIR: root, PORT: '0', FFPROBE_PATH: probe, PATH: process.env.PATH, MEDIA_ORIGIN: 'https://historical.example',
     R2_BUCKET: 'historical-public', R2_ACCESS_KEY_ID: 'historical', R2_SECRET_ACCESS_KEY: 'historical' };
   const calls = [];
   let bytes;
@@ -242,7 +258,7 @@ test('normal service startup backs up, verifies and reclaims a pre-cache Room us
   await assert.rejects(startService({ ...env, PRIVATE_SOURCE_S3_BUCKET: 'alone' }), /private source S3/);
   const app = await startService(config);
   try {
-    for (let i = 0; i < 200; i++) {
+    for (let i = 0; i < 2000; i++) {
       if (!(await readFile(path).catch(() => null))) break;
       await delay(5);
     }
@@ -250,4 +266,33 @@ test('normal service startup backs up, verifies and reclaims a pre-cache Room us
     assert.equal(bytes.toString(), 'legacy bytes');
     await assert.rejects(readFile(path), { code: 'ENOENT' });
   } finally { await app.close(); }
+});
+
+test('the original Parked Room restores damaged local bytes directly from its verified backup', async t => {
+  const f = await fixture(t);
+  const id = f.submit();
+  const path = await f.ready(id);
+  f.rooms.saveParkedRoom(id, 16.25, monday);
+  await f.rooms.cleanSources();
+  await writeFile(path, 'damaged');
+  await f.restart();
+  const source = await f.rooms.pairedSource(id, 1);
+  assert.equal(await readFile(source.path, 'utf8'), 'prepared part 1');
+  assert.equal(f.rooms.parkedRoom(id).position, 16.25);
+  assert.equal(f.imports, 1);
+});
+
+test('a missing verified backup is replenished from retained bytes on a later cleanup pass', async t => {
+  const f = await fixture(t);
+  const id = f.submit();
+  const path = await f.ready(id);
+  await f.rooms.cleanSources();
+  const [key] = f.objects.keys();
+  f.rooms.savePairedTerminal(id, 'ended');
+  f.objects.delete(key);
+  await f.rooms.cleanSources();
+  assert.equal(await readFile(path, 'utf8'), 'prepared part 1');
+  await f.rooms.cleanSources();
+  assert.equal(f.objects.get(key)?.toString(), 'prepared part 1');
+  await assert.rejects(readFile(path), { code: 'ENOENT' });
 });

@@ -30,17 +30,19 @@ export function configuredPrivateStore(env) {
   });
   return {
     identity: endpoint + '/' + bucket,
-    async put(key, path, signal) {
+    async put(key, path, signal, { repair }) {
       const size = (await stat(path)).size;
       const body = createReadStream(path);
       try {
         await send(new PutObjectCommand({
           ...object(key), Body: body, ContentLength: size, ContentType: 'video/mp4', CacheControl: 'private, no-store',
-          IfNoneMatch: '*',
+          ...(!repair && { IfNoneMatch: '*' }),
         }), signal);
+        return true;
       } catch (error) {
         // A previous PUT can have committed even if its reply was lost.
         if (error.$metadata?.httpStatusCode !== 412) throw error;
+        return false;
       } finally { body.destroy(); }
     },
     async get(key, signal) {

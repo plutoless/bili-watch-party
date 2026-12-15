@@ -5,10 +5,10 @@ import { openHostEnrollment } from './host-enrollment.js';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { createImporter, ImportError, parseSource } from './importer.js';
+import { createImporter, ImportError, parseSource, probeLegacySource } from './importer.js';
 import { configuredPrivateStore } from './private-store.js';
 import { openRooms } from './rooms.js';
-import { configuredAgoraRtc, withoutAgoraCredentials } from './agora-rtc.js';
+import { configuredAgoraRtc, mediaProcessEnv } from './agora-rtc.js';
 import { createRoomOpening, hostPlaybackActions } from './room-opening.js';
 import { createRtcMedia } from './rtc-media.js';
 import { loadPackagedRtcRuntime } from './rtc-runtime.js';
@@ -102,6 +102,7 @@ export async function startServer({
   importVideo = createImporter(),
   rtcMedia,
   privateStore,
+  probeLegacy,
   scheduleRoomDeadline,
 } = {}) {
   if (publicOrigin) validateHttpsOrigin(publicOrigin, 'PUBLIC_ORIGIN');
@@ -113,7 +114,7 @@ export async function startServer({
   }
   const secure = Boolean(publicOrigin);
   const sessions = hostSession(now);
-  const rooms = openRooms(dataDir, importVideo, { now, privateStore });
+  const rooms = openRooms(dataDir, importVideo, { now, privateStore, probeLegacy });
   const enrollment = openHostEnrollment(dataDir);
   const { pairing, presence } = rooms;
   const openings = new Map();
@@ -399,14 +400,16 @@ export async function startService(env) {
   const runtime = await loadPackagedRtcRuntime(env, { serviceStartup: true });
   try {
     const agora = configuredAgoraRtc(env, runtime);
+    const importTools = { ffmpeg: env.FFMPEG_PATH, ffprobe: env.FFPROBE_PATH, env: mediaProcessEnv(env) };
     const app = await startServer({
       dataDir: env.DATA_DIR,
       port: Number(env.PORT ?? 3000),
       publicOrigin: env.PUBLIC_ORIGIN,
       webOrigin: env.WEB_ORIGIN,
       releaseSha: env.RELEASE_SHA,
-      importVideo: createImporter({ ffmpeg: env.FFMPEG_PATH, ffprobe: env.FFPROBE_PATH, env: withoutAgoraCredentials(env) }),
+      importVideo: createImporter(importTools),
       privateStore: configuredPrivateStore(env),
+      probeLegacy: (path, duration, signal) => probeLegacySource(path, duration, signal, importTools),
       rtcMedia: agora && createRtcMedia(agora),
     });
     return { async close() { await app.close(); await runtime?.close(); } };
