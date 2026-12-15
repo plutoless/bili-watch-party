@@ -19,6 +19,8 @@ if (phase === 'build') {
   raw.name = 'decoded-source-x64';
   raw.sourceFrameRates = [raw.sourceFrameRate, '30/1'];
   delete raw.sourceFrameRate;
+  delete raw.maxDurationMs;
+  raw.renewableAccess = true;
   raw.readerSha256 = fileHash(join(bundle, 'reader'));
   const bytes = JSON.stringify(raw) + '\n';
   write(join(bundle, 'raw-profile.json'), bytes);
@@ -33,7 +35,7 @@ if (phase === 'build') {
 } else if (phase === 'seal') {
   const profileBytes = readFileSync(join(bundle, 'raw-profile.json'));
   const raw = JSON.parse(profileBytes);
-  const { name, width, height, initialRecordCount, maxDurationMs, publisherInput, roomPlaybackControls } = raw;
+  const { name, width, height, initialRecordCount, renewableAccess, publisherInput, roomPlaybackControls } = raw;
   if (readFileSync(join(bundle, 'publisher')).indexOf(profileBytes) < 0) {
     throw new Error('Publisher lacks the sealed profile');
   }
@@ -43,7 +45,7 @@ if (phase === 'build') {
   }
   const manifest = {
     version: 1, target: { platform: 'linux', arch: 'x64', abi },
-    profile: { name, width, height, initialRecordCount, maxDurationMs, videoCodec: 'h264',
+    profile: { name, width, height, initialRecordCount, renewableAccess, videoCodec: 'h264',
       audioSampleRate: 48000, publisherInput, roomPlaybackControls },
     files: Object.fromEntries(names.map(name => [name, fileHash(join(bundle, name))])),
   };

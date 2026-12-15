@@ -113,6 +113,29 @@ test('RTC runtime gate exposes playback receipts for the qualified manifest', {
   }
 });
 
+test('qualified decoded publisher admits long sources independent of the first grant', async t => {
+  const profile = { name: 'decoded-source-x64', width: 852, height: 480, initialRecordCount: 6,
+    renewableAccess: true, publisherInput: 'decoded-fd', roomPlaybackControls: true, videoCodec: 'h264', audioSampleRate: 48000 };
+  const contents = { 'profile.mjs': 'export const verifyRuntime=()=>true, prepareProfile=()=>{}, rawDisplayAspect=()=>null;',
+    'clock-binding.node': 'fixture', reader: 'reader', publisher: 'publisher' };
+  const directory = await temporaryDirectory(t);
+  const sha = value => createHash('sha256').update(value).digest('hex');
+  const manifest = JSON.stringify({ version: 1, target: { platform: 'linux', arch: 'x64', abi: 'fixture' },
+    files: Object.fromEntries(Object.entries(contents).map(([key, value]) => [key, sha(value)])), profile });
+  for (const [name, bytes] of Object.entries({ ...contents, 'runtime.json': manifest })) {
+    await writeFile(join(directory, name), bytes, { mode: 0o500 });
+  }
+  await chmod(directory, 0o500);
+  try {
+    const runtime = await loadPackagedRtcRuntime({ BILI_RTC_RUNTIME: 'owned', BILI_RTC_BUNDLE_DIR: directory,
+      BILI_RTC_RUNTIME_SHA256: sha(manifest) }, { platform: 'linux', arch: 'x64',
+      loadClock: () => ({ sample: () => ({ domain: 'linux-boottime:abcd:time:[1]', ns: 1n }) }) });
+    try {
+      for (const seconds of [3600, 100000]) assert.equal(runtime.supportsDuration(seconds), true);
+    } finally { await runtime.close(); }
+  } finally { await chmod(directory, 0o700); }
+});
+
 test('RTC publisher and both audience roles receive separate 24-hour credentials', async t => {
   const inputDir = await temporaryDirectory(t);
   const certificate = '1'.repeat(32);
