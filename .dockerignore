@@ -9,3 +9,7 @@
 !native/
 !native/opening/
 !native/opening/startup-profile.mjs
+!web/
+!web/**
+!scripts/
+!scripts/build-web.js

@@ -19,7 +19,7 @@ api,origin="https://api.fixture.invalid:9443","https://web.fixture.invalid"
 prior=dict(id="dpl_prior",origin=origin,project="prj_fixture",release="0"*40)
 candidate=dict(prior,id="dpl_new",release=head)
 checks=dict(apiOrigin=api,webHashes={name:hashlib.sha256(name.encode()).hexdigest() for name in
-                                    ("index.html","xgplayer.js","assets/entry-new.js","assets/room-rtc-new.js")})
+                                    ("index.html","style.css","assets/entry-new.js","assets/room-rtc-new.js")})
 for invalid in ("http://api.example", "https://u@api.example", "https://api.example/",
                 "https://api.example?", "https://api.example#", "https://api.example:65536",
                 "https://api.example:0", "https://api.example:abc", "https://api.example:",
@@ -43,7 +43,7 @@ for case in ("good","asset","deep-link","revision","cors","session"):
         path=url.split("?")[0].removeprefix(origin+"/")
         if case=="deep-link" and path.startswith("rooms/"): return 404,[],b""
         body=path if path in checks["webHashes"] else "index.html"
-        return 200,[],(b"wrong" if case=="asset" and path=="xgplayer.js" else body.encode())
+        return 200,[],(b"wrong" if case=="asset" and path=="style.css" else body.encode())
     with TemporaryDirectory() as tmp, patch.object(live,"fetch",side_effect=fetch):
         root=Path(tmp)
         host,web=Mock(),Mock()

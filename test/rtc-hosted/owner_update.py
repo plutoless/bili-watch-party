@@ -63,7 +63,7 @@ def rehearse_owner_update(root, journal, approvals, docker, image, ref, commit, 
     alias = older["web"]
     assert alias["release"] != prior["host"]["app"]["release"]
     events = []
-    hashes = {k:pair.digest(k.encode()) for k in ("index.html", "xgplayer.js", "assets/entry-a.js", "assets/room-rtc-b.js")}
+    hashes = {k:pair.digest(k.encode()) for k in ("index.html", "style.css", "assets/entry-a.js", "assets/room-rtc-b.js")}
     real_command = subprocess.check_output
     app_name = prior["host"]["project"] + "-app-1"
     caddy_name = prior["host"]["project"] + "-caddy-1"
@@ -106,7 +106,11 @@ def rehearse_owner_update(root, journal, approvals, docker, image, ref, commit, 
             return int(status), headers.read_bytes().lower().splitlines(), body.read_bytes()
         assert alias == candidate["web"] and url.startswith(alias["origin"] + "/")
         path = url.split("?")[0].removeprefix(alias["origin"] + "/")
-        return 200, [], (path if path in hashes else "index.html").encode()
+        if path in hashes:
+            return 200, [], path.encode()
+        if path in ("", "pair", "rooms/00000000-0000-4000-8000-000000000000"):
+            return 200, [], b"index.html"
+        return 404, [], b""
 
     module = importlib.util.spec_from_file_location("writer", source / "scripts/write-rtc-successor.py")
     writer = importlib.util.module_from_spec(module)

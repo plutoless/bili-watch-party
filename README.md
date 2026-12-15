@@ -8,12 +8,14 @@ Paired Rooms show seat presence during import. For RTC playback, see [first play
 
 ## Run locally
 
-Install Node.js 24, FFmpeg and FFprobe. The server needs access to the public Bilibili API and media CDN.
+Start with an empty data directory and install Node.js 24, FFmpeg and FFprobe. The server needs access to the public Bilibili API and media CDN.
 
 ```sh
 npm ci
 npm start
 ```
+
+Open the React homepage at `http://127.0.0.1:3000/`. Startup builds the frontend and serves it from the same process as the API. RTC playback requires the configured runtime described in the [first playback guide](docs/rtc-first-playback.md).
 
 In a private administrator terminal, run `node src/host-enrollment.js` with the same data directory and origin settings as the running server. For Compose, run `docker compose --env-file "$HOME/.config/bili-watch-party/compose.env" exec app node src/host-enrollment.js` against the deployment's project. Deliver the printed single-use link privately to the host and open it in the intended browser within 15 minutes. The browser returns to the homepage and can open its existing Room links. An enrolled browser automatically renews its 12-hour session, including after a backend restart. Issue a fresh link for first use, a new browser, or cleared or expired device credentials. Keep enrollment links and the data volume private.
 
@@ -23,7 +25,6 @@ In a private administrator terminal, run `node src/host-enrollment.js` with the 
 | `DATA_DIR` | Runtime data (default `~/.bili-watch-party`). |
 | `PUBLIC_ORIGIN` | Public HTTPS origin. Leave unset for local HTTP. |
 | `WEB_ORIGIN` | Allowed frontend HTTPS origin for split deployments. Leave unset for single-host use. |
-| `ENDED_ROOM_RETENTION_HOURS` | Retention for ended Room records and files (default 24 hours). |
 | `FFMPEG_PATH` / `FFPROBE_PATH` | Optional binary paths. Defaults to PATH lookup. |
 
 HTTPS host and guest cookies use `Secure`, `HttpOnly` and `SameSite=Strict`. Approved guests can refresh and return in the same browser until the Room ends. Keep runtime data, configuration and logs outside the repository. Each data directory belongs to one server process. Imports run sequentially and the server removes temporary files after import and on restart.
@@ -43,7 +44,7 @@ HTTPS host and guest cookies use `Secure`, `HttpOnly` and `SameSite=Strict`. App
    )
    ```
 
-3. Optionally set `WATCH_DATA_VOLUME` (default `bili-watch-party-rooms`), `WATCH_TLS_VOLUME` (default `bili-watch-party-tls`), and `ENDED_ROOM_RETENTION_HOURS`. From the repository root:
+3. Optionally set `WATCH_DATA_VOLUME` (default `bili-watch-party-rooms`) and `WATCH_TLS_VOLUME` (default `bili-watch-party-tls`),. From the repository root:
 
    ```sh
    docker compose --env-file "$HOME/.config/bili-watch-party/compose.env" config --quiet
@@ -57,7 +58,6 @@ HTTPS host and guest cookies use `Secure`, `HttpOnly` and `SameSite=Strict`. App
 
 - [Production releases and retries](docs/production-release.md) and [managed RTC updates](docs/rtc-successor-admission.md)
 - [Manual split deployment and browser fixtures](docs/split-deployment.md)
-- [Optional R2 public media](docs/r2-media.md)
 - [Web builds](docs/web-host-candidate.md), [project workflow](AGENTS.md) and [glossary](GLOSSARY.md)
 
 ## Supported media
@@ -76,8 +76,9 @@ npm test
 The pairing and import browser check uses three fresh desktop WebKit contexts and a controlled local importer.
 
 ```sh
+npm run build:web:local
 npx playwright install webkit
 node --test test/pairing-browser.test.js
 ```
 
-Follow the [validation rules](AGENTS.md#validation). Use independent desktop WebKit sessions for host and guest. For the older per-Room invitation and MP4 flow, use the [legacy harness](docs/split-deployment.md#legacy-invitation-harness) and [R2 acceptance guide](docs/r2-media.md#acceptance).
+Follow the [validation rules](AGENTS.md#validation). Use independent desktop WebKit sessions for host and guest.

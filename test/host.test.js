@@ -2,109 +2,21 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { access, mkdtemp, readFile, rm, truncate, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { PassThrough, Writable } from 'node:stream';
 import { setImmediate, setTimeout } from 'node:timers/promises';
 import test from 'node:test';
-import { pathToFileURL } from 'node:url';
 import { createDetachedOpeningOwner } from '../src/detached-opening-owner.js';
 import { createImporter, ImportError } from '../src/importer.js';
 import { openingSourceIdentity } from '../src/opening-native.js';
-import { createR2Media } from '../src/r2-media.js';
 import { startRtcProfile } from '../src/rtc-profile.js';
 import { issueEnrollment } from './host-enrollment-fixture.js';
 import { startServer } from '../src/server.js';
-import { startR2Fixture } from './r2-fixture.js';
 
 const source = 'https://www.bilibili.com/video/BV1TDyazeEuY';
-test('R2 retries preserve one publication across an ambiguous write and restart', async t => {
-  const storage = await startR2Fixture();
-  t.after(storage.close);
-  let imports = 0;
-  let time = Date.now();
-  const app = await setup(t, async ({ output }) => {
-    imports++;
-    await writeFile(output, 'synthetic object');
-    return 15;
-  }, { r2Media: createR2Media(storage.options), now: () => time });
-  let cookie = await app.login();
-  storage.nextUpload = 'hold';
-  const [code, { id }] = await app.submit(cookie);
-  assert.equal(code, 201);
-  const roomPath = '/api/rooms/' + id;
-  const retry = attempt => app.request(roomPath + '/retry', {
-    cookie, method: 'POST', body: { attempt },
-  });
-  await storage.uploadHeld;
-  const uploading = await app.status(cookie, id, 'publishing');
-  assert.equal(uploading.mediaUrl, null);
-  assert.equal((await app.request('/media/' + id + '.mp4', { cookie })).status, 404);
-  storage.releaseUpload();
-  assert.equal((await app.status(cookie, id, 'failed')).error.code, 'publication');
-  assert.equal(storage.objects.size, 0);
-
-  storage.publicReadable = false;
-  storage.nextUpload = 'dropResponse';
-  await Promise.all([retry(1), retry(1)]);
-  assert.equal((await app.status(cookie, id, 'failed')).attempt, 2);
-  assert.equal(storage.objects.size, 1);
-  await app.restart();
-  cookie = await app.login();
-  // A previous PUT can commit just after the retry observes an absent object.
-  storage.nextHeadMissing = true;
-  await retry(2);
-  const unreadable = await app.status(cookie, id, 'failed');
-  assert.equal(unreadable.attempt, 3);
-  assert.equal(unreadable.mediaUrl, null);
-  assert.equal(storage.writes, 1);
-  assert.equal(storage.conflicts, 1);
-
-  storage.publicReadable = true;
-  await retry(3);
-  const ready = await app.status(cookie, id, 'ready');
-  assert.equal(await (await fetch(ready.mediaUrl)).text(), 'synthetic object');
-  assert.equal(storage.writes, 1);
-  assert.equal(imports, 1);
-  assert.equal((await app.request('/media/' + id + '.mp4', { cookie })).status, 404);
-  assert.equal((await app.request(roomPath)).status, 401);
-
-  storage.headUnavailable = true;
-  time += 60_000;
-  assert.equal((await app.request(roomPath, { cookie }).then(r => r.json())).status, 'ready');
-  storage.headUnavailable = false;
-  storage.remove(ready.mediaUrl);
-  time += 60_000;
-  const expired = await app.status(cookie, id, 'media-expired');
-  assert.equal(expired.mediaUrl, null);
-  assert.equal((await fetch(ready.mediaUrl)).status, 404);
-  await Promise.all([retry(expired.attempt), retry(expired.attempt)]);
-  const reimported = await app.status(cookie, id, 'ready');
-  assert.notEqual(reimported.mediaUrl, ready.mediaUrl);
-  assert.equal((await fetch(ready.mediaUrl)).status, 404);
-  assert.equal(storage.objects.size, 1);
-  assert.equal(storage.writes, 2);
-  assert.equal(imports, 2);
-
-  const application = await app.request(roomPath + '/join', {
-    method: 'POST', body: { token: reimported.invitation.token },
-  });
-  const { requestId } = await application.json();
-  const visitor = application.headers.get('set-cookie').split(';')[0];
-  assert.equal((await app.request(roomPath + '/approve', { cookie, method: 'POST', body: { requestId } })).status, 200);
-  storage.remove(reimported.mediaUrl);
-  time += 60_000;
-  await app.status(cookie, id, 'media-expired');
-  const end = cookie => app.request(roomPath + '/end', { cookie, method: 'POST', body: {} });
-  assert.equal((await end()).status, 401);
-  assert.equal((await end(visitor)).status, 401);
-  const ended = await end(cookie);
-  assert.equal(ended.status, 200);
-  assert.equal((await ended.json()).status, 'ended');
-});
-
 async function setup(t, importVideo, { prepareData, ...options } = {}) {
   const dataDir = await mkdtemp(join(tmpdir(), 'watch-party-test-'));
   let app;
@@ -112,8 +24,8 @@ async function setup(t, importVideo, { prepareData, ...options } = {}) {
     await app?.close();
     await rm(dataDir, { recursive: true, force: true });
   });
-  async function start(startBackend = startServer) {
-    app = await startBackend({ dataDir, port: 0, importVideo, ...options });
+  async function start() {
+    app = await startServer({ dataDir, port: 0, importVideo, ...options });
   }
   await prepareData?.(dataDir);
   await start();
@@ -156,10 +68,10 @@ async function setup(t, importVideo, { prepareData, ...options } = {}) {
   return {
     request, login, submit, create, status,
     dataDir,
-    async restart(startBackend) {
+    async restart() {
       await app.close();
       app = null;
-      await start(startBackend);
+      await start();
     },
   };
 }
@@ -1299,7 +1211,7 @@ test('anonymous requests cannot create, inspect, retry, or read media from a roo
   assert.equal((await app.request(url + '/retry', { method: 'POST' })).status, 401);
   assert.equal((await app.request('/media/' + id + '.mp4', {
     method: 'HEAD', headers: { Range: 'bytes=0-0' },
-  })).status, 401);
+  })).status, 404);
   assert.equal((await app.request('/api/rooms', {
     cookie, method: 'POST', body: { url: source }, headers: { Origin: 'https://example.org' },
   })).status, 403);
@@ -1343,7 +1255,7 @@ test('split HTTPS mode limits credentialed API and media access to the configure
   const response = await app.request(media, {
     method: 'HEAD', headers: { Origin: webOrigin, Range: 'bytes=0-0' },
   });
-  assert.equal(response.status, 401);
+  assert.equal(response.status, 404);
   assert.equal(response.headers.get('access-control-allow-origin'), webOrigin);
   assert.equal(response.headers.get('cache-control'), 'private, no-store');
 });
@@ -1464,7 +1376,7 @@ test('Pairing authorizes one browser, persists across restart, and revokes every
   const ready = await app.status(host, room.id, 'ready');
   assert.equal(ready.mediaUrl, null);
   const media = '/media/' + room.id + '.mp4';
-  assert.equal((await app.request(media)).status, 401);
+  assert.equal((await app.request(media)).status, 404);
   assert.equal((await app.request(media, { cookie: guest })).status, 404);
   assert.equal((await post(app, roomPath + '/playback', guest, {})).status, 404);
 
@@ -1534,7 +1446,7 @@ test('Watch Room retry keys keep the latest entry and leave occupied older Rooms
   assert.equal((await entry()).roomId, latest.id);
 });
 
-test('Watch Room mixed revisions preserve URL-only creation and legacy invitations', async t => {
+test('retired Room endpoints cannot create a viewing or redeem a historical invitation', async t => {
   const id = randomUUID();
   const token = 'a'.repeat(64);
   const app = await setup(t, async ({ output }) => {
@@ -1566,107 +1478,14 @@ test('Watch Room mixed revisions preserve URL-only creation and legacy invitatio
   });
   const host = await app.login();
   const legacyPath = '/api/rooms/' + id;
-  const legacy = await (await app.request(legacyPath, { cookie: host })).json();
-  assert.equal(legacy.id, id);
-  assert.equal(legacy.invitation.token, token);
-  const [replayed, duplicate] = await app.submit(host);
-  assert.equal(replayed, 200);
-  assert.equal(duplicate.id, id);
-  assert.equal(duplicate.invitation.token, token);
-  const [legacyCreated, newLegacy] = await app.submit(host, source + '?p=2');
-  assert.equal(legacyCreated, 201);
-  assert.equal((await app.submit(host, source + '?p=2'))[1].id, newLegacy.id);
-  assert.equal((await app.status(host, newLegacy.id, 'ready')).mediaUrl, '/media/' + newLegacy.id + '.mp4');
-  const [status, newRoom] = await app.create(host);
-  assert.equal(status, 201);
-  assert.notEqual(newRoom.id, id);
-  const joinResponse = await post(app, legacyPath + '/join', null, { token });
-  assert.equal((await joinResponse.json()).state, 'pending');
-});
-
-test('Watch Room rollback rejects paired creation on the previous binary and preserves private sources', {
-  skip: !process.env.WATCH_PREVIOUS_SERVER && 'Set WATCH_PREVIOUS_SERVER to the previous server.js',
-  timeout: 15_000,
-}, async t => {
-  const previous = await import(pathToFileURL(process.env.WATCH_PREVIOUS_SERVER));
-  const started = Promise.withResolvers();
-  const imports = [];
-  const publications = [];
-  let interruptPartTwo = true;
-  const app = await setup(t, async ({ source, output, signal }) => {
-    imports.push(source.part);
-    if (source.part === 2 && interruptPartTwo) {
-      started.resolve();
-      await setTimeout(60_000, undefined, { signal, ref: false });
-    }
-    await writeFile(output, 'Synthetic part ' + source.part);
-    return 20;
-  }, {
-    r2Media: {
-      origin: 'https://media.fixture.test',
-      url: key => 'https://media.fixture.test/' + key,
-      exists: async () => true,
-      async publish(key, path) { publications.push(await readFile(path, 'utf8')); },
-    },
-  });
-  let host = await app.login();
-  const guest = await approvePairing(app, host);
-  // The old web's URL-only request reaches the candidate and still publishes via legacy R2.
-  const [legacyCreated, legacy] = await app.submit(host, source + '?p=10');
-  assert.equal(legacyCreated, 201);
-  assert.ok(legacy.invitation.token);
-  const legacyReady = await app.status(host, legacy.id, 'ready');
-  const [, ready] = await app.create(host);
-  await app.status(host, ready.id, 'ready');
-  const [, interrupted] = await app.create(host, source + '?p=2');
-  await started.promise;
-  const requestId = randomUUID();
-  const [, queued] = await app.create(host, source + '?p=3', requestId);
-  assert.equal(queued.status, 'queued');
-
-  const previousPassword = 'synthetic-rollback-password';
-  await app.restart(options => previous.startServer({ ...options, password: previousPassword }));
-  const legacySession = await post(app, '/api/session', null, { password: previousPassword });
-  assert.equal(legacySession.status, 204);
-  host = legacySession.headers.get('set-cookie').split(';')[0];
-  const [replayed, existing] = await app.submit(host, source + '?p=10');
-  assert.equal(replayed, 200);
-  assert.equal(existing.id, legacy.id);
-  assert.equal(existing.invitation.token, legacy.invitation.token);
-  assert.equal(existing.mediaUrl, legacyReady.mediaUrl);
-  for (const { id } of [ready, interrupted, queued]) {
-    assert.equal((await app.request('/api/rooms/' + id, { cookie: host })).status, 404);
-    assert.equal((await app.request('/media/' + id + '.mp4', { cookie: host })).status, 404);
-  }
-  const rollbackSource = source + '?p=11';
-  assert.equal((await app.create(host, rollbackSource))[0], 404);
-  assert.deepEqual(imports, [10, 1, 2]);
-  // A deliberate legacy request for the same source still has to create a room.
-  const [firstLegacyCreate, legacyAfter] = await app.submit(host, rollbackSource);
-  assert.equal(firstLegacyCreate, 201);
-  await app.status(host, legacyAfter.id, 'ready');
-  assert.deepEqual(imports, [10, 1, 2, 11]);
-  assert.deepEqual(publications, ['Synthetic part 10', 'Synthetic part 11']);
-
-  interruptPartTwo = false;
-  await app.restart();
-  host = await app.login();
-  assert.equal((await app.request(guestEntry, { cookie: guest }).then(res => res.json())).roomId, queued.id);
-  assert.equal((await app.create(host, source + '?p=3', requestId))[1].id, queued.id);
-  const restored = await app.status(host, ready.id, 'ready');
-  assert.equal(restored.mediaUrl, null);
-  assert.equal(await readFile(join(app.dataDir, 'paired', 'media', ready.id + '.mp4'), 'utf8'), 'Synthetic part 1');
-  await app.status(host, queued.id, 'ready');
-  const failed = await app.status(host, interrupted.id, 'failed');
-  assert.equal(failed.error.code, 'interrupted');
-  const path = '/api/rooms/' + interrupted.id;
-  const seat = await (await post(app, path + '/open', host, {
-    tabId: randomUUID(), pageId: randomUUID(), generation: 1,
-  })).json();
-  assert.equal((await post(app, path + '/retry', host, { binding: seat.binding, attempt: failed.attempt })).status, 200);
-  await app.status(host, interrupted.id, 'ready');
-  assert.deepEqual(imports, [10, 1, 2, 11, 3, 2]);
-  assert.deepEqual(publications, ['Synthetic part 10', 'Synthetic part 11']);
+  assert.equal((await app.submit(host))[0], 404);
+  assert.equal((await app.request('/invite/' + id)).status, 404);
+  assert.equal((await app.request(legacyPath, { cookie: host })).status, 404);
+  assert.equal((await post(app, legacyPath + '/approve', host, { requestId: randomUUID() })).status, 404);
+  assert.equal((await post(app, legacyPath + '/invitation', host, { action: 'generate' })).status, 404);
+  const redemption = await post(app, legacyPath + '/join', null, { token });
+  assert.equal(redemption.ok, false);
+  assert.equal(redemption.headers.get('set-cookie'), null);
 });
 
 test('Watch Room refresh fences stale pages and presence works before import is ready', async t => {
@@ -1749,80 +1568,6 @@ test('Watch Room refresh fences stale pages and presence works before import is 
   assert.deepEqual(refreshed.presence, { host: true, guest: true });
 });
 
-test('a transient first failure can be retried once in the same room and publishes media only when ready', async t => {
-  let attempts = 0;
-  const downloading = Promise.withResolvers();
-  const preparing = Promise.withResolvers();
-  const offline = createImporter({ fetch: async () => { throw new TypeError('Synthetic connection reset'); } });
-  const fixture = 'ABCDEF0123456789';
-  const app = await setup(t, async job => {
-    if (++attempts === 1) return offline(job);
-    job.update({ title: '验收影片', partTitle: '第一部分' });
-    await Promise.race([downloading.promise, setTimeout(2000, undefined, { signal: job.signal })]);
-    job.update({ status: 'preparing' });
-    await Promise.race([preparing.promise, setTimeout(2000, undefined, { signal: job.signal })]);
-    await writeFile(job.output, fixture);
-    return 10;
-  });
-  const cookie = await app.login();
-  const [, submitted] = await app.submit(cookie);
-  assert.equal(submitted.status, 'queued');
-  const failed = await app.status(cookie, submitted.id, 'failed');
-  assert.equal(failed.error.code, 'network');
-  assert.equal(failed.error.retryable, true);
-  assert.match(failed.error.message, /重试/);
-  assert.equal(failed.mediaUrl, null);
-  const [, duplicate] = await app.submit(cookie);
-  assert.equal(duplicate.id, submitted.id);
-  assert.equal(duplicate.status, 'failed');
-  const roomUrl = '/api/rooms/' + submitted.id;
-  const mediaUrl = '/media/' + submitted.id + '.mp4';
-  const application = await app.request(roomUrl + '/join', {
-    method: 'POST', body: { token: submitted.invitation.token },
-  });
-  const { state, requestId } = await application.json();
-  assert.equal(state, 'pending');
-  const retries = await Promise.all(Array.from({ length: 3 }, () =>
-    app.request(roomUrl + '/retry', { cookie, method: 'POST', body: { attempt: failed.attempt } })));
-  for (const response of retries) {
-    const room = await response.json();
-    assert.equal(room.id, submitted.id);
-    assert.ok(room.invitation?.token === submitted.invitation.token, 'Retry must keep the original invitation');
-    assert.equal(room.invitation.expiresAt, submitted.invitation.expiresAt);
-    assert.ok(room.requests.length === 1 && room.requests[0].id === requestId, 'Retry must keep the pending request');
-  }
-  const pending = await app.status(cookie, submitted.id, 'downloading');
-  assert.equal(pending.title, '验收影片');
-  assert.equal(pending.partTitle, '第一部分');
-  assert.equal((await app.request(mediaUrl, { cookie })).status, 404);
-  downloading.resolve();
-  await app.status(cookie, submitted.id, 'preparing');
-  preparing.resolve();
-  const ready = await app.status(cookie, submitted.id, 'ready');
-  assert.equal(ready.mediaUrl, mediaUrl);
-  assert.equal(ready.error, null);
-  assert.equal(attempts, 2);
-
-  for (const [range, start, end] of [
-    ['bytes=0-1', 0, 1], ['bytes=13-', 13, 15], ['bytes=-4', 12, 15], ['bytes=15-50', 15, 15],
-  ]) {
-    const response = await app.request(mediaUrl, { cookie, headers: { Range: range } });
-    assert.equal(response.status, 206);
-    assert.equal(response.headers.get('content-range'), 'bytes ' + start + '-' + end + '/16');
-    assert.equal(response.headers.get('accept-ranges'), 'bytes');
-    assert.equal(await response.text(), fixture.slice(start, end + 1));
-  }
-  const head = await app.request(mediaUrl, { cookie, method: 'HEAD' });
-  assert.equal(head.status, 200);
-  assert.equal(head.headers.get('content-length'), '16');
-  const unsatisfiable = await app.request(mediaUrl, { cookie, headers: { Range: 'bytes=16-' } });
-  assert.equal(unsatisfiable.status, 416);
-  assert.equal(unsatisfiable.headers.get('content-range'), 'bytes */16');
-  assert.equal((await app.request(mediaUrl)).status, 401);
-  const forgedCookie = cookie.slice(0, -1) + (cookie.endsWith('a') ? 'b' : 'a');
-  assert.equal((await app.request(mediaUrl, { cookie: forgedCookie })).status, 401);
-});
-
 test('replaying an old retry after a fast failure does not start another attempt', async t => {
   let attempts = 0;
   const importer = createImporter({ fetch: async () => {
@@ -1831,10 +1576,12 @@ test('replaying an old retry after a fast failure does not start another attempt
   } });
   const app = await setup(t, importer);
   const cookie = await app.login();
-  const [, room] = await app.submit(cookie);
+  const [, room] = await app.create(cookie);
   const failed = await app.status(cookie, room.id, 'failed');
   const path = '/api/rooms/' + room.id + '/retry';
-  const repeat = { cookie, method: 'POST', body: { attempt: failed.attempt } };
+  const seat = await (await post(app, '/api/rooms/' + room.id + '/open', cookie,
+    { tabId: randomUUID(), pageId: randomUUID(), generation: 1 })).json();
+  const repeat = { cookie, method: 'POST', body: { attempt: failed.attempt, binding: seat.binding } };
   assert.equal((await app.request(path, repeat)).status, 200);
   const nextFailure = await app.status(cookie, room.id, 'failed');
   assert.equal(nextFailure.attempt, failed.attempt + 1);
@@ -1860,7 +1607,7 @@ test('public access, missing part, and unsupported format have distinct actionab
     await t.test(code + ' ' + (index + 1), async t => {
       const app = await setup(t, createImporter({ fetch: async url => Response.json(respond(url)) }));
       const cookie = await app.login();
-      const [, room] = await app.submit(cookie, source + '?p=' + part);
+      const [, room] = await app.create(cookie, source + '?p=' + part);
       const failed = await app.status(cookie, room.id, 'failed');
       assert.equal(failed.error.code, code);
       assert.ok(failed.error.message);
@@ -1894,7 +1641,7 @@ test('media download tries backup URLs and distinguishes a refusal from a transi
       } });
       const app = await setup(t, importer);
       const cookie = await app.login();
-      const [, room] = await app.submit(cookie);
+      const [, room] = await app.create(cookie);
       const failed = await app.status(cookie, room.id, 'failed');
       assert.deepEqual(attempted, ['/primary', '/backup']);
       assert.equal(failed.error.code, expected);
@@ -1946,511 +1693,4 @@ test('media import requests full byte ranges and skips incomplete tracks', async
   assert.deepEqual(attempted, ['/partial', '/truncated', '/video', '/audio']);
   assert.equal(await readFile(join(workDir, 'video.m4s'), 'utf8'), 'abcd');
   assert.equal(await readFile(join(workDir, 'audio.m4s'), 'utf8'), 'xyz');
-});
-
-test('only the explicitly approved visitor can watch, including during competing approvals', async t => {
-  const download = Promise.withResolvers();
-  const app = await setup(t, async ({ output, signal }) => {
-    await Promise.race([download.promise, setTimeout(2000, undefined, { signal })]);
-    await writeFile(output, 'abcd');
-    return 5;
-  });
-  const host = await app.login();
-  const [, room] = await app.submit(host);
-  const path = '/api/rooms/' + room.id;
-  const media = '/media/' + room.id + '.mp4';
-  const post = (action, body = {}, cookie = host) =>
-    app.request(path + '/' + action, { method: 'POST', body, cookie });
-  const { token } = room.invitation;
-  const visitors = await Promise.all([1, 2].map(async () => {
-    const response = await post('join', { token }, '');
-    assert.equal(response.status, 200);
-    const { state, requestId } = await response.json();
-    assert.equal(state, 'pending');
-    return { requestId, cookie: response.headers.get('set-cookie').split(';')[0] };
-  }));
-  assert.notEqual(visitors[0].requestId, visitors[1].requestId);
-  for (const visitor of visitors) {
-    assert.equal((await post('approve', { requestId: visitor.requestId }, visitor.cookie)).status, 401);
-    assert.equal((await app.request(path, { cookie: visitor.cookie })).status, 401);
-  }
-  const approvals = await Promise.all(visitors.map(({ requestId }) => post('approve', { requestId })));
-  assert.deepEqual(approvals.map(response => response.status).sort(), [200, 409]);
-  const approved = approvals.findIndex(response => response.status === 200);
-  const winner = visitors[approved].cookie;
-  const other = visitors[1 - approved].cookie;
-  const status = cookie => app.request(path + '/join', { cookie }).then(response => response.json());
-  assert.equal((await status(winner)).room.mediaUrl, null);
-  assert.equal((await status(other)).state, 'full');
-  const lateArrival = await post('join', { token }, '');
-  assert.deepEqual(await lateArrival.json(), { state: 'full' });
-  assert.equal(lateArrival.headers.get('set-cookie'), null);
-  download.resolve();
-  await app.status(host, room.id, 'ready');
-  for (const cookie of [undefined, other]) {
-    for (const method of ['GET', 'HEAD']) {
-      assert.equal((await app.request(media, { cookie, method })).status, 401);
-      assert.equal((await app.request(media, { cookie, method, headers: { Range: 'bytes=1-2' } })).status, 401);
-    }
-  }
-  const response = await app.request(media, { cookie: winner, headers: { Range: 'bytes=1-2' } });
-  assert.equal(response.status, 206);
-  assert.equal(await response.text(), 'bc');
-  const [, otherRoom] = await app.submit(host, source + '?p=2');
-  assert.equal((await app.request('/media/' + otherRoom.id + '.mp4', { cookie: winner })).status, 401);
-});
-
-test('invitation rotation, revocation and expiry invalidate pending requests', async t => {
-  let now = 1_000_000;
-  const app = await setup(t, async ({ output }) => {
-    await writeFile(output, 'synthetic data');
-    return 5;
-  }, { now: () => now });
-  const host = await app.login();
-  const [, room] = await app.submit(host);
-  const path = '/api/rooms/' + room.id;
-  const post = (action, body, cookie) =>
-    app.request(path + '/' + action, { method: 'POST', body, cookie });
-  const generate = async () => (await (await post('invitation', { action: 'generate' }, host)).json()).invitation;
-  const join = async token => {
-    const response = await post('join', { token });
-    return { ...(await response.json()), cookie: response.headers.get('set-cookie')?.split(';')[0] };
-  };
-  const verifyRevoked = async (token, { requestId, cookie }) => {
-    assert.equal((await join(token)).state, 'expired');
-    const status = await app.request(path + '/join', { cookie });
-    assert.deepEqual(await status.json(), { state: 'expired' });
-    assert.match(status.headers.get('set-cookie'), /Max-Age=0/);
-    assert.equal((await post('approve', { requestId }, host)).status, 409);
-  };
-
-  const first = room.invitation;
-  assert.equal(first.expiresAt - now, 30 * 60_000);
-  const firstRequest = await join(first.token);
-  assert.equal(firstRequest.state, 'pending');
-  const replacement = await generate();
-  assert.ok(replacement.token !== first.token);
-  await verifyRevoked(first.token, firstRequest);
-  const replacementRequest = await join(replacement.token);
-  assert.equal(replacementRequest.state, 'pending');
-  assert.equal((await post('invitation', { action: 'revoke' }, host)).status, 200);
-  await verifyRevoked(replacement.token, replacementRequest);
-  const [, revokedRoom] = await app.submit(host);
-  assert.equal(revokedRoom.id, room.id);
-  assert.equal(revokedRoom.invitation, null);
-
-  const expiring = await generate();
-  const expiringRequest = await join(expiring.token);
-  assert.equal(expiringRequest.state, 'pending');
-  now = expiring.expiresAt;
-  await verifyRevoked(expiring.token, expiringRequest);
-  const [, expiredRoom] = await app.submit(host);
-  assert.equal(expiredRoom.id, room.id);
-  assert.equal(expiredRoom.invitation, null);
-});
-
-test('approved session persists across restart, then room end revokes access and cleanup removes media', async t => {
-  let now = 1_000_000;
-  const retentionMs = 1000;
-  const app = await setup(t, async ({ output }) => {
-    await writeFile(output, 'synthetic data');
-    return 5;
-  }, { now: () => now, retentionMs });
-  let host = await app.login();
-  const [, room] = await app.submit(host);
-  const path = '/api/rooms/' + room.id;
-  const { mediaUrl } = await app.status(host, room.id, 'ready');
-  const post = (action, body, cookie = host) =>
-    app.request(path + '/' + action, { method: 'POST', body, cookie });
-  const invitationResponse = await post('invitation', { action: 'generate' });
-  const { invitation } = await invitationResponse.json();
-  const apply = await post('join', { token: invitation.token }, '');
-  const visitor = apply.headers.get('set-cookie').split(';')[0];
-  const { requestId } = await apply.json();
-  assert.equal((await post('approve', { requestId })).status, 200);
-
-  now = invitation.expiresAt;
-  await app.restart();
-  host = await app.login();
-  const range = { Range: 'bytes=0-1' };
-  assert.equal((await app.request(mediaUrl, { cookie: visitor, headers: range })).status, 206);
-  assert.equal((await post('end', {})).status, 200);
-  assert.deepEqual(await (await post('join', { token: invitation.token }, '')).json(), { state: 'ended' });
-  assert.deepEqual(await (await app.request(path + '/join', { cookie: visitor })).json(), { state: 'ended' });
-  assert.equal((await app.request(mediaUrl, { cookie: host, headers: range })).status, 410);
-  assert.equal((await app.request(mediaUrl, { cookie: visitor, headers: range })).status, 401);
-  const mediaFile = join(app.dataDir, mediaUrl);
-  await access(mediaFile);
-  const [created, replacement] = await app.submit(host);
-  assert.equal(created, 201);
-  assert.notEqual(replacement.id, room.id);
-
-  now += retentionMs;
-  await app.restart();
-  host = await app.login();
-  assert.equal((await app.request(path, { cookie: host })).status, 404);
-  await assert.rejects(access(mediaFile), { code: 'ENOENT' });
-});
-
-test('ending a room during download cancels the import and frees the queue', async t => {
-  const cancelled = Promise.withResolvers();
-  let attempts = 0;
-  const app = await setup(t, async ({ output, signal }) => {
-    if (++attempts === 1) {
-      try {
-        await setTimeout(2000, undefined, { signal });
-      } catch (error) {
-        cancelled.resolve();
-        throw error;
-      }
-    }
-    await writeFile(output, 'synthetic data');
-    return 5;
-  });
-  const host = await app.login();
-  const [, room] = await app.submit(host);
-  await app.status(host, room.id, 'downloading');
-  const path = '/api/rooms/' + room.id;
-  assert.equal((await app.request(path + '/end', { method: 'POST', body: {}, cookie: host })).status, 200);
-  const [created, replacement] = await app.submit(host);
-  assert.equal(created, 201);
-  await app.status(host, replacement.id, 'ready');
-  await cancelled.promise;
-  await assert.rejects(access(join(app.dataDir, 'media', room.id + '.mp4')), { code: 'ENOENT' });
-});
-
-test('ending a room interrupts a media transfer already in progress', { timeout: 5000 }, async t => {
-  const app = await setup(t, async ({ output }) => {
-    await writeFile(output, 'synthetic data');
-    await truncate(output, 32 * 1024 * 1024);
-    return 5;
-  });
-  const host = await app.login();
-  const [, room] = await app.submit(host);
-  const ready = await app.status(host, room.id, 'ready');
-  const response = await app.request(ready.mediaUrl, { cookie: host, headers: { Range: 'bytes=0-' } });
-  assert.equal(response.status, 206);
-  const media = response.body.getReader();
-  assert.ok((await media.read()).value.length > 0);
-
-  const end = await app.request('/api/rooms/' + room.id + '/end', { method: 'POST', body: {}, cookie: host });
-  assert.equal(end.status, 200);
-  await assert.rejects(async () => {
-    while (!(await media.read()).done) {
-      // Drain only after end, so the server cannot finish streaming before revocation.
-    }
-  }, TypeError);
-});
-
-
-test('only the host directs playback and both players must acknowledge the current target', async t => {
-  let now = 1_000_000;
-  const app = await setup(t, async ({ output }) => {
-    await writeFile(output, 'synthetic media');
-    return 120;
-  }, { now: () => now });
-  const host = await app.login();
-  const [, room] = await app.submit(host);
-  await app.status(host, room.id, 'ready');
-  const path = '/api/rooms/' + room.id + '/';
-  const post = (route, body, cookie = host) =>
-    app.request(path + route, { method: 'POST', body, cookie });
-  const { invitation } = await post('invitation', { action: 'generate' }).then(r => r.json());
-  const joined = await post('join', { token: invitation.token }, '');
-  const { requestId } = await joined.json();
-  const visitor = joined.headers.get('set-cookie').split(';')[0];
-
-  const playerIds = {
-    host: '00000000-0000-4000-8000-000000000001',
-    visitor: '00000000-0000-4000-8000-000000000002',
-  };
-  const send = (role, action, fields, cookie = role === 'host' ? host : visitor) =>
-    post('playback', { role, playerId: playerIds[role], action, ...fields }, cookie);
-
-  assert.equal((await send('visitor', 'observe')).status, 401);
-  assert.equal((await post('approve', { requestId })).status, 200);
-  const initial = await send('host', 'observe').then(r => r.json());
-  const version = { epoch: initial.epoch, version: initial.version };
-  assert.deepEqual(initial.ready, { host: false, visitor: false });
-  assert.equal((await send('host', 'play', version)).status, 409);
-  assert.equal((await send('host', 'seek', { ...version, position: 12 }, visitor)).status, 401);
-  assert.equal((await send('visitor', 'seek', { ...version, position: 12 })).status, 403);
-  for (const action of ['play', 'pause']) assert.equal((await send('visitor', action, version)).status, 403);
-
-  assert.equal((await send('host', 'ready', { ...version, position: 0, claim: true })).status, 200);
-  assert.equal((await send('visitor', 'ready', { ...version, position: 0, claim: true })).status, 200);
-  const start = await send('host', 'play', version).then(r => r.json());
-  assert.ok(start.startsAt > now);
-  const following = await send('visitor', 'observe').then(r => r.json());
-  assert.equal(following.startsAt, start.startsAt);
-  assert.equal(following.version, start.version);
-
-  now = start.startsAt + 500;
-  const seeking = await send('host', 'seek', { ...version, version: start.version, position: 25 }).then(r => r.json());
-  assert.equal(seeking.position, 25);
-  assert.equal(seeking.startsAt, null);
-  assert.deepEqual(seeking.ready, { host: false, visitor: false });
-  const seekVersion = { ...version, version: seeking.version };
-  assert.equal((await send('visitor', 'ready', { ...version, position: 0 })).status, 409);
-  assert.equal((await send('visitor', 'ready', { ...seekVersion, position: 24 })).status, 409);
-  const waiting = await send('host', 'ready', { ...seekVersion, position: 25 }).then(r => r.json());
-  assert.equal(waiting.startsAt, null);
-  const resumed = await send('visitor', 'ready', { ...seekVersion, position: 25 }).then(r => r.json());
-  assert.ok(resumed.startsAt > now);
-
-  now = resumed.startsAt + 750;
-  const paused = await send('host', 'pause', { ...seekVersion, version: resumed.version }).then(r => r.json());
-  assert.equal(paused.position, 25.75);
-  assert.equal(paused.startsAt, null);
-  assert.equal((await send('host', 'seek', { ...seekVersion, position: 95 })).status, 409);
-  const stillPaused = await send('visitor', 'observe').then(r => r.json());
-  assert.equal(stillPaused.position, 25.75);
-  assert.equal(stillPaused.version, paused.version);
-
-  const pausedVersion = { ...version, version: paused.version };
-  await send('host', 'ready', { ...pausedVersion, position: 25.75 });
-  await send('visitor', 'ready', { ...pausedVersion, position: 25.75 });
-  const retryStart = await send('host', 'play', pausedVersion).then(r => r.json());
-  const blocked = await send('visitor', 'blocked', { ...version, version: retryStart.version }).then(r => r.json());
-  assert.equal(blocked.startsAt, null);
-  assert.deepEqual(blocked.blocked, ['visitor']);
-  assert.deepEqual(blocked.ready, { host: false, visitor: false });
-  assert.equal((await send('visitor', 'ready', { ...version, version: retryStart.version, position: 25.75 })).status, 409);
-  const blockedVersion = { ...version, version: blocked.version };
-  await send('host', 'ready', { ...blockedVersion, position: 25.75 });
-  const rearmed = await send('visitor', 'ready', { ...blockedVersion, position: 25.75 }).then(r => r.json());
-  assert.ok(rearmed.startsAt > now);
-  assert.deepEqual(rearmed.blocked, []);
-
-  now = rearmed.startsAt + 250;
-  const playingVersion = { epoch: rearmed.epoch, version: rearmed.version };
-  const buffering = await send('visitor', 'unavailable', {
-    ...playingVersion, reason: 'buffering', position: 25.9,
-  }).then(r => r.json());
-  assert.equal(buffering.position, 25.9);
-  assert.equal(buffering.startsAt, null);
-  assert.equal(buffering.wantsPlay, true);
-  assert.deepEqual(buffering.ready, { host: false, visitor: false });
-  assert.equal(buffering.waiting.visitor, 'buffering');
-
-  // The host can cancel a start even when an interruption beat the pause to the server.
-  const cancel = await send('host', 'pause', playingVersion);
-  assert.equal(cancel.status, 200);
-  const cancelled = await cancel.json();
-  const firstSeek = await send('host', 'seek', { epoch: cancelled.epoch, version: cancelled.version, position: 55 })
-    .then(r => r.json());
-  const firstTarget = { epoch: firstSeek.epoch, version: firstSeek.version, position: 55 };
-  const backgrounded = await send('visitor', 'unavailable', { ...firstTarget, reason: 'background' }).then(r => r.json());
-  assert.equal(backgrounded.waiting.visitor, 'background');
-  assert.equal((await send('visitor', 'ready', firstTarget)).status, 409);
-  const latestSeek = await send('host', 'seek', { epoch: backgrounded.epoch, version: backgrounded.version, position: 70 })
-    .then(r => r.json());
-  assert.equal((await send('host', 'pause', playingVersion)).status, 409);
-  assert.equal((await send('visitor', 'unavailable', { ...playingVersion, reason: 'buffering' })).status, 409);
-  assert.equal((await send('visitor', 'ready', firstTarget)).status, 409);
-  const latest = { epoch: latestSeek.epoch, version: latestSeek.version };
-  await send('host', 'ready', { ...latest, position: 70 });
-  await send('visitor', 'ready', { ...latest, position: 70 });
-  const beforeDisconnect = await send('host', 'play', latest).then(r => r.json());
-  now = beforeDisconnect.startsAt + 500;
-  await send('visitor', 'observe', { ...latest, version: beforeDisconnect.version, position: 70.35 });
-  await send('host', 'observe');
-  now += 3_100;
-  await send('host', 'observe');
-  now += 900;
-  const expired = await send('host', 'observe').then(r => r.json());
-  assert.equal(expired.startsAt, null);
-  assert.equal(expired.wantsPlay, true);
-  assert.equal(expired.ownsSeat, true);
-  assert.deepEqual(expired.ready, { host: false, visitor: false });
-  assert.equal(expired.waiting.visitor, 'connection');
-  assert.equal(expired.position, 70.35);
-  const reconnect = { epoch: expired.epoch, version: expired.version, position: expired.position };
-  await send('host', 'ready', reconnect);
-  const afterDisconnect = await send('visitor', 'ready', reconnect).then(r => r.json());
-  assert.ok(afterDisconnect.startsAt > now);
-
-  const oldVisitorId = playerIds.visitor;
-  playerIds.visitor = '00000000-0000-4000-8000-000000000003';
-  const recovered = await send('visitor', 'recover', { previousPlayerId: oldVisitorId }).then(r => r.json());
-  assert.equal(recovered.ownsSeat, true);
-  assert.equal(recovered.startsAt, null);
-  assert.equal(recovered.position, expired.position);
-  assert.equal(recovered.wantsPlay, true);
-  assert.deepEqual(recovered.ready, { host: false, visitor: false });
-  assert.equal((await post('playback', {
-    ...reconnect, role: 'visitor', playerId: oldVisitorId, action: 'ready',
-  }, visitor)).status, 409);
-  const refreshed = { epoch: recovered.epoch, version: recovered.version, position: recovered.position };
-  await send('host', 'ready', refreshed);
-  const afterRefresh = await send('visitor', 'ready', refreshed).then(r => r.json());
-  assert.ok(afterRefresh.startsAt > now);
-
-  now = afterRefresh.startsAt + 3_000;
-  await send('host', 'observe');
-  await send('visitor', 'observe');
-  now += 3_000;
-  const refreshedVersion = { epoch: afterRefresh.epoch, version: afterRefresh.version };
-  const current = await send('host', 'observe').then(r => r.json());
-  const interrupted = await send('visitor', 'unavailable', {
-    ...refreshedVersion, reason: 'buffering', position: 0,
-  }).then(r => r.json());
-  assert.equal(interrupted.startsAt, null);
-  assert.equal(interrupted.waiting.visitor, 'buffering');
-  assert.ok(interrupted.position >= current.position,
-    'An outlying visitor report must not rewind to the start of the room');
-  assert.ok(Math.abs(interrupted.position - (current.position + 4)) < 0.00001,
-    'A visitor report may only rewind within the recovery window');
-
-  const interruptedVersion = { epoch: interrupted.epoch, version: interrupted.version };
-  await send('host', 'ready', { ...interruptedVersion, position: interrupted.position });
-  const restart = await send('visitor', 'ready', {
-    ...interruptedVersion, position: interrupted.position,
-  }).then(r => r.json());
-  const restartVersion = { epoch: restart.epoch, version: restart.version };
-  now = restart.startsAt + 350;
-  await send('visitor', 'observe', { ...restartVersion, position: interrupted.position + 0.3 });
-  await send('host', 'observe');
-  now += 3_500;
-  const earlyReconnect = await send('visitor', 'unavailable', {
-    ...restartVersion, reason: 'connection', position: interrupted.position + 0.35,
-  }).then(r => r.json());
-  assert.equal(earlyReconnect.position, interrupted.position + 0.35,
-    'A short disconnect must not advance past the frame last seen by the interrupted side');
-
-  const nearEnd = await send('host', 'seek', {
-    epoch: earlyReconnect.epoch, version: earlyReconnect.version, position: 119,
-  }).then(r => r.json());
-  const nearEndTarget = { epoch: nearEnd.epoch, version: nearEnd.version, position: 119 };
-  await send('host', 'ready', nearEndTarget);
-  const finishing = await send('visitor', 'ready', nearEndTarget).then(r => r.json());
-  now = finishing.startsAt + 1_100;
-  const ended = await send('visitor', 'observe').then(r => r.json());
-  assert.equal(ended.ended, true);
-  assert.equal(ended.position, 120);
-  assert.equal(ended.wantsPlay, false);
-  assert.equal(ended.startsAt, null);
-  const endTarget = { epoch: ended.epoch, version: ended.version, position: ended.position };
-  await send('host', 'ready', endTarget);
-  const readyAtEnd = await send('visitor', 'ready', endTarget).then(r => r.json());
-  assert.equal(readyAtEnd.startsAt, null);
-  assert.equal(readyAtEnd.ended, true);
-  const replay = await send('host', 'play', endTarget).then(r => r.json());
-  assert.equal(replay.ended, false);
-  assert.equal(replay.position, 0);
-  assert.equal(replay.wantsPlay, true);
-  assert.equal(replay.startsAt, null, 'Both players must align at zero before starting again');
-  const endpointSeek = await send('host', 'seek', {
-    epoch: replay.epoch, version: replay.version, position: 120,
-  }).then(r => r.json());
-  assert.equal(endpointSeek.ended, false, 'Dragging to the endpoint is not natural completion');
-  const seekBack = await send('host', 'seek', {
-    epoch: endpointSeek.epoch, version: endpointSeek.version, position: 119,
-  }).then(r => r.json());
-  assert.equal(seekBack.position, 119);
-  assert.equal(seekBack.wantsPlay, false);
-});
-
-test('a host pause can follow its committed seek without admitting obsolete or unrelated commands', async t => {
-  const app = await setup(t, async ({ output }) => {
-    await writeFile(output, 'synthetic media');
-    return 120;
-  }, { now: () => 1_000_000 });
-  const host = await app.login();
-  const [, room] = await app.submit(host);
-  await app.status(host, room.id, 'ready');
-  const post = (route, body, cookie = host) =>
-    app.request('/api/rooms/' + room.id + '/' + route, { method: 'POST', body, cookie });
-  const { invitation } = await post('invitation', { action: 'generate' }).then(r => r.json());
-  const joined = await post('join', { token: invitation.token }, '');
-  const { requestId } = await joined.json();
-  const visitor = joined.headers.get('set-cookie').split(';')[0];
-  assert.equal((await post('approve', { requestId })).status, 200);
-
-  const originalHost = '00000000-0000-4000-8000-000000000001';
-  const guest = '00000000-0000-4000-8000-000000000002';
-  const reloadedHost = '00000000-0000-4000-8000-000000000003';
-  const seekId = '00000000-0000-4000-8000-000000000004';
-  const nextSeekId = '00000000-0000-4000-8000-000000000005';
-  const send = (action, fields = {}, playerId = originalHost, role = 'host', cookie = host) =>
-    post('playback', { role, action, playerId, ...fields }, cookie);
-  const { epoch, version } = await send('observe').then(r => r.json());
-  const initial = { epoch, version };
-  assert.equal((await send('ready', { ...initial, position: 0, claim: true })).status, 200);
-  assert.equal((await send('ready', { ...initial, position: 0, claim: true }, guest, 'visitor', visitor)).status, 200);
-  const start = await send('play', initial).then(r => r.json());
-
-  const seek = { epoch, version: start.version, position: 30, seekId };
-  const applied = await send('seek', seek).then(r => r.json());
-  assert.equal(applied.position, 30);
-  assert.equal(applied.wantsPlay, true);
-  const previous = { epoch, version: start.version };
-  const followUp = { ...previous, afterSeekId: seekId };
-  assert.equal((await send('pause', previous)).status, 409);
-  assert.equal((await send('pause', { ...previous, afterSeekId: nextSeekId })).status, 409);
-  assert.equal((await send('pause', { ...followUp, epoch: 'old-room' })).status, 409);
-  assert.equal((await send('pause', followUp, reloadedHost)).status, 409);
-  assert.equal((await send('pause', followUp, originalHost, 'host', visitor)).status, 401);
-  assert.equal((await send('pause', followUp, guest, 'visitor', visitor)).status, 403);
-
-  const afterFirst = { epoch, version: applied.version };
-  const second = await send('seek', { ...afterFirst, position: 45, seekId: nextSeekId }).then(r => r.json());
-  assert.equal(second.position, 45);
-  assert.equal((await send('pause', followUp)).status, 409);
-
-  const recovery = { previousPlayerId: seekId, fallbackPlayerIds: [originalHost] };
-  assert.equal((await send('recover', { ...recovery, fallbackPlayerIds: ['not-a-player'] }, reloadedHost)).status, 400);
-  assert.equal((await send('recover', { ...recovery, fallbackPlayerIds: originalHost }, reloadedHost)).status, 400);
-  assert.equal((await send('recover', recovery, reloadedHost, 'host', visitor)).status, 401);
-  assert.equal((await send('recover', recovery, reloadedHost, 'visitor', visitor)).status, 409);
-  const recovered = await send('recover', recovery, reloadedHost).then(r => r.json());
-  assert.equal(recovered.ownsSeat, true);
-  assert.equal((await send('recover', recovery, reloadedHost)).status, 200);
-  assert.equal((await send('recover', recovery, seekId)).status, 409);
-  assert.equal((await send('pause', { ...afterFirst, afterSeekId: nextSeekId })).status, 409);
-  const target = { epoch, version: recovered.version, position: 45 };
-  assert.equal((await send('ready', target, reloadedHost)).status, 200);
-  const scheduled = await send('ready', target, guest, 'visitor', visitor).then(r => r.json());
-  assert.ok(scheduled.startsAt > 1_000_000);
-
-  const latest = { ...afterFirst, afterSeekId: nextSeekId };
-  const response = await send('pause', latest, reloadedHost);
-  assert.equal(response.status, 200);
-  const paused = await response.json();
-  assert.equal(paused.wantsPlay, false);
-  assert.equal(paused.startsAt, null);
-  assert.equal(paused.position, 45);
-  assert.equal((await send('pause', latest, reloadedHost)).status, 409);
-  assert.equal((await send('ready', target, guest, 'visitor', visitor)).status, 409);
-});
-
-
-test('only a later generation in the authorized recovery lineage can take the seat', async t => {
-  const app = await setup(t, async ({ output }) => {
-    await writeFile(output, 'synthetic media');
-    return 120;
-  });
-  const cookie = await app.login();
-  const [, room] = await app.submit(cookie);
-  await app.status(cookie, room.id, 'ready');
-  const post = (body, hostCookie = cookie) =>
-    app.request('/api/rooms/' + room.id + '/playback', { method: 'POST', body: { role: 'host', ...body }, cookie: hostCookie });
-  const first = randomUUID();
-  const second = randomUUID();
-  const third = randomUUID();
-  const { epoch, version } = await post({ action: 'observe', playerId: first }).then(r => r.json());
-  assert.equal((await post({ action: 'ready', playerId: first, epoch, version, position: 0, claim: true })).status, 200);
-  const recover = { action: 'recover', playerId: second, recoveryId: first, recoveryGeneration: 10 };
-  assert.equal((await post(recover, '')).status, 401);
-  assert.equal((await post({ ...recover, recoveryId: randomUUID() })).status, 409);
-  assert.equal((await post({ ...recover, recoveryGeneration: 0 })).status, 400);
-  assert.equal((await post({ ...recover, recoveryGeneration: 1.5 })).status, 400);
-  assert.equal((await post(recover)).status, 200);
-  assert.equal((await post(recover)).status, 200);
-  assert.equal((await post({ ...recover, recoveryGeneration: 9 })).status, 409);
-  assert.equal((await post({ ...recover, playerId: third })).status, 409);
-  assert.equal((await post({ ...recover, playerId: third, recoveryGeneration: 11 })).status, 200);
-  assert.equal((await post(recover)).status, 409);
-  const reply = await post({ action: 'observe', playerId: third });
-  assert.equal((await reply.json()).ownsSeat, true);
 });

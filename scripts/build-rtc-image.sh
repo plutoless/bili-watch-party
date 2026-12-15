@@ -32,13 +32,13 @@ docker=(docker --host unix:///var/run/docker.sock)
 
 phase=source-archive
 mkdir -p "$work/source" "$work/bootstrap" "$work/app"
-git archive "$release" -- package.json package-lock.json src public native/opening/startup-profile.mjs \
+git archive "$release" -- package.json package-lock.json src public web scripts/build-web.js native/opening/startup-profile.mjs \
   native/rtc/inputs native/rtc/recipe native/rtc/Dockerfile.app |
   tar --extract --no-same-owner --same-permissions --directory "$work/source"
 rtc="$work/source/native/rtc"
 recipe="$rtc/recipe"
 input="$rtc/inputs"
-for path in package.json package-lock.json src public native/opening; do
+for path in package.json package-lock.json src public web scripts/build-web.js native/opening; do
   mkdir -p "$work/app/$(dirname "$path")"
   cp -pR "$work/source/$path" "$work/app/$path"
 done

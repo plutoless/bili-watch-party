@@ -147,7 +147,7 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
     VERCEL_ORG_ID: 'team_fixture', VERCEL_PROJECT_ID: 'prj_fixture', VERCEL_TOKEN: 'synthetic-vercel-token',
     VERCEL_AUTOMATION_BYPASS_SECRET: '',
   };
-  writeFileSync(stateFile, JSON.stringify({ pages: {}, players: {} }));
+  writeFileSync(stateFile, JSON.stringify({ pages: {}, styles: {} }));
   const readState = () => JSON.parse(readFileSync(stateFile, 'utf8'));
   const reader = { GHCR_PULL_USERNAME: 'fixture-reader', GHCR_PULL_TOKEN: 'ghp_FixtureReaderToken0123456789' };
   function release(sha, failure, expected, variables = {}) {
@@ -181,12 +181,12 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   assert.deepEqual(release(first, 'host-key', /主机密钥校验失败/).stages, ['ssh-offline']);
   assert.deepEqual(release(first, 'ssh-offline', /SSH 不可达/).stages, ['ssh-offline']);
   assert.deepEqual(release(first, 'web-build', /网页构建失败/).stages, ['ssh-offline', 'web-build']);
-  assert.equal(release(first, 'missing-player-build', /产物缺少播放器脚本/).backend, undefined);
+  assert.equal(release(first, 'missing-style-build', /产物缺少网页样式/).backend, undefined);
   assert.equal(release(first, 'missing-rtc-build', /产物缺少 React 入口或 RTC 脚本/).backend, undefined);
   assert.equal(release(first, 'stage-web', /候选网页部署失败/).backend, undefined);
   assert.equal(release(first, 'stage-https', /候选网页 HTTPS/).backend, undefined);
   assert.equal(release(first, 'stage-pair', /候选网页 HTTPS/).backend, undefined);
-  assert.equal(release(first, 'stage-player', /候选网页 HTTPS/).backend, undefined);
+  assert.equal(release(first, 'stage-style', /候选网页 HTTPS/).backend, undefined);
   assert.equal(release(first, 'stage-rtc', /候选网页 HTTPS/).backend, undefined);
   assert.equal(release(first, 'candidate-project', /候选网页不属于配置的项目/).backend, undefined);
   assert.equal(release(first, '', /Missing or mismatched CI App publication/, { BILI_APP_PUBLICATION: '{}' }).backend, undefined);
@@ -202,6 +202,10 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   assert.equal(state.liveId, 'dpl_' + first);
   assert.equal(state.backend, first);
   assert.equal(state.r2EnvFile, null);
+  const inventory = JSON.parse(readFileSync(join(state.backendDir, '.release-inventory.json'), 'utf8'));
+  for (const input of ['web/src/main.tsx', 'scripts/build-web.js', 'scripts/release_cleanup.py']) {
+    assert.equal(inventory[input], git('hash-object', join(state.backendDir, input)), input);
+  }
   assert.ok(state.stages.indexOf('backend-https') < state.stages.indexOf('promote'));
 
   const second = advance();
@@ -219,7 +223,7 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
     assert.equal(staged.liveId, failure === 'alias-drift' ? 'dpl_foreign' : state.liveId);
     assert.equal(staged.stages.includes('stage-web'), failure !== 'wrong-predecessor');
     assert.ok(staged.stages.every(step => ['web-build', 'stage-web', 'stage-https', 'stage-pair',
-      'stage-player', 'candidate-project'].includes(step)), JSON.stringify(staged.stages));
+      'stage-style', 'candidate-project'].includes(step)), JSON.stringify(staged.stages));
   }
   writeFileSync(stateFile, JSON.stringify(state));
   const custom = { DEPLOY_SSH_PORT: '2222', DEPLOY_SSH_KNOWN_HOSTS: '[ssh.fixture.test]:2222 ' + hostKey };
@@ -563,7 +567,7 @@ test('interrupted RTC deployment stops and a later approved release can proceed'
   const web = digit => ({ id: 'dpl_' + sha(digit), release: sha(digit), project, origin });
   const page = digit => '<meta name="watch-release" content="' + sha(digit) + '">';
   const initial = { backend: sha('1'), liveId: web('1').id, candidate: page('2'), pages: { [web('1').id]: page('1') },
-    players: {}, candidatePlayer: '', stages: ['backend-https'], retained: prior, containers: prior };
+    styles: {}, candidateStyle: '', stages: ['backend-https'], retained: prior, containers: prior };
   const config = JSON.stringify({ volumes: { rooms: { name: 'fixture-rooms' }, tls: { name: 'fixture-tls' } },
     services: { app: { image: prior.app.Image, environment: {
       RELEASE_SHA: sha('1'), BILI_RTC_RUNTIME: 'owned', BILI_RTC_RUNTIME_SHA256: manifest, HOST_PASSWORD: 'a$$b',

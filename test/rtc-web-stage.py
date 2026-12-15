@@ -61,7 +61,7 @@ from rtc_pair_recovery import VercelPair
 site = dict(project="prj_fixture", origin="https://web.example.org")
 prior = dict(site, id="dpl_before", release="b"*40)
 candidate = dict(site, id="dpl_new", release=head)
-hashes = {"index.html", "xgplayer.js", "assets/entry-a.js", "assets/room-rtc-b.js"}
+hashes = {"index.html", "style.css", "assets/entry-a.js", "assets/room-rtc-b.js"}
 for case in ("success", "stale", "receipt", "alias", "candidate"):
     with tempfile.TemporaryDirectory() as scratch:
         root = Path(scratch)

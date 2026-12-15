@@ -1,3 +1,13 @@
+FROM node:24-bookworm-slim AS frontend
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci --include=dev --no-audit --no-fund
+COPY web ./web
+COPY public ./public
+COPY scripts/build-web.js ./scripts/build-web.js
+COPY src/rtc-web.js ./src/rtc-web.js
+RUN npm run build:web:local
+
 FROM node:24-bookworm-slim
 
 RUN apt-get update \
@@ -9,7 +19,7 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund
 COPY src ./src
-COPY public ./public
+COPY --from=frontend /app/dist-local ./dist-local
 COPY native/opening/startup-profile.mjs ./native/opening/startup-profile.mjs
 USER node
 ENV DATA_DIR=/data

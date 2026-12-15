@@ -94,7 +94,7 @@ Keep temporary references out of tracked docs.
   Ready events.
 - Run Chromium tests only when the project owner explicitly requests Chromium
   for the current work. This includes mixed-engine checks and any script that
-  launches Chromium, including the existing `npm run test:browser` command.
+  launches Chromium, including external acceptance harnesses.
   Record deferred Chromium coverage when an acceptance checklist calls for it.
 - Use a matching real mobile device only when an acceptance check depends on
   mobile browser behavior that requires the device. Name that behavior in the

@@ -23,7 +23,7 @@ ssh_command=(ssh -F /dev/null -T -p 22 -i "$work/key" -o BatchMode=yes -o Identi
 
 # Match the release App's Docker inputs and add only the two reviewed native trees.
 git -c tar.umask=0022 archive --format=tar "$GITHUB_SHA" -- Dockerfile .dockerignore package.json package-lock.json \
-  src public native/opening/startup-profile.mjs native/rtc/inputs native/rtc/recipe \
+  src public web scripts/build-web.js native/opening/startup-profile.mjs native/rtc/inputs native/rtc/recipe \
   >"$work/source.tar" 2>/dev/null || fail source-archive
 (( $(wc -c <"$work/source.tar") <= 1048576 )) || fail source-size
 archive=$(sha256sum "$work/source.tar")

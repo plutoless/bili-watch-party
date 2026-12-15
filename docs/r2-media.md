@@ -1,4 +1,6 @@
-# Public media on Cloudflare R2
+# Historical R2 media deployments
+
+Fresh installations keep Room sources private for the RTC publisher. Use the matching historical checkout for these procedures. The final pre-retirement version of the guide and its fixtures is available at [af002e5](https://github.com/plutoless/bili-watch-party/tree/af002e570ee51908fe2002febb2b061582339e7a).
 
 With R2 enabled, FFmpeg copies public Bilibili H.264 and AAC tracks into a fast-start MP4. Browsers request ranges directly from the media domain. Room access, invitations and playback controls still use backend sessions. Anyone holding the public media URL can play it until the object is deleted, even after the Room ends. Room records, credentials, source tracks and temporary files remain on the backend.
 
@@ -68,7 +70,7 @@ Public media plays at normal speed with seek correction for large drift; repeate
 
 The isolated R2 fixture uses three HTTPS origins for the pre-Pairing webpage, the backend's real import and session routes, and loopback object storage. Synthetic mode generates separate audio and video tracks and checks the actual FFmpeg remux with FFprobe.
 
-Use `npm ci` and `npm test` for routine checks. Desktop WebKit is the default for browser acceptance. The following harness runs both Chromium and WebKit and requires the project owner's explicit request to use Chromium for the current work. Set `LEGACY_WEB_SOURCE` to the absolute path of the installed pre-Pairing checkout described in the split-deployment guide. The harness builds that checkout to exercise ordinary Room creation. [Validation rules](../AGENTS.md#validation) · [Legacy invitation harness](split-deployment.md#legacy-invitation-harness)
+Use `npm ci` and `npm test` for routine checks. Desktop WebKit is the default for browser acceptance. The harness at `af002e5` runs both Chromium and WebKit and requires the project owner's explicit request to use Chromium for the current work. Set `LEGACY_WEB_SOURCE` to the absolute path of the installed pre-Pairing checkout described in the split-deployment guide. The harness builds that checkout to exercise ordinary Room creation. [Validation rules](../AGENTS.md#validation) · [Legacy invitation harness](https://github.com/plutoless/bili-watch-party/blob/af002e570ee51908fe2002febb2b061582339e7a/docs/split-deployment.md#legacy-invitation-harness)
 
 ```sh
 npx playwright install chromium webkit
@@ -83,7 +85,7 @@ The split HTTPS and R2 fixtures cover session-protected local media, anonymous d
 
 Use approved Vercel, Vultr and dedicated R2 resources for live acceptance. Verify the deployed revisions, then limit changes to the new test Room and its imported object. Inject faults in isolation or scope them to that upload.
 
-For manual `POST /api/rooms` acceptance, serve the explicitly built pre-Pairing frontend from the approved test web origin. Run `npm run build:web` from that historical checkout with the intended `API_ORIGIN` and `MEDIA_ORIGIN`. Both homepages in the current checkout, including the one selected by `build:web:legacy`, create paired Rooms through `POST /api/paired-rooms`. [Legacy build recipe](split-deployment.md#legacy-invitation-harness)
+For manual `POST /api/rooms` acceptance, serve the explicitly built pre-Pairing frontend from the approved test web origin. Run `npm run build:web` from that historical checkout with the intended `API_ORIGIN` and `MEDIA_ORIGIN`. Both homepages at `af002e5`, including the one selected by `build:web:legacy`, create paired Rooms through `POST /api/paired-rooms`. [Legacy build recipe](https://github.com/plutoless/bili-watch-party/blob/af002e570ee51908fe2002febb2b061582339e7a/docs/split-deployment.md#legacy-invitation-harness)
 
 On a shared deployment, reserve a public Bilibili video and part for this run. Rooms are deduplicated by normalized BV ID and part. Open the browser network inspector before clicking the create-and-import button, submit once, and check the `POST /api/rooms` response. A `201` starts a new import. Match its Room ID to the page and record that it belongs to this run before sharing or replacing invitations, approving a guest, retrying or repeating an import, deleting media, or ending the Room. A `200` reuses a Room. Stop and leave the Room if the response is `200` or if ownership is uncertain.
 

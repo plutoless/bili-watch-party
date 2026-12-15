@@ -20,17 +20,17 @@ DIGEST = "sha256:" + SHA256_HEX
 REFERENCE_HASH = re.compile(rf"(?<![0-9a-f])(?:{SHA256_HEX}|{SHA})(?![0-9a-f])")
 ATTEMPT = re.compile(SHA + r"\.[A-Za-z0-9]{8}")
 INVENTORY = ".release-inventory.json"
-# Match historical git archive inputs. Extra or modified files keep the entire directory.
-ARCHIVED = ["Dockerfile", ".dockerignore", "compose.yaml", "compose.release.yaml", "compose.rtc.yaml",
+# Unmarked historical archives predate the React build inputs.
+HISTORICAL_ARCHIVE_PATHS = ["Dockerfile", ".dockerignore", "compose.yaml", "compose.release.yaml", "compose.rtc.yaml",
             "compose.rtc.registry.yaml", "compose.rtc.release.yaml", "compose.rtc.rollback.yaml", "Caddyfile",
             "package.json", "package-lock.json", "src", "public", "native/opening/startup-profile.mjs",
             "scripts/deploy-backend.sh", "scripts/deploy-rtc-gate.sh", "scripts/release_space.py", "scripts/release_cleanup.py", "scripts/release-compose.sh"]
 
 
-def git_inventory(repo, sha):
+def git_inventory(repo, sha, paths=HISTORICAL_ARCHIVE_PATHS):
     if not re.fullmatch(SHA, sha):
         raise ValueError("Invalid release revision")
-    rows = subprocess.check_output(["git", "-C", repo, "ls-tree", "-rz", sha, "--", *ARCHIVED])
+    rows = subprocess.check_output(["git", "-C", repo, "ls-tree", "-rz", sha, "--", *paths])
     result = {}
     for row in rows.split(b"\0")[:-1]:
         meta, name = row.decode().split("\t", 1)
@@ -416,11 +416,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--history", type=Path, help="Trusted local repository containing historical release commits")
     parser.add_argument("--inventory", metavar="SHA", help="Write the CI archive inventory for one release")
+    parser.add_argument("--archive-paths", nargs="+", default=HISTORICAL_ARCHIVE_PATHS,
+                        help="Git paths passed to the release archive command")
     parser.add_argument("--expected-release", metavar="SHA")
     args = parser.parse_args()
     try:
         if args.inventory:
-            print(json.dumps(git_inventory(".", args.inventory), separators=(",", ":")))
+            print(json.dumps(git_inventory(".", args.inventory, args.archive_paths), separators=(",", ":")))
         else:
             if not args.expected_release or not re.fullmatch(SHA, args.expected_release):
                 parser.error("--expected-release requires the healthy deployed SHA")
