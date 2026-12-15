@@ -7,8 +7,9 @@ import './room-presentation.css';
 
 type Control = 'enabled' | 'disabled';
 type OpeningActions = { confirm?: Control; allow?: Control };
-type HostActions = { resume?: Control; cancel?: Control; retry?: Control; play?: Control; pause?: Control; seek?: Control; end?: Control };
-export type RoomAction = keyof (OpeningActions & HostActions) | 'takeover';
+type PlaybackActions = { play?: Control; pause?: Control; seek?: Control };
+type HostActions = { resume?: Control; cancel?: Control; retry?: Control; end?: Control };
+export type RoomAction = keyof (OpeningActions & PlaybackActions & HostActions) | 'takeover';
 
 type RoomStatus = 'queued' | 'downloading' | 'preparing' | 'publishing' | 'ready' | 'failed' | 'media-expired';
 type TerminalStatus = 'occupied' | 'unauthorized' | 'superseded' | 'missing' | 'ended' | 'ending' |
@@ -35,8 +36,8 @@ type RoomPhase =
   | { phase: 'parking'; status: 'parking' }
   | { phase: 'parked'; status: 'parked' };
 type RoomAccess =
-  | { role: 'host'; actions: OpeningActions & HostActions }
-  | { role: 'guest'; actions: OpeningActions & Pick<HostActions, 'play' | 'pause' | 'seek'> & Partial<Record<'resume' | 'cancel' | 'retry' | 'end', never>> };
+  | { role: 'host'; actions: OpeningActions & PlaybackActions & HostActions }
+  | { role: 'guest'; actions: OpeningActions & PlaybackActions & Partial<Record<keyof HostActions, never>> };
 
 export type RoomView = (RoomCopy & RoomPhase & RoomAccess)
   | { phase: 'terminal'; status: TerminalStatus; label: string; title: string; role?: Role; error?: string }

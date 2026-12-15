@@ -381,9 +381,9 @@ test('paused RTC rejoin authorizes locally and keeps the receiver through Play',
   await turn();
   await client.tick();
   assert.match(client.requests[1].path, /\/presence$/);
-  await client.reply(1, { ...room, playback });
+  await client.reply(1, { ...room, playback: { ...playback, control: { ...playback.control, failure: 'refused' } } });
   assert.equal(client.view.label, '已暂停');
-  assert.equal(client.view.feedback, '');
+  assert.equal(client.view.feedback, '播放操作未执行。');
   assert.equal(attached.length, 1);
   autoplay.reject(new DOMException('Playback gesture required', 'NotAllowedError'));
   await turn();

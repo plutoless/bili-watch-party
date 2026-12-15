@@ -86,21 +86,31 @@ test('mounted React Room presents changing video frames and plays the selected a
     proof: randomUUID(), rtc: { publisher: 21, uid: 22 },
   };
   let phase = 'waiting';
+  let position = 0;
+  let controlRevision = randomUUID();
   await page.route(app.localOrigin + '/api/rooms/' + roomId + '/*', route => {
-    const { action } = route.request().postDataJSON();
+    const body = route.request().postDataJSON();
+    const { action } = body;
+    if (['play', 'pause', 'seek'].includes(action)) {
+      assert.equal(body.controlRevision, controlRevision);
+      controlRevision = randomUUID();
+      if (action === 'seek') position = body.position;
+      else phase = action === 'pause' ? 'paused' : 'playing';
+    }
     if (action === 'confirm') phase = 'receiving';
     if (action === 'ready') phase = 'playing';
     return route.fulfill({ json: {
-      id: roomId, attempt: 1, role: 'host', status: 'ready', binding, title: 'Synthetic film',
+      id: roomId, attempt: 1, role: 'guest', status: 'ready', binding, duration: 30, title: 'Synthetic film',
       presence: { host: true, guest: true },
       playback: {
-        phase, revision, publication, seats: { host: phase === 'waiting' ? 'idle' : 'confirmed', guest: 'ready' },
+        phase, revision, publication, seats: { guest: phase === 'waiting' ? 'idle' : 'confirmed', host: 'ready' },
+        ...(['playing', 'paused'].includes(phase) && { control: { revision: controlRevision, position } }),
         ...(phase !== 'waiting' && { receiver, receiving: true }),
       },
     } });
   });
   await page.goto(app.localOrigin + '/rooms/' + roomId);
-  const start = page.getByRole('button', { name: '开始一起看' });
+  const start = page.getByRole('button', { name: '加入观看' });
   await start.waitFor();
   const assets = await readdir(new URL('../dist-local/assets/', import.meta.url));
   const rtcChunks = assets.filter(name => /^room-rtc-.*\.js$/.test(name));
@@ -140,5 +150,14 @@ test('mounted React Room presents changing video frames and plays the selected a
       source.audio?.paused === false && !source.audio.muted && source.audio.volume > 0,
   }), [source, player]);
   assert.deepEqual(playback, { displayedTrack: true, selectedAudio: true, playingAudio: true });
+  await page.getByRole('button', { name: '暂停', exact: true }).click();
+  await page.locator('#status[data-status="paused"]').waitFor();
+  await page.getByRole('button', { name: '跳转播放进度' }).click();
+  await page.getByRole('slider').fill('12');
+  await page.getByRole('button', { name: '跳到 00:12' }).click();
+  await page.locator('.player-bar .time').filter({ hasText: '00:12' }).waitFor();
+  await page.getByRole('button', { name: '播放', exact: true }).click();
+  await page.locator('#status[data-status="playing"]').waitFor();
+  assert.equal(await page.getByRole('button', { name: '结束房间' }).count(), 0);
   t.diagnostic('Desktop WebKit ' + browser.version() + ': mounted video advanced from red to blue; receiver audio element played the generated track.');
 });

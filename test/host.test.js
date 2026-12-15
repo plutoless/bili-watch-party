@@ -401,8 +401,6 @@ test('RTC reentry replaces either receiver on the same publication and fences ob
   assert.equal(r.rtcMedia.publications.length, 1);
   assert.equal(pub.releases, 1);
   assert.equal(pub.retirements, 0);
-
-
 });
 
 async function releaseControlledRoom(t, { enabled = true, retireExactly, privateStore } = {}) {
@@ -1130,8 +1128,7 @@ test('RTC decoded AAC overlap reaches both Room seats through profile custody', 
     import assert from 'node:assert/strict';
     import { readSync } from 'node:fs';
     export function prepareProfile({ input, records, profile }) {
-      const roleToken = link => link.split('#')[1];
-const source = Buffer.alloc(24);
+      const source = Buffer.alloc(24);
       assert.equal(readSync(input.sourceFd, source, 0, source.length, 0), source.length);
       assert.equal(source.toString(), 'private synthetic source');
       assert.deepEqual(records.map(({ kind, pts }) => [kind, pts]), [['V', 0], ['A', 0]]);
