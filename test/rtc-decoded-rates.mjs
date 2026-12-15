@@ -59,7 +59,17 @@ const runtime = await loadPackagedRtcRuntime(env, {
     return child;
   },
 });
-const media = createRtcMedia(configuredAgoraRtc(env, runtime));
+let pendingRenewal;
+const media = createRtcMedia(configuredAgoraRtc(env, runtime), {
+  schedule(callback, delay) {
+    if (delay >= 3_600_000) {
+      pendingRenewal = callback;
+      return () => { if (pendingRenewal === callback) pendingRenewal = undefined; };
+    }
+    const timer = setTimeout(callback, delay);
+    return () => clearTimeout(timer);
+  },
+});
 async function preparePlayback(mediaPath, startPosition, expected) {
   const primed = Promise.withResolvers();
   onPrimed = primed.resolve;
@@ -101,6 +111,18 @@ async function checkControls(mediaPath, duration = 1) {
       const result = await publication.controls.execute(operation, () => true);
       assert.equal(result.outcome, 'applied', action);
       assert.equal(result.playing, playing, action);
+      if (duration > 1 && action === 'pause') {
+        stage = 'native token renewal';
+        assert.equal(typeof pendingRenewal, 'function');
+        const renew = pendingRenewal;
+        pendingRenewal = undefined;
+        await renew();
+        // The witness owns a real SDK object with synthetic connection callbacks.
+        // Both SDK responses are distinguishable from transport loss or a timeout.
+        assert.ok(publication.renewalFailed || pendingRenewal);
+        console.log(duration, 's paused renewal:', publication.renewalFailed ?
+          'SDK refused token on the offline connection; original grant retained' : 'SDK accepted replacement locally');
+      }
       if (action === 'seek') {
         assert.equal(result.position, duration - 0.5);
         publication.controls.acknowledgeSeek(operation);
@@ -144,7 +166,7 @@ async function check(rate, secondPTS) {
   const prepare = (rows, target) => startRtcProfile({ input: { ...input, target }, records: rows,
     artifacts, profile: manifest.profile, duration: 1 }).result;
   if (secondPTS === undefined) {
-    await assert.rejects(prepare(records), { code: 'unsupported-source' });
+    await assert.rejects(prepare(records), { code: 'unsupported-source', reason: 'frame-rate', observed: { frameRate: rate } });
     console.log(rate, 'unsupported-source');
   } else {
     const opening = await prepare(records);
@@ -186,7 +208,7 @@ try {
     const dir = await mkdtemp(join(directory, 'part-'));
     try {
       const began = performance.now();
-      const { output } = await syntheticImport(dir, row)();
+      const { output } = await syntheticImport(dir, row);
       const imported = performance.now();
       await preparePlayback(output, 0);
       const primed = performance.now();
@@ -216,6 +238,11 @@ try {
   execFileSync('/usr/bin/ffmpeg', ['-nostdin', '-v', 'error', '-i', original, '-itsoffset', '0.5',
     '-i', original, '-map', '0:v', '-map', '1:a', '-c', 'copy', lateAudio]);
   await preparePlayback(lateAudio, 0, { code: 'unsupported-source' });
+  const wrongGeometry = join(directory, 'source-geometry.mp4');
+  execFileSync('ffmpeg', ['-v', 'error', '-i', original, '-vf', 'scale=640:480,setsar=1',
+    '-c:v', 'libx264', '-threads:v', '1', '-bf', '0', '-c:a', 'copy', wrongGeometry]);
+  await preparePlayback(wrongGeometry, 0, { code: 'unsupported-source', reason: 'resolution',
+    observed: { width: 640, height: 480 } });
   const unreadable = join(directory, 'invalid.mp4');
   await writeFile(unreadable, 'synthetic unreadable input');
   await preparePlayback(unreadable, 0, error => !error.code);

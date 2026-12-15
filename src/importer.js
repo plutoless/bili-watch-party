@@ -20,9 +20,9 @@ const failures = {
   access: ['B 站未开放此视频的公开访问。请在未登录的浏览器中确认可看正片，或换一条公开链接。', true],
   'missing-tracks': ['该分 P 没有可用的完整音轨和画面。', false],
   format: ['该视频未提供完整、兼容的音画。请选择能公开播放的普通投稿。', false],
-  limit: ['视频超出导入大小上限。请换一个较短的视频。', false],
+  limit: ['视频文件超出导入大小上限。', false],
   network: ['暂时无法从 B 站获取视频。请稍后在此房间重试。', true],
-  processing: ['视频准备失败。请检查服务端 FFmpeg、FFprobe 和磁盘空间，然后重试。', true],
+  processing: ['视频准备未完成，暂时无法确认原因。请稍后重试。', true],
   publication: ['暂时无法发布视频。请检查 R2 写入和公开媒体域设置，然后重试。', true],
   'media-expired': ['公开视频已过期。房主可以重新导入。', true],
   interrupted: ['导入因服务重启而中断。请在此房间重试。', true],
@@ -226,7 +226,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
       '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-threads:v', '2', '-preset', 'veryfast', '-crf', '23', '-bf', '0'];
     const audioArgs = audio.codec_name === 'aac' && audio.start_pts === 0 ? ['-c:a', 'copy'] :
       ['-af', 'aresample=48000:async=1:first_pts=0', '-c:a', 'aac'];
-    await run(ffmpeg, ['-nostdin', '-v', 'error', '-copyts', '-filter_threads', '1',
+    await run(ffmpeg, ['-nostdin', '-v', 'error', '-xerror', '-copyts', '-filter_threads', '1',
       ...input(videoFile), ...(audioFile === videoFile ? [] : input(audioFile)),
       '-map', '0:v:0', '-map', audioFile === videoFile ? '0:a:0' : '1:a:0',
       ...(directVideo(video) ? ['-c:v', 'copy'] : encode), ...audioArgs, '-movflags', '+faststart',
@@ -268,36 +268,40 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
 
     const videoFile = join(workDir, 'video.m4s');
     const audioFile = join(workDir, 'audio.m4s');
-    async function select(tracks, path, type) {
-      let failure;
+    async function* candidates(tracks, path, type) {
       for (const track of tracks) {
         signal.throwIfAborted();
         try {
           await download(track, path, referer, signal);
           const stream = (await streams(path, signal)).find(stream => stream.codec_type === type);
-          if (Number(stream?.duration) > 0 && Number(stream.duration) >= duration - 2) return stream;
-          throw new ImportError('missing-tracks');
+          if (!(Number(stream?.duration) > 0) || Number(stream.duration) < duration - 2) throw new ImportError('missing-tracks');
+          yield stream;
         } catch (error) {
           signal.throwIfAborted();
-          if (!(error instanceof ImportError)) {
-            failure = new ImportError('processing');
-            continue;
-          }
-          if (error.code === 'processing') throw error;
-          if (!failure || error.retryable) failure = error;
+          record(error);
         }
       }
-      throw failure;
     }
-    try {
-      const video = await select(videos, videoFile, 'video');
-      const audio = await select(audios, audioFile, 'audio');
-      update({ status: 'preparing' });
-      return await prepare(video, audio, videoFile, audioFile, output, duration, signal);
-    } catch (error) {
-      if (error instanceof ImportError) throw error;
-      throw new ImportError('processing');
+
+    let failure;
+    function record(error) {
+      const next = error instanceof ImportError ? error : new ImportError('processing');
+      if (!failure || !failure.retryable && next.retryable) failure = next;
     }
+    for await (const video of candidates(videos, videoFile, 'video')) {
+      for await (const audio of candidates(audios, audioFile, 'audio')) {
+        update({ status: 'preparing' });
+        try {
+          return await prepare(video, audio, videoFile, audioFile, output, duration, signal);
+        } catch (error) {
+          signal.throwIfAborted();
+          if (['ENOSPC', 'EACCES', 'EROFS', 'ENOENT'].includes(error.code)) throw new ImportError('processing');
+          record(error);
+          await rm(output, { force: true });
+        }
+      }
+    }
+    throw failure ?? new ImportError('missing-tracks');
   }
   return Object.assign(importVideo, { prepareCached });
 }

@@ -13,6 +13,7 @@ import { createDetachedOpeningOwner } from '../src/detached-opening-owner.js';
 import { createImporter, ImportError } from '../src/importer.js';
 import { openingSourceIdentity } from '../src/opening-native.js';
 import { startRtcProfile } from '../src/rtc-profile.js';
+import { publicTracks } from './public-bv-fixtures.mjs';
 import { startServer } from '../src/server.js';
 
 const roleToken = link => link.split('#')[1];
@@ -87,6 +88,11 @@ function openingMedia(retireExactly, controls) {
           const deferred = publication.nextBinding;
           publication.nextBinding = undefined;
           return deferred ? deferred.promise.then(() => binding) : binding;
+        },
+        renewAudience(role, binding, current) {
+          assert.ok(current());
+          assert.equal(binding, credentials.get(role));
+          return 'renewed-for-' + role;
         },
         verify(role, binding, proof) {
           return request.isCurrent() && credentials.get(role) === binding && binding.proof === proof;
@@ -451,6 +457,10 @@ for (const role of ['host', 'guest']) {
     pause.reply.resolve({ operation: pause.operation, outcome: 'applied', position: 7, playing: false });
     const next = await r.open(role, r[role], page);
     assert.notEqual(next.binding, original);
+    const renew = r.report(next.playback.receiver, 'renew');
+    assert.equal((await r.command(role, 'renew', { ...renew, binding: original })).status, 409);
+    assert.deepEqual(await (await r.command(role, 'renew', renew)).json(), { token: 'renewed-for-' + role });
+    assert.equal((await r.command(peer, 'renew', renew)).status, 409);
     assert.equal(next.playback.phase, 'paused');
     assert.equal(next.playback.control.position, 7);
     assert.equal(next.playback.publication, other.publication);
@@ -1690,4 +1700,39 @@ console.log(JSON.stringify({ streams: [{ codec_type: process.argv.some(arg => ar
   assert.deepEqual(attempted, ['/partial', '/truncated', '/video', '/audio']);
   assert.equal(await readFile(join(workDir, 'video.m4s'), 'utf8'), 'abcd');
   assert.equal(await readFile(join(workDir, 'audio.m4s'), 'utf8'), 'xyz');
+});
+
+test('public part conversion is shared by concurrent Rooms and a new Room after restart', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'room-dash-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const { importer, downloads } = publicTracks(dir, ['portrait', '480x852', '25']);
+  const media = openingMedia();
+  const app = await setup(t, importer, { rtcMedia: media });
+  const create = async () => (await app.create(source + '?p=2'))[1];
+  const rooms = await Promise.all([create(), create()]);
+  const ready = room => app.status(roleToken(room.managementLink), room.id, 'ready');
+  await Promise.all(rooms.map(ready));
+  assert.deepEqual(downloads, ['/selected-video', '/selected-audio']);
+  await app.restart();
+  rooms.push(await create());
+  await ready(rooms[2]);
+  for (const room of rooms) {
+    const url = '/api/rooms/' + room.id;
+    for (const link of [room.managementLink, room.viewingLink]) {
+      const token = roleToken(link);
+      const state = await (await post(app, url + '/open', token,
+        { tabId: randomUUID(), pageId: randomUUID(), generation: 1 })).json();
+      const result = await post(app, url + '/playback', token,
+        { action: 'confirm', revision: state.playback.revision, binding: state.binding });
+      assert.equal(result.status, 200);
+      assert.equal((await result.json()).playback.error, undefined);
+    }
+    const pub = media.publications.at(-1);
+    pub.prepared.resolve();
+    assert.equal(pub.request.source.duration, 1);
+  }
+  assert.equal(media.publications.length, 3);
+  assert.equal(new Set(media.publications.map(pub => pub.request.source.path)).size, 1);
+  assert.equal(downloads.length, 2);
+  assert.deepEqual(await readdir(join(app.dataDir, 'paired/work')), []);
 });

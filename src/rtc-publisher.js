@@ -254,7 +254,10 @@ export function createRtcPublisher({ root, acquire, cleanupWaitMs = 15_000 }) {
         get controls() { return playbackControls(); },
         get renewPublisher() { return transport?.renewPublisher; },
         renewAudience(role, binding, seatCurrent) {
-          if (bindingRoles.get(binding) === role) return transport.renewAudience(binding.rtc.uid, seatCurrent);
+          if (bindingRoles.get(binding) !== role) return;
+          const token = transport.renewAudience(binding.rtc.uid, seatCurrent);
+          binding.rtc.token = token;
+          return token;
         },
         credentialsCurrent: monotonic => transport?.credentialsCurrent?.(monotonic) === true,
         bind(role, seatCurrent) {

@@ -6,7 +6,7 @@ import { createRtcReceiver } from '../public/rtc-receiver.js';
 const scope = { roomId: 'room', attempt: 1, epoch: 1, version: 1, generation: 'g1' };
 const binding = { scope, proof: 'selected-receiver', rtc: { app: 'app', channel: 'channel', token: 'token', uid: 21, publisher: 20 } };
 
-async function selectedReceiver(t, opening) {
+async function selectedReceiver(t, opening, renew) {
   const handler = new Map();
   const calls = [];
   const pending = new Map();
@@ -44,7 +44,7 @@ async function selectedReceiver(t, opening) {
     mediaStream: track => ({ track }), audio });
   const oldDocument = globalThis.document;
   globalThis.document = { hidden: false };
-  const attachment = receiver.attach({ binding, scope, video, opening, onLoss() { losses++; } });
+  const attachment = receiver.attach({ binding, scope, video, opening, renew, onLoss() { losses++; } });
   t.after(async () => {
     attachment.detach();
     join.resolve(binding.rtc.uid);
@@ -296,4 +296,30 @@ test('a failed client selection still retires and leaves the acquired client', a
   attachment.detach();
   await setImmediate();
   assert.deepEqual(events, ['select', 'retire', 'leave']);
+});
+
+test('selected Web SDK client renews its own live audience token once and fences a detached reply', async t => {
+  const responses = [];
+  const tokens = [];
+  const r = await selectedReceiver(t, () => false, () => {
+    const response = Promise.withResolvers();
+    responses.push(response);
+    return response.promise;
+  });
+  r.sdk.renewToken = async token => tokens.push(token);
+  await attachPublishedPair(r);
+  r.emit('token-privilege-will-expire');
+  r.emit('token-privilege-will-expire');
+  await setImmediate();
+  assert.equal(responses.length, 1);
+  responses[0].resolve('renewed-audience');
+  await setImmediate();
+  assert.deepEqual(tokens, ['renewed-audience']);
+  assert.equal(r.losses(), 0);
+  r.emit('token-privilege-will-expire');
+  await setImmediate();
+  r.attachment.detach();
+  responses[1].resolve('stale-audience');
+  await setImmediate();
+  assert.deepEqual(tokens, ['renewed-audience']);
 });

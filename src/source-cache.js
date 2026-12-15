@@ -60,7 +60,7 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
   const upgradeRefs = db.prepare(`UPDATE room_sources SET sourceId = ? WHERE sourceId = ?
     AND NOT EXISTS (SELECT 1 FROM source_readers WHERE roomId = room_sources.roomId)`);
   const upgrades = new Map();
-  const insert = db.prepare('INSERT INTO private_sources (id,bvid,part,title,partTitle,duration,size,digest,latestEnd) VALUES (?,?,?,?,?,?,?,?,?)');
+  const insert = db.prepare('INSERT INTO private_sources (id,bvid,part,title,partTitle,duration,size,digest,latestEnd,prepared) VALUES (?,?,?,?,?,?,?,?,?,?)');
   const attach = db.prepare('INSERT INTO room_sources VALUES (?,?)');
   const forRoom = db.prepare('SELECT sourceId FROM room_sources WHERE roomId = ?');
   const candidates = db.prepare('SELECT * FROM private_sources WHERE bvid = ? AND part = ? AND deleting = 0 ORDER BY rowid DESC');
@@ -99,7 +99,7 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
       LEFT JOIN parked_rooms p ON p.roomId = r.id LEFT JOIN paired_room_terminals t ON t.roomId = r.id
       WHERE r.status IN ('ready', 'expired')`).all()) {
       if (!sourceIdPattern.test(r.id) || !existsSync(mediaPath(r.id))) continue;
-      insert.run(r.id, r.bvid, r.part, r.title, r.partTitle, r.duration, null, null, r.stoppedAt ?? (r.outcome ? now() : null));
+      insert.run(r.id, r.bvid, r.part, r.title, r.partTitle, r.duration, null, null, r.stoppedAt ?? (r.outcome ? now() : null), 0);
       attach.run(r.id, r.id);
       if (r.outcome === 'failed' || r.outcome === 'finished' || (r.status === 'ready' && !r.outcome && r.stoppedAt == null)) {
         hold.run(randomUUID(), r.id);
@@ -254,13 +254,12 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
   }
 
   async function install(room, output, duration, signal) {
-      const id = randomUUID();
-      const { size, digest } = await fingerprint(createReadStream(output), { signal });
-      insert.run(id, room.bvid, room.part, room.title, room.partTitle, duration, size, digest, null);
-      markPrepared.run(id);
-      renameSync(output, mediaPath(id));
-      localIdentities.set(id, openingSourceIdentity(mediaPath(id)));
-      return { id, prepared: 1, duration, title: room.title, partTitle: room.partTitle };
+    const id = randomUUID();
+    const { size, digest } = await fingerprint(createReadStream(output), { signal });
+    insert.run(id, room.bvid, room.part, room.title, room.partTitle, duration, size, digest, room.latestEnd ?? null, 1);
+    renameSync(output, mediaPath(id));
+    localIdentities.set(id, openingSourceIdentity(mediaPath(id)));
+    return { id, prepared: 1, duration, title: room.title, partTitle: room.partTitle };
   }
 
   function preparedEntry(entry, signal) {

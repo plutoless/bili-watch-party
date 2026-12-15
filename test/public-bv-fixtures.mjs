@@ -9,10 +9,10 @@ export const mediaCases = [
   ['native-30', '852x480', '30'], ['high-rate', '852x480', '60'], ['standard', '640x480', '30000/1001'],
   ['portrait', '480x852', '30000/1001'], ['hd', '1280x720', '30000/1001'],
   ['film-wide', '1920x800', '24000/1001'], ['square', '480x480', '50'],
-  ['full-hd', '1920x1080', '60000/1001'], ['rotated', '640x360', '25'], ['variable', '854x480', '30'],
+  ['hevc', '640x360', '25'], ['full-hd', '1920x1080', '60000/1001'], ['rotated', '640x360', '25'], ['variable', '854x480', '30'],
 ];
 
-export function syntheticImport(directory, [name, size, rate]) {
+export function publicTracks(directory, [name, size, rate]) {
   const file = part => join(directory, part);
   const ffmpeg = args => execFileSync('ffmpeg', ['-nostdin', '-v', 'error', '-y', ...args]);
   const corners = ['red', 'lime', 'blue', 'yellow'].map((color, index) =>
@@ -20,7 +20,8 @@ export function syntheticImport(directory, [name, size, rate]) {
   ffmpeg(['-f', 'lavfi', '-i', 'testsrc2=size=' + size + ':rate=' + rate, '-t', '1',
     '-vf', [...corners, ...(name === 'variable' ? ["select='not(eq(mod(n,5),2))'"] : [])].join(','),
     ...(name === 'variable' ? ['-fps_mode', 'vfr'] : []),
-    '-c:v', 'libx264', '-threads:v', '1', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', file('sample.mp4')]);
+    ...(name === 'hevc' ? ['-c:v', 'libx265', '-x265-params', 'pools=1:frame-threads=1:log-level=error'] :
+      ['-c:v', 'libx264']), '-threads:v', '1', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', file('sample.mp4')]);
   if (name === 'rotated') {
     const version = execFileSync('ffmpeg', ['-version'], { encoding: 'utf8' });
     const modern = Number(/ffmpeg version (\d+)/.exec(version)?.[1]) >= 6;
@@ -29,7 +30,7 @@ export function syntheticImport(directory, [name, size, rate]) {
   }
   ffmpeg(['-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', '1', '-c:a', 'aac', file('sound.m4a')]);
   const base = 'https://public.bilivideo.com/';
-  const video = { id: 32, codecs: 'avc1.42001f', frameRate: rate, width: Number(size.split('x')[0]),
+  const video = { id: size.endsWith('x360') ? 16 : 32, codecs: name === 'hevc' ? 'hev1.1.6.L90' : 'avc1.42001f', frameRate: rate, width: Number(size.split('x')[0]),
     height: Number(size.split('x')[1]), baseUrl: base + 'selected-video' };
   const audio = { id: 30280, codecs: 'mp4a.40.2', bandwidth: 128000, baseUrl: base + 'selected-audio' };
   const downloads = [];
@@ -40,7 +41,7 @@ export function syntheticImport(directory, [name, size, rate]) {
       assert.equal(url.searchParams.get('cid'), '20');
       return Response.json({ code: 0, data: { dash: { duration: 1,
         video: [...(name === 'native' ? [{ ...video, id: 32, width: 854, baseUrl: base + 'nonmatch' }] : []),
-          { ...video, id: 120, width: 3840, height: 2160, codecs: 'hev1.1.6.L153', baseUrl: base + '4k' }, { ...video, id: name === 'native' ? 16 : 32 }],
+          { ...video, id: 120, width: 3840, height: 2160, codecs: 'hev1.1.6.L153', baseUrl: base + '4k' }, video],
         audio: [{ ...audio, id: 30216, bandwidth: 32000, baseUrl: base + 'lower-audio' }, audio] } } });
     }
     downloads.push(url.pathname);
@@ -48,37 +49,41 @@ export function syntheticImport(directory, [name, size, rate]) {
     return new Response(readFileSync(file(url.pathname === '/selected-audio' ? 'sound.m4a' :
       name === 'rotated' ? 'rotated.mp4' : 'sample.mp4')));
   } });
-  return async () => {
-    const output = file('output.mp4');
-    const duration = await importer({ source: { bvid: 'BV1TDyazeEuY', part: 2 }, workDir: directory,
-      output, update() {}, signal: new AbortController().signal });
-    assert.deepEqual(downloads, ['/selected-video', '/selected-audio']);
-    const streams = JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-show_streams', '-of', 'json', output])).streams;
-    const picture = streams.find(s => s.codec_type === 'video');
-    assert.deepEqual([picture.width, picture.height], [852, 480], name);
-    assert.ok(['30/1', '30000/1001'].includes(picture.r_frame_rate), name + ' rate ' + picture.r_frame_rate);
-    assert.ok(!picture.side_data_list?.some(side => side.rotation), name);
-    assert.ok(duration >= 0.95 && Number(picture.duration) >= 0.95 && Number(streams.find(s => s.codec_type === 'audio').duration) >= 0.95);
-    const [width, height] = size.split('x').map(Number);
-    const portrait = name === 'rotated';
-    const ratio = portrait ? height / width : width / height;
-    const w = Math.min(852, 480 * ratio), h = Math.min(480, 852 / ratio);
-    const rgb = execFileSync('ffmpeg', ['-v', 'error', '-i', output, '-frames:v', '1',
-      '-pix_fmt', 'rgb24', '-threads:v', '1', '-f', 'rawvideo', 'pipe:1'], { maxBuffer: 2_000_000 });
-    function pixel(x, y) {
-      const at = 3 * (Math.floor(y) * 852 + Math.floor(x));
-      return [...rgb.subarray(at, at + 3)].map(channel => channel > 180 ? 1 : 0).join('');
-    }
-    const colors = [0.08, 0.92].flatMap(y => [0.08, 0.92].map(x =>
-      pixel((852 - w) / 2 + x * w, (480 - h) / 2 + y * h)));
-    assert.deepEqual(colors, portrait ? ['010', '110', '100', '001'] : ['100', '010', '001', '110'], name + ' corners');
-    if (852 - w > 8) assert.equal(pixel((852 - w) / 2 - 3, 40 + (480 - h) / 2), '000');
-    if (480 - h > 8) assert.equal(pixel(80 + (852 - w) / 2, (480 - h) / 2 - 3), '000');
-    if (name.startsWith('native')) {
-      const hash = path => execFileSync('ffmpeg', ['-v', 'error', '-i', path, '-map', '0:v:0', '-c', 'copy',
-        '-f', 'hash', '-'], { encoding: 'utf8' });
-      assert.equal(hash(output), hash(file('sample.mp4')), 'native video packets were copied');
-    }
-    return { output, duration };
-  };
+  return { importer, downloads };
+}
+
+export async function syntheticImport(directory, row) {
+  const [name, size] = row;
+  const { importer, downloads } = publicTracks(directory, row);
+  const output = join(directory, 'output.mp4');
+  const duration = await importer({ source: { bvid: 'BV1TDyazeEuY', part: 2 }, workDir: directory,
+    output, update() {}, signal: new AbortController().signal });
+  assert.deepEqual(downloads, ['/selected-video', '/selected-audio']);
+  const streams = JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-show_streams', '-of', 'json', output])).streams;
+  const picture = streams.find(s => s.codec_type === 'video');
+  assert.deepEqual([picture.width, picture.height], [852, 480], name);
+  assert.ok(['30/1', '30000/1001'].includes(picture.r_frame_rate), name + ' rate ' + picture.r_frame_rate);
+  assert.ok(!picture.side_data_list?.some(side => side.rotation), name);
+  assert.ok(duration >= 0.95 && Number(picture.duration) >= 0.95 && Number(streams.find(s => s.codec_type === 'audio').duration) >= 0.95);
+  const [width, height] = size.split('x').map(Number);
+  const portrait = name === 'rotated';
+  const ratio = portrait ? height / width : width / height;
+  const w = Math.min(852, 480 * ratio), h = Math.min(480, 852 / ratio);
+  const rgb = execFileSync('ffmpeg', ['-v', 'error', '-i', output, '-frames:v', '1',
+    '-pix_fmt', 'rgb24', '-threads:v', '1', '-f', 'rawvideo', 'pipe:1'], { maxBuffer: 2_000_000 });
+  function pixel(x, y) {
+    const at = 3 * (Math.floor(y) * 852 + Math.floor(x));
+    return [...rgb.subarray(at, at + 3)].map(channel => channel > 180 ? 1 : 0).join('');
+  }
+  const colors = [0.08, 0.92].flatMap(y => [0.08, 0.92].map(x =>
+    pixel((852 - w) / 2 + x * w, (480 - h) / 2 + y * h)));
+  assert.deepEqual(colors, portrait ? ['010', '110', '100', '001'] : ['100', '010', '001', '110'], name + ' corners');
+  if (852 - w > 8) assert.equal(pixel((852 - w) / 2 - 3, 40 + (480 - h) / 2), '000');
+  if (480 - h > 8) assert.equal(pixel(80 + (852 - w) / 2, (480 - h) / 2 - 3), '000');
+  if (name.startsWith('native')) {
+    const hash = path => execFileSync('ffmpeg', ['-v', 'error', '-i', path, '-map', '0:v:0', '-c', 'copy',
+      '-f', 'hash', '-'], { encoding: 'utf8' });
+    assert.equal(hash(output), hash(join(directory, 'sample.mp4')), 'native video packets were copied');
+  }
+  return { output, duration };
 }
