@@ -38,11 +38,12 @@ async function openDialog(t, initial) {
     state: initial,
     invites: 0,
     read(route) { return route.fulfill({ json: server.state }); },
-    async invite(route) { await route.abort('failed'); },
+    invite(route) { return route.abort('failed'); },
   };
   await page.route(fixture.apiOrigin + '/api/session', route => route.fulfill({ status: 204 }));
   await page.route(api, async route => {
     if (route.request().method() === 'POST') {
+      if (route.request().postDataJSON().action === 'revoke') return route.abort('failed');
       assert.deepEqual(route.request().postDataJSON(), { action: 'invite' });
       server.invites++;
       await server.invite(route);
@@ -55,11 +56,16 @@ async function openDialog(t, initial) {
   const invite = dialog.getByRole('button', { name: /配对邀请/ });
   await invite.waitFor();
   const poll = () => page.waitForResponse(res => res.url() === api && res.request().method() === 'GET');
-  return { page, server, dialog, invite, poll };
+  async function expectCopyableInvite(token) {
+    await dialog.getByRole('button', { name: '复制邀请链接' }).click();
+    assert.equal(await page.evaluate(() => window.copiedLink), fixture.webOrigin + '/pair#' + token);
+    assert.equal(await dialog.getByRole('alert').textContent(), '');
+  }
+  return { page, server, dialog, invite, poll, expectCopyableInvite };
 }
 
 test('first invitation keeps feedback across empty polls until a copyable invitation arrives', async t => {
-  const { page, server, dialog, invite, poll } = await openDialog(t, unpaired);
+  const { server, dialog, invite, poll, expectCopyableInvite } = await openDialog(t, unpaired);
   await invite.click();
   await poll();
   await poll();
@@ -69,14 +75,12 @@ test('first invitation keeps feedback across empty polls until a copyable invita
   assert.equal(server.invites, 1);
 
   server.state = inviteA;
-  await dialog.getByRole('button', { name: '复制邀请链接' }).click();
-  assert.equal(await page.evaluate(() => window.copiedLink), fixture.webOrigin + '/pair#synthetic-a');
-  assert.equal(await dialog.getByRole('alert').textContent(), '');
+  await expectCopyableInvite('synthetic-a');
   assert.equal(server.invites, 1);
 });
 
 test('replacement keeps the warning and withholds A until polls confirm B', async t => {
-  const { page, server, dialog, invite, poll } = await openDialog(t, inviteA);
+  const { server, dialog, invite, poll, expectCopyableInvite } = await openDialog(t, inviteA);
   await invite.click();
   await poll();
   await poll();
@@ -86,10 +90,14 @@ test('replacement keeps the warning and withholds A until polls confirm B', asyn
   assert.equal(await dialog.getByRole('button', { name: '复制邀请链接' }).count(), 0);
   assert.equal(server.invites, 1);
 
+  await dialog.getByRole('button', { name: '撤销邀请' }).click();
+  await poll();
+  await poll();
+  assert.match(await dialog.getByRole('alert').innerText(), /尚未确认.*更换/);
+  assert.equal(await dialog.getByRole('textbox').count(), 0);
+
   server.state = { state: 'invited', token: 'synthetic-b' };
-  await dialog.getByRole('button', { name: '复制邀请链接' }).click();
-  assert.equal(await page.evaluate(() => window.copiedLink), fixture.webOrigin + '/pair#synthetic-b');
-  assert.equal(await dialog.getByRole('alert').textContent(), '');
+  await expectCopyableInvite('synthetic-b');
   assert.equal(server.invites, 1);
 });
 
@@ -114,8 +122,8 @@ test('pending approval and a paired entry supersede an unconfirmed invitation', 
   assert.equal(await dialog.getByRole('alert').textContent(), '');
 });
 
-test('a successful retry survives an older status read made while the dialog was closed', async t => {
-  const { page, server, dialog, invite } = await openDialog(t, inviteA);
+test('a successful retry survives an older status read made while the dialog was closed', { timeout: 20_000 }, async t => {
+  const { page, server, dialog, invite, expectCopyableInvite } = await openDialog(t, inviteA);
   await invite.click();
   await dialog.getByRole('alert').filter({ hasText: '尚未确认' }).waitFor();
 
@@ -133,8 +141,22 @@ test('a successful retry survives an older status read made while the dialog was
   await page.waitForFunction(link => document.querySelector('#pairing-url').value === link, linkB);
   await staleRead.fulfill({ json: inviteA });
   await page.getByRole('button', { name: '房主 · 搭档管理' }).click();
-  await dialog.getByRole('button', { name: '复制邀请链接' }).click();
-  assert.equal(await page.evaluate(() => window.copiedLink), linkB);
-  assert.equal(await dialog.getByRole('alert').textContent(), '');
+  await expectCopyableInvite('synthetic-b');
   assert.equal(server.invites, 2);
+});
+
+test('a delayed invitation reply preserves a pending request already seen by the homepage', { timeout: 20_000 }, async t => {
+  const { page, server, dialog, invite } = await openDialog(t, inviteA);
+  const response = Promise.withResolvers();
+  server.invite = response.resolve;
+  await invite.click();
+  const request = await response.promise;
+  server.state = { state: 'pending', requestId: '12345678-abcd-4000-8000-000000000001' };
+  await dialog.getByRole('button', { name: '关闭搭档管理' }).click();
+  await page.waitForFunction(() => !document.querySelector('#approve-pairing').hidden);
+  server.read = () => {}; // Hold the next refresh to inspect the state already received.
+  await request.fulfill({ json: { state: 'invited', token: 'synthetic-b' } });
+  await page.getByRole('button', { name: '房主 · 搭档管理' }).click();
+  assert.equal(await dialog.getByRole('button', { name: '批准配对' }).isVisible(), true);
+  assert.equal(await dialog.getByRole('textbox').count(), 0);
 });

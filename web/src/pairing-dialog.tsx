@@ -23,6 +23,7 @@ export function PairingDialog({ dialog, open, onClose, onUnauthorized }: {
   onUnauthorized: () => void;
 }) {
   const client = useQueryClient();
+  const [inviteFrom, setInviteFrom] = useState<Extract<HostPairing, { state: 'invited' | 'unpaired' }>>();
   const action = useMutation({
     mutationKey: actionKey,
     mutationFn: managePairing,
@@ -31,12 +32,20 @@ export function PairingDialog({ dialog, open, onClose, onUnauthorized }: {
       // A poll started before this action must not overwrite the new server state.
       await client.cancelQueries({ queryKey: pairingKey });
       if (change.action === 'invite' && (previous?.state === 'unpaired' || previous?.state === 'invited')) {
+        setInviteFrom(previous);
         return previous;
       }
     },
-    async onSuccess(next) {
+    async onSuccess(next, change, previous) {
       // Closing the dialog can start a homepage read while this action is in flight.
       await client.cancelQueries({ queryKey: pairingKey });
+      const observed = client.getQueryData<HostPairing>(pairingKey);
+      if (previous && observed && observed !== previous) {
+        // A completed read also saw a change. Refresh to establish their server order.
+        void client.invalidateQueries({ queryKey: pairingKey });
+        return;
+      }
+      if (change.action === 'revoke') setInviteFrom(undefined);
       client.setQueryData(pairingKey, next);
     },
     networkMode: 'always',
@@ -53,27 +62,27 @@ export function PairingDialog({ dialog, open, onClose, onUnauthorized }: {
     networkMode: 'always',
   });
   const state = pairing.data;
-  const inviteFrom = action.context;
   const replacing = inviteFrom?.state === 'invited';
   const awaitingInvite = inviteFrom && (state?.state === 'unpaired' ||
     (replacing && state?.state === 'invited' && state.token === inviteFrom.token));
-  const inviteRetry = awaitingInvite && !action.isPending;
+  const inviteRetry = awaitingInvite && !(action.isPending && action.variables.action === 'invite');
   const inviteWarning = replacing ? '尚未确认邀请链接是否已更换。请暂缓分享旧链接，你可以重试更换。'
     : '尚未确认配对邀请是否已生成。你可以重新生成邀请。';
-  const actionError = statusOf(action.error) === 401 || (!inviteFrom && pairing.dataUpdatedAt <= action.submittedAt)
+  const actionError = statusOf(action.error) === 401 || (!action.context && pairing.dataUpdatedAt <= action.submittedAt)
     ? action.error : null;
   const error = actionError ?? pairing.error;
 
   useEffect(() => {
     if (!open || statusOf(error) !== 401) return;
+    setInviteFrom(undefined);
     action.reset();
     onUnauthorized();
     client.removeQueries({ queryKey: pairingKey });
   }, [action, client, error, onUnauthorized, open]);
 
   useEffect(() => {
-    if (!action.isPending && inviteFrom && state && !awaitingInvite) action.reset();
-  }, [action, awaitingInvite, inviteFrom, state]);
+    if (!action.isPending && inviteFrom && state && !awaitingInvite) setInviteFrom(undefined);
+  }, [action.isPending, awaitingInvite, inviteFrom, state]);
 
   function submit(change: PairingAction) {
     if (client.isMutating({ mutationKey: actionKey })) return;
@@ -98,7 +107,7 @@ export function PairingDialog({ dialog, open, onClose, onUnauthorized }: {
       ? '请和搭档核对申请编号。'
       : labels[state.state])}</p>
     {pending && <strong className="request-code">{pending.requestId.slice(0, 8)}</strong>}
-    <p id="pairing-error" className="error" role="alert">{inviteRetry ? inviteWarning : error && messageOf(error)}</p>
+    <p id="pairing-error" className="error" role="alert">{inviteRetry && inviteWarning}{error && messageOf(error)}</p>
     <PairingLink key={link} link={link} paired={state?.state === 'paired'} />
     <div className="actions">
       <Button id="invite-pairing" hidden={!state || state.state === 'paired'} className={state?.state === 'unpaired' ? undefined : 'secondary'} disabled={busy}
