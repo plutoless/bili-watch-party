@@ -251,29 +251,53 @@ def retire_directory(path, refs, history, mounts):
     return True
 
 
+def unused_image_name(project, image, protected_refs):
+    tags, digests = image["RepoTags"] or [], image["RepoDigests"] or []
+    if len(tags) > 1 or len(digests) > 1 or not re.fullmatch(DIGEST, image["Id"]):
+        return None
+    config = image["Config"]
+    revisions = [entry[len("RELEASE_SHA="):] for entry in config.get("Env") or [] if entry.startswith("RELEASE_SHA=")]
+    if len(revisions) != 1 or not re.fullmatch(SHA, revisions[0]):
+        return None
+    revision = revisions[0]
+    if protected_refs.intersection([revision, image["Id"].split(":")[1], *tags, *digests]):
+        return None
+
+    if digests:
+        repo, _, digest = digests[0].partition("@")
+        if not re.fullmatch(DIGEST, digest) or digest.split(":")[1] in protected_refs:
+            return None
+        if repo == PROJECT and (not tags or tags == digests):
+            return digests[0]
+        if repo != project + "-app":
+            return None
+
+    labels = config.get("Labels") or {}
+    if (tags == [project + "-app:" + revision] and labels.get(PREFIX + "project") == project
+            and labels.get(PREFIX + "service") == "app"):
+        return tags[0]
+    return None
+
+
 def retire_images(project, refs):
     ids = set(docker("image", "ls", "-aq", "--no-trunc").split())
     images = json.loads(docker("image", "inspect", *sorted(ids))) if ids else []
-    removed = skipped = 0
+    # Receipts and container records can carry a bare hash or embed it in a path or image reference.
+    protected_refs = refs | {value for ref in refs for value in re.findall(
+        r"(?<![0-9a-f])(?:[0-9a-f]{64}|[0-9a-f]{40})(?![0-9a-f])", ref)}
+    removed = 0
     for image in images:
-        tags, digests = image["RepoTags"] or [], image["RepoDigests"] or []
-        labels = image["Config"].get("Labels") or {}
-        revision = dict(e.split("=", 1) for e in image["Config"].get("Env") or []).get("RELEASE_SHA", "")
-        names = tags + digests
-        if not re.fullmatch(SHA, revision) or not names or refs.intersection([revision, image["Id"], *names]):
-            skipped += 1
+        name = unused_image_name(project, image, protected_refs)
+        if name is None:
             continue
-        legacy = tags == [project + "-app:" + revision] and not digests and labels.get(PREFIX+"project") == project and labels.get(PREFIX+"service") == "app"
-        published = bool(digests) and all(
-            re.fullmatch(re.escape(PROJECT) + r"@sha256:[0-9a-f]{64}", ref) for ref in digests) and not tags
-        if not (legacy or published):
-            skipped += 1
+        # Check the name still resolves to the same exclusively owned image before removing it.
+        current = json.loads(docker("image", "inspect", name))
+        if (len(current) != 1 or current[0]["Id"] != image["Id"]
+                or unused_image_name(project, current[0], protected_refs) != name):
             continue
-        for name in names:
-            # Never force or remove by ID. Docker also refuses a last name in use.
-            docker("image", "rm", "--no-prune", name)
-            removed += 1
-    return removed, skipped
+        docker("image", "rm", "--no-prune", name)
+        removed += 1
+    return removed, len(images) - removed
 
 
 def retire_pull_configs(config, refs, mounts):
