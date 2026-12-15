@@ -286,9 +286,10 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     upgrades.set(entry.id, job);
     return job;
   }
-  async function find(room, signal, skipped) {
+  async function find(room, signal, { skipped, recordFailure } = {}) {
     const reusable = candidates.all(room.bvid, room.part).filter(entry =>
-      entry.id !== skipped && (skipped === undefined || entry.duration === room.duration) && (withinRetention(entry) || needsFile(entry)));
+      entry.id !== skipped && (skipped === undefined || entry.duration === room.duration) &&
+      (withinRetention(entry) || needsFile(entry)));
     const tried = new Set();
     for (const acquire of [entry => localMatch(entry, signal), restore]) {
       for (const entry of reusable) {
@@ -297,7 +298,10 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
         if (!await Promise.resolve(acquire(entry)).catch(() => false)) continue;
         tried.add(entry.id);
         try { return await preparedEntry(entry, signal); }
-        catch { signal.throwIfAborted(); }
+        catch (error) {
+          signal.throwIfAborted();
+          recordFailure?.(error);
+        }
       }
     }
   }
@@ -318,13 +322,16 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
       if ((entry.prepared || !prepareCached) && known && known === openingSourceIdentity(path)) return path;
       const acquisition = (async () => {
         let failure;
+        function recordFailure(error) {
+          if (!failure || failure.retryable === undefined && error.retryable !== undefined) failure = error;
+        }
         if (await localMatch(entry, stop.signal).catch(() => false) || await restore(entry)) {
           try {
             await preparedEntry(entry, stop.signal);
             return mediaPath(forRoom.get(id).sourceId);
-          } catch (error) { failure = error; }
+          } catch (error) { recordFailure(error); }
         }
-        const sibling = await find(entry, stop.signal, entry.id);
+        const sibling = await find(entry, stop.signal, { skipped: entry.id, recordFailure });
         if (sibling) {
           upgradeRefs.run(sibling.id, entry.id);
           if (forRoom.get(id)?.sourceId === sibling.id) return mediaPath(sibling.id);
