@@ -1,17 +1,19 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
+import { ReadStream } from 'node:fs';
+import { mkdtemp, readFile, rename, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
+import { createRoomOpening } from '../src/room-opening.js';
 import { openRooms } from '../src/rooms.js';
 
 const monday = Date.parse('2026-12-14T20:00:00Z');
 const day = 86_400_000;
 const video = { bvid: 'BV1TDyazeEuY', part: 1 };
-async function fixture(t) {
+async function fixture(t, { localOnly = false, media = part => 'prepared part ' + part } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'private-sources-'));
   const objects = new Map();
   const gets = [];
@@ -30,9 +32,9 @@ async function fixture(t) {
     rooms = openRooms(root, async ({ source, output, update }) => {
       imports++;
       update({ title: 'Part ' + source.part });
-      await writeFile(output, 'prepared part ' + source.part);
+      await writeFile(output, media(source.part));
       return 30;
-    }, { now: () => time, privateStore: store });
+    }, { now: () => time, privateStore: localOnly ? undefined : store });
   }
   start();
   t.after(async () => { await rooms.close(); await rm(root, { recursive: true, force: true }); });
@@ -50,6 +52,183 @@ async function fixture(t) {
     async restart() { await rooms.close(); start(); },
   };
 }
+
+async function sharedRooms(t) {
+  const bytes = Buffer.alloc(2 * 1024 * 1024, 0x35);
+  const f = await fixture(t, { localOnly: true, media: () => bytes });
+  const first = f.submit();
+  const path = await f.ready(first);
+  const second = f.submit();
+  assert.notEqual(first, second);
+  assert.equal(await f.ready(second), path);
+  await f.restart();
+  return { f, first, second, path, bytes };
+}
+
+// Hold the first filesystem stream before its first read, with the file already open.
+function observeReads(t, path) {
+  const streams = new Set();
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const read = ReadStream.prototype._read;
+  t.mock.method(ReadStream.prototype, '_read', function(size) {
+    if (this.path === path && !streams.has(this)) {
+      streams.add(this);
+      if (streams.size === 1) {
+        entered.resolve(this);
+        void release.promise.then(() => { if (!this.destroyed) read.call(this, size); });
+        return;
+      }
+    }
+    read.call(this, size);
+  });
+  t.after(release.resolve);
+  return { entered: entered.promise, resume: release.resolve, sizes: () => [...streams].map(s => s.bytesRead) };
+}
+
+test('two Rooms share one complete local verification after restart', async t => {
+  const { f, first, second, path, bytes } = await sharedRooms(t);
+  const reads = observeReads(t, path);
+  const a = f.rooms.pairedSource(first, 1);
+  await reads.entered;
+  const b = f.rooms.pairedSource(second, 1);
+  reads.resume();
+  const source = { path, duration: 30 };
+  assert.deepEqual(await Promise.all([a, b]), [source, source]);
+  assert.deepEqual(reads.sizes(), [bytes.length]);
+  assert.deepEqual(await f.rooms.pairedSource(second, 1), source);
+  assert.deepEqual(reads.sizes(), [bytes.length]);
+});
+
+test('replacing an open file fences both old lookups and verifies the new identity independently', async t => {
+  const { f, first, second, path, bytes } = await sharedRooms(t);
+  const reads = observeReads(t, path);
+  const old = f.rooms.pairedSource(first, 1);
+  await reads.entered;
+  const joined = f.rooms.pairedSource(second, 1);
+  await writeFile(path + '.replacement', bytes);
+  await rename(path + '.replacement', path);
+  try {
+    assert.equal((await f.rooms.pairedSource(second, 1)).path, path);
+  } finally { reads.resume(); }
+  assert.deepEqual(await Promise.all([old, joined]), [undefined, undefined]);
+  assert.equal((await f.rooms.pairedSource(first, 1)).path, path);
+  assert.deepEqual(reads.sizes(), [bytes.length, bytes.length]);
+});
+
+test('both Rooms reject in-place corruption and retry with repaired bytes', async t => {
+  const { f, first, second, path, bytes } = await sharedRooms(t);
+  const reads = observeReads(t, path);
+  const a = f.rooms.pairedSource(first, 1);
+  await reads.entered;
+  const b = f.rooms.pairedSource(second, 1);
+  await writeFile(path, Buffer.alloc(bytes.length, 0x47));
+  reads.resume();
+  assert.deepEqual(await Promise.all([a, b]), [undefined, undefined]);
+  assert.equal(await f.rooms.pairedSource(first, 1), undefined);
+  await writeFile(path, bytes);
+  assert.equal((await f.rooms.pairedSource(second, 1)).path, path);
+  assert.deepEqual(reads.sizes(), [bytes.length, bytes.length, bytes.length]);
+});
+
+test('a transient local read failure allows a retry of the unchanged file', async t => {
+  const { f, first, second, path, bytes } = await sharedRooms(t);
+  const reads = observeReads(t, path);
+  const a = f.rooms.pairedSource(first, 1);
+  const stream = await reads.entered;
+  const b = f.rooms.pairedSource(second, 1);
+  stream.destroy(new Error('Interrupted fixture read'));
+  reads.resume();
+  assert.deepEqual(await Promise.all([a, b]), [undefined, undefined]);
+  assert.equal((await f.rooms.pairedSource(second, 1)).path, path);
+  assert.deepEqual(reads.sizes(), [0, bytes.length]);
+});
+
+test('different prepared generations of the same BV and part can finish independently', async t => {
+  let media = 'original generation';
+  const f = await fixture(t, { localOnly: true, media: () => media });
+  const first = f.submit();
+  const original = await f.ready(first);
+  await rename(original, original + '.saved');
+  media = 'another generation';
+  const second = f.submit();
+  const next = await f.ready(second);
+  assert.notEqual(original, next);
+  await rename(original + '.saved', original);
+  await f.restart();
+
+  const reads = observeReads(t, original);
+  const a = f.rooms.pairedSource(first, 1);
+  await reads.entered;
+  try {
+    const b = await f.rooms.pairedSource(second, 1);
+    assert.equal(b.path, next);
+    assert.equal(await readFile(b.path, 'utf8'), 'another generation');
+  } finally { reads.resume(); }
+  assert.equal((await a).path, original);
+  assert.equal(await readFile(original, 'utf8'), 'original generation');
+});
+
+test('withdrawing one Room during verification preserves the other Room’s Resume', async t => {
+  const { f, first, second, path, bytes } = await sharedRooms(t);
+  f.rooms.saveParkedRoom(second, 16.25, monday);
+  const publications = [];
+  function enterRoom(id) {
+    const prepared = Promise.withResolvers();
+    const opening = createRoomOpening(id, {
+      room: () => f.rooms.getPaired(id), source: attempt => f.rooms.pairedSource(id, attempt),
+      now: () => monday, parkedRoom: f.rooms.parkedRoom(id),
+      guestEligible: () => true, seatCurrent: (role, binding) => binding === id + role,
+      media: { prepare({ roomId, startPosition, source }) {
+        publications.push({ roomId, startPosition, path: source.path });
+        prepared.resolve();
+        return { id: randomUUID(), prepared: Promise.resolve() };
+      } },
+    });
+    const state = role => opening.observe(role, id + role, false);
+    const command = (role, action) => assert.ok(opening.command(role, id + role, { action, revision: state(role).revision }));
+    return { command, state, prepared: prepared.promise };
+  }
+  const reads = observeReads(t, path);
+  const firstOpening = enterRoom(first);
+  const resumingOpening = enterRoom(second);
+  firstOpening.command('host', 'confirm');
+  firstOpening.command('guest', 'confirm');
+  await reads.entered;
+  resumingOpening.command('host', 'resume');
+  resumingOpening.command('guest', 'confirm');
+  firstOpening.command('host', 'cancel');
+  reads.resume();
+  await resumingOpening.prepared;
+  assert.deepEqual(publications, [{ roomId: second, startPosition: 16.25, path }]);
+  assert.equal(firstOpening.state('host').failure, 'cancelled');
+  const resumed = resumingOpening.state('host').publication;
+  assert.ok(resumed);
+  firstOpening.command('host', 'confirm');
+  firstOpening.command('guest', 'confirm');
+  await firstOpening.prepared;
+  assert.deepEqual(publications[1], { roomId: first, startPosition: 0, path });
+  assert.notEqual(firstOpening.state('host').publication, resumed);
+  assert.equal(resumingOpening.state('host').publication, resumed);
+  assert.deepEqual(reads.sizes(), [bytes.length]);
+});
+
+test('shutdown cancels the shared local read and a reopened Room retries', async t => {
+  const { f, first, second, path, bytes } = await sharedRooms(t);
+  const reads = observeReads(t, path);
+  const a = f.rooms.pairedSource(first, 1);
+  await reads.entered;
+  const b = f.rooms.pairedSource(second, 1);
+  const restart = f.restart();
+  try {
+    assert.equal(await Promise.race([restart.then(() => true), delay(1000, false, { ref: false })]), true);
+  } finally {
+    reads.resume();
+    await restart;
+  }
+  assert.deepEqual(await Promise.all([a, b]), [undefined, undefined]);
+  assert.equal((await f.rooms.pairedSource(second, 1)).path, path);
+  assert.deepEqual(reads.sizes(), [0, bytes.length]);
+});
 
 test('verified private backup restores a new Room and expires 24 hours from the latest viewing end', async t => {
   const f = await fixture(t);
