@@ -559,6 +559,7 @@ for (const accepted of [true, false]) {
     const command = page.requests[1];
     const { commandId, ...payload } = JSON.parse(command.options.body);
     assert.ok(commandId);
+    assert.equal(command.options.keepalive, true, 'navigation must allow the sent Pause to finish');
     assert.deepEqual(payload, { action: 'pause', binding: a.binding, publication: a.playback.publication,
       controlRevision: a.playback.control.revision });
     page.dispose();

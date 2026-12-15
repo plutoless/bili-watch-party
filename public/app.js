@@ -31,6 +31,8 @@ async function requestHeaders(path, body) {
     const deadline = AbortSignal.timeout(12_000);
     return await fetch(apiOrigin + path, {
       credentials: 'include',
+      // A sent Pause must survive full-document Room navigation.
+      keepalive: body?.action === 'pause',
       ...(body !== undefined && {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
       }),
