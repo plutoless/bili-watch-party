@@ -5,6 +5,7 @@ import { readFile } from 'node:fs/promises';
 import { setImmediate as turn } from 'node:timers/promises';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
+import { createRtcReceiver } from '../public/rtc-receiver.js';
 
 const source = (await readFile(new URL('../public/app.js', import.meta.url), 'utf8')).replace(/^(?:import|export) .*\n/gm, '');
 function roomPage({ path = '/rooms/synthetic', createRtcReceiver, presentation } = {}) {
@@ -35,8 +36,10 @@ function roomPage({ path = '/rooms/synthetic', createRtcReceiver, presentation }
   function mount(path, presentation) {
     location.pathname = path;
     let view;
-    presentation ??= { show(next) { view = next; }, video: {} };
-    const room = startRoom(presentation);
+    const room = startRoom({
+      video: {}, ...presentation,
+      show(next) { view = next; presentation?.show?.(next); },
+    });
     return { act: room.performRoomAction, dispose: room.dispose, get view() { return view; } };
   }
   const first = mount(path, presentation);
@@ -44,7 +47,7 @@ function roomPage({ path = '/rooms/synthetic', createRtcReceiver, presentation }
     requests, act: first.act, dispose: first.dispose, mount,
     get view() { return first.view; },
     pageEvent(type) { window.dispatchEvent(Object.assign(new Event(type), { persisted: true })); },
-    get pendingTimers() { return [...timers.keys()]; },
+    elapse(ms) { now += ms; },
     get listeners() {
       return [...getEventListeners(window, 'pageshow'), ...getEventListeners(window, 'pagehide'),
         ...getEventListeners(document, 'visibilitychange')];
@@ -570,15 +573,17 @@ for (const accepted of [true, false]) {
     assert.equal(page.requests[2].path, '/api/rooms/B/open');
     await page.reply(2, b);
     const before = next.view;
-    const timers = page.pendingTimers;
+    page.elapse(100);
     assert.equal(before.title, 'B');
     assert.equal(before.status, 'playing');
     const currentA = accepted ? { ...a, playback: { ...a.playback, phase: 'paused' } } : a;
     await page.reply(1, accepted ? currentA : { error: { message: 'Rejected Pause' } }, accepted ? 200 : 409);
     page.act('pause'); // A's retired control cannot act on B.
-    assert.equal(next.view, before);
-    assert.deepEqual(page.pendingTimers, timers);
-    assert.deepEqual(page.delays, [1000]);
+    assert.equal(next.view.title, 'B');
+    assert.equal(next.view.status, 'playing');
+    assert.equal(next.view.error, '');
+    assert.equal(next.view.actions.pause, 'enabled');
+    assert.deepEqual(page.delays, [900]);
     await page.tick();
     assert.deepEqual(page.requests.map(r => r.path), [
       '/api/rooms/A/open', '/api/rooms/A/playback', '/api/rooms/B/open', '/api/rooms/B/presence',
@@ -607,61 +612,81 @@ function playingRoom(id) {
       control: { revision: randomUUID(), position: 12 } } };
 }
 
-test('a retired Room poll and media authorization cannot reach the next mounted Room', async () => {
-  function receivingRoom(id, phase) {
-    const room = playingRoom(id);
-    room.attempt = 1;
-    const scope = { roomId: id, attempt: 1, epoch: room.playback.revision, version: 0, generation: room.playback.publication };
-    room.playback = { ...room.playback, phase, receiving: true, receiver: { scope, proof: randomUUID() } };
-    return room;
-  }
-  const a = receivingRoom('A', 'receiving');
-  const b = receivingRoom('B', 'playing');
-  const permission = Promise.withResolvers();
-  const attachments = [];
-  const page = roomPage({
-    path: '/rooms/A',
-    createRtcReceiver: () => ({
-      canAttach: () => true,
-      attach({ scope, video, onLoss }) {
-        const attachment = { scope, video, onLoss, detached: false };
-        attachments.push(attachment);
-        return {
-          tracksReady: Promise.resolve(), tracksPresent: () => true,
-          authorize: () => scope.roomId === 'A' ? permission.promise : Promise.resolve(),
-          detach() { attachment.detached = true; },
-        };
+function roomMedia(id, phase, permission) {
+  const room = playingRoom(id);
+  room.attempt = 1;
+  const scope = { roomId: id, attempt: 1, epoch: room.playback.revision, version: 0, generation: room.playback.publication };
+  const rtc = { app: 'test', channel: id, uid: 21, publisher: 20, token: 'test' };
+  room.playback = { ...room.playback, phase, receiving: true, receiver: { scope, proof: randomUUID(), rtc } };
+  const publisher = { uid: rtc.publisher, hasVideo: true, hasAudio: true };
+  const videoTrack = Object.assign(new EventTarget(), { readyState: 'live' });
+  const audioTrack = Object.assign(new EventTarget(), { readyState: 'live' });
+  const playing = Promise.withResolvers();
+  const video = Object.assign(new EventTarget(), {
+    play() { playing.resolve(); return permission; },
+    pause() {},
+  });
+  const presentation = { video, loadSdk: () => ({
+    disableLogUpload() {},
+    createClient: () => ({
+      connectionState: 'CONNECTED', remoteUsers: [publisher],
+      on() {}, off() {}, setClientRole() {}, leave() {},
+      join(_app, channel, _token, uid) { assert.equal(channel, id); return uid; },
+      subscribe(user, type) {
+        user[type + 'Track'] = { getMediaStreamTrack: () => type === 'video' ? videoTrack : audioTrack, stop() {} };
       },
     }),
+  }) };
+  return { room, presentation, playing: playing.promise, video, videoTrack, audioTrack };
+}
+
+test('a retired Room poll and media authorization cannot reach the next mounted Room', async () => {
+  const permission = Promise.withResolvers();
+  const a = roomMedia('A', 'receiving', permission.promise);
+  const b = roomMedia('B', 'playing', Promise.resolve());
+  const audios = [];
+  const page = roomPage({
+    path: '/rooms/A', presentation: a.presentation,
+    createRtcReceiver() {
+      const audio = Object.assign(new EventTarget(), { play() {}, pause() {} });
+      audios.push(audio);
+      return createRtcReceiver({ audio, mediaStream: track => ({ track }) });
+    },
   });
-  await page.reply(0, a);
+  await page.reply(0, a.room);
+  await a.playing;
+  assert.equal(a.video.srcObject.track, a.videoTrack);
+  assert.equal(audios[0].srcObject.track, a.audioTrack);
   await page.tick(); // Hold A's presence reply while its media authorization is pending.
   page.dispose();
   assert.deepEqual(page.listeners, []);
-  assert.deepEqual(page.pendingTimers, []);
-  assert.equal(attachments[0].detached, true);
+  assert.deepEqual(page.delays, []);
+  assert.equal(a.video.srcObject, null);
+  assert.equal(audios[0].srcObject, null);
   assert.equal(JSON.parse(page.requests[2].options.body).action, 'lost');
   assert.equal(page.requests[2].options.keepalive, true);
 
-  const next = page.mount('/rooms/B');
-  await page.reply(3, b);
-  const view = next.view;
-  assert.equal(view.title, 'B');
-  assert.equal(view.status, 'playing');
-  assert.equal(view.hasVideo, true);
-  const timers = page.pendingTimers;
-  assert.equal(timers.length, 1);
+  const next = page.mount('/rooms/B', b.presentation);
+  await page.reply(3, b.room);
+  await b.playing;
+  await turn();
+  assert.equal(next.view.title, 'B');
+  assert.equal(next.view.hasVideo, true);
+  page.elapse(100);
   permission.resolve();
-  attachments[0].onLoss();
-  await page.reply(1, a);
-  assert.equal(next.view, view);
-  assert.deepEqual(attachments.map(({ scope, detached }) => [scope.roomId, detached]), [['A', true], ['B', false]]);
-  assert.notEqual(attachments[0].video, attachments[1].video);
-  assert.deepEqual(page.pendingTimers, timers);
+  await page.reply(1, a.room);
+  assert.equal(next.view.title, 'B');
+  assert.equal(next.view.status, 'playing');
+  assert.equal(next.view.hasVideo, true);
+  assert.equal(b.video.srcObject.track, b.videoTrack);
+  assert.equal(audios[1].srcObject.track, b.audioTrack);
+  assert.equal(a.video.srcObject, null);
+  assert.equal(audios[0].srcObject, null);
+  assert.deepEqual(page.delays, [900]);
   await page.tick();
   assert.deepEqual(page.requests.map(r => r.path), [
     '/api/rooms/A/open', '/api/rooms/A/presence', '/api/rooms/A/playback', '/api/rooms/B/open', '/api/rooms/B/presence',
   ]);
-  assert.deepEqual(JSON.parse(page.requests[4].options.body), { binding: b.binding });
+  assert.deepEqual(JSON.parse(page.requests[4].options.body), { binding: b.room.binding });
   next.dispose();
 });
