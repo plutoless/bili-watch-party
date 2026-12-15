@@ -30,6 +30,7 @@ const matches = (actual, entry) => actual.size === entry.size && actual.digest =
 
 export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLegacy) {
   const localIdentities = new Map();
+  const localReads = new Map();
   const restorations = new Map();
   const acquisitions = new Set();
   const legacy = !db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'private_sources'").get();
@@ -110,8 +111,16 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     const identity = openingSourceIdentity(path);
     if (!identity) return false;
     if (entry.digest && localIdentities.get(entry.id) === identity) return true;
-    if (!entry.digest) await probeLegacy(path, entry.duration, signal);
-    const actual = await fingerprint(createReadStream(path), { limit: entry.size ?? Infinity, signal });
+    const key = `${entry.id}/${identity}`;
+    if (!localReads.has(key)) {
+      const read = async () => {
+        if (!entry.digest) await probeLegacy(path, entry.duration, stop.signal);
+        return fingerprint(createReadStream(path), { limit: entry.size ?? Infinity, signal: stop.signal });
+      };
+      localReads.set(key, read().finally(() => localReads.delete(key)));
+    }
+    const actual = await localReads.get(key);
+    signal.throwIfAborted();
     if (identity !== openingSourceIdentity(path)) return false;
     if (!entry.digest) {
       setDigest.run(actual.size, actual.digest, entry.id);
