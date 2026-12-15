@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, test } from 'node:test';
-import { webkit } from 'playwright';
+import { devices, webkit } from 'playwright';
 import { startSplitFixture } from './split-browser-fixture.js';
 
 const unpaired = { state: 'unpaired' };
@@ -25,8 +25,8 @@ after(async () => {
 });
 
 // Exercise the mounted dialog and its query cache with synthetic API responses.
-async function openDialog(t, initial) {
-  const page = await browser.newPage({ ignoreHTTPSErrors: true });
+async function openDialog(t, initial, pageOptions = {}) {
+  const page = await browser.newPage({ ...pageOptions, ignoreHTTPSErrors: true });
   t.after(() => page.close());
   await page.addInitScript(() => {
     Object.defineProperty(navigator, 'clipboard', { value: {
@@ -144,6 +144,55 @@ test('a successful retry survives an older status read made while the dialog was
   await expectCopyableInvite('synthetic-b');
   assert.equal(server.invites, 2);
 });
+
+async function assertMobileSheet(dialog, { width, height }) {
+  const bounds = await dialog.boundingBox();
+  assert.ok(bounds);
+  assert.ok(Math.abs(bounds.x) <= 1 && Math.abs(bounds.width - width) <= 1, 'sheet fills the viewport width');
+  assert.ok(bounds.y >= 0 && Math.abs(bounds.y + bounds.height - height) <= 1, 'sheet sits at the bottom');
+  assert.ok(await dialog.evaluate(sheet => sheet.scrollWidth <= sheet.clientWidth &&
+    document.documentElement.scrollWidth <= window.innerWidth), 'no horizontal overflow');
+  for (const button of await dialog.getByRole('button').all()) {
+    const box = await button.boundingBox();
+    assert.ok(box && box.height >= 44, 'button is at least 44 CSS pixels tall');
+    assert.ok(box.x >= 0 && box.y >= 0 && box.x + box.width <= width + 1 &&
+      box.y + box.height <= height + 1, 'button is inside the viewport');
+  }
+}
+
+for (const [width, height] of [[320, 568], [360, 800], [390, 844]]) {
+  test(`mobile invite replacement keeps retry and copy usable at ${width} × ${height}`, async t => {
+    const viewport = { width, height };
+    const { page, server, dialog, invite } = await openDialog(t, inviteA, {
+      ...devices['iPhone 13'], viewport, screen: viewport, deviceScaleFactor: 2,
+    });
+    await invite.tap();
+    const warning = dialog.getByRole('alert').filter({ hasText: '尚未确认' });
+    await warning.waitFor();
+    await assertMobileSheet(dialog, viewport);
+    assert.ok(await warning.evaluate(el => {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const lines = [...range.getClientRects()].filter(rect => rect.width > 0);
+      return new Set(lines.map(rect => rect.top)).size > 1 &&
+        lines.every(rect => rect.left >= 0 && rect.right <= window.innerWidth + 1);
+    }), 'the warning wraps within the viewport');
+    assert.equal(await dialog.getByRole('button', { name: '复制邀请链接' }).count(), 0);
+
+    const replacement = { state: 'invited', token: 'synthetic-' + '0123456789'.repeat(8) };
+    server.invite = route => {
+      server.state = replacement;
+      return route.fulfill({ json: replacement });
+    };
+    await dialog.getByRole('button', { name: /重试.*更换/ }).tap();
+    const copy = dialog.getByRole('button', { name: '复制邀请链接' });
+    await copy.waitFor();
+    await assertMobileSheet(dialog, viewport);
+    await copy.tap();
+    assert.equal(await page.evaluate(() => window.copiedLink), fixture.webOrigin + '/pair#' + replacement.token);
+    assert.equal(await dialog.getByRole('alert').textContent(), '');
+  });
+}
 
 for (const initial of [inviteA, { state: 'pending', requestId: 'aaaaaaaa-abcd-4000-8000-000000000002' }]) {
   test('a delayed replacement from ' + initial.state + ' preserves a newer pending request', { timeout: 20_000 }, async t => {
