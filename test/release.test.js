@@ -683,6 +683,11 @@ test('interrupted RTC deployment stops and a later approved release can proceed'
   checked('compare');
   save({ ...initial, extra: 'replica' });
   assert.equal(run('compare').status, 1);
+  // Docker retains the requested App ID even when Caddy is still in its pre-restart namespace.
+  save({ ...initial, splitNamespace: true });
+  assert.equal(run('compare').status, 1);
+  save({ ...initial, restartDuringRead: true });
+  assert.equal(run('compare').status, 1);
   const disconnected = structuredClone(prior);
   disconnected.caddy.HostConfig.NetworkMode = 'container:unrelated';
   save({ ...initial, extra: 'preview', containers: disconnected });

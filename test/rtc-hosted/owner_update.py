@@ -23,7 +23,7 @@ import rtc_pair_transport as transport
 from rtc_trial_receipt import write_private_bytes
 
 
-def rehearse_owner_update(root, journal, approvals, docker, image, ref, commit, tree, prior, snapshot, candidate,
+def rehearse_owner_update(root, journal, approvals, docker, image, ref, commit, tree, older, older_snapshot, prior, snapshot, candidate,
                           preview_before, inspect_preview):
     head = image["sourceSha"]
     home, source = Path.home(), Path(os.environ["SOURCE"])
@@ -37,11 +37,12 @@ def rehearse_owner_update(root, journal, approvals, docker, image, ref, commit, 
     for name in rtc_direct_predecessor.COMPOSE_FILES:
         shutil.copyfile(source / name, wd / name)
     (config / "rtc-release.json").write_text(json.dumps(dict(release=prior["web"]["release"], rollback=dict(directory=str(wd)))))
-    plan = dict(prior=prior, candidate=prior, snapshot=snapshot, candidateSnapshot=snapshot)
+    # The last dispatch recreated the candidate backend and never promoted the older public web.
+    plan = dict(prior=older, candidate=prior, snapshot=older_snapshot, candidateSnapshot=snapshot)
     payload = json.dumps(plan).encode()
     pin = pair.digest(payload)
     write_private_bytes(approvals / pin, payload)
-    pair.durable(journal, dict(plan, generation=pin, phase="committed"))
+    pair.durable(journal, dict(plan, generation=pin, phase="recreating"))
     retained = {path:path.read_bytes() for path in [r2, config / "compose.env", Path(snapshot["path"]), wd / "Caddyfile"]}
     archive = deploy / ".rtc-archive.12345678"
     archive.write_bytes(b"interrupted project archive")
@@ -59,16 +60,20 @@ def rehearse_owner_update(root, journal, approvals, docker, image, ref, commit, 
                WEB_ORIGIN=prior["web"]["origin"], API_ORIGIN="https://api.fixture.test", VERCEL_TOKEN="synthetic",
                VERCEL_AUTOMATION_BYPASS_SECRET="", DEPLOY_SSH_HOST="localhost", DEPLOY_SSH_USER="root",
                DEPLOY_SSH_PORT="2222", DEPLOY_SSH_KEY="synthetic", DEPLOY_SSH_KNOWN_HOSTS="synthetic", CACHE_TOKEN="synthetic")
-    alias = prior["web"]
+    alias = older["web"]
+    assert alias["release"] != prior["host"]["app"]["release"]
     events = []
-    hashes = {k:"0"*64 for k in ("index.html", "xgplayer.js", "assets/entry-a.js", "assets/room-rtc-b.js")}
+    hashes = {k:pair.digest(k.encode()) for k in ("index.html", "xgplayer.js", "assets/entry-a.js", "assets/room-rtc-b.js")}
     real_command = subprocess.check_output
+    app_name = prior["host"]["project"] + "-app-1"
+    caddy_name = prior["host"]["project"] + "-caddy-1"
+    real_command([*docker, "exec", app_name, "/node", "fail-first-boot", head])
     def command(args, **kwargs):
         if args[:2] == ["git", "rev-parse"]: return head+"\n"+tree+"\n"
         if args[:2] == ["git", "ls-remote"]: return head+"\trefs/heads/main\n"
         if args[:2] == ["git", "show"]:
             revision, path = args[2].split(":")
-            assert revision in (head, prior["web"]["release"])
+            assert revision in (head, older["web"]["release"])
             return (source / path).read_bytes()
         if args[:3] == ["git", "cat-file", "commit"]:
             assert args[3] == head
@@ -84,9 +89,24 @@ def rehearse_owner_update(root, journal, approvals, docker, image, ref, commit, 
         assert target == candidate["web"] and pair.read(journal)["phase"] == "promoting"
         alias = target
         events.append("promote")
-    def accepted(api, target, checks):
-        assert alias == target == candidate["web"] and checks == dict(apiOrigin=api, webHashes=hashes)
-        events.append("live")
+    def fetch(url, origin=None):
+        if url.startswith(env["API_ORIGIN"] + "/"):
+            assert origin == env["WEB_ORIGIN"]
+            # Enter Caddy's actual netns and reach the App over loopback. The isolated
+            # fixture has no production DNS, TLS certificates or Vercel credentials.
+            pid = real_command([*docker, "inspect", "-f", "{{.State.Pid}}", caddy_name], text=True).strip()
+            path = url.removeprefix(env["API_ORIGIN"])
+            headers = root / "backend-headers"
+            body = root / "backend-body"
+            status = real_command(["nsenter", "--target", pid, "--net", "curl", "-qsS", "--max-time", "3",
+                                   "-D", str(headers), "-o", str(body), "-w", "%{http_code}", "-H", "Origin: "+origin,
+                                   "http://127.0.0.1:3000"+path], text=True)
+            if path == "/api/session":
+                events.append("live" if alias == candidate["web"] else "backend")
+            return int(status), headers.read_bytes().lower().splitlines(), body.read_bytes()
+        assert alias == candidate["web"] and url.startswith(alias["origin"] + "/")
+        path = url.split("?")[0].removeprefix(alias["origin"] + "/")
+        return 200, [], (path if path in hashes else "index.html").encode()
 
     module = importlib.util.spec_from_file_location("writer", source / "scripts/write-rtc-successor.py")
     writer = importlib.util.module_from_spec(module)
@@ -99,7 +119,7 @@ def rehearse_owner_update(root, journal, approvals, docker, image, ref, commit, 
         def replace(obj, name, **kw): return scope.enter_context(patch.object(obj, name, **kw))
         replace(subprocess, "check_output", side_effect=command)
         replace(pair.VercelPair, "observe", side_effect=lambda:alias)
-        replace(pair.VercelPair, "immutable_ready", side_effect=lambda d, *_: {prior["web"]["id"]:prior["web"],
+        replace(pair.VercelPair, "immutable_ready", side_effect=lambda d, *_: {older["web"]["id"]:older["web"],
                                                                                 candidate["web"]["id"]:candidate["web"]}[d])
         replace(pair.VercelPair, "promote", side_effect=promote)
         replace(rtc_direct_tools, "deliver")
@@ -109,13 +129,32 @@ def rehearse_owner_update(root, journal, approvals, docker, image, ref, commit, 
         replace(writer.rtc_direct_coordinator, "pinned_ssh", side_effect=local_prepare)
         # Use the exact private host program and stream protocol inside the already isolated namespace.
         replace(transport, "pinned_ssh", side_effect=lambda *a:["env", "HOME="+str(home), "bash", "-c", a[-1]])
-        replace(rtc_live_checks, "backend", side_effect=lambda *_:events.append("backend"))
-        replace(rtc_live_checks, "accepted", side_effect=accepted)
+        replace(rtc_live_checks, "fetch", side_effect=fetch)
         owner_release.stage(env)
-        writer.run(env)
+        event_log = root / "health-events"
+        with event_log.open("w") as output:
+            capture = subprocess.Popen([*docker, "events", "--since", "5s", "--filter", "type=container",
+                                        "--format", "{{json .}}"], stdout=output)
+            try:
+                writer.run(env)
+            finally:
+                capture.terminate()
+                capture.wait(timeout=5)
     assert events == ["stage", "backend", "promote", "live"]
     state = pair.read(journal)
     assert state["phase"] == "committed" and state["candidate"]["web"] == candidate["web"]
+    assert state["prior"] == dict(host=prior["host"], web=older["web"])
+    app, caddy = json.loads(real_command([*docker, "inspect", app_name, caddy_name]))
+    assert app["RestartCount"] == 1 and caddy["RestartCount"] == 0
+    assert app["State"]["StartedAt"] < caddy["State"]["StartedAt"]
+    observed = [json.loads(line) for line in event_log.read_text().splitlines()]
+    def event_time(container, action):
+        return min(event["timeNano"] for event in observed
+                   if event["Actor"]["ID"] == container["Id"] and event["Action"] == action)
+    assert event_time(app, "health_status: healthy") <= event_time(caddy, "start")
+    namespaces = [real_command([*docker, "exec", item["Id"], "readlink", "/proc/self/ns/net"]) for item in (app,caddy)]
+    assert namespaces[0] == namespaces[1]
+    print("Recovered from recreating with prior web; Caddy joined the healthy restarted App namespace", flush=True)
     assert state["candidate"]["host"]["app"]["ref"] == ref and inspect_preview() == preview_before
     assert all(path.read_bytes() == data for path, data in retained.items()) and not archive.exists()
     for name in ("app", "caddy"):

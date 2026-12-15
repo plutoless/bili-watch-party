@@ -590,7 +590,7 @@ export async function startServer({
 }
 
 async function startService(env) {
-  const runtime = await loadPackagedRtcRuntime(env);
+  const runtime = await loadPackagedRtcRuntime(env, { serviceStartup: true });
   try {
     const agora = configuredAgoraRtc(env, runtime);
     const rtcSdk = env.RTC_WEB_SDK_FILE === undefined ? undefined : await readRtcSdk(env.RTC_WEB_SDK_FILE);

@@ -20,6 +20,16 @@ else if (args[0] === 'inspect' && args.at(-1) === 'extra') {
 }
 else if (args[0] === 'compose' && args[1] === 'version') console.log('5.8.1');
 else if (args[0] === 'image' && args.at(-1) === 'preview') console.log(JSON.stringify(previewLabels));
+else if (args[0] === 'exec' && args[2] === 'readlink') {
+  assert.deepEqual(args.slice(2), ['readlink', '/proc/self/ns/net']);
+  if (state.restartDuringRead && args[1] === state.containers.caddy.Id) {
+    state.appRestarted = true;
+    writeFileSync(file, JSON.stringify(state));
+  }
+  const moved = (state.splitNamespace && args[1] === state.containers.caddy.Id) ||
+    (state.appRestarted && args[1] === state.containers.app.Id);
+  console.log(moved ? 'net:[222]' : 'net:[111]');
+}
 else if (args[0] === 'exec') console.log(JSON.stringify([{ address: '127.0.0.1:3000' }]));
 else if (args[0] === 'inspect') console.log(JSON.stringify([state.containers[service]]));
 else if (args[0] === 'info') console.log(args.at(-1).includes('DriverStatus')
