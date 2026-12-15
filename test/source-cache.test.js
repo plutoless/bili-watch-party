@@ -321,3 +321,29 @@ test('shutdown cancels a stalled private restore before releasing the worker loc
   }
   assert.equal(f.rooms.getPaired(next).error.code, 'interrupted');
 });
+
+test('the latest end for a BV and part also protects an earlier backup after a fallback import', async t => {
+  const f = await fixture(t);
+  const first = f.submit();
+  await f.ready(first);
+  f.rooms.savePairedTerminal(first, 'ended');
+  await f.rooms.cleanSources();
+  const [oldKey] = f.objects.keys();
+  const get = f.store.get;
+  f.store.get = async key => key === oldKey ? Readable.from(['incomplete']) : get(key);
+  f.setTime(monday + day / 2);
+  const next = f.submit();
+  await f.ready(next);
+  f.store.get = get;
+  assert.equal(f.imports, 2);
+  f.setTime(monday + day);
+  await f.rooms.cleanSources();
+  assert.ok(f.objects.has(oldKey), 'another active Room still needs the same BV and part');
+  f.rooms.savePairedTerminal(next, 'ended');
+  f.setTime(monday + 2 * day - 1);
+  await f.rooms.cleanSources();
+  assert.equal(f.objects.size, 2);
+  f.setTime(monday + 2 * day);
+  await f.rooms.cleanSources();
+  assert.equal(f.objects.size, 0);
+});

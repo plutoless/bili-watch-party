@@ -68,7 +68,10 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
   const needsFile = entry => Boolean(clients.get(entry.id, now() - resumeWindowMs));
   const withinRetention = entry => entry.latestEnd === null || now() < resumeDeadline(entry.latestEnd);
   const busy = entry => restorations.has(entry.id) || needsFile(entry) || pending.get(entry.bvid, entry.part);
-  const ended = db.prepare('UPDATE private_sources SET latestEnd = max(coalesce(latestEnd, ?), ?) WHERE id = (SELECT sourceId FROM room_sources WHERE roomId = ?)');
+  const ended = db.prepare(`
+    UPDATE private_sources SET latestEnd = max(coalesce(latestEnd, ?), ?)
+    WHERE deleting = 0 AND (bvid, part) = (SELECT bvid, part FROM paired_rooms WHERE id = ?)
+  `);
   const hold = db.prepare('INSERT INTO source_readers VALUES (?,?)');
   const release = db.prepare('DELETE FROM source_readers WHERE token = ? AND roomId = ?');
   const setDigest = db.prepare('UPDATE private_sources SET size = ?, digest = ? WHERE id = ?');
@@ -181,6 +184,9 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
       // last await. New acquisitions skip this generation even across restart.
       const current = get.get(entry.id);
       if (withinRetention(current) || busy(entry)) return;
+      // A fallback import can produce another generation of the same BV/part.
+      // All its Rooms share the remote retention deadline.
+      if (candidates.all(entry.bvid, entry.part).some(needsFile)) return;
       retiring.run(entry.id);
     }
     await store.remove(objectKey(entry), signal);
