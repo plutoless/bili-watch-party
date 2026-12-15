@@ -1,5 +1,6 @@
 """Run the default dispatch coordinator against the managed layout on the disposable AMD64 Engine."""
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
+import io
 import importlib.util
 import json
 import os
@@ -62,6 +63,8 @@ def rehearse_owner_update(root, journal, approvals, docker, image, ref, commit, 
                DEPLOY_SSH_PORT="2222", DEPLOY_SSH_KEY="synthetic", DEPLOY_SSH_KNOWN_HOSTS="synthetic", CACHE_TOKEN="synthetic")
     alias = older["web"]
     assert alias["release"] != prior["host"]["app"]["release"]
+    target_web = candidate["web"]
+    deployments = {web["id"]: web for web in (alias, target_web)}
     events = []
     hashes = {k:pair.digest(k.encode()) for k in ("index.html", "style.css", "assets/entry-a.js", "assets/room-rtc-b.js")}
     real_command = subprocess.check_output
@@ -82,11 +85,11 @@ def rehearse_owner_update(root, journal, approvals, docker, image, ref, commit, 
             assert kwargs["env"]["STAGE_PREDECESSOR"] == alias["id"]
             Path(kwargs["env"]["STAGE_WEB_HASHES"]).write_text("".join(v+"  "+k+"\n" for k,v in hashes.items()))
             events.append("stage")
-            return candidate["web"]["id"]+"\n"
+            return target_web["id"]+"\n"
         return real_command(args, **kwargs)
     def promote(target):
         nonlocal alias
-        assert target == candidate["web"] and pair.read(journal)["phase"] == "promoting"
+        assert target == target_web and pair.read(journal)["phase"] == "promoting"
         alias = target
         events.append("promote")
     def fetch(url, origin=None):
@@ -102,9 +105,9 @@ def rehearse_owner_update(root, journal, approvals, docker, image, ref, commit, 
                                    "-D", str(headers), "-o", str(body), "-w", "%{http_code}", "-H", "Origin: "+origin,
                                    "http://127.0.0.1:3000"+path], text=True)
             if path == "/api/session":
-                events.append("live" if alias == candidate["web"] else "backend")
+                events.append("live" if alias == target_web else "backend")
             return int(status), headers.read_bytes().lower().splitlines(), body.read_bytes()
-        assert alias == candidate["web"] and url.startswith(alias["origin"] + "/")
+        assert alias == target_web and url.startswith(alias["origin"] + "/")
         path = url.split("?")[0].removeprefix(alias["origin"] + "/")
         if path in hashes:
             return 200, [], path.encode()
@@ -123,47 +126,99 @@ def rehearse_owner_update(root, journal, approvals, docker, image, ref, commit, 
         def replace(obj, name, **kw): return scope.enter_context(patch.object(obj, name, **kw))
         replace(subprocess, "check_output", side_effect=command)
         replace(pair.VercelPair, "observe", side_effect=lambda:alias)
-        replace(pair.VercelPair, "immutable_ready", side_effect=lambda d, *_: {older["web"]["id"]:older["web"],
-                                                                                candidate["web"]["id"]:candidate["web"]}[d])
+        replace(pair.VercelPair, "immutable_ready", side_effect=lambda d, *_: deployments[d])
         replace(pair.VercelPair, "promote", side_effect=promote)
         replace(rtc_direct_tools, "deliver")
         def local_prepare(*args):
-            assert args[-1].endswith(f"/rtc_direct_predecessor.py\" {head} {tree} 123")
-            return ["env", "HOME="+str(home), sys.executable, "-B", __file__, str(source / "scripts"), head, tree, "123"]
+            run = env["GITHUB_RUN_ID"]
+            assert args[-1].endswith(f"/rtc_direct_predecessor.py\" {head} {tree} {run}")
+            return ["env", "HOME="+str(home), sys.executable, "-B", __file__, str(source / "scripts"), head, tree, run]
         replace(writer.rtc_direct_coordinator, "pinned_ssh", side_effect=local_prepare)
         # Use the exact private host program and stream protocol inside the already isolated namespace.
         replace(transport, "pinned_ssh", side_effect=lambda *a:["env", "HOME="+str(home), "bash", "-c", a[-1]])
         replace(rtc_live_checks, "fetch", side_effect=fetch)
+        settings_file = config / "compose.env"
+        baseline = settings_file.read_text()
+        private = {"PRIVATE_SOURCE_S3_ENDPOINT": "https://s3.fixture.invalid", "PRIVATE_SOURCE_S3_BUCKET": "fixture-private",
+                   "PRIVATE_SOURCE_S3_ACCESS_KEY_ID": "fixture-private-id", "PRIVATE_SOURCE_S3_SECRET_ACCESS_KEY": "fixture$key=padded"}
+        def release_output(mode):
+            output = io.StringIO()
+            with redirect_stdout(output), redirect_stderr(output):
+                writer.run(env)
+            lines = output.getvalue().splitlines()
+            assert lines.index("Candidate source backup mode: " + mode) < next(i for i, line in enumerate(lines) if ": recreate." in line)
+            assert all(value not in output.getvalue() for value in (*private.values(), "fixture-public-id", "fixture-public-secret"))
+            live = json.loads(real_command([*docker, "inspect", app_name, caddy_name]))
+            plan = pair.read(approvals / pair.read(journal)["generation"])
+            rendered = pair.read(Path(plan["candidateSnapshot"]["path"]))["services"]["app"]["environment"]
+            assert rendered["R2_BUCKET"] == "fixture" and rendered["R2_SECRET_ACCESS_KEY"] == "fixture-public-secret"
+            expected = {} if mode == "local-only" else dict(private, PRIVATE_SOURCE_S3_REGION="auto")
+            assert {k: v.replace("$$", "$") for k, v in rendered.items() if k.startswith("PRIVATE_SOURCE_S3_")} == expected
+            assert all(k + "=" + v in live[0]["Config"]["Env"] for k, v in expected.items())
+            assert all(not item.startswith("PRIVATE_SOURCE_S3_") for item in live[1]["Config"]["Env"])
+            print("Verified candidate and running App source backup mode", mode, flush=True)
+
         owner_release.stage(env)
+        before = real_command([*docker, "inspect", "-f", "{{.Id}} {{.State.StartedAt}}", app_name, caddy_name])
+        record = journal.read_bytes()
+        settings_file.write_text(baseline + "PRIVATE_SOURCE_S3_ACCESS_KEY_ID=fixture-private-id\n")
+        error = io.StringIO()
+        with redirect_stdout(error), redirect_stderr(error):
+            try:
+                writer.run(env)
+            except RuntimeError as exc:
+                assert str(exc) == "Private source configuration refused"
+            else:
+                raise AssertionError("Released with incomplete private settings")
+        assert "configuration is incomplete or invalid" in error.getvalue() and "fixture-private-id" not in error.getvalue()
+        assert real_command([*docker, "inspect", "-f", "{{.Id}} {{.State.StartedAt}}", app_name, caddy_name]) == before
+        assert real_command([*docker, "inspect", "-f", "{{.State.Health.Status}}", app_name]).strip() == b"healthy"
+        assert journal.read_bytes() == record and alias == older["web"] and events == ["stage"]
+        settings_file.write_text(baseline)
         event_log = root / "health-events"
         with event_log.open("w") as output:
             capture = subprocess.Popen([*docker, "events", "--since", "5s", "--filter", "type=container",
                                         "--format", "{{json .}}"], stdout=output)
             try:
-                writer.run(env)
+                release_output("local-only")
             finally:
                 capture.terminate()
                 capture.wait(timeout=5)
-    assert events == ["stage", "backend", "promote", "live"]
-    state = pair.read(journal)
-    assert state["phase"] == "committed" and state["candidate"]["web"] == candidate["web"]
-    assert state["prior"] == dict(host=prior["host"], web=older["web"])
-    app, caddy = json.loads(real_command([*docker, "inspect", app_name, caddy_name]))
-    assert app["RestartCount"] == 1 and caddy["RestartCount"] == 0
-    assert app["State"]["StartedAt"] < caddy["State"]["StartedAt"]
-    observed = [json.loads(line) for line in event_log.read_text().splitlines()]
-    def event_time(container, action):
-        return min(event["timeNano"] for event in observed
-                   if event["Actor"]["ID"] == container["Id"] and event["Action"] == action)
-    assert event_time(app, "health_status: healthy") <= event_time(caddy, "start")
-    namespaces = [real_command([*docker, "exec", item["Id"], "readlink", "/proc/self/ns/net"]) for item in (app,caddy)]
-    assert namespaces[0] == namespaces[1]
-    print("Recovered from recreating with prior web; Caddy joined the healthy restarted App namespace", flush=True)
-    assert state["candidate"]["host"]["app"]["ref"] == ref and inspect_preview() == preview_before
-    assert all(path.read_bytes() == data for path, data in retained.items()) and not archive.exists()
-    for name in ("app", "caddy"):
-        assert state["candidate"]["host"][name]["mounts"] == prior["host"][name]["mounts"]
-    print("Owner main staged, recreated and promoted the managed pair, kept configuration and retired the interrupted archive", flush=True)
+        assert events == ["stage", "backend", "promote", "live"]
+        state = pair.read(journal)
+        assert state["phase"] == "committed" and state["candidate"]["web"] == target_web
+        assert state["prior"] == dict(host=prior["host"], web=older["web"])
+        app, caddy = json.loads(real_command([*docker, "inspect", app_name, caddy_name]))
+        assert app["RestartCount"] == 1 and caddy["RestartCount"] == 0
+        assert app["State"]["StartedAt"] < caddy["State"]["StartedAt"]
+        observed = [json.loads(line) for line in event_log.read_text().splitlines()]
+        def event_time(container, action):
+            return min(event["timeNano"] for event in observed
+                       if event["Actor"]["ID"] == container["Id"] and event["Action"] == action)
+        assert event_time(app, "health_status: healthy") <= event_time(caddy, "start")
+        namespaces = [real_command([*docker, "exec", item["Id"], "readlink", "/proc/self/ns/net"]) for item in (app,caddy)]
+        assert namespaces[0] == namespaces[1]
+        print("Recovered from recreating with prior web; Caddy joined the healthy restarted App namespace", flush=True)
+        assert state["candidate"]["host"]["app"]["ref"] == ref and inspect_preview() == preview_before
+        assert all(path.read_bytes() == data for path, data in retained.items()) and not archive.exists()
+        for name in ("app", "caddy"):
+            assert state["candidate"]["host"][name]["mounts"] == prior["host"][name]["mounts"]
+        print("Owner main staged, recreated and promoted the managed pair, kept configuration and retired the interrupted archive", flush=True)
+
+        for run, settings in (("124", private), ("125", {})):
+            settings_file.write_text(baseline + "".join(f"{k}='{v}'\n" for k, v in settings.items()))
+            fresh = root / ("owner-runner-" + run)
+            fresh.mkdir()
+            for name in ("rtc-image-receipt.json", "rtc-publication.json"):
+                shutil.copyfile(stage / name, fresh / name)
+            env.update(GITHUB_RUN_ID=run, RUNNER_TEMP=str(fresh))
+            target_web = dict(target_web, id="dpl_fixture" + run)
+            deployments[target_web["id"]] = target_web
+            events.clear()
+            owner_release.stage(env)
+            release_output("private-s3")
+            assert alias == target_web and events == ["stage", "backend", "promote", "live"]
+
 
 
 if __name__ == "__main__":
