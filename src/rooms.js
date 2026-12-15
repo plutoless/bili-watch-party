@@ -270,8 +270,7 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
       job?.abort();
       clearImmediate(scheduled);
       clearInterval(sweep);
-      await active;
-      await cache.close();
+      await Promise.all([cache.close(), active]);
       db.close();
       lock.close();
     },

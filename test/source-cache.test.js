@@ -296,3 +296,28 @@ test('a missing verified backup is replenished from retained bytes on a later cl
   assert.equal(f.objects.get(key)?.toString(), 'prepared part 1');
   await assert.rejects(readFile(path), { code: 'ENOENT' });
 });
+
+test('shutdown cancels a stalled private restore before releasing the worker lock', async t => {
+  const f = await fixture(t);
+  const first = f.submit();
+  const path = await f.ready(first);
+  f.rooms.savePairedTerminal(first, 'ended');
+  await f.rooms.cleanSources();
+  await assert.rejects(readFile(path), { code: 'ENOENT' });
+  const entered = Promise.withResolvers(), stalled = Promise.withResolvers();
+  f.store.get = async (key, signal) => {
+    signal.addEventListener('abort', () => stalled.reject(signal.reason), { once: true });
+    entered.resolve();
+    return stalled.promise;
+  };
+  const next = f.submit();
+  await entered.promise;
+  const restarted = f.restart();
+  try {
+    assert.equal(await Promise.race([restarted.then(() => true), delay(500, false, { ref: false })]), true);
+  } finally {
+    stalled.reject(new Error('fixture ended'));
+    await restarted;
+  }
+  assert.equal(f.rooms.getPaired(next).error.code, 'interrupted');
+});
