@@ -168,6 +168,8 @@ test('the candidate Room projects role actions and fences stale Ready after host
     await page.client.reply(0, { ...receiving, binding: page.binding });
     assert.equal(page.view.role, page.role);
     assert.equal(page.view.detail, 'First part');
+    assert.equal(page.view.seats?.host, 'confirmed');
+    assert.equal(page.view.seats?.guest, 'confirmed');
     assert.equal(page.view.hasVideo, true);
     assert.equal(page.view.actions.cancel, page.role === 'host' ? 'enabled' : undefined);
     assert.equal(page.view.actions.allow, page.role === 'guest' ? 'enabled' : undefined);

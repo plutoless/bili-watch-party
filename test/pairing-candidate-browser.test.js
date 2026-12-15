@@ -54,7 +54,7 @@ test('the split HTTPS frontend supports Pairing in independent desktop WebKit se
     await host.goto(webOrigin + '/#host-enrollment=' + issueEnrollment(join(directory, 'data')));
     const openPairing = () => host.getByRole('button', { name: '房主 · 搭档管理' }).press('Enter');
     const pairing = host.getByRole('dialog', { name: '搭档管理' });
-    const pairUrl = pairing.getByLabel('搭档链接');
+    const pairUrl = pairing.getByRole('textbox');
     const closePairing = () => pairing.getByRole('button', { name: '关闭搭档管理' }).click();
     await openPairing();
     await pairing.getByRole('button', { name: '生成配对邀请' }).click();
@@ -112,9 +112,9 @@ test('the split HTTPS frontend supports Pairing in independent desktop WebKit se
     await guest.goto(stableEntry);
     await guest.waitForURL(latestRoom);
     await expectText(guest, '#title', 'Synthetic film');
-    await expectText(guest, '.room-presentation #room-role', '访客');
+    await expectText(guest, '.room-presentation #room-role', '搭档');
     await guest.reload();
-    await expectText(guest, '.room-presentation #room-role', '访客');
+    await expectText(guest, '.room-presentation #room-role', '搭档');
 
     await host.goto(webOrigin);
     await openPairing();

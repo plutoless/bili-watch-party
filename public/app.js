@@ -27,7 +27,10 @@ const statusLabels = {
   ready: '视频已就绪',
   playing: '正在播放',
   paused: '已暂停',
-  parking: '正在停播…',
+  parking: '正在停播并保存进度…',
+  parked: '稍后续播',
+  publishing: '正在发布视频',
+  'media-expired': '视频资源已过期',
   failed: '导入失败',
   ended: '房间已结束。',
   ending: '正在结束房间…',
@@ -240,6 +243,7 @@ function roomFeedback(room) {
   const state = room.playback;
   if (!state) return room.presence[otherRole] ? other + '在线' : '等待' + other + '进入';
   const { phase, seats, failure, retiring, control } = state;
+  if (phase === 'parking') return '正在等待播放器确认停止位置。';
   if (phase === 'parked') {
     const saved = '已保存进度 ' + formatRoomTime(state.savedPosition);
     return host ? saved + '。' : saved + '，等待房主继续。';
@@ -261,7 +265,7 @@ function roomFeedback(room) {
     : failure === 'seat-changed' && local === 'idle' ? '席位已更换，请确认本端已准备好。'
     : failure === 'revoked' ? '配对已撤销。'
     : failure === 'unavailable' ? '播放器暂时无法准备，请重试。'
-    : room.status === 'failed' ? '等待房主重试导入。'
+    : room.status === 'failed' ? (room.error?.retryable ? host ? '可以重新导入这部视频。' : '等待房主重试导入。' : '请房主另选视频。')
     : phase === 'releasing' ? '两端已就绪，正在开播…'
     : rtcNeedsGesture ? '浏览器需要你允许播放。'
     : local === 'idle' ? (host ? '两端都准备好后，从片头一起播放。' : '点加入观看，等房主准备好后一起开播。')
@@ -301,7 +305,7 @@ function publishPairedRoom(error) {
   const state = room.playback;
   const viewing = rtcActive(state);
   const parkingPhase = state?.phase === 'parking' || state?.phase === 'parked' ? state.phase : undefined;
-  const status = viewing ? state.phase : parkingPhase ?? room.status;
+  const status = viewing ? state.phase : parkingPhase ?? (room.error?.code === 'media-expired' ? 'media-expired' : room.status);
   const actions = roomActions(room);
   roomPresentation.show({
     phase: viewing ? 'viewing' : parkingPhase ?? 'opening',
@@ -310,7 +314,9 @@ function publishPairedRoom(error) {
     feedback: !viewing && rtcSelection?.lost ? '本端播放器连接已中断。' : roomFeedback(room),
     error: roomViewError || room.error?.message || '',
     duration: Number.isFinite(room.duration) ? room.duration : undefined,
-    position: state?.control?.position, actions,
+    position: Number.isFinite(state?.displayPosition) ? state.displayPosition : state?.control?.position,
+    savedPosition: state?.savedPosition, resumeUntil: state?.resumeUntil,
+    seats: state?.seats, actions,
     openingLabel: actions.confirm || actions.resume ? openingLabel(room) : undefined,
     hasVideo: Boolean(rtcSelection?.connection && !rtcSelection.lost),
   });

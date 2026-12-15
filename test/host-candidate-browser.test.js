@@ -49,7 +49,7 @@ test('host candidate keeps the split HTTPS sign-in, homepage and Room handoff in
     page.on('pageerror', error => errors.push(error.message));
 
     const previousPage = webOrigin + '/pair';
-    const guestEntry = page.getByRole("heading", { name: "搭档入口" });
+    const guestEntry = page.getByRole("heading", { name: "需要房主邀请" });
     await page.goto(previousPage);
     await guestEntry.waitFor();
     const homeResponse = await page.goto(webOrigin);
@@ -81,12 +81,12 @@ test('host candidate keeps the split HTTPS sign-in, homepage and Room handoff in
     assert.equal(sessionHeaders['access-control-allow-credentials'], 'true');
     const [cookie] = await page.context().cookies(apiOrigin);
     assert.deepEqual([cookie.httpOnly, cookie.secure, cookie.sameSite], [true, true, 'Strict']);
-    await page.getByRole('heading', { name: '新建观影' }).waitFor();
+    await page.getByRole('heading', { name: /今天.*看什么/ }).waitFor();
     const [restoredSession] = await Promise.all([session(page, apiOrigin, 'GET'), page.reload()]);
     assert.equal(restoredSession.status(), 204);
-    await page.getByRole('heading', { name: '新建观影' }).waitFor();
+    await page.getByRole('heading', { name: /今天.*看什么/ }).waitFor();
     await enroll(indexPage, webOrigin + '/index.html');
-    await indexPage.getByRole('heading', { name: '新建观影' }).waitFor();
+    await indexPage.getByRole('heading', { name: /今天.*看什么/ }).waitFor();
     const foreign = await page.request.post(apiOrigin + '/api/session', {
       headers: { Origin: 'https://other.example.org' }, data: { enrollment: 'invalid' },
     });
