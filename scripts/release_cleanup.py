@@ -15,7 +15,9 @@ import sys
 PROJECT = "ghcr.io/plutoless/bili-watch-party"
 PREFIX = "com.docker.compose."
 SHA = r"[0-9a-f]{40}"
-DIGEST = r"sha256:[0-9a-f]{64}"
+SHA256_HEX = r"[0-9a-f]{64}"
+DIGEST = "sha256:" + SHA256_HEX
+REFERENCE_HASH = re.compile(rf"(?<![0-9a-f])(?:{SHA256_HEX}|{SHA})(?![0-9a-f])")
 ATTEMPT = re.compile(SHA + r"\.[A-Za-z0-9]{8}")
 INVENTORY = ".release-inventory.json"
 # Match historical git archive inputs. Extra or modified files keep the entire directory.
@@ -283,8 +285,7 @@ def retire_images(project, refs):
     ids = set(docker("image", "ls", "-aq", "--no-trunc").split())
     images = json.loads(docker("image", "inspect", *sorted(ids))) if ids else []
     # Receipts and container records can carry a bare hash or embed it in a path or image reference.
-    protected_refs = refs | {value for ref in refs for value in re.findall(
-        r"(?<![0-9a-f])(?:[0-9a-f]{64}|[0-9a-f]{40})(?![0-9a-f])", ref)}
+    protected_refs = refs | {value for ref in refs for value in REFERENCE_HASH.findall(ref)}
     removed = 0
     for image in images:
         name = unused_image_name(project, image, protected_refs)
