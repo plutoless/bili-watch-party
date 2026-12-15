@@ -19,6 +19,8 @@
 .player:fullscreen { width: 100%; height: 100%; margin: 0; background: black; }
 .player:fullscreen .player-bar { padding: .25rem max(.75rem, env(safe-area-inset-right)) max(.25rem, env(safe-area-inset-bottom)) max(.75rem, env(safe-area-inset-left)); }
 .room-heading, .status-row, .rows > div { display: flex; align-items: baseline; justify-content: space-between; gap: .8rem; }
+.room-links { display: flex; flex-wrap: wrap; gap: .5rem; }
+.room-links p:not(:empty), .room-links input { flex-basis: 100%; }
 .room-heading { margin: .9rem 0 .6rem; }
 .room-heading h1 { font-size: clamp(1.5rem, 5vw, 2rem); min-width: 0; }
 .room-heading .time, .status-row > span, .rows dt { color: var(--muted); }

@@ -1,8 +1,10 @@
 # Bilibili Watch Party glossary
 
-**Pairing** — The host’s ongoing authorization for one fixed guest to join watch parties.
+**Room** — One viewing of a particular video, with one seat each for the manager (host) and viewer (guest).
 
-**Room** — One viewing of a particular video, with a stable URL and one seat each for the host and guest.
+**Management link** — A private, reusable address for a Room’s host seat. Its holder can share the viewing link, initiate Resume for a Parked Room and end playback.
+
+**Viewing link** — A private, reusable address for that Room’s guest seat. Both seats can pause, continue and seek during playback.
 
 **RTC Publication** — A session that delivers a room’s synchronized audio and video over RTC.
 

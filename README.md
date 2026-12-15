@@ -1,10 +1,10 @@
 # Bilibili Watch Party
 
-Open the homepage in an enrolled host browser and paste a public Bilibili BV link into **Create viewing**. Each new viewing opens a distinct Room URL and starts preparing the selected part. The page shows the import status and offers an in-place retry for recoverable failures.
+Paste a supported Bilibili BV link on the homepage to create a Room. Its management page shows import progress and offers an in-place retry for recoverable failures.
 
-Use **Pairing management** on the host homepage to create a one-time invitation. Open it in the guest browser and use the request code to approve the pairing as host. The guest browser can bookmark `/pair`, which opens the latest Room assigned to its active Pairing. A new Room gets the Pairing active at creation. Approval can assign the latest viewing if its guest seat has never been assigned. Revoking the pairing removes that browser's access, and rooms already assigned to it keep their original audience.
+Choose **邀请搭档** to copy the viewing link for your partner. Choose **保存管理链接** to copy your management link and keep it privately. Each link opens the same Room on a fresh browser or device. Opening an occupied link prompts **在这台设备继续** to transfer that seat. Both seats confirm readiness and can pause, continue or seek. The manager can also initiate Resume for a Parked Room and end playback.
 
-Paired Rooms show seat presence during import. For RTC playback, see [first playback](docs/rtc-first-playback.md) and the [Room lifecycle](docs/adr/0001-room-and-rtc-publication-lifecycle.md).
+See [first playback](docs/rtc-first-playback.md) and the [Room lifecycle](docs/adr/0001-room-and-rtc-publication-lifecycle.md).
 
 ## Run locally
 
@@ -17,8 +17,6 @@ npm start
 
 Open the React homepage at `http://127.0.0.1:3000/`. Startup builds the frontend and serves it from the same process as the API. RTC playback requires the configured runtime described in the [first playback guide](docs/rtc-first-playback.md).
 
-In a private administrator terminal, run `node src/host-enrollment.js` with the same data directory and origin settings as the running server. For Compose, run `docker compose --env-file "$HOME/.config/bili-watch-party/compose.env" exec app node src/host-enrollment.js` against the deployment's project. Deliver the printed single-use link privately to the host and open it in the intended browser within 15 minutes. The browser returns to the homepage and can open its existing Room links. An enrolled browser automatically renews its 12-hour session, including after a backend restart. Issue a fresh link for first use, a new browser, or cleared or expired device credentials. Keep enrollment links and the data volume private.
-
 | Environment variable | Purpose |
 | --- | --- |
 | `PORT` | Local server port (default 3000). |
@@ -27,7 +25,7 @@ In a private administrator terminal, run `node src/host-enrollment.js` with the 
 | `WEB_ORIGIN` | Allowed frontend HTTPS origin for split deployments. Leave unset for single-host use. |
 | `FFMPEG_PATH` / `FFPROBE_PATH` | Optional binary paths. Defaults to PATH lookup. |
 
-HTTPS host and guest cookies use `Secure`, `HttpOnly` and `SameSite=Strict`. Approved guests can refresh and return in the same browser until the Room ends. Keep runtime data, configuration and logs outside the repository. Each data directory belongs to one server process. Imports run sequentially and the server removes temporary files after import and on restart.
+Keep runtime data, configuration and logs outside the repository. Each data directory belongs to one server process. Imports run sequentially and the server removes temporary files after import and on restart.
 
 ## Private source cache
 
@@ -39,7 +37,7 @@ Set `PRIVATE_SOURCE_S3_ENDPOINT` to the HTTPS S3 API origin, `PRIVATE_SOURCE_S3_
 
 Each Room has 24 hours from video readiness to start its first playback, including when it reuses a local file. An expired Room keeps its URL and shows “房间已过期”. Create a fresh Room to watch. A Parked Room keeps its separate 24-hour window from the saved stop.
 
-On upgrade, a ready Room that could never have started expires immediately. Older versions kept no first-playback receipt. If both seats had entered, a waiting Room can look identical to one that played and closed its publisher. These Rooms, outstanding readers, Parked Rooms and recorded outcomes are preserved.
+The role-link upgrade retires earlier Rooms, Pairings and enrollment credentials. Create a new Room and share its viewing link. Historical source references, reader holds and closure evidence remain subject to the existing cleanup rules.
 
 Cleanup runs at startup and every minute. On local-only installations, a never-played MP4 can be removed when its last waiting Room expires. Watched files remain for 24 hours after the latest viewing end for that BV and part. Pending imports, readers, active and resumable Rooms, and unconfirmed publisher closures protect the file. With private storage configured, the server checks the backup's length and SHA-256 before releasing local media. A verified backup remains reusable through the retention window. Room URLs and results survive file removal.
 
@@ -87,12 +85,12 @@ npm run check
 npm test
 ```
 
-The pairing and import browser check uses three fresh desktop WebKit contexts and a controlled local importer.
+The role-link and import browser check uses three fresh desktop WebKit contexts and a controlled local importer.
 
 ```sh
 npm run build:web:local
 npx playwright install webkit
-node --test test/pairing-browser.test.js
+node --test test/room-import-browser.test.js
 ```
 
 Follow the [validation rules](AGENTS.md#validation). Use independent desktop WebKit sessions for host and guest.

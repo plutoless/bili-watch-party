@@ -139,7 +139,7 @@ test('a restored candidate publishes reconnecting before presence returns and re
   assert.deepEqual(JSON.parse(page.requests[3].options.body), { binding: room.binding });
   await page.reply(3, {}, 409);
   assert.equal(views.at(-1).status, 'superseded');
-  assert.equal(views.at(-1).label, '此席位已在另一个页面打开。刷新可重新进入。');
+  assert.equal(views.at(-1).label, '此席位已在另一个页面打开。');
   assert.deepEqual(page.delays, []);
   remount.dispose();
 });
@@ -373,7 +373,7 @@ test('paused RTC rejoin authorizes locally and keeps the receiver through Play',
     receiving: true, receiver: { scope, proof: randomUUID() }, control: { revision: randomUUID(), position: 12 } };
   await client.reply(0, { ...room, playback });
   assert.equal(client.view.label, '已暂停');
-  assert.equal(client.view.actions?.play === undefined, true);
+  assert.equal(client.view.actions.play, 'enabled');
   assert.equal(attached.length, 1);
   assert.equal(client.view.actions.allow === undefined, true);
   assert.equal(client.view.feedback, '正在重新连接…');
@@ -381,9 +381,9 @@ test('paused RTC rejoin authorizes locally and keeps the receiver through Play',
   await turn();
   await client.tick();
   assert.match(client.requests[1].path, /\/presence$/);
-  await client.reply(1, { ...room, playback });
+  await client.reply(1, { ...room, playback: { ...playback, control: { ...playback.control, failure: 'refused' } } });
   assert.equal(client.view.label, '已暂停');
-  assert.equal(client.view.feedback, '');
+  assert.equal(client.view.feedback, '播放操作未执行。');
   assert.equal(attached.length, 1);
   autoplay.reject(new DOMException('Playback gesture required', 'NotAllowedError'));
   await turn();
@@ -605,8 +605,8 @@ for (const accepted of [true, false]) {
     assert.equal(page.requests[4].path, '/api/rooms/A/open');
     const originalClaim = JSON.parse(page.requests[0].options.body);
     const returningClaim = JSON.parse(page.requests[4].options.body);
-    assert.equal(returningClaim.tabId, originalClaim.tabId);
-    assert.equal(returningClaim.generation, originalClaim.generation + 1);
+    assert.notEqual(returningClaim.tabId, originalClaim.tabId);
+    assert.equal(returningClaim.takeover, false);
     assert.notEqual(returningClaim.pageId, originalClaim.pageId);
     assert.equal(back.view.phase, 'loading');
     await page.reply(4, currentA);

@@ -183,7 +183,7 @@ test('withdrawing one Room during verification preserves the other Room’s Resu
     const opening = createRoomOpening(id, {
       room: () => f.rooms.getPaired(id), source: attempt => f.rooms.pairedSource(id, attempt),
       now: () => monday, parkedRoom: f.rooms.parkedRoom(id),
-      guestEligible: () => true, seatCurrent: (role, binding) => binding === id + role,
+      seatCurrent: (role, binding) => binding === id + role,
       media: { prepare({ roomId, startPosition, source }) {
         publications.push({ roomId, startPosition, path: source.path });
         prepared.resolve();
