@@ -31,16 +31,15 @@ function firstParents(tip) {
   return git('rev-list', '--first-parent', tip).trimEnd().split('\n');
 }
 
-function mergedChange(event, landed, prHead) {
+function pushedChange(event, landed, before) {
   if (event === 'workflow_dispatch') return 'manual release';
-  if (event !== 'pull_request_target' || !sha.test(landed) || !sha.test(prHead)) {
+  if (event !== 'push' || !sha.test(landed) || !sha.test(before)) {
     return 'missing or invalid merge revisions';
   }
   if (!firstParents('refs/remotes/origin/main').includes(landed)) return 'merge is off main’s first-parent history';
-  const [commit, before, second, ...others] = git('rev-list', '--parents', '-n', '1', landed).trimEnd().split(' ');
-  // For a squash or rebase the closed event identifies the landed tip, but
-  // its Git parents do not prove where the PR began on main.
-  if (commit !== landed || !before || second !== prHead || others.length) return 'unproven merge boundary';
+  const [commit, first, second, ...others] = git('rev-list', '--parents', '-n', '1', landed).trimEnd().split(' ');
+  // Only skip when this merge accounts for the entire update to main.
+  if (commit !== landed || first !== before || !second || others.length) return 'unproven merge boundary';
   return change(before, landed);
 }
 
@@ -59,7 +58,7 @@ function interveningChanges(release, main) {
 
 const [mode, ...inputs] = process.argv.slice(2);
 try {
-  const reason = mode === 'merged-pr' ? mergedChange(...inputs) :
+  const reason = mode === 'main-push' ? pushedChange(...inputs) :
     mode === 'intervening' ? interveningChanges(...inputs) : 'unknown classifier mode';
   if (reason) {
     console.log(`Release comparison: ${reason}.`);

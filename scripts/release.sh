@@ -38,14 +38,22 @@ if [[ $rtc_cache_only == true ]]; then unset GHCR_PULL_USERNAME GHCR_PULL_TOKEN;
 if [[ -n $rtc_approval ]]; then
   rtc_app=${AGORA_APP_ID:-}
   rtc_certificate=${AGORA_APP_CERTIFICATE:-}
-elif [[ $rtc_pull_preflight == false ]]; then
+elif [[ $stage_only == true ]]; then
   unset GHCR_PULL_USERNAME GHCR_PULL_TOKEN
 fi
 unset AGORA_APP_ID AGORA_APP_CERTIFICATE
 umask 077
 export LC_ALL=C
 
-fail() { printf '%s\n' "$1" >&2; exit 1; }
+last_backend=unconfirmed
+last_web=unconfirmed
+fail() {
+  printf '%s\n' "$1" >&2
+  if [[ ${RELEASE_SHA:-} =~ ^[0-9a-f]{40}$ ]]; then
+    printf 'Target %s; last verified revisions: backend %s, web %s.\n' "$RELEASE_SHA" "$last_backend" "$last_web" >&2
+  fi
+  exit 1
+}
 
 # Rechecking inside the production concurrency group covers queued runs and old retries.
 checkout_sha=$(git rev-parse HEAD)
@@ -119,6 +127,7 @@ current_main() {
   head=$(git rev-parse --verify FETCH_HEAD) || fail '无法核对已获取的 main。'
   node scripts/release-change.js intervening "$RELEASE_SHA" "$head" || result=$?
   if [[ $result == 1 ]]; then
+    [[ $last_backend == unconfirmed ]] || fail 'Main changed after backend verification; web promotion stopped.'
     printf '跳过 %s，main 已变化。\n' "$RELEASE_SHA"
     exit 0
   fi
@@ -664,6 +673,14 @@ placement_value_matches() {
   observed=$("$@") && [[ $observed == "$expected" ]]
 }
 
+# Embed the same byte budget in the historical pinned transport, which predates release_space.py.
+emit_placement_space() {
+  printf '%s\n' 'placement_space() {' 'local store' 'store=$(docker info --format "{{.DockerRootDir}}") || return 1'
+  printf '%s\n' "python3 -IB - \"\$1\" \"\$HOME/.local/share/bili-watch-party-deploy\" \"\$store\" \"\${2:-rtc}\" <<'PY_SPACE'"
+  cat scripts/release_space.py || return
+  printf '%s\n' PY_SPACE '}'
+}
+
 verify_placed_candidate() {
   local ref=$5 config_id=$6 expected_id store snapshot platform current
   umask 077
@@ -679,7 +696,14 @@ verify_placed_candidate() {
   rtc_image_ref=$ref rtc_image_id=$expected_id
   export BILI_RTC_RUNTIME_SHA256=$7
   exec 7<&0 </dev/null
-  pull_rtc_candidate
+  if placement_image_matches "$ref" "$expected_id"; then
+    placement_space before 0 || return 47
+    printf '%s\n' rtc-local-image-v1
+  else
+    placement_space before || return 47
+    pull_rtc_candidate
+  fi
+  placement_space after 0 || return 47
   exec 7<&-
   placement_image_matches "$ref" "$expected_id" || return 44
   current=$(placement_store_snapshot) && [[ $current == "$snapshot" ]] || return 46
@@ -747,12 +771,13 @@ pull_preflight() {
       fi
     else
       [[ $selectors == *"$lock_line"* ]] || exit 1
-      selectors=${selectors/"$lock_line"/"$lock_line"$'placement_daemon=$(docker info --format "{{.ID}}")\n[[ -n $placement_daemon ]]\n'}
+      selectors=${selectors/"$lock_line"/$'\nflock -xn 9\nplacement_daemon=$(docker info --format "{{.ID}}")\n[[ -n $placement_daemon ]]\n'}
       selectors=$(placement_rollback_selectors "$selectors") || exit 1
       declare -f pinned_placement_docker placement_value_matches &&
       printf '%s\n' 'unset DOCKER_HOST DOCKER_CONTEXT' 'docker() { pinned_placement_docker "$@"; }' "$selectors" &&
       git show "$RELEASE_SHA:scripts/deploy-rtc-gate.sh" &&
       printf '%s\n' 'private_mode() { stat -c "%a" -- "$1"; }' 'fail() { placement_pull_failure "$@"; }' &&
+      emit_placement_space &&
       declare -f placement_pull_failure run_placed_loader inspect_placed_image \
         placement_store_snapshot placement_store placement_image_matches verify_placed_candidate &&
       printf '%s\n' 'verify_placed_candidate "$@"'
@@ -817,15 +842,19 @@ pull_preflight() {
   timeout -k 10s 260s "${ssh_command[@]}" "$command" <"$work/pull-in" >"$work/pull-out" 2>/dev/null &
   pid=$!
   exec 7>"$work/pull-in" 6<"$work/pull-out"
-  if IFS= read -r -n 64 marker <&6 && [[ $marker == rtc-ghcr-reader-v1 ]] &&
-    (current_main) && validate_ghcr_reader && (current_main); then
-    if (printf '%s\n' "$GHCR_PULL_USERNAME" "$GHCR_PULL_TOKEN" >&7); then sent=true; fi
+  if IFS= read -r -n 64 marker <&6 && (current_main) && validate_ghcr_reader && (current_main); then
+    if [[ $marker == rtc-local-image-v1 ]]; then
+      sent=true
+    elif [[ $marker == rtc-ghcr-reader-v1 ]] && (printf '%s\n' "$GHCR_PULL_USERNAME" "$GHCR_PULL_TOKEN" >&7); then
+      sent=true
+    fi
   fi
   unset GHCR_PULL_USERNAME GHCR_PULL_TOKEN
   exec 7>&-
   receipt=$(read_placement_receipt <&6)
   exec 6<&-
   wait "$pid" || ssh_status=$?
+  [[ $ssh_status != 47 ]] || fail 'Insufficient or unconfirmed image placement headroom.'
   [[ $sent == true ]] || fail 'RTC preflight refused before credential transfer.'
   if [[ $ssh_status != 0 || $receipt != $'rtc-image-cached-v1\n.' ]]; then
     if [[ $receipt != . && $receipt != $'Cannot remove private GHCR pull configuration.\n.' ]]; then
@@ -904,9 +933,15 @@ if [[ $stage_only == true ]]; then
 else
   prepare_ssh
 
-  git archive --format=tar --output="$work/backend.tar" "$RELEASE_SHA" \
-    Dockerfile .dockerignore compose.yaml compose.release.yaml compose.rtc.yaml compose.rtc.registry.yaml compose.rtc.release.yaml compose.rtc.rollback.yaml \
-    Caddyfile package.json package-lock.json src public web scripts/build-web.js native/opening/startup-profile.mjs scripts/deploy-backend.sh scripts/deploy-rtc-gate.sh
+  backend_sources=(
+    Dockerfile .dockerignore compose.yaml compose.release.yaml compose.rtc.yaml compose.rtc.registry.yaml
+    compose.rtc.release.yaml compose.rtc.rollback.yaml Caddyfile package.json package-lock.json src public
+    web scripts/build-web.js native/opening/startup-profile.mjs scripts/deploy-backend.sh scripts/deploy-rtc-gate.sh
+  )
+  if [[ $rtc_owner_pull == false ]]; then
+    backend_sources+=(scripts/release_space.py scripts/release_cleanup.py scripts/release-compose.sh)
+  fi
+  git archive --format=tar --output="$work/backend.tar" "$RELEASE_SHA" -- "${backend_sources[@]}"
   if [[ $rtc_owner_pull == true ]]; then
     # Replace only the release gate with the checked-out transport revision. App and Compose
     # inputs, the backend launcher, and the web archive still come from the qualified SHA.
@@ -915,6 +950,7 @@ else
     {
       git show "$checkout_sha:scripts/deploy-rtc-gate.sh" &&
         printf '\n%s\n' 'rtc_owner_activation=true' &&
+        emit_placement_space &&
         declare -f item116_successor_pins pinned_placement_docker placement_store_snapshot placement_store \
           inspect_placed_image placement_image_matches run_placed_loader
     } >"$work/backend-archive/scripts/deploy-rtc-gate.sh" || fail 'RTC activation transport cannot be archived.'
@@ -1004,9 +1040,25 @@ printf '%s\n' 'Vercel 正式域名配置检查与候选网页部署'
 [[ $(vercel_api "/v9/projects/$VERCEL_PROJECT_ID/domains/$web_host") == 200 ]] &&
   jq -e '.verified == true and .redirect == null and .gitBranch == null' \
     "$work/vercel-response" >/dev/null 2>&1 || fail 'Vercel 正式域名未验证或未绑定到项目的生产环境。'
+# A previous workflow may have exited while its provider request was still running.
+for ((attempt = 0; attempt < 25; attempt++)); do
+  [[ $(vercel_api "/v9/projects/$VERCEL_PROJECT_ID") == 200 ]] ||
+    fail 'Could not read the project promotion status.'
+  promotion_status=$(jq -er --arg project "$VERCEL_PROJECT_ID" '
+    select(.id == $project and (.rollingRelease | not)) |
+    if .lastAliasRequest == null then "idle" else .lastAliasRequest.jobStatus end' "$work/vercel-response") ||
+    fail 'Project promotion status unconfirmed.'
+  case "$promotion_status" in
+    idle|succeeded|failed|skipped) break ;;
+    in-progress|pending)
+      (( attempt < 24 )) || fail 'Previous web promotion is still active.'
+      sleep 5 ;;
+    *) fail 'Project promotion status unconfirmed.' ;;
+  esac
+done
 prior=$(active_web) || fail '无法读取上一个正式网页部署。'
 if [[ $ci_r2 == 1 ]]; then
-  # A failed promotion restores this page while the new backend remains active.
+  # The current page must support media published by the new backend before promotion.
   [[ -n $prior && $(curl_request -H 'Cache-Control: no-cache' -o "$work/prior-page" \
     -w '%{http_code}' "$WEB_ORIGIN/") == 200 ]] &&
     media_origin_allowed "$work/prior-page" ||
@@ -1046,11 +1098,11 @@ if [[ $ci_r2 == 1 && $(active_web) != "$prior" ]]; then
 fi
 if [[ -n $rtc_approval ]]; then
   [[ $prior =~ ^dpl_[A-Za-z0-9]+$ ]] && current_prior=$(active_web) && [[ $current_prior == "$prior" ]] ||
-    fail 'RTC release requires a stable web rollback deployment.'
+    fail 'RTC release requires a stable predecessor web deployment.'
   prior_status=$(vercel_api "/v13/deployments/$prior") && [[ $prior_status == 200 ]] &&
     jq -e --arg id "$prior" --arg project "$VERCEL_PROJECT_ID" \
       '.id == $id and .projectId == $project and .target == "production" and .readyState == "READY"' \
-      "$work/vercel-response" >/dev/null 2>&1 || fail 'RTC web rollback deployment is unavailable.'
+      "$work/vercel-response" >/dev/null 2>&1 || fail 'RTC predecessor web deployment is unavailable.'
 fi
 
 remote_command='set +x
@@ -1063,6 +1115,8 @@ remote_command='set +x
       { mode=$(stat -c "%a" "$1" 2>/dev/null) || mode=$(stat -f "%Lp" "$1" 2>/dev/null); } &&
       [[ $mode == 700 ]]
   }
+  IFS= read -r inventory
+  IFS= read -r app_publication
   IFS= read -r ci_r2
   case "$ci_r2" in
     0) ;;
@@ -1082,10 +1136,10 @@ remote_command='set +x
     IFS= read -r rtc_prior
     IFS= read -r rtc_app
     IFS= read -r rtc_certificate
-    IFS= read -r archive_size
-    [[ $archive_size =~ ^[1-9][0-9]{0,11}$ ]]
   fi
-  if [[ $ci_r2 == 1 || -n $rtc_approval ]]; then
+  IFS= read -r archive_size
+  [[ $archive_size =~ ^[1-9][0-9]{0,11}$ ]]
+  {
     mkdir -p "$root"
     private_dir "$root" || { echo "后台发布根目录须由部署账号拥有且权限为 0700。"; exit 1; }
     mkdir -p "$root/releases" "$root/r2-config"
@@ -1093,12 +1147,10 @@ remote_command='set +x
     private_dir "$root/r2-config" || { echo "后台 R2 配置目录须由部署账号拥有且权限为 0700。"; exit 1; }
     [[ ! -L $root/deploy.lock && ( ! -e $root/deploy.lock || ( -f $root/deploy.lock && -O $root/deploy.lock ) ) ]] ||
       { echo "后台发布锁文件无效。"; exit 1; }
-  else
-    mkdir -p "$root/releases"
-  fi
+  }
   exec 9>"$root/deploy.lock"
   flock -w 120 9 || { echo "后台发布锁超时。"; exit 1; }
-  if [[ -n $rtc_approval ]]; then
+  {
     frame=$(mktemp "$root/.rtc-archive.XXXXXXXX")
     cleanup_frame() { rm -f -- "$frame" 2>/dev/null || :; }
     trap cleanup_frame EXIT
@@ -1106,16 +1158,13 @@ remote_command='set +x
       frame_size=$(wc -c <"$frame") &&
       [[ ${frame_size//[[:space:]]/} == "$archive_size" ]] ||
       { echo "RTC release source archive is incomplete."; exit 1; }
-  fi
+  }
   dir=$(mktemp -d "$root/releases/$1.XXXXXXXX")
+  if [[ -n $inventory ]]; then printf "%s\n" "$inventory" >"$dir/.release-inventory.json"; fi
   # Keep tracked source readable by the image user inside the private host directory.
-  if [[ -n $rtc_approval ]]; then
-    tar -xpf "$frame" -C "$dir"
-    rm -f -- "$frame"
-    trap - EXIT
-  else
-    tar -xpf - -C "$dir"
-  fi
+  tar -xpf "$frame" -C "$dir"
+  rm -f -- "$frame"
+  trap - EXIT
   r2_file=
   if [[ $ci_r2 == 1 ]]; then
     r2_file="$root/r2-config/${dir##*/}.env"
@@ -1124,25 +1173,32 @@ remote_command='set +x
     : >"$dir/.ci-r2"
     unset r2_media_origin r2_account r2_bucket r2_access r2_secret
   fi
+  export BILI_APP_PUBLICATION="$app_publication"
   if [[ -n $rtc_approval ]]; then
     bash "$dir/scripts/deploy-backend.sh" "$dir" "$@" "$r2_file" "$rtc_approval" "$rtc_prior" \
       7<&0 8< <(printf "%s\n" "$rtc_app" "$rtc_certificate") </dev/null
   else
-    bash "$dir/scripts/deploy-backend.sh" "$dir" "$@" "$r2_file"
+    bash "$dir/scripts/deploy-backend.sh" "$dir" "$@" "$r2_file" 7<&0 </dev/null
   fi'
 write_backend_archive() {
-  printf '%s\n' "$ci_r2" || return
+  printf '%s\n' "$inventory" "$app_publication" "$ci_r2" || return
   if [[ $ci_r2 == 1 ]]; then
     printf '%s\n' "$MEDIA_ORIGIN" "${r2_values[@]}" || return
   fi
   printf '%s\n' "$rtc_approval" || return
   if [[ -n $rtc_approval ]]; then
-    printf '%s\n' "$prior" "$rtc_app" "$rtc_certificate" "$archive_size" || return
+    printf '%s\n' "$prior" "$rtc_app" "$rtc_certificate" || return
   fi
+  printf '%s\n' "$archive_size" || return
   cat "$work/backend.tar"
 }
 backend_command="bash -c '$remote_command' bash $RELEASE_SHA $API_ORIGIN $WEB_ORIGIN"
-if [[ -n $rtc_approval ]]; then
+inventory=$(python3 -B scripts/release_cleanup.py --inventory "$RELEASE_SHA" --archive-paths "${backend_sources[@]}") || fail 'Cannot inventory deployment archive.'
+app_publication=
+if [[ -n ${BILI_APP_PUBLICATION:-} ]]; then
+  app_publication=$(jq -ce . <<<"$BILI_APP_PUBLICATION") || fail 'Invalid App publication receipt.'
+fi
+{
   archive_size=$(wc -c <"$work/backend.tar")
   archive_size=${archive_size//[[:space:]]/}
   mkfifo "$work/backend-in" "$work/backend-out"
@@ -1173,10 +1229,7 @@ if [[ -n $rtc_approval ]]; then
   ssh_status=0
   wait "$backend_pid" || ssh_status=$?
   (( archive_status == 0 && ssh_status == 0 )) || fail '后台部署失败，正式网页未切换。'
-else
-  write_backend_archive | "${ssh_command[@]}" "$backend_command" 2>"$work/ssh-error" ||
-    fail '后台部署失败，正式网页未切换。'
-fi
+}
 
 check_backend() {
   local status
@@ -1200,6 +1253,7 @@ retry_check() {
 
 printf '%s\n' '后台正式 HTTPS 检查'
 retry_check 6 check_backend || fail '后台 HTTPS、版本或跨源检查失败，正式网页未切换。'
+last_backend=$RELEASE_SHA
 printf '后台正式 HTTPS 检查通过 %s\n' "$RELEASE_SHA"
 current_main
 
@@ -1218,21 +1272,12 @@ check_promoted_web() {
   [[ $(active_web) == "$staged_id" ]] && check_web "$WEB_ORIGIN"
 }
 
-check_previous_web() {
-  [[ $(active_web) == "$prior" &&
-     $(curl_request -o /dev/null -w '%{http_code}' "$WEB_ORIGIN/") == 200 ]]
-}
-
 printf '%s\n' '切换 Vercel 正式网页并检查 HTTPS'
-if ! promote "$staged_id" || ! retry_check 12 check_promoted_web; then
-  if [[ -n $prior ]]; then
-    promote "$prior" || true
-    if retry_check 12 check_previous_web; then
-      fail 'Vercel 切换或正式 HTTPS 检查失败，上一个正式网页部署已恢复。后台保留通过检查的版本。'
-    fi
-    fail 'Vercel 切换或正式 HTTPS 检查失败，自动恢复未确认，请按发布文档检查域名。'
-  fi
-  fail '首次 Vercel 切换或正式 HTTPS 检查失败，请按发布文档检查域名后重试。'
-fi
-retry_check 6 check_backend || fail '网页 HTTPS 已通过，后台复查失败，请按发布文档恢复。'
+promote "$staged_id" || fail "网页切换失败；目标及最后确认的后台版本 $RELEASE_SHA，网页当前版本未确认。"
+retry_check 12 check_promoted_web || fail "网页 HTTPS 验证失败；目标及最后确认的后台版本 $RELEASE_SHA，网页当前版本未确认。"
+last_web=$RELEASE_SHA
+retry_check 6 check_backend || fail "后台复查失败；目标及最后确认的网页版本 $RELEASE_SHA，后台当前版本未确认。"
 printf '发布通过，后台 %s，网页 %s。\n' "$RELEASE_SHA" "$RELEASE_SHA"
+"${ssh_command[@]}" "python3 -IB - --expected-release $RELEASE_SHA" <scripts/release_cleanup.py ||
+  { rc=$?; [[ $rc == 2 ]] || fail 'Release healthy; locked artifact cleanup incomplete.';
+    printf '%s\n' 'Release healthy; artifact cleanup skipped. Operational acceptance is pending.'; }

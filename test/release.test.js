@@ -12,8 +12,8 @@ test('release comparison trusts the landed merge and rejects uncertain or non-do
   t.after(() => rmSync(repo, { recursive: true, force: true }));
   const git = (...args) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' }).trim();
   const classifier = fileURLToPath(new URL('../scripts/release-change.js', import.meta.url));
-  function classify(landed, prHead, pattern, status = 1, event = 'pull_request_target') {
-    const result = spawnSync(process.execPath, [classifier, 'merged-pr', event, landed, prHead], {
+  function classify(landed, before, pattern, status = 1, event = 'push') {
+    const result = spawnSync(process.execPath, [classifier, 'main-push', event, landed, before], {
       cwd: repo, encoding: 'utf8',
     });
     assert.equal(result.status, status, result.stdout + result.stderr);
@@ -40,39 +40,57 @@ test('release comparison trusts the landed merge and rejects uncertain or non-do
   git('merge', '-q', '--no-ff', '-m', 'Land docs', prHead);
   const docsMerge = head();
   trackMain();
-  classify(docsMerge, prHead, /verified docs-only/, 0);
-  classify(docsMerge, prHead, /manual release/, 1, 'workflow_dispatch');
-  classify(docsMerge, base, /unproven merge boundary/);
+  classify(docsMerge, base, /verified docs-only/, 0);
+  classify(docsMerge, base, /manual release/, 1, 'workflow_dispatch');
+  classify(docsMerge, prHead, /unproven merge boundary/);
   classify(docsMerge, '', /missing or invalid/);
-  classify(prHead, prHead, /off main/);
+  classify(prHead, base, /off main/);
+
+  git('checkout', '-qb', 'batch', base);
+  write('server.js');
+  const code = commit('Earlier code in the same push');
+  git('merge', '-q', '--no-ff', '-m', 'Land docs after code', prHead);
+  trackMain();
+  classify(head(), code, /verified docs-only/, 0);
+  classify(head(), base, /unproven merge boundary/);
+
+  // The net tree is docs-only, but the extra parent makes the boundary ambiguous.
+  const octopus = git('commit-tree', docsMerge + '^{tree}', '-p', base, '-p', prHead, '-p', code, '-m', 'Octopus');
+  git('update-ref', 'refs/remotes/origin/main', octopus);
+  classify(octopus, base, /unproven merge boundary/);
 
   git('checkout', '-qb', 'other-main', base);
   git('merge', '-q', '--squash', prHead);
   const squash = commit('Squash or rebase tip');
   trackMain();
-  classify(squash, prHead, /unproven merge boundary/);
+  classify(squash, base, /unproven merge boundary/);
 
   git('checkout', '-qb', 'mixed-main', base);
   git('merge', '-q', '--no-ff', '--no-commit', prHead);
   write('package.json', '{}\n');
   const mixed = commit('Land docs plus runtime dependency change');
   trackMain();
-  classify(mixed, prHead, /outside the regular Markdown allowlist/);
+  classify(mixed, base, /outside the regular Markdown allowlist/);
   git('rm', '-q', 'package.json');
+  git('update-index', '--chmod=+x', 'README.md');
+  git('commit', '--amend', '-q', '--no-edit');
+  trackMain();
+  classify(head(), base, /outside the regular Markdown allowlist/);
+  git('restore', '--source', prHead, '--staged', '--worktree', 'README.md');
   write('README.md\nunlisted');
   git('add', '.');
   git('commit', '--amend', '-q', '--no-edit');
   trackMain();
-  classify(head(), prHead, /outside the regular Markdown allowlist/);
+  classify(head(), base, /outside the regular Markdown allowlist/);
   git('update-ref', '-d', 'refs/remotes/origin/main');
-  classify(mixed, prHead, /Git evidence unavailable/, 2);
+  classify(mixed, base, /Git evidence unavailable/, 2);
 
   git('checkout', '-qb', 'empty-main', base);
   const emptyHead = commit('Empty PR');
   git('checkout', '-q', '--detach', base);
   git('merge', '-q', '--no-ff', '-m', 'Land empty PR', emptyHead);
   trackMain();
-  classify(head(), emptyHead, /empty change/);
+  classify(head(), base, /empty change/);
 });
 
 test('production release on isolated Git, SSH, Compose and Vercel command boundaries', t => {
@@ -135,7 +153,10 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   function release(sha, failure, expected, variables = {}) {
     writeFileSync(stateFile, JSON.stringify({ ...readState(), snapshotDir: undefined, stages: [], failure }));
     const result = spawnSync('bash', ['-x', 'scripts/release.sh'], {
-      cwd: repo, env: { ...env, RELEASE_SHA: sha, ...variables }, encoding: 'utf8',
+      cwd: repo, env: { ...env, ...reader, RELEASE_SHA: sha,
+        BILI_APP_PUBLICATION: JSON.stringify({ sourceSha: sha, platform: 'linux/arm64', unpackedBytes: 134217728, compressedBytes: 67108864,
+          imageId: 'sha256:' + (readState().backend === sha ? '3' : '4').repeat(64), imageRef: 'ghcr.io/plutoless/bili-watch-party@sha256:' + sha.padEnd(64, '0') }),
+        ...variables }, encoding: 'utf8',
     });
     const output = result.stdout + result.stderr;
     assert.equal(/synthetic-ssh-key|synthetic-vercel-token|synthetic-password|synthetic-r2-|synthetic-rtc-|ghp_FixtureReaderToken|a{32}|b{32}/.test(output), false,
@@ -168,13 +189,23 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   assert.equal(release(first, 'stage-style', /候选网页 HTTPS/).backend, undefined);
   assert.equal(release(first, 'stage-rtc', /候选网页 HTTPS/).backend, undefined);
   assert.equal(release(first, 'candidate-project', /候选网页不属于配置的项目/).backend, undefined);
-  assert.equal(release(first, 'backend-build', /镜像构建或拉取失败/).backend, undefined);
+  assert.equal(release(first, '', /Missing or mismatched CI App publication/, { BILI_APP_PUBLICATION: '{}' }).backend, undefined);
+  const tooBig = JSON.stringify({ sourceSha: first, platform: 'linux/arm64', unpackedBytes: 99000000000, compressedBytes: 99000000000,
+    imageId: 'sha256:' + '4'.repeat(64), imageRef: 'ghcr.io/plutoless/bili-watch-party@sha256:' + first.padEnd(64, '0') });
+  // An unmeasurable image store fails closed before any pull, even on a large development machine.
+  const noSpace = release(first, 'store-missing', /Insufficient image placement headroom/, { BILI_APP_PUBLICATION: tooBig });
+  assert.ok(!noSpace.stages.includes('app-pull') && !noSpace.stages.includes('compose-up'));
+  assert.equal(release(first, 'app-pull', /Approved application image pull failed/).backend, undefined);
   assert.equal(release(first, 'compose-up', /Compose 启动或健康检查失败/).liveId, undefined);
   let state = release(first, '', undefined, { ...reader, AGORA_APP_ID: 'a'.repeat(32), AGORA_APP_CERTIFICATE: 'b'.repeat(32) });
-  assert.ok(!state.stages.includes('rtc-registry-reader-validation'));
+  assert.ok(state.stages.includes('app-pull') && !state.stages.includes('backend-build'));
   assert.equal(state.liveId, 'dpl_' + first);
   assert.equal(state.backend, first);
   assert.equal(state.r2EnvFile, null);
+  const inventory = JSON.parse(readFileSync(join(state.backendDir, '.release-inventory.json'), 'utf8'));
+  for (const input of ['web/src/main.tsx', 'scripts/build-web.js', 'scripts/release_cleanup.py']) {
+    assert.equal(inventory[input], git('hash-object', join(state.backendDir, input)), input);
+  }
   assert.ok(state.stages.indexOf('backend-https') < state.stages.indexOf('promote'));
 
   const second = advance();
@@ -196,19 +227,19 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   }
   writeFileSync(stateFile, JSON.stringify(state));
   const custom = { DEPLOY_SSH_PORT: '2222', DEPLOY_SSH_KNOWN_HOSTS: '[ssh.fixture.test]:2222 ' + hostKey };
-  assert.equal(release(second, 'backend-build', /现有容器仍在运行/, custom).backend, first);
+  assert.equal(release(second, 'app-pull', /Approved application image pull failed/, custom).backend, first);
   assert.equal(release(second, 'backend-https', /后台 HTTPS.*未切换/, custom).liveId, 'dpl_' + first);
-  state = release(second, 'promote', /HTTP 403 \(forbidden\)[\s\S]*上一个正式网页部署已恢复/, custom);
+  state = release(second, 'promote', /HTTP 403 \(forbidden\)[\s\S]*网页当前版本未确认/, custom);
   assert.equal(state.liveId, 'dpl_' + first);
   assert.equal(state.backend, second);
-  state = release(second, 'live-https', /上一个正式网页部署已恢复/, custom);
-  assert.ok(state.stages.includes('restore-web'));
-  assert.equal(state.liveId, 'dpl_' + first);
-  state = release(second, 'live-pair', /上一个正式网页部署已恢复/, custom);
-  assert.equal(state.liveId, 'dpl_' + first);
+  state = release(second, 'live-https', /网页当前版本未确认/, custom);
+  assert.ok(!state.stages.includes('restore-web'));
+  assert.equal(state.liveId, 'dpl_' + second);
+  state = release(second, 'live-pair', /网页当前版本未确认/, custom);
+  assert.equal(state.liveId, 'dpl_' + second);
   assert.equal(state.backend, second);
-  state = release(second, 'live-rtc', /上一个正式网页部署已恢复/, custom);
-  assert.equal(state.liveId, 'dpl_' + first);
+  state = release(second, 'live-rtc', /网页当前版本未确认/, custom);
+  assert.equal(state.liveId, 'dpl_' + second);
   assert.equal(state.backend, second);
   assert.equal(release(second, '', undefined, custom).liveId, 'dpl_' + second);
   const rtc = { BILI_RTC_RELEASE_APPROVAL_SHA256: '1'.repeat(64),
@@ -303,7 +334,7 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
     assert.ok(!state.stages.some(stage =>
       ['rtc-registry-reader-validation', 'rtc-registry-login', 'rtc-registry-pull', 'rtc-runtime'].includes(stage)));
   }
-  for (const credentials of [{}, { ...reader, GHCR_PULL_TOKEN: reader.GHCR_PULL_TOKEN + '\ninvalid' }]) {
+  for (const credentials of [{ GHCR_PULL_USERNAME: '', GHCR_PULL_TOKEN: '' }, { ...reader, GHCR_PULL_TOKEN: reader.GHCR_PULL_TOKEN + '\ninvalid' }]) {
     state = registryRelease('', /Private GHCR reader credential is unavailable/, registryApproval, credentials);
     assert.ok(!state.stages.includes('rtc-registry-reader-validation') && !state.stages.includes('rtc-registry-login'));
   }
@@ -318,7 +349,7 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   assert.ok(state.stages.includes('rtc-registry-login'));
   assert.ok(!state.stages.includes('rtc-registry-pull'));
   for (const [failure, expected] of [
-    ['rtc-registry-pull', /Approved RTC image pull failed/],
+    ['rtc-registry-pull', /Approved application image pull failed/],
     ...['digest', 'digest-missing', 'image', 'image-missing', 'platform'].map(part =>
       ['rtc-registry-' + part, /Pulled RTC image does not match the approved digest, image ID or Linux AMD64 platform/]),
   ]) {
@@ -384,33 +415,10 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   state = release(fourth, '', /R2 配置目录.*0700/, r2);
   assert.ok(!state.stages.includes('backend-build'));
   chmodSync(dirname(activationEnv), 0o700);
-  const recoveryBlock = readFileSync('docs/production-release.md', 'utf8').match(/  ```bash\n([\s\S]+?)  ```/)[1];
-  const recover = (config, directory = beforeActivation.backendDir, sha = third) => {
-    const recovery = recoveryBlock.replace('<full SHA of the last healthy backend>', sha);
-    return spawnSync('bash', ['-c', 'set -eo pipefail\n' + recovery], {
-      cwd: directory, encoding: 'utf8', env: {
-        ...env, ...r2, HOME: home, R2_ROLLBACK_CONFIG: config,
-      },
-    });
-  };
-  assert.equal(recover('').status, 1);
-  assert.equal(recover('host', activationDir, fourth).status, 1);
-  assert.equal(recover(activationEnv + '.missing', activationDir, fourth).status, 1);
-  assert.equal(readState().backend, fourth);
-  writeFileSync(stateFile, JSON.stringify({ ...readState(), failure: '', rollbackEnvFile: activationEnv }));
-  const restored = recover(activationEnv);
-  assert.equal(restored.status, 0, restored.stdout + restored.stderr);
-  assert.equal(readState().backend, third);
-  assert.equal(readState().r2EnvFile, activationEnv);
-  const restoredHost = recover('host');
-  assert.equal(restoredHost.status, 0, restoredHost.stdout + restoredHost.stderr);
-  assert.equal(readState().r2EnvFile, null);
-  writeFileSync(stateFile, JSON.stringify({ ...readState(), rollbackEnvFile: null }));
-
-  state = release(fourth, 'live-https', /上一个正式网页部署已恢复/, r2);
+  state = release(fourth, 'live-https', /网页当前版本未确认/, r2);
   assert.equal(state.backend, fourth);
-  assert.equal(state.liveId, 'dpl_' + third);
-  assert.ok(state.stages.indexOf('check-current-web') < state.stages.indexOf('backend-build'));
+  assert.equal(state.liveId, 'dpl_' + fourth);
+  assert.ok(state.stages.indexOf('check-current-web') < state.stages.indexOf('app-pull'));
   const overlayContents = Object.entries(r2).map(([key, value]) => key + '=' + value + '\n').join('');
   const rollbackFile = state.r2EnvFile;
   assert.equal(statSync(rollbackFile).mode & 0o777, 0o600);
@@ -485,7 +493,7 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   assert.ok(state.stages.includes('rtc-env-rotate'));
   assert.equal(JSON.stringify(state.runningMedia) === JSON.stringify(r2Rollback.runningMedia), true,
     'Changing the original CI R2 config after verification must not change enabled recreation');
-  assert.ok(state.stages.indexOf('backend-build') < state.stages.indexOf('rtc-runtime'));
+  assert.ok(state.stages.indexOf('app-pull') < state.stages.indexOf('rtc-runtime'));
   assert.ok(state.stages.indexOf('rtc-runtime') < state.stages.indexOf('compose-up'));
   assert.ok(state.stages.indexOf('rtc-running') < state.stages.indexOf('backend-https'));
   assert.equal(state.probedImage, state.runningImage);
@@ -493,7 +501,7 @@ test('production release on isolated Git, SSH, Compose and Vercel command bounda
   assert.equal(readFileSync(r2Rollback.r2EnvFile, 'utf8'), overlayContents);
 });
 
-test('lost promotion response restores the exact healthy RTC-on predecessor pair', t => {
+test('interrupted RTC deployment stops and a later approved release can proceed', t => {
   const root = mkdtempSync(join(tmpdir(), 'rtc-pair-recovery-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   for (const [name, file] of [['curl', 'release-command-fixture.js'], ['docker', 'rtc-pair-docker-fixture.js']]) {
@@ -506,13 +514,14 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
   const approvals = join(root, '.config/bili-watch-party/rtc-pair-approvals');
   const journalRoot = join(root, '.local/share/bili-watch-party-deploy');
   for (const directory of [hostLib, approvals, journalRoot]) mkdirSync(directory, { recursive: true, mode: 0o700 });
-  for (const file of ['rtc_pair_host.py', 'rtc_pair_transport.py', 'rtc_pair_recovery.py']) {
+  for (const file of ['release_cleanup.py', 'rtc_pair_host.py', 'rtc_pair_transport.py', 'rtc_pair_recovery.py']) {
     copyFileSync('scripts/' + file, join(hostLib, file));
   }
   copyFileSync('test/rtc-pair-rehearsal-host.py', join(hostLib, 'rtc-pair-rehearsal-host.py'));
   copyFileSync('test/rtc-pair-ssh-fixture.py', join(root, 'ssh'));
   chmodSync(join(root, 'ssh'), 0o700);
   let generation;
+  let targetRevision;
   const tree = '7'.repeat(40);
   const commit = `tree ${tree}\nauthor Fixture <fixture@example.org> 1 +0000\ncommitter Fixture <fixture@example.org> 1 +0000\n\nCandidate\n`;
   const candidateSha = createHash('sha1').update('commit ' + Buffer.byteLength(commit) + '\0' + commit).digest('hex');
@@ -545,7 +554,7 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
   const read = () => JSON.parse(readFileSync(file));
   const run = (mode, gen = generation || '9'.repeat(64)) => spawnSync('python3', ['-B', 'test/rtc-pair-driver.py', root, mode, gen],
     { encoding: 'utf8', env: { PATH: root + ':' + process.env.PATH, FIXTURE_REMOTE_HOME: root, FIXTURE_STATE: file,
-      ...(mode !== 'observe' && { VERCEL_TOKEN: 'synthetic-vercel-token' }), RELEASE_SHA: sha('2'), WEB_ORIGIN: origin, VERCEL_PROJECT_ID: project, VERCEL_ORG_ID: 'team_fixture' } });
+      ...(mode !== 'observe' && { VERCEL_TOKEN: 'synthetic-vercel-token' }), RELEASE_SHA: targetRevision ?? sha('2'), WEB_ORIGIN: origin, VERCEL_PROJECT_ID: project, VERCEL_ORG_ID: 'team_fixture' } });
   const checked = mode => {
     const result = run(mode);
     assert.equal(result.status, 0, result.stderr);
@@ -678,6 +687,11 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
   checked('compare');
   save({ ...initial, extra: 'replica' });
   assert.equal(run('compare').status, 1);
+  // Docker retains the requested App ID even when Caddy is still in its pre-restart namespace.
+  save({ ...initial, splitNamespace: true });
+  assert.equal(run('compare').status, 1);
+  save({ ...initial, restartDuringRead: true });
+  assert.equal(run('compare').status, 1);
   const disconnected = structuredClone(prior);
   disconnected.caddy.HostConfig.NetworkMode = 'container:unrelated';
   save({ ...initial, extra: 'preview', containers: disconnected });
@@ -689,9 +703,8 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
   checked('prepare');
   save({ ...initial, failure: 'partial-recreate' });
   assert.equal(run('recreate').status, 1);
-  assert.equal(JSON.parse(readFileSync(journalFile)).phase, 'restored');
-  assert.deepEqual(read().containers, prior);
-  assert.deepEqual(read().stages.filter(stage => ['recreate', 'restore-owned-compose'].includes(stage)), ['recreate', 'restore-owned-compose']);
+  assert.equal(JSON.parse(readFileSync(journalFile)).phase, 'recreating');
+  assert.deepEqual(read().stages.filter(stage => ['recreate', 'restore-owned-compose'].includes(stage)), ['recreate']);
   rmSync(journalFile);
   save(initial);
   checked('prepare');
@@ -703,8 +716,8 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
   const degraded = read();
   degraded.containers.app.State.Health.Status = 'unhealthy';
   save(degraded);
-  checked('recover');
-  assert.deepEqual(read().containers, prior);
+  assert.notEqual(run('recover').status, 0);
+  assert.deepEqual(read().containers, degraded.containers);
   rmSync(journalFile);
   // A containerd daemon identifies the image by its registry manifest rather than the OCI config.
   const containerdNext = structuredClone(next);
@@ -713,13 +726,16 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
   containerdIntent.candidate.host.app.image = containerdNext.app.Image;
   const containerdPin = receipt(containerdIntent);
   save({ ...initial, containerd: true, successor: containerdNext });
-  for (const op of ['prepare', 'recreate', 'recover']) {
+  for (const op of ['prepare', 'recreate']) {
     const result = run(op, containerdPin);
     assert.equal(result.status, 0, result.stderr);
   }
-  assert.deepEqual(read().containers, prior);
+  assert.deepEqual(read().containers, containerdNext);
   rmSync(journalFile);
-  for (const fault of ['promotion-response-lost', 'promotion-runner-lost']) {
+  for (const fault of ['promotion-response-lost', 'promotion-runner-lost', 'unapplied-timeout', 'promote']) {
+    targetRevision = candidateSha;
+    writeFileSync(intentPath, JSON.stringify(intent));
+    generation = receipt(intent);
     save(initial);
     checked('prepare');
     const journal = join(journalRoot, 'rtc-pair.json');
@@ -738,48 +754,47 @@ test('lost promotion response restores the exact healthy RTC-on predecessor pair
     assert.deepEqual(read().stages.filter(stage => stage === 'recreate'), ['recreate']);
     save({ ...read(), failure: fault });
     const failed = run('promote');
-    if (fault === 'promotion-runner-lost') {
-      assert.equal(failed.signal, 'SIGKILL');
-      const interrupted = read();
-      assert.equal(interrupted.liveId, web('2').id);
-      assert.equal(JSON.parse(readFileSync(journal)).phase, 'promoting');
-      assert.match(run('recover', otherGeneration).stderr, /Stale generation/);
-      save({ ...interrupted, liveId: web('1').id });
-      assert.match(run('recover').stderr, /Promotion outcome unresolved/);
-      const foreign = structuredClone(interrupted);
-      foreign.containers.caddy.Mounts[0].Name = 'other-tls';
-      save(foreign);
-      assert.match(run('recover').stderr, /Foreign deployment state/);
-      assert.deepEqual(read().stages.filter(s => s.startsWith('restore')), []);
-      const premature = structuredClone(interrupted);
-      premature.containers.app = prior.app;
-      save(premature);
-      assert.match(run('recover').stderr, /Foreign deployment state/);
-      save({ ...interrupted, failure: 'host-restore-interrupted' });
-      assert.notEqual(run('recover').status, 0); // Interrupted remote host returns no SSH receipt.
-      const partial = read();
-      assert.equal(JSON.parse(readFileSync(journal)).phase, 'restoring-host');
-      assert.deepEqual(partial.containers, { app: prior.app, caddy: next.caddy });
-      save({ ...partial, liveId: web('2').id });
-      assert.match(run('recover').stderr, /Web changed during host restoration/);
-      save(partial);
-      writeFileSync(join(root, 'lose-ssh-completion'), '');
-      const unconfirmed = run('recover');
-      assert.equal(unconfirmed.status, 1);
-      assert.match(unconfirmed.stderr, /Incomplete SSH frame/);
-      assert.equal(JSON.parse(readFileSync(journal)).phase, 'restored');
-      checked('recover');
-    } else {
-      assert.notEqual(failed.status, 0);
-    }
-    const restored = read();
-    assert.equal(restored.liveId, web('1').id);
-    assert.deepEqual(restored.containers, prior);
-    assert.equal(JSON.parse(readFileSync(journal)).phase, 'restored');
-    const mutations = s => s.stages.filter(v => ['promote', 'restore-web', 'restore-owned-compose'].includes(v));
-    assert.deepEqual(mutations(restored), ['promote', 'restore-web', 'restore-owned-compose']);
-    checked('recover');
-    assert.deepEqual(mutations(read()), mutations(restored));
-    rmSync(journal); // A separate synthetic transaction for the other failure mode.
+    assert.ok(failed.status !== 0);
+    const interrupted = read();
+    const applied = fault.startsWith('promotion-');
+    const servingWeb = applied ? intent.candidate.web : intent.prior.web;
+    assert.equal(interrupted.liveId, servingWeb.id);
+    assert.deepEqual(interrupted.containers, next);
+    assert.equal(JSON.parse(readFileSync(journal)).phase, 'promoting');
+    assert.notEqual(run('recover').status, 0);
+    assert.deepEqual(read().stages.filter(s => s.startsWith('restore')), []);
+
+    // A freshly qualified C can follow both B/B and B/A through the normal
+    // compare, prepare, recreate and promote path. Keep B's journal in place.
+    const fixCommit = commit.replace('Candidate', 'Fix');
+    targetRevision = createHash('sha1').update('commit ' + Buffer.byteLength(fixCommit) + '\0' + fixCommit).digest('hex');
+    const fixWeb = { ...servingWeb, release: targetRevision, id: 'dpl_' + targetRevision };
+    const fixContainers = containers(targetRevision, image('9'));
+    const fixRef = 'ghcr.io/plutoless/bili-watch-party@' + image('7');
+    fixContainers.app.Config.Image = fixRef;
+    const fixConfig = structuredClone(successor);
+    fixConfig.services.app.image = fixRef;
+    fixConfig.services.app.environment.RELEASE_SHA = targetRevision;
+    const fixBytes = JSON.stringify(fixConfig);
+    const fixPath = join(root, 'fix.json');
+    writeFileSync(fixPath, fixBytes, { mode: 0o600 });
+    const fixPlan = { ...intent, prior: { host: intent.candidate.host, web: servingWeb },
+      snapshot: intent.candidateSnapshot, candidateSnapshot: { path: fixPath, sha256: digest(fixBytes), effective: digest(fixBytes + '\n') },
+      qualification: { tree, commit: fixCommit,
+        qualified: receipt({ ...qualified, sourceSha: targetRevision, imageId: image('9') }),
+        published: receipt({ ...published, sourceSha: targetRevision, imageId: image('9'), imageRef: fixRef }) } };
+    const fixState = { ...interrupted, retained: next, successor: fixContainers, failure: '',
+      candidate: '<meta name="watch-release" content="' + targetRevision + '">' };
+    writeFileSync(intentPath, JSON.stringify(fixPlan));
+    save({ ...fixState, containers: fixContainers });
+    fixPlan.candidate = { host: JSON.parse(checked('observe')), web: fixWeb };
+    writeFileSync(intentPath, JSON.stringify(fixPlan));
+    generation = receipt(fixPlan);
+    save(fixState);
+    for (const step of ['compare', 'prepare', 'recreate', 'promote']) checked(step);
+    assert.equal(read().liveId, fixWeb.id);
+    assert.deepEqual(read().containers, fixContainers);
+    assert.equal(JSON.parse(readFileSync(journal)).phase, 'committed');
+    rmSync(journal); // Reset the isolated fixture for the next independent failure.
   }
 });

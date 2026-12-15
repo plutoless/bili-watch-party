@@ -10,7 +10,7 @@ import time
 import rtc_pair_recovery as pair
 
 REMOTE = 'python3 -I "$HOME/.local/lib/bili-watch-party/rtc_pair_host.py"'
-OPERATIONS = ("compare", "prepare", "recreate", "promote", "recover")
+OPERATIONS = ("compare", "prepare", "recreate", "promote")
 
 
 def send(stream, data):
@@ -41,7 +41,8 @@ class WebChannel:
         return self.request("observe")
 
     def promote(self, target):
-        pair.require(self.request("promote", target=target) is True, "Web promotion unavailable")
+        result = self.request("promote", target=target)
+        pair.require(result is True, "Web promotion unavailable")
 
 
 def private_record(directory, pin):
@@ -77,13 +78,19 @@ def verify_qualification(directory, plan):
     return config
 
 
-def host_session(root, approval_dir, docker, *, allowed=OPERATIONS, writer=False, direct=None):
+def host_session(root, approval_dir, docker, *, allowed=OPERATIONS, writer=False, direct=None, after_commit=None):
     request = receive(sys.stdin.buffer)
     fields = {"operation", "generation", "release", "tree"} if request.get("operation") == "compare" else {"operation", "generation"}
     if writer:
         fields = fields | {"priorWeb", "candidateWeb"}
     if writer and request.get("operation") == "compare":
         fields.add("apiOrigin")
+    # A forward writer must never execute on a host that still compensates on failure.
+    wire = request["operation"]
+    if wire in ("forward-recreate", "forward-promote"):
+        request["operation"] = wire.removeprefix("forward-")
+    else:
+        pair.require(wire in ("compare", "prepare"), "Unsupported RTC pair operation")
     pair.require(set(request) == fields and request["operation"] in allowed,
                  "Unsupported RTC pair operation")
     generation = request["generation"]
@@ -102,7 +109,7 @@ def host_session(root, approval_dir, docker, *, allowed=OPERATIONS, writer=False
     if direct is not None:
         approved_generation, head, tree, mode = direct
         pair.require(writer and generation == approved_generation and
-                     mode in ("cutover", "recover") and (mode == "cutover" or op == "recover") and
+                     mode in ("cutover", "owner-main") and
                      re.fullmatch("[0-9a-f]{40}", head) and re.fullmatch("[0-9a-f]{40}", tree) and
                      plan["candidate"]["host"]["app"]["release"] == plan["candidate"]["web"]["release"] == head and
                      plan["qualification"]["tree"] == tree, "Direct release approval mismatch")
@@ -111,8 +118,7 @@ def host_session(root, approval_dir, docker, *, allowed=OPERATIONS, writer=False
         window = pair.read(approval_dir / "writer-window")
         pair.require(window["generation"] == generation and plan["recoveryIntent"]["exclusiveWriters"] is True
                      and window["exclusiveWriter"] is True and window["idleConfirmed"] is True, "Unapproved window")
-        if op != "recover":
-            pair.require(window["start"] <= time.time() < window["end"], "Inactive cutover window")
+        pair.require(window["start"] <= time.time() < window["end"], "Inactive cutover window")
 
     def authorize():
         if direct is None:
@@ -125,6 +131,9 @@ def host_session(root, approval_dir, docker, *, allowed=OPERATIONS, writer=False
 
     guard = authorize if writer else None
     window = check_window if writer and direct is None else None
+    if direct and direct[-1] == "owner-main":
+        def window():
+            pair.require(web.request("current-main") is True, "Main advanced before cutover")
     if op == "compare":
         if writer:
             pair.require(request["apiOrigin"] == plan["stageReceipt"]["apiOrigin"], "Unapproved API origin")
@@ -134,9 +143,8 @@ def host_session(root, approval_dir, docker, *, allowed=OPERATIONS, writer=False
         with pair.locked(root, shared=True) as (path, _):
             if guard:
                 guard()
-            pair.require(not path.exists(), "Existing generation requires explicit retirement")
             config = verify_qualification(approval_dir, plan)
-            pair.check_predecessor(plan["prior"], plan["candidate"], plan["snapshot"], host, web, compare=True)
+            pair.check_predecessor(plan["prior"], plan["candidate"], plan["snapshot"], host, web, journal=path, compare=True)
             host.rollback_command(plan["candidate"]["host"], plan["candidateSnapshot"])
             host.verify_placed_image(plan["candidate"]["host"], config)
     elif op == "prepare":
@@ -150,12 +158,21 @@ def host_session(root, approval_dir, docker, *, allowed=OPERATIONS, writer=False
             checks = {key: receipt[key] for key in ("apiOrigin", "webHashes")}
             pair.require(web.request("accept", checks=checks) is True, "Live acceptance failed")
         try:
-            pair.transition(root, generation, host, web, recovery=op == "recover", guard=guard, window=window,
+            pair.transition(root, generation, host, web, guard=guard, window=window,
                             acceptance=accept if writer and op == "promote" else None)
         except pair.AliasFenceRefused:
             send(sys.stdout.buffer, {"generation": generation, "verb": "fence-refused"})
             raise
-    send(sys.stdout.buffer, {"generation": generation, "verb": "done"})
+    done = {"generation": generation, "verb": "done"}
+    if op == "promote" and after_commit:
+        try:
+            done["cleanup"] = after_commit(plan["candidate"]["web"]["release"])
+        except Exception:
+            # The committed journal already records both verified revisions.
+            done["cleanup"] = "failed"
+    if writer and op == "compare":
+        done["backend"] = plan["prior"]["host"]["app"]["release"]
+    send(sys.stdout.buffer, done)
 
 
 def pinned_ssh(user, host, port, key, known_hosts, command):
@@ -169,13 +186,16 @@ def pinned_ssh(user, host, port, key, known_hosts, command):
             "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", user + "@" + host, command]
 
 
-def coordinate(operation, generation, prior_web, candidate_web, web, *, user, host, port, key, known_hosts, revision=None, writer=False, acceptance=None, api_origin=None, direct_mode=None):
+class CommittedCleanupError(RuntimeError):
+    """The deployment committed before host maintenance failed."""
+
+
+def coordinate(operation, generation, prior_web, candidate_web, web, *, user, host, port, key, known_hosts, revision=None, writer=False, acceptance=None, api_origin=None, direct_mode=None, current=None):
     pair.require(operation in OPERATIONS and re.fullmatch("[0-9a-f]{64}", generation), "Invalid operation")
     command = REMOTE
     if direct_mode is not None:
         head, tree = revision
-        pair.require(writer and direct_mode in ("cutover", "recover") and
-                     (direct_mode == "cutover" or operation == "recover") and
+        pair.require(writer and direct_mode in ("cutover", "owner-main") and
                      re.fullmatch("[0-9a-f]{40}", head) and re.fullmatch("[0-9a-f]{40}", tree),
                      "Invalid direct release command")
         command = (f'/usr/bin/python3 -IB "$HOME/.local/share/bili-watch-party-deploy/direct-tools/{head}/rtc_pair_host.py" '
@@ -185,7 +205,8 @@ def coordinate(operation, generation, prior_web, candidate_web, web, *, user, ho
     with subprocess.Popen(args, stderr=subprocess.DEVNULL if writer or operation == "compare" else None, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           env={"PATH": os.environ["PATH"], "LC_ALL": "C"}) as ssh:
         try:
-            request = {"generation": generation, "operation": operation}
+            wire = "forward-" + operation if operation in ("recreate", "promote") else operation
+            request = {"generation": generation, "operation": wire}
             if writer:
                 request.update(priorWeb=prior_web, candidateWeb=candidate_web)
             if operation == "compare":
@@ -197,14 +218,39 @@ def coordinate(operation, generation, prior_web, candidate_web, web, *, user, ho
             while True:
                 msg = receive(ssh.stdout)
                 verb = msg.get("verb")
+                if verb == "done" and writer and operation == "promote":
+                    summary = msg.pop("cleanup", None)
+                    if summary == "failed":
+                        pair.require(msg == {"generation": generation, "verb": "done"}, "Unexpected cleanup reply")
+                        print(f"Release committed: backend {candidate_web['release']}, web {candidate_web['release']}. "
+                              "Artifact cleanup failed; measurements unconfirmed.", flush=True)
+                        raise CommittedCleanupError("Post-release cleanup failed")
+                    if summary is False or summary is None:
+                        print("Release healthy; artifact cleanup unconfirmed. Operational acceptance is pending.")
+                    else:
+                        fields = {"rootBefore", "rootAfter", "deploymentBefore", "deploymentAfter", "directoriesRemoved",
+                                  "imagesRemoved", "archivesRemoved", "pullConfigsRemoved", "directoriesSkipped", "imagesSkipped", "cacheRemoved", "cacheSkipped"}
+                        pair.require(isinstance(summary, dict) and set(summary) == fields and all(
+                            type(n) is int and (-1 if key == "cacheSkipped" else 0) <= n < 2**64 for key, n in summary.items()), "Invalid cleanup measurement")
+                        print("Post-cleanup App healthy, Caddy running; net root bytes reclaimed:",
+                              summary["rootAfter"] - summary["rootBefore"], json.dumps(summary, sort_keys=True))
+                if verb == "done" and writer and operation == "compare" and "backend" in msg:
+                    verified_backend = msg.pop("backend")
+                    pair.require(re.fullmatch("[0-9a-f]{40}", verified_backend), "Invalid live revision")
+                else:
+                    verified_backend = None
                 pair.require(msg.get("generation") == generation and
                              set(msg) == ({"verb", "generation", "target"} if verb == "promote" else
                                           {"verb", "generation", "checks"} if verb == "accept" else {"verb", "generation"}), "Unexpected SSH reply")
-                if verb == "fence-refused" and operation in ("promote", "recover"):
+                if verb == "fence-refused" and operation == "promote":
                     raise pair.AliasFenceRefused("Serving pair unconfirmed")
                 if verb == "done":
                     break
-                if verb == "accept":
+                if verb == "current-main":
+                    pair.require(direct_mode == "owner-main" and current, "Unexpected source check")
+                    current()
+                    result = True
+                elif verb == "accept":
                     pair.require(writer and operation == "promote" and acceptance, "Unexpected acceptance callback")
                     try:
                         acceptance(msg["checks"])
@@ -215,21 +261,23 @@ def coordinate(operation, generation, prior_web, candidate_web, web, *, user, ho
                     try:
                         result = web.observe()
                     except Exception as error:
-                        if operation in ("promote", "recover"):
+                        if operation == "promote":
                             raise pair.AliasFenceRefused("Web observation unavailable") from error
                         raise
                 else:
-                    targets = [prior_web, candidate_web] if operation == "promote" else [prior_web]
-                    pair.require(verb == "promote" and operation in ("recover", "promote") and msg["target"] in targets,
+                    pair.require(verb == "promote" and operation == "promote" and msg["target"] == candidate_web,
                                  "Unexpected web mutation")
+                    if direct_mode == "owner-main":
+                        current()
                     try:
                         web.promote(msg["target"])
                         result = True
                     except subprocess.CalledProcessError:
-                        result = False  # Host reconciles the observed alias under its original lock.
+                        result = False   # The request may already have reached the provider.
                 send(ssh.stdin, {"generation": generation, "result": result})
             ssh.stdin.close()
             pair.require(ssh.wait() == 0, "SSH operation unconfirmed")
+            return verified_backend
         finally:
             ssh.stdin.close()
             ssh.stdout.close()

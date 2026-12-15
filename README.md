@@ -56,7 +56,7 @@ HTTPS host and guest cookies use `Secure`, `HttpOnly` and `SameSite=Strict`. App
 
 ## Deployment and development guides
 
-- [Production releases and recovery](docs/production-release.md) and [managed RTC updates](docs/rtc-successor-admission.md)
+- [Production releases and retries](docs/production-release.md) and [managed RTC updates](docs/rtc-successor-admission.md)
 - [Manual split deployment and browser fixtures](docs/split-deployment.md)
 - [Web builds](docs/web-host-candidate.md), [project workflow](AGENTS.md) and [glossary](GLOSSARY.md)
 

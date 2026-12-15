@@ -12,6 +12,7 @@ import tempfile
 import subprocess
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import release_space
 import rtc_pair_recovery as pair
 from rtc_pair_transport import private_record, receive, send, WebChannel
 import rtc_publication_receipt as publication
@@ -52,7 +53,8 @@ def verify_reader(login, token, credential="reader"):
         conn.close()
 
 
-def pull(host, ref, config, login, token, check_before_pull):
+def pull(root, host, pub, image, login, token, check_before_pull):
+    ref, config = pub["imageRef"], pub["imageId"]
     # The private directory contains only a link. Kernel closes the credential even after SIGKILL.
     with tempfile.TemporaryDirectory() as directory, os.fdopen(os.memfd_create("rtc-cache-auth"), "w+b") as auth:
         encoded = base64.b64encode((login + ":" + token).encode()).decode()
@@ -67,8 +69,24 @@ def pull(host, ref, config, login, token, check_before_pull):
         manifest = json.loads(docker("manifest", "inspect", ref))
         pair.require(manifest["schemaVersion"] == 2 and manifest["config"]["digest"] == config and
                      manifest["layers"], "Unexpected registry manifest")
+        store = host.run("info", "--format", "{{.DockerRootDir}}").decode().strip()
+        sizes = [layer["size"] for layer in manifest["layers"]]
+        pair.require(all(type(size) is int and size > 0 for size in sizes), "Invalid layer sizes")
+        local = subprocess.run([*host.docker, "image", "inspect", ref], capture_output=True)
+        unpacked, compressed = pub.get("unpackedBytes", release_space.RTC_UNPACKED), sum(sizes)
+        if "compressedBytes" in pub:
+            pair.require(pub["compressedBytes"] == compressed, "Publication layer sizes changed")
+        cached = local.returncode == 0
+        if cached:
+            item, = json.loads(local.stdout)
+            pair.require(item["Id"] == image and ref in item["RepoDigests"] and
+                         (item["Os"], item["Architecture"]) == ("linux", "amd64"), "Cached image identity changed")
+            unpacked = compressed = 0
+        release_space.measure(root, store, unpacked, compressed, before=True)
         check_before_pull()
-        docker("pull", "--platform", "linux/amd64", ref)
+        if not cached:
+            docker("pull", "--platform", "linux/amd64", ref)
+        release_space.measure(root, store, unpacked, compressed, before=False)
 
 
 def verify_prior(host, approval, web):
@@ -96,9 +114,9 @@ def place(root, records, docker, request, web):
                  request["operation"] == "cache", "Invalid placement operation")
     pair.private(records, 0o700)
     with pair.locked(root) as (journal, _):
-        pair.require(not journal.exists(), "Deployment generation active")
         pair.require(pair.read(records / "active") == request["generation"], "Inactive placement approval")
         approval = private_record(records, request["generation"])
+        pair.verify_previous_run(journal, dict(host=approval["prior"], web=approval["web"]))
         head, tree = request["release"], request["tree"]
         commit = approval["commit"].encode()
         pair.require(approval["operation"] == "cache" and approval["release"] == head and
@@ -131,8 +149,8 @@ def place(root, records, docker, request, web):
             pair.require(host.placement_store(prior["daemon"]) == store and
                          verify_prior(host, approval, web) == before, "Placement preflight drift")
         try:
-            pull(host, ref, config, approval["reader"], request["token"], still_approved)
             image = config if store == "classic" else ref.split("@")[1]
+            pull(root, host, pub, image, approval["reader"], request["token"], still_approved)
             host.verify_placed_image({"app": {"ref": ref, "image": image}, "daemon": prior["daemon"]}, config)
             with placement_check("loader"):
                 host.run("run", "--rm", "--pull=never", "--platform", "linux/amd64", "--network", "none", "--read-only",

@@ -56,9 +56,9 @@ Configure the backend in its private compose.env (0600), or use the following pr
 | `R2_ACCESS_KEY_ID` | Secret | Bucket-scoped S3 access key ID |
 | `R2_SECRET_ACCESS_KEY` | Secret | Bucket-scoped S3 secret access key |
 
-For CI, enter the two keys only as GitHub Actions `production` Environment secrets. Use Environment variables for the three non-secret values `MEDIA_ORIGIN`, `R2_ACCOUNT_ID`, and `R2_BUCKET`. The release sends the keys to the Vultr app over SSH. Vercel and the web build only need the public `MEDIA_ORIGIN` for media configuration.
+On the managed RTC installation, the routine owner release preserves the active private Compose snapshot, including its R2 settings. Use the production `MEDIA_ORIGIN` variable for the web CSP. Treat a bucket migration or credential rotation as a separate configuration change and preserve existing Rooms' access to their media.
 
-For initial CI setup, release MEDIA_ORIGIN alone before adding the four backend inputs and dispatching **Release production** on current main. CI checks the live CSP before enabling uploads. Leaving all four inputs empty preserves host settings. Before removing CI configuration, transfer the same bucket and media domain to the host or wait for affected Rooms to end.
+The historical SSH activation path accepted the four backend inputs from the production environment. For that path, release the media origin first, then provide the bucket and account as variables and the bucket-scoped keys as secrets. The web build needs only the public media origin.
 
 During the web-first release, check that the live page's `Content-Security-Policy` meta tag lists the exact `MEDIA_ORIGIN` in `media-src` before enabling backend uploads. Verify the live web and API revisions using the [release runbook](production-release.md#verify-deployed-revisions).
 
@@ -70,7 +70,7 @@ Public media plays at normal speed with seek correction for large drift; repeate
 
 The isolated R2 fixture uses three HTTPS origins for the pre-Pairing webpage, the backend's real import and session routes, and loopback object storage. Synthetic mode generates separate audio and video tracks and checks the actual FFmpeg remux with FFprobe.
 
-Use `npm ci` and `npm test` for routine checks. Desktop WebKit is the default for browser acceptance. The following harness runs both Chromium and WebKit and requires the project owner's explicit request to use Chromium for the current work. Set `LEGACY_WEB_SOURCE` to the absolute path of the installed pre-Pairing checkout described in the split-deployment guide. The harness builds that checkout to exercise ordinary Room creation. [Validation rules](../AGENTS.md#validation) · [Legacy invitation harness](split-deployment.md#legacy-invitation-harness)
+Use `npm ci` and `npm test` for routine checks. Desktop WebKit is the default for browser acceptance. The harness at `af002e5` runs both Chromium and WebKit and requires the project owner's explicit request to use Chromium for the current work. Set `LEGACY_WEB_SOURCE` to the absolute path of the installed pre-Pairing checkout described in the split-deployment guide. The harness builds that checkout to exercise ordinary Room creation. [Validation rules](../AGENTS.md#validation) · [Legacy invitation harness](https://github.com/plutoless/bili-watch-party/blob/af002e570ee51908fe2002febb2b061582339e7a/docs/split-deployment.md#legacy-invitation-harness)
 
 ```sh
 npx playwright install chromium webkit
@@ -85,7 +85,7 @@ The split HTTPS and R2 fixtures cover session-protected local media, anonymous d
 
 Use approved Vercel, Vultr and dedicated R2 resources for live acceptance. Verify the deployed revisions, then limit changes to the new test Room and its imported object. Inject faults in isolation or scope them to that upload.
 
-For manual `POST /api/rooms` acceptance, serve the explicitly built pre-Pairing frontend from the approved test web origin. Run `npm run build:web` from that historical checkout with the intended `API_ORIGIN` and `MEDIA_ORIGIN`. Both homepages in the current checkout, including the one selected by `build:web:legacy`, create paired Rooms through `POST /api/paired-rooms`. [Legacy build recipe](split-deployment.md#legacy-invitation-harness)
+For manual `POST /api/rooms` acceptance, serve the explicitly built pre-Pairing frontend from the approved test web origin. Run `npm run build:web` from that historical checkout with the intended `API_ORIGIN` and `MEDIA_ORIGIN`. Both homepages at `af002e5`, including the one selected by `build:web:legacy`, create paired Rooms through `POST /api/paired-rooms`. [Legacy build recipe](https://github.com/plutoless/bili-watch-party/blob/af002e570ee51908fe2002febb2b061582339e7a/docs/split-deployment.md#legacy-invitation-harness)
 
 On a shared deployment, reserve a public Bilibili video and part for this run. Rooms are deduplicated by normalized BV ID and part. Open the browser network inspector before clicking the create-and-import button, submit once, and check the `POST /api/rooms` response. A `201` starts a new import. Match its Room ID to the page and record that it belongs to this run before sharing or replacing invitations, approving a guest, retrying or repeating an import, deleting media, or ending the Room. A `200` reuses a Room. Stop and leave the Room if the response is `200` or if ownership is uncertain.
 

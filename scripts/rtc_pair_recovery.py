@@ -1,4 +1,4 @@
-"""RTC-on release compensation; internal primitive, with no admission or dispatch entry point.
+"""Forward-only managed RTC cutover, called through an approved deployment endpoint.
 
 The caller supplies authenticated release commands on the same protected deployment host.
 All writers must share deploy.lock and the web alias must have a single writer.
@@ -56,7 +56,7 @@ def locked(root, *, shared=False):
     fd = os.open(root / "deploy.lock", os.O_NOFOLLOW | flags, 0o600)
     try:
         require(stat.S_ISREG(os.fstat(fd).st_mode), "Invalid deployment lock")
-        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB if shared else fcntl.LOCK_EX)
+        fcntl.flock(fd, fcntl.LOCK_SH if shared else fcntl.LOCK_EX)
         yield root / "rtc-pair.json", fd
     finally:
         os.close(fd)
@@ -72,7 +72,7 @@ def digest(data):
 
 
 class ComposePair:
-    """Inspect both live services and restore a previously captured private Compose snapshot."""
+    """Inspect live services and validate their private Compose inputs."""
 
     def __init__(self, project, docker, snapshots=(), intent=None):
         self.intent = intent
@@ -238,6 +238,13 @@ class ComposePair:
             return
         app_id = app["Id"]
         require(re.fullmatch("[0-9a-f]{64}", app_id) and mode == "container:" + app_id, "Foreign Caddy namespace")
+        # NetworkMode records the requested container ID even after an App restart.
+        # Read inside each container so the deploy user needs no access to host PID namespaces.
+        app_ns = self.run("exec", app_id, "readlink", "/proc/self/ns/net").strip()
+        require(re.fullmatch(rb"net:\[[0-9]+\]", app_ns) and
+                self.run("exec", caddy["Id"], "readlink", "/proc/self/ns/net").strip() == app_ns and
+                self.run("exec", app_id, "readlink", "/proc/self/ns/net").strip() == app_ns,
+                "Caddy is outside the serving App network namespace")
         override = json.dumps({"services": {"caddy": {"network_mode": mode}}}).encode()
         matches = set()
         for snapshot in snapshots:
@@ -323,19 +330,42 @@ class ComposePair:
                 app["ref"] in image["RepoDigests"] and image["Id"] == app["image"] == expected and
                 self.placement_store(daemon) == store, "Candidate placement changed")
 
-    def restore(self, prior, snapshot):
-        args = self.rollback_command(prior, snapshot)
-        self.run(*args, "up", "-d", "--no-build", "--pull", "never", "--force-recreate", "--wait",
-                 "--wait-timeout", "60")
+def verify_previous_run(path, live):
+    """Under deploy.lock, admit a fresh approved plan from a known, settled state."""
+    if not path.exists():
+        return
+    record = read(path)
+    previous, target = record["prior"], record["candidate"]
+    phase = record["phase"]
+    mixed = dict(host=target["host"], web=previous["web"])
+    # The provider readback waits for outstanding alias operations before it
+    # observes the serving deployment. An exited writer may have left either web.
+    if phase == "promoting":
+        allowed = [mixed, target]
+    elif phase == "committed":
+        allowed = [target]
+    elif phase == "restoring-web":
+        allowed = [dict(host=target["host"], web=previous["web"]), previous]
+    elif phase == "recreated":
+        allowed = [mixed]
+    elif phase in ("recreating", "restoring-host"):
+        allowed = [previous, dict(host=target["host"], web=previous["web"])]
+    elif phase in ("armed", "restored"):
+        allowed = [previous]
+    else:
+        raise RuntimeError("Unknown previous deployment phase")
+    require(live in allowed, "Previous deployment state unconfirmed")
 
 
-def check_predecessor(prior, candidate, snapshot, host, web, *, compare=False):
+def check_predecessor(prior, candidate, snapshot, host, web, *, journal, compare=False):
+    verify_previous_run(journal, prior)
+    if not journal.exists():
+        require(prior["host"]["app"]["release"] == prior["web"]["release"], "Unpaired predecessor")
     require(prior["host"]["caddy"]["directory"] == prior["host"]["app"]["directory"], "Rollback service directories differ")
     require(host.observe(compare=compare) == prior["host"] and web.observe() == prior["web"], "Predecessor drift")
     require(prior["host"]["daemon"] == candidate["host"]["daemon"] and
             prior["host"]["project"] == candidate["host"]["project"], "Deployment target changed")
-    for side in (prior, candidate):
-        require(side["host"]["app"]["release"] == side["web"]["release"], "Unpaired revision")
+    require(candidate["host"]["app"]["release"] == candidate["web"]["release"], "Unpaired candidate revision")
     require(prior["web"]["project"] == candidate["web"]["project"] and
             prior["web"]["origin"] == candidate["web"]["origin"] and prior["web"]["id"] != candidate["web"]["id"],
             "Web deployment target changed")
@@ -351,8 +381,7 @@ def prepare(root, generation, prior, candidate, snapshot, host, web, *, forward,
     with locked(root) as (path, _):
         if guard:
             guard()
-        require(not path.exists(), "Existing generation requires explicit retirement")
-        check_predecessor(prior, candidate, snapshot, host, web)
+        check_predecessor(prior, candidate, snapshot, host, web, journal=path)
         host.validate_marker(candidate["host"], forward)
         if host.intent:
             require(not (root / ("used-" + host.intent["nonce"])).exists(), "Intent nonce already used")
@@ -377,7 +406,6 @@ def recreate(root, generation, plan, host, web, qualification, guard=None, windo
         host.validate_marker(candidate["host"], plan["candidateSnapshot"])
         if host.intent:
             nonce = host.intent["nonce"]
-            record["forward"] = plan["candidateSnapshot"]
             app, caddy = host.original_services(host.inventory(), healthy=True)
             require(host.identify({"app": [app], "caddy": [caddy]}, None) == prior["host"], "Predecessor changed")
             require(app["Config"]["Labels"].get(NONCE_LABEL) != nonce, "Reused predecessor nonce")
@@ -385,67 +413,21 @@ def recreate(root, generation, plan, host, web, qualification, guard=None, windo
             claim = root / ("used-" + nonce)
             require(not claim.exists(), "Intent nonce already used")
             durable(claim, generation)
-            record["before"] = {"app": app["Id"], "caddy": caddy["Id"]}
         record["phase"] = "recreating"
         durable(path, record)
-        try:
-            if window:
-                window()
-            # Keep the lock across host endpoint loss until the in-flight Compose command exits.
-            subprocess.run([*host.docker, *args, "up", "-d", "--no-build", "--pull", "never", "--force-recreate",
-                            "--wait", "--wait-timeout", "60", "--no-deps", "app", "caddy"],
-                           check=True, capture_output=True, pass_fds=(lock_fd,))
-            require(host.observe() == candidate["host"] and web.observe() == prior["web"], "Recreate unverified")
-        except Exception:
-            recover_locked(path, record, host, web)
-            raise
+        if window:
+            window()
+        # Keep the lock across host endpoint loss until the in-flight Compose command exits.
+        subprocess.run([*host.docker, *args, "up", "-d", "--no-build", "--pull", "never", "--force-recreate",
+                        "--wait", "--wait-timeout", "60", "--no-deps", "app", "caddy"],
+                       check=True, capture_output=True, pass_fds=(lock_fd,))
+        require(host.observe() == candidate["host"] and web.observe() == prior["web"], "Recreate unverified")
         record["phase"] = "recreated"
         durable(path, record)
 
 
-def reconcile_replacement(path, record, host, web):
-    """Only the interrupted App creation seam can authorize a non-forced removal."""
-    nonce = host.intent["nonce"]
-    require(re.fullmatch("[0-9a-f]{64}", nonce) and read(path.parent / ("used-" + nonce)) == record["generation"],
-            "Intent claim changed")
-    baseline = record["before"]
-    items = host.inventory()
-    expected = set(baseline.values())
-    if "preview" in host.intent:
-        expected.add(host.intent["preview"]["id"])
-    extra = set(items) - expected
-    if len(items) <= len(expected) and "cleanup" not in record:
-        return  # Ordinary completed or partly restored service state uses the existing fences.
-    require(expected <= set(items) and len(extra) <= 1, "Unknown replacement inventory")
-    original = {cid: items[cid] for cid in expected}
-    app, caddy = host.original_services(original, healthy=False)
-    require((app["Id"], caddy["Id"]) == (baseline["app"], baseline["caddy"])
-            and host.identify({"app": [app], "caddy": [caddy]}, set()) == record["prior"]["host"]
-            and web.observe() == record["prior"]["web"], "Replacement predecessor changed")
-    if not extra:
-        return  # The already recorded removal committed but its response was lost.
-    cid, = extra
-    item = items[cid]
-    state, labels = item["State"], item["Config"]["Labels"]
-    require(state["Status"] == "created" and state["StartedAt"] == "0001-01-01T00:00:00Z"
-            and item["RestartCount"] == 0 and labels.get(NONCE_LABEL) == nonce
-            and labels.get(PREFIX + "replace") == "app-1"
-            and labels.get(PREFIX + "oneoff") == "False" and labels.get(PREFIX + "container-number") == "1"
-            and item["Name"] == "/" + app["Id"][:12] + "_" + app["Name"].lstrip("/"), "Unowned replacement")
-    host.rollback_command(record["prior"]["host"], record["snapshot"])
-    host.rollback_command(record["candidate"]["host"], record["forward"])
-    host.validate_marker(record["candidate"]["host"], record["forward"])
-    require(labels.get(PREFIX + "project.config_files") == record["forward"]["path"], "Replacement snapshot changed")
-    # Use the full approved App identity. Caddy still belongs to the exact original App.
-    require(host.service_identity(item, "app") == record["candidate"]["host"]["app"], "Replacement configuration changed")
-    require(record.get("cleanup", cid) == cid, "Replacement ID changed")
-    record["cleanup"] = cid
-    durable(path, record)
-    host.run("rm", cid)  # No force, no volume removal. A fresh recovery re-inspects inventory.
-
-
 class AliasFenceRefused(RuntimeError):
-    """A live fence failed; stop automatic compensation for this invocation."""
+    """The live release identity could not be verified."""
 
 
 def await_alias(web, target, previous, verify_host, *, reads=5):
@@ -469,92 +451,32 @@ def await_alias(web, target, previous, verify_host, *, reads=5):
     raise AliasFenceRefused("Promotion outcome unresolved")
 
 
-def recover_locked(path, record, host, web):
-    prior, candidate = record["prior"], record["candidate"]
-    unhealthy = set()
-    compensating = record["phase"] in ("recreating", "restoring-host")
-    observed_health = unhealthy if compensating or record["phase"] == "recreated" else None
-    if host.intent and record["phase"] == "recreating":
-        reconcile_replacement(path, record, host, web)
-    live = host.observe(unhealthy=observed_health)
-    if record["phase"] == "promoting":
-        require(live == candidate["host"], "Foreign deployment state")
-        await_alias(web, candidate["web"], prior["web"], lambda: host.observe() == live)
-        alias = candidate["web"]
-    elif record["phase"] == "restoring-web":
-        require(live in (prior["host"], candidate["host"]), "Foreign deployment state")
-        await_alias(web, prior["web"], candidate["web"], lambda: host.observe() == live)
-        alias = prior["web"]
-    else:
-        alias = web.observe()
-    known_host = live in (prior["host"], candidate["host"])
-    if record["phase"] == "armed":
-        require(live == prior["host"] and alias == prior["web"], "Predecessor drift")
-    if record["phase"] == "recreated":
-        require(live == candidate["host"] and alias == prior["web"], "Recreated pair drift")
-    if compensating:
-        require(alias == prior["web"], "Web changed during host restoration")
-        known_host = all(value in (prior["host"][key], candidate["host"][key]) for key, value in live.items())
-    require(known_host and alias in (prior["web"], candidate["web"]),
-            "Foreign deployment state")
-    if record["phase"] == "restored":
-        require(live == prior["host"] and alias == prior["web"], "Completed generation drift")
-        return
-    require(record["phase"] in ("armed", "recreating", "recreated", "promoting", "restoring-web", "restoring-host"), "Generation is closed")
-    # Before a candidate alias is observed a timed-out promotion can still commit.
-    require(record["phase"] != "promoting" or alias == candidate["web"], "Promotion outcome unresolved")
-    if record["phase"] != "restoring-host":
-        if record["phase"] not in ("recreating", "recreated"):
-            record["phase"] = "restoring-web"
-            durable(path, record)
-        if alias != prior["web"]:
-            web.promote(prior["web"])
-            await_alias(web, prior["web"], candidate["web"], lambda: host.observe(unhealthy=observed_health) == live)
-        else:
-            require(web.observe() == prior["web"] and host.observe(unhealthy=observed_health) == live, "Restore fence changed")
-        record["phase"] = "restoring-host"
-        durable(path, record)
-    if unhealthy or live != prior["host"]:
-        host.restore(prior["host"], record["snapshot"])
-    require(host.observe() == prior["host"] and web.observe() == prior["web"], "Pair recovery unverified")
-    record["phase"] = "restored"
-    durable(path, record)
-
-
-def transition(root, generation, host, web, *, recovery, guard=None, window=None, acceptance=None):
+def transition(root, generation, host, web, *, guard=None, window=None, acceptance=None):
     with locked(root) as (path, _):
         if guard:
             guard()
         record = read(path)
         require(record["generation"] == generation, "Stale generation")
-        if recovery:
-            return recover_locked(path, record, host, web)
         require(record["phase"] == "recreated" and host.observe() == record["candidate"]["host"]
                 and web.observe() == record["prior"]["web"], "Promotion fence changed")
         if window:
             window()
         record["phase"] = "promoting"
         durable(path, record)
-        try:
-            if window:
-                try:
-                    window()
-                except Exception:
-                    record["phase"] = "recreated"  # No provider request was sent.
-                    durable(path, record)
-                    raise
-            web.promote(record["candidate"]["web"])
+        if window:
+            try:
+                window()
+            except Exception:
+                record["phase"] = "recreated"  # No provider request was sent.
+                durable(path, record)
+                raise
+        web.promote(record["candidate"]["web"])
+        await_alias(web, record["candidate"]["web"], record["prior"]["web"],
+                    lambda: host.observe() == record["candidate"]["host"])
+        if acceptance:
+            acceptance()
             await_alias(web, record["candidate"]["web"], record["prior"]["web"],
-                        lambda: host.observe() == record["candidate"]["host"])
-            if acceptance:
-                acceptance()
-                await_alias(web, record["candidate"]["web"], record["prior"]["web"],
-                            lambda: host.observe() == record["candidate"]["host"], reads=1)
-        except AliasFenceRefused:
-            raise
-        except Exception:
-            recover_locked(path, record, host, web)
-            raise
+                        lambda: host.observe() == record["candidate"]["host"], reads=1)
         record["phase"] = "committed"
         durable(path, record)
 
@@ -587,10 +509,28 @@ class VercelPair:
             url, headers = self.origin + "/", ""
             args += ["-H", "Cache-Control: no-cache"]
         if promote:
-            args += ["-H", "Content-Type: application/json", "--data", "{}"]
+            # Read the status without exposing a provider error body in logs.
+            args.remove("--fail")
+            args += ["-H", "Content-Type: application/json", "--data", "{}",
+                     "-o", os.devnull, "--write-out", "%{http_code}"]
+            status = subprocess.run([*args, url], input=headers.encode(), check=True, capture_output=True).stdout
+            require(re.fullmatch(rb"2[0-9]{2}", status), "Promotion outcome unconfirmed")
+            return b""
         return subprocess.run([*args, url], input=headers.encode(), check=True, capture_output=True).stdout
 
     def observe(self):
+        # Vercel can accept a promotion before updating the public alias. Wait
+        # for the provider operation before treating either deployment as live.
+        for attempt in range(25):
+            project = json.loads(self.request("/v9/projects/" + self.project))
+            require(project["id"] == self.project and not project.get("rollingRelease"),
+                    "Project promotion state unconfirmed")
+            request = project.get("lastAliasRequest")
+            if request is None or request["jobStatus"] in ("succeeded", "failed", "skipped"):
+                break
+            require(request["jobStatus"] in ("pending", "in-progress") and attempt < 24,
+                    "Project promotion still active or unconfirmed")
+            time.sleep(5)
         alias = json.loads(self.request("/v4/aliases/" + self.domain))
         deployment = alias["deploymentId"]
         require(alias["projectId"] == self.project and re.fullmatch("dpl_[A-Za-z0-9]+", deployment),

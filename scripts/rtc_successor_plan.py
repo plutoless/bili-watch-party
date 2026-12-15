@@ -19,12 +19,12 @@ def seal(root, records, placement_path, stage, stage_approval, prior_web, inspec
     pair.require(placement_path.name == "cache-placement-" + placement["generation"] + ".json",
                  "Unbound placement receipt")
     with pair.locked(root) as (journal, _):
-        pair.require(not journal.exists() and pair.read(records / "active") == placement["generation"],
+        pair.require(pair.read(records / "active") == placement["generation"],
                      "Cache generation no longer available")
-        return _seal(records, placement, stage, stage_approval, prior_web, inspect_ready, render, exclusive_writers, production_queue)
+        return _seal(journal, records, placement, stage, stage_approval, prior_web, inspect_ready, render, exclusive_writers, production_queue)
 
 
-def _seal(records, placement, stage, stage_approval, prior_web, inspect_ready, render, exclusive_writers, production_queue=False):
+def _seal(journal, records, placement, stage, stage_approval, prior_web, inspect_ready, render, exclusive_writers, production_queue=False):
     """Call under deploy.lock. render(nonce, intent) returns host, projected candidate identity and snapshot.
 
     placement and stage come from verified private transport and artifact custody respectively.
@@ -67,7 +67,7 @@ def _seal(records, placement, stage, stage_approval, prior_web, inspect_ready, r
     verify_prior(host, cache, prior_web)
     pair.require(host.placement_store(projected["daemon"]) == cache["store"], "Store changed")
     host.verify_placed_image(projected, config)
-    pair.check_predecessor(plan["prior"], plan["candidate"], plan["snapshot"], host, prior_web)
+    pair.check_predecessor(plan["prior"], plan["candidate"], plan["snapshot"], host, prior_web, journal=journal)
     host.rollback_command(projected, snapshot)
     host.validate_marker(projected, snapshot)
     payload = json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()

@@ -528,12 +528,17 @@ test('stale RTC activity cannot renew the last lease or postpone empty retiremen
   assert.equal((await r.open('host')).playback.phase, 'failed');
 });
 
-test('an RTC Parked Room survives restart and expires at the original stop deadline', async t => {
+async function parkControlledRoom(t) {
   const r = await releaseControlledRoom(t, {
-    retireExactly: (savePosition, publication) => savePosition ? { publication: publication.id, position: 7, stoppedAt: r.now() } : true,
+    retireExactly: (parking, publication) => parking ? { publication: publication.id, position: 7, stoppedAt: r.now() } : true,
   });
   r.advance(68_000);
   await setImmediate();
+  return r;
+}
+
+test('an RTC Parked Room survives restart and expires at the original stop deadline', async t => {
+  const r = await parkControlledRoom(t);
   const parked = await r.open('host');
   assert.equal(parked.playback.phase, 'parked');
   await r.app.restart();
@@ -553,6 +558,59 @@ test('an RTC Parked Room survives restart and expires at the original stop deadl
   assert.equal(guest.playback.savedPosition, undefined);
   assert.equal((await r.observe('host')).playback.phase, 'expired');
   assert.equal(r.rtcMedia.publications.length, 1);
+});
+
+async function prepareResumeBeforeCutoff(t) {
+  const r = await parkControlledRoom(t);
+  r.advance(24 * 60 * 60_000 - 1_000);
+  const host = await r.open('host', await r.app.login());
+  assert.equal(host.presence.guest, false);
+  assert.equal(host.playback.canResume, true);
+  assert.equal((await r.command('host', 'resume')).status, 200);
+  await r.open('guest');
+  assert.equal((await r.command('guest', 'confirm')).status, 200);
+  const [publication, hostReceiver, guestReceiver] = await r.prepare();
+  const revision = (await r.observe('host')).playback.revision;
+  assert.equal((await r.command('host', 'ready', { revision, ...r.report(hostReceiver, 'ready') })).status, 200);
+  const guestReady = () => r.command('guest', 'ready', { revision, ...r.report(guestReceiver, 'ready') });
+  return { r, publication, guestReady };
+}
+
+test('a guest becoming ready after the Resume cutoff cannot release playback', async t => {
+  const { r, publication, guestReady } = await prepareResumeBeforeCutoff(t);
+  r.advance(1_001);
+  const late = await guestReady();
+  assert.equal(late.status, 409);
+  assert.equal((await late.json()).playback.phase, 'expired');
+  assert.equal(publication.releases, 0);
+});
+
+test('ready seats cannot dispatch a resumed RTC Publication at the exact cutoff', async t => {
+  const { r, publication, guestReady } = await prepareResumeBeforeCutoff(t);
+  assert.equal((await guestReady()).status, 200);
+  await publication.releaseEntered.promise;
+  r.advance(1_000);
+  publication.dispatchAllowed.resolve();
+  await setImmediate();
+  assert.equal(publication.releases, 0);
+  assert.equal((await r.observe('host')).playback.phase, 'expired');
+});
+
+test('a resumed RTC Publication dispatched before the cutoff accepts its late receipt', async t => {
+  const { r, publication, guestReady } = await prepareResumeBeforeCutoff(t);
+  assert.equal((await guestReady()).status, 200);
+  await publication.releaseEntered.promise;
+  r.advance(999);
+  publication.dispatchAllowed.resolve();
+  await setImmediate();
+  assert.equal(publication.releases, 1);
+  r.advance(2);
+  assert.equal((await r.observe('host')).playback.phase, 'releasing');
+  publication.receipt.resolve(true);
+  const playing = (await r.observe('host')).playback;
+  assert.equal(playing.publication, publication.id);
+  assert.equal(playing.phase, 'playing');
+  assert.equal(playing.control.position, 7);
 });
 
 test('RTC shutdown saves a late exact stop when the publication resources are already closed', async t => {

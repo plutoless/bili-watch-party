@@ -91,6 +91,21 @@ with tempfile.TemporaryDirectory() as scratch:
             receipt.trust, "api", {"actions/artifacts/6/zip": archive.getvalue()}.__getitem__):
         assert receipt.publication_ciphertext(123, head) == cipher
         refused(lambda: receipt.trust.verified_ciphertext(123, head))
+        # Receipt verification permits only the named additional skipped job for the newer layout.
+        def optional():
+            return receipt.trust.verified_ciphertext(123, head, workflow=receipt.WORKFLOW, workflow_id=442743031,
+                job_name="publish", skipped=("qualify",), optional_skipped=("historical_activation",),
+                artifact_prefix="rtc-publication", member=receipt.MEMBER, steps=receipt.STEPS, current_main=False)
+        assert optional() == cipher
+        jobs = responses["actions/runs/123/attempts/1/jobs"]
+        jobs["total_count"] += 1
+        extra = dict(name="historical_activation", conclusion="skipped")
+        jobs["jobs"].append(extra)
+        assert optional() == cipher
+        extra["conclusion"] = "success"
+        refused(optional)
+        jobs["jobs"].pop()
+        jobs["total_count"] -= 1
         run_meta["id"] = 999
         refused(lambda: receipt.publication_ciphertext(123, head))
 print("Synthetic age round trip retained exact JSON bytes and rejected unbound identities and requests.")

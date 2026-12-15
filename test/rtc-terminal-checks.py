@@ -59,14 +59,13 @@ for case in ("good","asset","deep-link","revision","cors","session"):
         def verify():
             assert pair.read(root/"rtc-pair.json")["phase"]=="promoting"
             live.accepted(api,candidate,checks)
-        with patch.object(pair,"recover_locked",wraps=pair.recover_locked) as recovery:
-            try: pair.transition(root,generation,host,web,recovery=False,acceptance=verify)
-            except RuntimeError: assert case!="good"
-            else: assert case=="good"
-            assert recovery.call_count == int(case!="good")
-            assert pair.read(root/"rtc-pair.json")["phase"]==("committed" if case=="good" else "restored")
-            assert alias[0]==(candidate if case=="good" else prior)
-            assert serving[0]==record["candidate" if case=="good" else "prior"]["host"]
+        try: pair.transition(root,generation,host,web,acceptance=verify)
+        except RuntimeError: assert case!="good"
+        else: assert case=="good"
+        assert pair.read(root/"rtc-pair.json")["phase"]==("committed" if case=="good" else "promoting")
+        assert alias[0]==candidate
+        assert serving[0]==record["candidate"]["host"]
+        host.restore.assert_not_called()
 
 approval=dict(head=head,tree=tree,dispatchNumber=7,reader="fixture",recipient="age1"+"q"*58,candidate=candidate,prior=prior,generation=generation)
 exact=(json.dumps(dict(tree=tree,generation=generation,release=head,web=prior),indent=2)+"\n").encode()
@@ -117,6 +116,8 @@ with TemporaryDirectory() as tmp:
         cache.retrieve(directory,head,tree,generation,81)
         assert verify.call_args.kwargs["current_main"] is False
         assert verify.call_args.kwargs["workflow_id"]==427756214
+        assert verify.call_args.kwargs["optional_skipped"] == ("historical_activation",)
+
         assert (directory/("cache-placement-"+generation+".json")).read_bytes()==exact
         try: cache.retrieve(directory,head,"0"*40,generation,81)
         except ValueError: pass

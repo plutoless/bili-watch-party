@@ -391,7 +391,7 @@ export async function startServer({
 }
 
 async function startService(env) {
-  const runtime = await loadPackagedRtcRuntime(env);
+  const runtime = await loadPackagedRtcRuntime(env, { serviceStartup: true });
   try {
     const agora = configuredAgoraRtc(env, runtime);
     const app = await startServer({
@@ -402,7 +402,7 @@ async function startService(env) {
       releaseSha: env.RELEASE_SHA,
       importVideo: createImporter({ ffmpeg: env.FFMPEG_PATH, ffprobe: env.FFPROBE_PATH, env: withoutAgoraCredentials(env) }),
       rtcMedia: agora && createRtcMedia(agora),
-        });
+    });
     return { async close() { await app.close(); await runtime?.close(); } };
   } catch (error) {
     await runtime?.close();

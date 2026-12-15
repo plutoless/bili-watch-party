@@ -49,7 +49,7 @@ async function openApproved(path) {
 // The operator supplies an approved, immutable artifact set for the deployed ABI.
 // This runs before signing configuration is used or any room can acquire authority.
 export async function loadPackagedRtcRuntime(env, {
-  platform = process.platform, arch = process.arch, loadClock = path => require(path), spawnPublisher = spawn,
+  platform = process.platform, arch = process.arch, loadClock = path => require(path), spawnPublisher = spawn, serviceStartup = false,
 } = {}) {
   if (env.BILI_RTC_RUNTIME === undefined) return;
   if (env.BILI_RTC_RUNTIME !== 'owned' || !hash.test(env.BILI_RTC_RUNTIME_SHA256 ?? '')) {
@@ -133,8 +133,23 @@ export async function loadPackagedRtcRuntime(env, {
     const { sample, clockNow, domain } = verifiedOpeningClock(loadClock(artifacts['clock-binding.node']).sample);
     const { verifyRuntime, prepareProfile, rawDisplayAspect } = await import(pathToFileURL(artifacts['profile.mjs']).href);
     if (typeof prepareProfile !== 'function' || typeof verifyRuntime !== 'function' ||
-        rawOpening && typeof rawDisplayAspect !== 'function' ||
-        await verifyRuntime({ artifacts, profile, target }) !== true) throw new Error();
+        rawOpening && typeof rawDisplayAspect !== 'function') throw new Error();
+    const probe = () => verifyRuntime({ artifacts, profile, target });
+    let verified;
+    try {
+      verified = await probe();
+    } catch (error) {
+      if (!serviceStartup) throw error;
+      // A cold subprocess can hit the approved profile's deadline. Re-run the same
+      // probe against the same verified snapshot before opening any listener.
+      // The pinned profile's known refusal is safe to report verbatim. Other exceptions
+      // may carry private paths, commands or stderr; retain only the bounded category.
+      const reason = error?.message === 'Unapproved raw opening runtime or descriptor'
+        ? error.message : 'native profile exception';
+      console.warn(`RTC service startup: ${reason}. Retrying the verified profile check once.`);
+      verified = await probe();
+    }
+    if (verified !== true) throw new Error();
 
     const playbackReceipts = playbackReceiptManifests.has(manifestDigest);
     const supportsDuration = seconds => Number.isFinite(seconds) && seconds > 0 &&

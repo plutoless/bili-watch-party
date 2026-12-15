@@ -26,6 +26,8 @@ jobs:
     concurrency:
       group: production-release
       queue: max
+    env:
+      RTC_APPROVAL_EMPTY: ${{ vars.BILI_RTC_RELEASE_APPROVAL_SHA256 == '' && secrets.BILI_RTC_RELEASE_APPROVAL_SHA256 == '' }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -38,12 +40,7 @@ jobs:
           test "$REVIEWED_SHA" = "$GITHUB_SHA"
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(git ls-remote --exit-code origin refs/heads/main | cut -f1)" = "$GITHUB_SHA"
-      - name: Qualify the bundle over pinned SSH
-        run: bash scripts/qualify-production-rtc.sh
-        env:
-          RTC_APPROVAL_EMPTY: ${{ vars.BILI_RTC_RELEASE_APPROVAL_SHA256 == '' && secrets.BILI_RTC_RELEASE_APPROVAL_SHA256 == '' }}
-          USES_DEFAULT_SSH_PORT: ${{ vars.DEPLOY_SSH_PORT == '' }}
-          DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
-          DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
-          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
-          DEPLOY_SSH_KNOWN_HOSTS: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}
+      - name: Qualify the application and native bundle on the runner
+        run: |
+          test "$RTC_APPROVAL_EMPTY" = true
+          bash scripts/build-rtc-image.sh "$GITHUB_SHA" "$RUNNER_TEMP/rtc-image-receipt.json"

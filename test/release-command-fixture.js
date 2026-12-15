@@ -7,6 +7,7 @@ import { basename, dirname, join } from 'node:path';
 
 const [command, ...args] = [basename(process.argv[1]), ...process.argv.slice(2)];
 const registryConfig = command === 'docker' && args[0] === '--config' ? args.splice(0, 2)[1] : undefined;
+const cleanupDocker = command === 'docker' && args[0] === '--host' && args.splice(0, 2)[1];
 const stateFile = process.env.FIXTURE_STATE;
 const state = JSON.parse(readFileSync(stateFile, 'utf8'));
 const value = flag => args[args.indexOf(flag) + 1];
@@ -99,9 +100,29 @@ switch (command) {
     break;
   }
   case 'docker': {
+    if (cleanupDocker) {
+      assert.equal(cleanupDocker, 'unix:///var/run/docker.sock');
+      if (args[0] === 'info') console.log('deployment-daemon');
+      else if (args[0] === 'ps') console.log('app\ncaddy');
+      else if (args[0] === 'inspect') console.log(JSON.stringify(['app', 'caddy'].map(name => ({
+        Id: name, Image: state.runningImage, Config: { Image: state.runningImage, Env: ['RELEASE_SHA=' + state.backend],
+          Labels: { 'com.docker.compose.project': 'existing-project', 'com.docker.compose.service': name,
+            'com.docker.compose.project.working_dir': state.backendDir,
+            'com.docker.compose.project.config_files': join(state.backendDir, 'compose.yaml') } },
+        State: { Status: 'running', Health: { Status: 'healthy' } }, Mounts: [],
+      }))));
+      else if (args[0] === 'compose') console.log(state.runningImage);
+      else if (args[0] === 'exec') console.log(state.backend);
+      else if (args[0] === 'buildx') assert.equal(args[1], 'du');
+      else assert.deepEqual(args, ['image', 'ls', '-aq', '--no-trunc']);
+      break;
+    }
     if (!has('compose')) {
       assert.deepEqual(signer, [undefined, undefined]);
-      if (has('version')) {
+      const ordinary = JSON.parse(process.env.BILI_APP_PUBLICATION || '{}');
+      if (value('--format') === '{{.DockerRootDir}}') {
+        console.log(state.failure === 'store-missing' ? join(home, 'missing-store') : home);
+      } else if (has('version')) {
         console.log(registryRef || state.failure === 'rtc-abi' ? 'linux/amd64' : 'linux/arm64');
       } else if (has('info')) {
         console.log(registryConfig && state.failure === 'rtc-registry-daemon' ? 'different-daemon' : 'deployment-daemon');
@@ -121,11 +142,22 @@ switch (command) {
         assert.ok(registryConfig);
         assert.deepEqual(JSON.parse(readFileSync(join(registryConfig, 'config.json'), 'utf8')),
           { auths: { 'ghcr.io': { auth: readerAuth } } });
-        assert.deepEqual(args, ['pull', '--platform', 'linux/amd64', registryRef]);
-        if (stage('rtc-registry-pull')) fail();
+        if (registryRef) {
+          assert.deepEqual(args, ['pull', '--platform', 'linux/amd64', registryRef]);
+          if (stage('rtc-registry-pull')) fail();
+        } else {
+          assert.deepEqual(args, ['pull', '--platform', ordinary.platform, ordinary.imageRef]);
+          if (stage('app-pull')) fail();
+        }
       } else if (has('image')) {
         const candidate = state.backend === process.env.RELEASE_SHA ? rollbackImage : candidateImage;
-        if (value('--format') === '{{.Id}}') {
+        if (args.at(-1) === ordinary.imageRef) {
+          if (!state.stages.includes('app-pull') && !(state.backend === process.env.RELEASE_SHA && process.env.BILI_RTC_RUNTIME_SHA256)) fail();
+          if (value('--format') === '{{json .RepoDigests}}') { console.log(JSON.stringify([ordinary.imageRef])); break; }
+          console.log(value('--format') === '{{.Id}}' ? ordinary.imageId : ordinary.platform + ' ' + ordinary.imageId);
+        } else if (!registryRef && args.at(-1) === ordinary.imageId && value('--format') === '{{json .RepoDigests}}') {
+          console.log(JSON.stringify([ordinary.imageRef]));
+        } else if (value('--format') === '{{.Id}}') {
           const ref = args.at(-1);
           assert.ok([rollbackImage, caddyImage].includes(ref), 'Rollback must inspect the exact image ID');
           if (state.failure === 'rtc-rollback-missing' && ref === caddyImage) fail();
@@ -274,11 +306,15 @@ switch (command) {
       console.log(JSON.stringify({ services: { app, caddy },
         volumes: { rooms: { name: 'fixture-rooms' }, tls: { name: 'fixture-tls' } } }));
     } else if (has('build')) {
-      if (stage('backend-build')) fail();
+      assert.fail('Deployment attempted an application build');
     } else if (has('pull')) {
       if (stage('backend-pull')) fail();
     } else {
       assert.ok(has('up') && has('--wait') && has('--no-build') && has('never'));
+      if (!owned) {
+        assert.ok(has('compose.image.yaml'));
+        assert.ok(readFileSync('compose.image.yaml', 'utf8').includes(JSON.parse(process.env.BILI_APP_PUBLICATION).imageRef));
+      }
       state.backend = process.env.RELEASE_SHA;
       state.backendDir = process.cwd();
       state.r2EnvFile = snapshot && envFiles[1] ? currentRelease : envFiles[1] ?? null;
@@ -374,7 +410,9 @@ switch (command) {
       const candidateId = 'dpl_' + process.env.RELEASE_SHA;
       const promotePath = '/v10/projects/' + project + '/promote/';
       assert.equal(url.searchParams.get('teamId'), org.startsWith('team_') ? org : null);
-      if (url.pathname.startsWith('/v9/projects/')) {
+      if (url.pathname === '/v9/projects/' + project) {
+        body = JSON.stringify({ id: project, lastAliasRequest: null });
+      } else if (url.pathname.startsWith('/v9/projects/')) {
         body = JSON.stringify({ verified: true });
       } else if (url.pathname === '/v13/deployments/staged-fixture.vercel.app') {
         const projectId = stage('candidate-project') ? 'prj_other' : project;
@@ -386,6 +424,7 @@ switch (command) {
         assert.equal(value('--data'), '{}');
         const target = url.pathname.slice(promotePath.length);
         if (target === candidateId) {
+          if (state.failure === 'unapplied-timeout') process.exit(28);
           if (stage('promote')) {
             status = 403;
             body = JSON.stringify({ error: { code: 'forbidden' } });
