@@ -252,6 +252,10 @@ export function createRtcPublisher({ root, acquire, cleanupWaitMs = 15_000 }) {
       return {
         prepared,
         get controls() { return playbackControls(); },
+        get renewPublisher() { return transport?.renewPublisher; },
+        renewAudience(role, binding, seatCurrent) {
+          if (bindingRoles.get(binding) === role) return transport.renewAudience(binding.rtc.uid, seatCurrent);
+        },
         credentialsCurrent: monotonic => transport?.credentialsCurrent?.(monotonic) === true,
         bind(role, seatCurrent) {
           const proof = randomUUID();

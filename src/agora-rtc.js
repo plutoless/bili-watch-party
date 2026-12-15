@@ -1,4 +1,5 @@
 import { randomBytes, randomInt } from 'node:crypto';
+import { once } from 'node:events';
 import { accessSync, constants, lstatSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { isAbsolute, join } from 'node:path';
@@ -68,7 +69,8 @@ export function configuredAgoraRtc(env, runtime, { wallNow = Date.now } = {}) {
             Number.isSafeInteger(expiry) && expiry > issued && remaining > 0) return { issued, expiry };
       }
       let publisherTaken = false;
-      function issue(uid, publishes = false, seatCurrent) {
+      let renewalPipe, renewing = false;
+      function issue(uid, publishes = false, seatCurrent, issuedDeadline) {
         // Audience issuance requires a current publisher and starts its own lifetime.
         let launchDeadline, time;
         function sample() {
@@ -99,7 +101,10 @@ export function configuredAgoraRtc(env, runtime, { wallNow = Date.now } = {}) {
         builder.add_service(rtc);
         const token = builder.build();
         if (typeof token !== 'string' || !token.startsWith('007')) throw new Error('RTC token issuance failed');
-        if (publishes) publisherDeadline = launchDeadline;
+        if (publishes) {
+          if (issuedDeadline) issuedDeadline.value = launchDeadline;
+          else publisherDeadline = launchDeadline;
+        }
         return token;
       }
       return {
@@ -115,6 +120,28 @@ export function configuredAgoraRtc(env, runtime, { wallNow = Date.now } = {}) {
           receiverOffset++;
           return { app, channel, publisher, uid, token };
         },
+        renewAudience(uid, seatCurrent) {
+          return issue(uid, false, seatCurrent);
+        },
+        ...(transport.renewableAccess && { async renewPublisher(signal) {
+          if (renewing || !renewalPipe || !isCurrent() || !times(wallNow(), clockNow())) {
+            throw new Error('RTC renewal unavailable');
+          }
+          renewing = true;
+          try {
+            const pending = {};
+            const token = issue(publisher, true, undefined, pending);
+            const until = AbortSignal.any([signal, AbortSignal.timeout(5000)]);
+            until.throwIfAborted();
+            const acknowledged = once(renewalPipe, 'data', { signal: until });
+            renewalPipe.write(token + '\n');
+            const [reply] = await acknowledged;
+            if (reply.length !== 1 || reply[0] !== 1 || !isCurrent() || signal.aborted) {
+              throw new Error('RTC renewal unconfirmed');
+            }
+            publisherDeadline = pending.value;
+          } finally { renewing = false; }
+        } }),
         launchPublisher(request, cursor, sourceFd) {
           if (publisherTaken || request.generation !== generation || request.startup?.generation !== generation ||
               request.roomId !== scope.roomId || request.attempt !== scope.attempt) {
@@ -123,8 +150,13 @@ export function configuredAgoraRtc(env, runtime, { wallNow = Date.now } = {}) {
           const token = issue(publisher, true);
           publisherTaken = true;
           const bytes = Buffer.from(JSON.stringify({ appId: app, channel, uid: String(publisher), token, width, height }));
-          return withPublisherInput(join(request.inputDir, 'publisher.input'), bytes, fd =>
+          const child = withPublisherInput(join(request.inputDir, 'publisher.input'), bytes, fd =>
             transport.launchPublisher(request, cursor, { fd, env: mediaProcessEnv() }, sourceFd));
+          if (transport.renewableAccess) {
+            renewalPipe = child.stdio[10];
+            renewalPipe.on('error', () => {}); // The active renewal or child owner handles transport loss.
+          }
+          return child;
         },
       };
     },

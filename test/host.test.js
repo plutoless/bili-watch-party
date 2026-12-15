@@ -1097,8 +1097,11 @@ test('RTC duration incompatibility is visible as soon as the private import is r
   assert.equal(r.rtcMedia.publications.length, 0);
 });
 
-for (const permanent of [true, false]) {
-  test('RTC source rejection preserves import and distinguishes permanent=' + permanent, async t => {
+for (const [code, permanent, observed] of [
+  ['frame-rate', true, { frameRate: '24/1' }], ['resolution', true, { width: 640, height: 480 }],
+  ['aspect-orientation', true], ['codec', true], ['missing-tracks', true], ['rtc-service', false], ['unknown', false],
+]) {
+  test('RTC source rejection preserves import and distinguishes ' + code, async t => {
     const r = await setupOpening(t);
     await r.command('host', 'confirm');
     await r.command('guest', 'confirm');
@@ -1106,7 +1109,7 @@ for (const permanent of [true, false]) {
     await r.observe('host');
     const [pub] = r.rtcMedia.publications;
     pub.prepared.reject(Object.assign(new Error('Synthetic preparation failure'),
-      permanent ? { code: 'unsupported-source' } : {}));
+      permanent ? { code: 'unsupported-source', reason: code, observed, stderr: '/private/path' } : { code }));
     await setImmediate();
     const view = await r.observe('host');
     assert.equal(view.status, 'ready');
@@ -1115,6 +1118,11 @@ for (const permanent of [true, false]) {
     const guest = await r.observe('guest');
     assert.equal(guest.status, 'ready');
     assert.equal(guest.playback.unsupportedSource, permanent);
+    assert.equal(view.playback.error.code, code);
+    assert.equal(view.playback.error.retryable, !permanent);
+    assert.deepEqual(view.playback.error.observed, observed);
+    assert.deepEqual(guest.playback.error, view.playback.error);
+    assert.equal(JSON.stringify(guest).includes('/private/path'), false);
     assert.equal(guest.playback.failure, view.playback.failure);
     assert.equal((await r.command('host', 'confirm')).status, permanent ? 409 : 200);
   });
@@ -1581,7 +1589,7 @@ test('public access, missing part, and unsupported format have distinct actionab
   const options = [
     ['access', 1, () => ({ code: -403 })],
     ['part', 2, () => ({ code: 0, data: { title: '验收影片', pages: [{ page: 1, cid: 123 }] } })],
-    ['format', 1, url => ({ code: 0, data: url.pathname.endsWith('/view')
+    ['missing-tracks', 1, url => ({ code: 0, data: url.pathname.endsWith('/view')
       ? { title: '验收影片', pages: [{ page: 1, cid: 123, duration: 818 }] }
       : { dash: { video: [{ id: 32, codecs: 'hvc1.1.6.L120.90' }] } },
     })],
@@ -1642,7 +1650,11 @@ test('media import requests full byte ranges and skips incomplete tracks', async
   const response = (body, range) => new Response(body, {
     status: 206, headers: { 'Content-Range': range },
   });
-  const importer = createImporter({ ffmpeg: 'false', fetch: async (url, options) => {
+  const probe = join(workDir, 'probe');
+  await writeFile(probe, `#!${process.execPath}
+console.log(JSON.stringify({ streams: [{ codec_type: process.argv.some(arg => arg.endsWith('audio.m4s')) ? 'audio' : 'video', duration: '4' }] }));
+`, { mode: 0o700 });
+  const importer = createImporter({ ffmpeg: 'false', ffprobe: probe, fetch: async (url, options) => {
     if (url.pathname.endsWith('/view')) {
       return Response.json({ code: 0, data: {
         title: '验收影片', pages: [{ page: 1, cid: 123, duration: 4 }],

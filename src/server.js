@@ -119,7 +119,7 @@ export async function startServer({
           releaseSource: token => rooms.releaseSource(id, token),
           saveParked: (position, stoppedAt) => rooms.saveParkedRoom(id, position, stoppedAt),
           clearParked: () => rooms.clearParkedRoom(id),
-          saveTerminal: outcome => rooms.savePairedTerminal(id, outcome),
+          saveTerminal: (outcome, error) => rooms.savePairedTerminal(id, outcome, error),
         }));
       }
       return openings.get(id);
@@ -159,6 +159,11 @@ export async function startServer({
     }
     opening()?.refresh();
     if (action === 'playback') {
+      if (body.action === 'renew' && [body.revision, body.publication, body.proof].every(isUuid)) {
+        const token = opening().renew(role, body.binding, body);
+        if (!token) return send(res, 409, { playbackConflict: true });
+        return send(res, 200, { token });
+      }
       const receiverActions = ['ready', 'lost', 'permission-pending'];
       if (!isUuid(body.revision) || !['confirm', 'cancel', 'resume', ...receiverActions].includes(body.action) ||
           (receiverActions.includes(body.action) && (!isUuid(body.publication) || !isUuid(body.proof)))) {

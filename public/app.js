@@ -67,7 +67,7 @@ function formatRoomTime(seconds) {
 
 function openingLabel(room) {
   if (room.playback.phase === 'parked') return '从 ' + formatRoomTime(room.playback.savedPosition) + ' 继续';
-  return room.playback.failure === 'unavailable' ? '重试播放器' : room.role === 'host' ? '开始一起看' : '加入观看';
+  return (room.playback.error?.retryable || room.playback.failure === 'unavailable') ? '重试播放器' : room.role === 'host' ? '开始一起看' : '加入观看';
 }
 
 function canResume(room) {
@@ -77,8 +77,8 @@ function canResume(room) {
 function canConfirm(room) {
   const state = room.playback;
   return state && !rtcActive(state) && state.phase !== 'parking' && state.phase !== 'parked' &&
-    !state.retiring && !state.unsupportedSource &&
-    (state.failure === 'unavailable' || state.seats[room.role] === 'idle') && room.status !== 'failed';
+    !state.retiring && !state.unsupportedSource && (!state.error || state.error.retryable && room.role === 'host') &&
+    (state.error?.retryable || state.failure === 'unavailable' || state.seats[room.role] === 'idle') && room.status !== 'failed';
 }
 
 function roomKeepsPolling(room) {
@@ -114,6 +114,7 @@ function startRoom(roomPresentation) {
     const role = room?.role ?? pairedRoom?.role ?? terminalRoom?.role;
     pairedRoom = undefined;
     terminalRoom = { phase: 'terminal', status: state, label: statusLabels[state], role,
+      ...(room?.playbackError && { error: room.playbackError.message + (role === 'host' ? '请返回首页重新创建观影。' : '请联系房主重新开播。') }),
       title: room && state !== 'ended' ? room.title || room.bvid + ' · P' + room.part : '观影房间' };
     roomPresentation.show(terminalRoom);
   }
@@ -199,6 +200,12 @@ function startRoom(roomPresentation) {
           binding: receiver, scope: {
             roomId: room.id, attempt: room.attempt, epoch: state.revision, version: 0, generation: state.publication,
           }, video,
+          async renew() {
+            const { token } = await request(roomPath + '/playback', { action: 'renew', binding,
+              revision: state.revision, publication: state.publication, proof: receiver.proof });
+            if (!token || rtcSelection !== selected) throw new Error('播放授权已失效。');
+            return token;
+          },
           onLoss: () => rtcLost(selected), opening: () => !rtcActive(rtcState), loadSdk: roomPresentation.loadSdk,
         });
         void selected.connection.tracksReady.then(() => {
@@ -220,6 +227,13 @@ function startRoom(roomPresentation) {
     const otherRole = host ? 'guest' : 'host';
     const other = host ? '访客' : '房主';
     const state = room.playback;
+    const error = state?.error ?? room.error;
+    if (error) {
+      const detail = error.observed?.frameRate ? '（' + error.observed.frameRate + ' fps）' :
+        error.observed?.width ? '（' + error.observed.width + '×' + error.observed.height + '）' : '';
+      return error.message + detail + (error.retryable ? host ? '可以重试。' : '请等待房主重试。' :
+        host ? '请返回首页选择其他视频。' : '请让房主更换视频。');
+    }
     if (!state) return room.presence[otherRole] ? other + '在线' : '等待' + other + '进入';
     const { phase, seats, failure, retiring, control } = state;
     if (phase === 'parking') return failure === 'cleanup' ? '无法确认播放器已关闭或进度已保存。' : '正在等待播放器确认停止位置。';

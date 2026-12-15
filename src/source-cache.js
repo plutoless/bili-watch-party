@@ -29,7 +29,7 @@ const sourceIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const objectKey = entry => `bwp/private-sources/v1/${entry.bvid}/${entry.part}/${entry.id}.mp4`;
 const matches = (actual, entry) => actual.size === entry.size && actual.digest === entry.digest;
 
-export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLegacy) {
+export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLegacy, prepareCached) {
   const localIdentities = new Map();
   const localReads = new Map();
   const restorations = new Map();
@@ -53,6 +53,13 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     );
     CREATE INDEX IF NOT EXISTS source_reader_rooms ON source_readers(roomId);
   `);
+  if (!db.prepare('PRAGMA table_info(private_sources)').all().some(column => column.name === 'prepared')) {
+    db.exec('ALTER TABLE private_sources ADD COLUMN prepared INTEGER NOT NULL DEFAULT 0');
+  }
+  const markPrepared = db.prepare('UPDATE private_sources SET prepared = 1 WHERE id = ?');
+  const upgradeRefs = db.prepare(`UPDATE room_sources SET sourceId = ? WHERE sourceId = ?
+    AND NOT EXISTS (SELECT 1 FROM source_readers WHERE roomId = room_sources.roomId)`);
+  const upgrades = new Map();
   const insert = db.prepare('INSERT INTO private_sources (id,bvid,part,title,partTitle,duration,size,digest,latestEnd) VALUES (?,?,?,?,?,?,?,?,?)');
   const attach = db.prepare('INSERT INTO room_sources VALUES (?,?)');
   const forRoom = db.prepare('SELECT sourceId FROM room_sources WHERE roomId = ?');
@@ -69,7 +76,7 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
   const pending = db.prepare("SELECT 1 FROM paired_rooms WHERE bvid = ? AND part = ? AND status IN ('queued','downloading','preparing') LIMIT 1");
   const needsFile = entry => Boolean(clients.get(entry.id, now() - resumeWindowMs));
   const withinRetention = entry => entry.latestEnd !== null && now() < resumeDeadline(entry.latestEnd);
-  const busy = entry => restorations.has(entry.id) || [...acquisitions.values()].includes(entry.id) ||
+  const busy = entry => upgrades.has(entry.id) || restorations.has(entry.id) || [...acquisitions.values()].includes(entry.id) ||
     needsFile(entry) || pending.get(entry.bvid, entry.part);
   const ended = db.prepare(`
     UPDATE private_sources SET latestEnd = max(coalesce(latestEnd, ?), ?)
@@ -246,11 +253,45 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     return running;
   }
 
+  async function install(room, output, duration, signal) {
+      const id = randomUUID();
+      const { size, digest } = await fingerprint(createReadStream(output), { signal });
+      insert.run(id, room.bvid, room.part, room.title, room.partTitle, duration, size, digest, null);
+      markPrepared.run(id);
+      renameSync(output, mediaPath(id));
+      localIdentities.set(id, openingSourceIdentity(mediaPath(id)));
+      return { id, prepared: 1, duration, title: room.title, partTitle: room.partTitle };
+  }
+
+  function preparedEntry(entry, signal) {
+    if (entry.prepared || !prepareCached) return entry;
+    if (upgrades.has(entry.id)) return upgrades.get(entry.id);
+    async function upgrade() {
+      const directory = await mkdtemp(join(workRoot, 'prepare-'));
+      try {
+        const output = join(directory, 'prepared.mp4');
+        const duration = await prepareCached(mediaPath(entry.id), output, entry.duration, signal);
+        signal.throwIfAborted();
+        if (duration === false) {
+          markPrepared.run(entry.id);
+          return entry;
+        }
+        const replacement = await install(entry, output, duration, signal);
+        // A historical unconfirmed reader retains its original bytes. All eligible
+        // Rooms switch together after the new immutable generation is complete.
+        upgradeRefs.run(replacement.id, entry.id);
+        return replacement;
+      } finally { await rm(directory, { recursive: true, force: true }); }
+    }
+    const job = upgrade().finally(() => upgrades.delete(entry.id));
+    upgrades.set(entry.id, job);
+    return job;
+  }
   return {
     clean,
     async close() {
       stop.abort();
-      await Promise.allSettled([running, ...acquisitions.keys(), ...restorations.values()]);
+      await Promise.allSettled([running, ...acquisitions.keys(), ...restorations.values(), ...upgrades.values()]);
       store?.close?.();
     },
     pathForRoom(id) {
@@ -260,9 +301,12 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
       if (entry.deleting) return;
       const path = mediaPath(entry.id);
       const known = localIdentities.get(entry.id);
-      if (known && known === openingSourceIdentity(path)) return path;
+      if ((entry.prepared || !prepareCached) && known && known === openingSourceIdentity(path)) return path;
       const acquisition = (async () => {
-        if (await localMatch(entry, stop.signal).catch(() => false) || await restore(entry)) return mediaPath(entry.id);
+        if (await localMatch(entry, stop.signal).catch(() => false) || await restore(entry)) {
+          await preparedEntry(entry, stop.signal);
+          return mediaPath(forRoom.get(id).sourceId);
+        }
       })().finally(() => acquisitions.delete(acquisition));
       acquisitions.set(acquisition, entry.id);
       return acquisition;
@@ -274,22 +318,15 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
       const reusable = candidates.all(room.bvid, room.part).filter(entry =>
         withinRetention(entry) || needsFile(entry));
       for (const entry of reusable) {
-        if (await localMatch(entry, signal).catch(() => false)) return entry;
+        if (await localMatch(entry, signal).catch(() => false)) return preparedEntry(entry, signal);
         signal.throwIfAborted();
       }
       for (const entry of reusable) {
-        if (await restore(entry)) return entry;
+        if (await restore(entry)) return preparedEntry(entry, signal);
         signal.throwIfAborted();
       }
     },
-    async install(room, output, duration, signal) {
-      const id = randomUUID();
-      const { size, digest } = await fingerprint(createReadStream(output), { signal });
-      insert.run(id, room.bvid, room.part, room.title, room.partTitle, duration, size, digest, null);
-      renameSync(output, mediaPath(id));
-      localIdentities.set(id, openingSourceIdentity(mediaPath(id)));
-      return { id, duration, title: room.title, partTitle: room.partTitle };
-    },
+    install,
     attach: (roomId, entry) => attach.run(roomId, entry.id),
   };
 }

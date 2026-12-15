@@ -36,20 +36,27 @@ function incompatibleDecodedSource(artifacts, profile, source) {
     const { streams } = JSON.parse(probe.stdout);
     const videos = streams.filter(stream => stream.codec_type === 'video');
     const audio = streams.filter(stream => stream.codec_type === 'audio');
-    if (videos.length > 1 || audio.length > 1) return true;
+    const mismatch = (reason, observed) => ({ code: 'unsupported-source', reason, observed });
+    if (videos.length !== 1 || audio.length !== 1) return mismatch('missing-tracks');
     const [video] = videos;
-    if (!video) return false;
-    // ffprobe may omit unknown metadata or emit sentinel values. Only a
-    // measured property outside the sealed profile establishes incompatibility.
     const known = value => typeof value === 'string' && !['', 'unknown', 'N/A', 'none'].includes(value);
-    return known(video.codec_name) && video.codec_name !== profile.videoCodec ||
-      audio.some(stream => known(stream.codec_name) && stream.codec_name !== 'aac') ||
-      video.width > 0 && video.width !== profile.width || video.height > 0 && video.height !== profile.height ||
-      known(video.pix_fmt) && video.pix_fmt !== 'yuv420p' ||
-      /^[1-9]\d*\/[1-9]\d*$/.test(video.r_frame_rate) && !contract.rates.includes(video.r_frame_rate) ||
-      /^[1-9]\d*:[1-9]\d*$/.test(video.sample_aspect_ratio) && !contract.sampleAspects.includes(video.sample_aspect_ratio) ||
-      video.side_data_list?.some(side => side.side_data_type === 'Display Matrix') ||
-      [video, ...audio].some(stream => Number.isSafeInteger(stream.start_pts) && stream.start_pts !== 0);
+    if (known(video.codec_name) && video.codec_name !== profile.videoCodec ||
+        known(audio[0].codec_name) && audio[0].codec_name !== 'aac' ||
+        known(video.pix_fmt) && video.pix_fmt !== 'yuv420p') return mismatch('codec');
+    if (video.side_data_list?.some(side => side.side_data_type === 'Display Matrix') ||
+        /^[1-9]\d*:[1-9]\d*$/.test(video.sample_aspect_ratio) && !contract.sampleAspects.includes(video.sample_aspect_ratio)) {
+      return mismatch('aspect-orientation');
+    }
+    if (video.width > 0 && video.width !== profile.width || video.height > 0 && video.height !== profile.height) {
+      return mismatch('resolution', { width: video.width, height: video.height });
+    }
+    if (/^[1-9]\d*\/[1-9]\d*$/.test(video.r_frame_rate) && !contract.rates.includes(video.r_frame_rate)) {
+      return mismatch('frame-rate', { frameRate: video.r_frame_rate });
+    }
+    if ([video, ...audio].some(stream => Number.isSafeInteger(stream.start_pts) && stream.start_pts !== 0)) {
+      return mismatch('timing');
+    }
+
   } catch {
     return false;
   }
@@ -86,14 +93,14 @@ if (isMainThread) {
   const packets = records?.map(record => record.payload
     ? { ...record, payload: Buffer.from(record.payload) } : record);
   async function result() {
-    if (workerData.classifyOnly) return incompatibleDecodedSource(artifacts, profile, source) ? 'unsupported-source' : null;
+    if (workerData.classifyOnly) return incompatibleDecodedSource(artifacts, profile, source) || null;
     const { prepareProfile } = await import(pathToFileURL(module).href);
     let id;
     try {
       id = await prepareProfile({ input: source, records: packets, artifacts, profile, duration });
     } catch (error) {
-      const unsupported = error?.code === 'unsupported-source' || incompatibleDecodedSource(artifacts, profile, source);
-      return unsupported ? 'unsupported-source' : null;
+      return incompatibleDecodedSource(artifacts, profile, source) ||
+        (error?.code === 'unsupported-source' ? 'unsupported-source' : null);
     }
     if (typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id)) return null;
     // Retain the ARM64 opening-audio qualification for previously sealed bundles.

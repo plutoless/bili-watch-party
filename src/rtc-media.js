@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
+import { credentialLifetimeMs } from './agora-rtc.js';
 import { openingWindowMs } from './opening-clock.js';
 import { openingSourceIdentity } from './opening-native.js';
 import { createRtcPublisher } from './rtc-publisher.js';
@@ -70,12 +71,27 @@ export function createRtcMedia(agora, {
         },
       });
       armWindow();
+      let cancelRenewal;
+      function scheduleRenewal() {
+        if (!native.renewPublisher) return;
+        cancelRenewal = schedule(async () => {
+          if (!current() || stop.signal.aborted) return;
+          try {
+            await native.renewPublisher(stop.signal);
+            if (current() && !stop.signal.aborted) scheduleRenewal();
+          } catch {
+            lost(Object.assign(new Error('RTC renewal failed'), { code: 'rtc-service' }));
+          }
+        }, credentialLifetimeMs / 2);
+      }
       const authorized = () => !authorityReason(undefined, publicationTime);
       return {
         id: generation,
         prepared: native.prepared,
         get controls() { return native.controls; },
         bind: (role, seatCurrent) => native.bind(role === 'guest' ? 'visitor' : role, seatCurrent),
+        renewAudience: (role, binding, seatCurrent) => released && authorized() &&
+          native.renewAudience(role === 'guest' ? 'visitor' : role, binding, seatCurrent),
         verify: (role, binding, proof, withdrawal = false) => (withdrawal || authorized()) &&
           native.verify(role === 'guest' ? 'visitor' : role, binding, proof),
         async release(canRelease, dispatch) {
@@ -90,10 +106,12 @@ export function createRtcMedia(agora, {
           });
           if (receipt?.scope !== scope || !eligible()) return false;
           released = true;
+          scheduleRenewal();
           cancelDeadline();
           return true;
         },
         async retire(savePosition) {
+          cancelRenewal?.();
           cancelDeadline();
           if (!savePosition) stop.abort();
           try {

@@ -1,7 +1,7 @@
 const publicationFlags = { audio: 'hasAudio', video: 'hasVideo' };
 
 // Attach only the two tracks of this room's publisher to the selected elements.
-async function joinAudience({ sdk, binding, video, audio, mediaStream, signal, closed, lost, opening }) {
+async function joinAudience({ sdk, binding, video, audio, mediaStream, signal, closed, lost, opening, renew }) {
   let client;
   try {
     signal.throwIfAborted();
@@ -64,11 +64,19 @@ async function joinAudience({ sdk, binding, video, audio, mediaStream, signal, c
   }
 
   const selectedLost = user => { if (user.uid === binding.publisher) cease(); };
+  let renewal;
+  function renewAccess() {
+    if (closing || signal.aborted || renewal) return;
+    renewal = Promise.resolve().then(renew).then(token => {
+      if (!closing && !signal.aborted) return client.renewToken(token);
+    }).catch(cease).finally(() => { renewal = undefined; });
+  }
   const events = {
     'user-published': published,
     'user-unpublished': selectedLost,
     'user-left': selectedLost,
     'connection-state-change': state,
+    'token-privilege-will-expire': renewAccess,
     'token-privilege-did-expire': cease,
   };
   const abort = () => { void close().catch(() => {}); };
@@ -171,7 +179,7 @@ export function createRtcReceiver({
     prime(video) {
       return Promise.all([video.play(), audio.play()]);
     },
-    attach({ binding, scope, video, onLoss, opening = () => true, loadSdk: loadSelectedSdk = loadSdk }) {
+    attach({ binding, scope, video, onLoss, renew, opening = () => true, loadSdk: loadSelectedSdk = loadSdk }) {
       if (!canAttach() || !['roomId', 'attempt', 'epoch', 'version', 'generation'].every(
         key => scope[key] === binding.scope?.[key])) throw new Error('Invalid selected audience');
       const controller = owned = new AbortController();
@@ -183,7 +191,7 @@ export function createRtcReceiver({
       video.muted = true;
       let remote;
       const joined = Promise.resolve().then(() => loadSelectedSdk()).then(sdk =>
-        joinAudience({ sdk, binding: binding.rtc, video, audio, mediaStream, signal: controller.signal, closed, lost, opening }), error => {
+        joinAudience({ sdk, binding: binding.rtc, video, audio, mediaStream, signal: controller.signal, closed, lost, opening, renew }), error => {
         closed();
         throw error;
       });
