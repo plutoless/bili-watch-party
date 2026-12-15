@@ -1,0 +1,266 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { createReadStream, createWriteStream, existsSync, renameSync, rmSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { join } from 'node:path';
+import { openingSourceIdentity } from './opening-native.js';
+import { Writable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { resumeDeadline, resumeWindowMs } from './room-opening.js';
+
+// Hash the bytes actually read. A HEAD response, ETag, or successful PUT alone
+// cannot establish that the publisher could restore this entire MP4.
+async function fingerprint(stream, { output, limit = Infinity, signal } = {}) {
+  const hash = createHash('sha256');
+  let size = 0;
+  await pipeline(stream, async function* (chunks) {
+    for await (const chunk of chunks) {
+      size += chunk.length;
+      if (size > limit) throw new Error('Oversized private source');
+      hash.update(chunk);
+      yield chunk;
+    }
+  }, output ? createWriteStream(output, { flags: 'wx', mode: 0o600 }) :
+    new Writable({ write(chunk, encoding, done) { done(); } }), { signal });
+  if (!size) throw new Error('Empty private source');
+  return { size, digest: hash.digest('hex') };
+}
+
+const objectKey = entry => `bwp/private-sources/v1/${entry.bvid}/${entry.part}/${entry.id}.mp4`;
+const matches = (actual, entry) => actual.size === entry.size && actual.digest === entry.digest;
+
+export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLegacy) {
+  const localIdentities = new Map();
+  const restorations = new Map();
+  const acquisitions = new Set();
+  const legacy = !db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'private_sources'").get();
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS private_sources (
+      id TEXT PRIMARY KEY, bvid TEXT NOT NULL, part INTEGER NOT NULL,
+      title TEXT, partTitle TEXT, duration REAL NOT NULL, size INTEGER, digest TEXT,
+      latestEnd INTEGER, destination TEXT, backup TEXT NOT NULL DEFAULT 'new',
+      deleting INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS private_source_parts ON private_sources(bvid, part);
+    CREATE TABLE IF NOT EXISTS room_sources (
+      roomId TEXT PRIMARY KEY REFERENCES paired_rooms(id),
+      sourceId TEXT NOT NULL REFERENCES private_sources(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS room_source_refs ON room_sources(sourceId);
+    CREATE TABLE IF NOT EXISTS source_readers (
+      token TEXT PRIMARY KEY, roomId TEXT NOT NULL REFERENCES paired_rooms(id)
+    );
+    CREATE INDEX IF NOT EXISTS source_reader_rooms ON source_readers(roomId);
+  `);
+  const insert = db.prepare('INSERT INTO private_sources (id,bvid,part,title,partTitle,duration,size,digest,latestEnd) VALUES (?,?,?,?,?,?,?,?,?)');
+  const attach = db.prepare('INSERT INTO room_sources VALUES (?,?)');
+  const forRoom = db.prepare('SELECT sourceId FROM room_sources WHERE roomId = ?');
+  const candidates = db.prepare('SELECT * FROM private_sources WHERE bvid = ? AND part = ? AND deleting = 0 ORDER BY rowid DESC');
+  const clients = db.prepare(`
+    SELECT 1 FROM room_sources r
+    LEFT JOIN paired_room_terminals t ON t.roomId = r.roomId
+    LEFT JOIN parked_rooms p ON p.roomId = r.roomId
+    WHERE r.sourceId = ? AND (
+      EXISTS (SELECT 1 FROM source_readers h WHERE h.roomId = r.roomId)
+      OR t.outcome IN ('ending','end-unconfirmed')
+      OR (t.outcome IS NULL AND (p.stoppedAt IS NULL OR p.stoppedAt > ?))
+    ) LIMIT 1`);
+  const pending = db.prepare("SELECT 1 FROM paired_rooms WHERE bvid = ? AND part = ? AND status IN ('queued','downloading','preparing') LIMIT 1");
+  const needsFile = entry => Boolean(clients.get(entry.id, now() - resumeWindowMs));
+  const withinRetention = entry => entry.latestEnd === null || now() < resumeDeadline(entry.latestEnd);
+  const busy = entry => restorations.has(entry.id) || needsFile(entry) || pending.get(entry.bvid, entry.part);
+  const ended = db.prepare(`
+    UPDATE private_sources SET latestEnd = max(coalesce(latestEnd, ?), ?)
+    WHERE deleting = 0 AND (bvid, part) = (SELECT bvid, part FROM paired_rooms WHERE id = ?)
+  `);
+  const hold = db.prepare('INSERT INTO source_readers VALUES (?,?)');
+  const release = db.prepare('DELETE FROM source_readers WHERE token = ? AND roomId = ?');
+  const setDigest = db.prepare('UPDATE private_sources SET size = ?, digest = ? WHERE id = ?');
+  const entries = db.prepare('SELECT * FROM private_sources ORDER BY rowid');
+  const get = db.prepare('SELECT * FROM private_sources WHERE id = ?');
+  const bindStore = db.prepare('UPDATE private_sources SET destination = ? WHERE id = ?');
+  const backupState = db.prepare('UPDATE private_sources SET backup = ? WHERE id = ?');
+  const retiring = db.prepare('UPDATE private_sources SET deleting = 1 WHERE id = ?');
+  const forget = db.prepare('DELETE FROM private_sources WHERE id = ?');
+
+  if (legacy) {
+    // Old ready Rooms already have their own private path. Keep it in place
+    // and fingerprint it lazily. Historical closure without a receipt stays pinned.
+    for (const r of db.prepare(`SELECT r.*, p.stoppedAt, t.outcome FROM paired_rooms r
+      LEFT JOIN parked_rooms p ON p.roomId = r.id LEFT JOIN paired_room_terminals t ON t.roomId = r.id
+      WHERE r.status = 'ready'`).all()) {
+      if (!/^[0-9a-f-]{36}$/.test(r.id) || !existsSync(mediaPath(r.id))) continue;
+      insert.run(r.id, r.bvid, r.part, r.title, r.partTitle, r.duration, null, null, r.stoppedAt ?? (r.outcome ? now() : null));
+      attach.run(r.id, r.id);
+      if (r.outcome === 'failed' || r.outcome === 'finished' || (!r.outcome && r.stoppedAt == null)) {
+        hold.run(randomUUID(), r.id);
+      }
+    }
+  }
+
+  // A crash can interrupt the rename/attachment after the generation is
+  // journaled. Reap empty reservations or age the completed orphan once.
+  for (const entry of db.prepare(`SELECT s.* FROM private_sources s WHERE latestEnd IS NULL
+    AND NOT EXISTS (SELECT 1 FROM room_sources r WHERE r.sourceId = s.id)`).all()) {
+    if (!entry.destination && !existsSync(mediaPath(entry.id))) forget.run(entry.id);
+    else db.prepare('UPDATE private_sources SET latestEnd = ? WHERE id = ?').run(now(), entry.id);
+  }
+
+  async function localMatch(entry, signal) {
+    const path = mediaPath(entry.id);
+    const identity = openingSourceIdentity(path);
+    if (!identity) return false;
+    if (entry.digest && localIdentities.get(entry.id) === identity) return true;
+    if (!entry.digest) await probeLegacy(path, entry.duration, signal);
+    const actual = await fingerprint(createReadStream(path), { limit: entry.size ?? Infinity, signal });
+    if (identity !== openingSourceIdentity(path)) return false;
+    if (!entry.digest) {
+      setDigest.run(actual.size, actual.digest, entry.id);
+      Object.assign(entry, actual);
+    }
+    if (!matches(actual, entry)) return false;
+    localIdentities.set(entry.id, identity);
+    return true;
+  }
+
+  async function verifyRemote(entry, signal, output) {
+    signal = AbortSignal.any([signal, AbortSignal.timeout(15 * 60_000)]);
+    const stream = await store.get(objectKey(entry), signal);
+    const actual = await fingerprint(stream, { output, limit: entry.size, signal });
+    if (!matches(actual, entry)) throw new Error('Private backup differs from prepared source');
+  }
+
+  function restore(entry) {
+    if (!store || stop.signal.aborted || entry.destination !== store.identity || !entry.digest ||
+        get.get(entry.id)?.deleting !== 0) return false;
+    if (restorations.has(entry.id)) return restorations.get(entry.id);
+    const transfer = (async () => {
+      const directory = await mkdtemp(join(workRoot, 'restore-'));
+      const output = join(directory, 'verified.mp4');
+      try {
+        await verifyRemote(entry, stop.signal, output);
+        const path = mediaPath(entry.id);
+        renameSync(output, path);
+        localIdentities.set(entry.id, openingSourceIdentity(path));
+        return true;
+      } catch { return false; }
+      finally { await rm(directory, { recursive: true, force: true }); }
+    })().finally(() => restorations.delete(entry.id));
+    restorations.set(entry.id, transfer);
+    return transfer;
+  }
+
+  async function maintain(entry, signal) {
+    if (entry.destination && entry.destination !== store.identity) return;
+    const path = mediaPath(entry.id);
+    if (!entry.deleting) {
+      let verified = false;
+      if (entry.backup !== 'verified') {
+        if (!await localMatch(entry, signal)) return;
+        // Journal the destination before PUT, including an ambiguous PUT result.
+        bindStore.run(store.identity, entry.id);
+        const wrote = await store.put(objectKey(entry), path, signal, { repair: entry.backup === 'repair' });
+        // A successful PUT establishes ownership even when its read-back fails.
+        if (wrote !== false) backupState.run('repair', entry.id);
+        await verifyRemote(entry, signal);
+        verified = true;
+        backupState.run('verified', entry.id);
+      }
+      if (busy(entry)) return;
+      if (existsSync(path)) {
+        if (!verified) {
+          try { await verifyRemote(entry, signal); }
+          catch (error) {
+            // This generation was verified before. Repair from matching local
+            // bytes on a subsequent pass; keep them through this failed check.
+            backupState.run('repair', entry.id);
+            throw error;
+          }
+        }
+        if (busy(entry)) return;
+        rmSync(path);
+        localIdentities.delete(entry.id);
+      }
+      // The worker lock excludes another server. Claim synchronously after the
+      // last await. New acquisitions skip this generation even across restart.
+      const current = get.get(entry.id);
+      if (withinRetention(current) || busy(entry)) return;
+      // A fallback import can produce another generation of the same BV/part.
+      // All its Rooms share the remote retention deadline.
+      if (candidates.all(entry.bvid, entry.part).some(needsFile)) return;
+      retiring.run(entry.id);
+    }
+    await store.remove(objectKey(entry), signal);
+    forget.run(entry.id);
+  }
+
+  let running;
+  let again = false;
+  const stop = new AbortController();
+  function clean() {
+    if (!store || stop.signal.aborted) return Promise.resolve();
+    if (running) {
+      again = true;
+      return running;
+    }
+    running = (async () => {
+      do {
+        again = false;
+        for (const entry of entries.all()) {
+          if (stop.signal.aborted) return;
+          try { await maintain(entry, stop.signal); }
+          catch {
+            if (!stop.signal.aborted) console.warn('Private source maintenance deferred; will retry.');
+          }
+        }
+      } while (again);
+    })().finally(() => { running = undefined; });
+    return running;
+  }
+
+  return {
+    clean,
+    async close() {
+      stop.abort();
+      await Promise.allSettled([running, ...acquisitions, ...restorations.values()]);
+      store?.close?.();
+    },
+    pathForRoom(id) {
+      const ref = forRoom.get(id);
+      if (stop.signal.aborted || !ref) return;
+      const entry = get.get(ref.sourceId);
+      if (entry.deleting) return;
+      const path = mediaPath(entry.id);
+      const known = localIdentities.get(entry.id);
+      if (known && known === openingSourceIdentity(path)) return path;
+      const acquisition = (async () => {
+        if (await localMatch(entry, stop.signal).catch(() => false) || await restore(entry)) return mediaPath(entry.id);
+      })().finally(() => acquisitions.delete(acquisition));
+      acquisitions.add(acquisition);
+      return acquisition;
+    },
+    viewingEnded: (id, at) => ended.run(at, at, id),
+    hold(id) { const token = randomUUID(); hold.run(token, id); return token; },
+    release: (id, token) => release.run(token, id),
+    async find(room, signal) {
+      const reusable = candidates.all(room.bvid, room.part).filter(entry =>
+        withinRetention(entry) || needsFile(entry));
+      for (const entry of reusable) {
+        if (await localMatch(entry, signal).catch(() => false)) return entry;
+        signal.throwIfAborted();
+      }
+      for (const entry of reusable) {
+        if (await restore(entry)) return entry;
+        signal.throwIfAborted();
+      }
+    },
+    async install(room, output, duration, signal) {
+      const id = randomUUID();
+      const { size, digest } = await fingerprint(createReadStream(output), { signal });
+      insert.run(id, room.bvid, room.part, room.title, room.partTitle, duration, size, digest, null);
+      renameSync(output, mediaPath(id));
+      localIdentities.set(id, openingSourceIdentity(mediaPath(id)));
+      return { id, duration, title: room.title, partTitle: room.partTitle };
+    },
+    attach: (roomId, entry) => attach.run(roomId, entry.id),
+  };
+}

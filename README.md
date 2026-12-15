@@ -29,6 +29,16 @@ In a private administrator terminal, run `node src/host-enrollment.js` with the 
 
 HTTPS host and guest cookies use `Secure`, `HttpOnly` and `SameSite=Strict`. Approved guests can refresh and return in the same browser until the Room ends. Keep runtime data, configuration and logs outside the repository. Each data directory belongs to one server process. Imports run sequentially and the server removes temporary files after import and on restart.
 
+## Private source cache
+
+Rooms for the same BV and part reuse a prepared MP4. Each Room has its own seats, RTC Publication and playback position. The server first checks local media. With private storage configured, it can also restore a verified backup before trying Bilibili.
+
+Use a dedicated private S3-compatible bucket with public access disabled. For R2, leave both public custom domains and the r2.dev endpoint disabled. Give the server credentials scoped to reading, writing and deleting objects under `bwp/private-sources/v1/`. The application manages expiry, so the bucket must retain these objects while a Room can still need them.
+
+Set `PRIVATE_SOURCE_S3_ENDPOINT` to the HTTPS S3 API origin, `PRIVATE_SOURCE_S3_BUCKET` to the bucket name, and `PRIVATE_SOURCE_S3_ACCESS_KEY_ID` and `PRIVATE_SOURCE_S3_SECRET_ACCESS_KEY` in the server environment. Set `PRIVATE_SOURCE_S3_REGION` to the signing region (default `auto` for R2). For a manual Compose deployment from this checkout, add `-f compose.private-sources.yaml` after the base Compose files. Historical public R2 delivery settings are documented separately in the [historical guide](docs/r2-media.md).
+
+The server reads back the private backup and checks its length and SHA-256 before releasing local media. Active Rooms, resumable Rooms and publishers with outstanding close receipts keep their files. With storage disabled or verification unavailable, the server retains the local copy. Cleanup runs at startup and every minute. A private object becomes eligible 24 hours after the latest viewing end, once all users of that source have released it. Room records and results are retained.
+
 ## Single-host HTTPS on Linux
 
 1. Install Docker Engine and Compose v2 on a Linux host with access to Bilibili. Point the domain at the host and allow TCP ports 80 and 443. Verify IPv6 connectivity on both ports before publishing an AAAA record.

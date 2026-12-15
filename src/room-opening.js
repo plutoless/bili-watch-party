@@ -2,8 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const emptyRoomMs = 60_000;
+export const resumeWindowMs = 24 * 60 * 60_000;
 export function resumeDeadline(stoppedAt) {
-  return stoppedAt + 24 * 60 * 60_000;
+  return stoppedAt + resumeWindowMs;
 }
 
 function scheduleDeadline(callback, delay) {
@@ -20,7 +21,7 @@ export const hostPlaybackActions = ['pause', 'play', 'seek', 'end'];
 export function createRoomOpening(id, {
   media, room, source, seatCurrent, guestEligible, saveTerminal,
   now = Date.now, monotonic = () => performance.now(), schedule = scheduleDeadline,
-  emptySince = () => Infinity, parkedRoom, saveParked, clearParked,
+  emptySince = () => Infinity, parkedRoom, saveParked, clearParked, holdSource, releaseSource,
 }) {
   let revision = randomUUID();
   let attempt;
@@ -35,6 +36,7 @@ export function createRoomOpening(id, {
   let resuming = false;
   let emptyTimer;
   let acceptedEnd;
+  let closed = false;
   const released = () => phase === 'playing' || phase === 'paused';
 
   function controls(opening) {
@@ -86,6 +88,7 @@ export function createRoomOpening(id, {
     phase = 'waiting';
     failure = reason;
     if (!old?.publication) {
+      if (old?.sourceHold) releaseSource(old.sourceHold);
       if (retiring) retiring.reason = reason;
       return;
     }
@@ -96,9 +99,7 @@ export function createRoomOpening(id, {
       if (park) await old.controlSettled;
       return old.publication.retire(park && !terminal);
     };
-    if (park) {
-      void old.publication.retirementConfirmed?.then(result => commitRetirement(old, result));
-    }
+    void old.publication.retirementConfirmed?.then(result => commitRetirement(old, result));
     settleRetirement(old, stop, Boolean(terminal) || park);
   }
 
@@ -122,8 +123,9 @@ export function createRoomOpening(id, {
   }
 
   function commitRetirement(opening, result) {
-    if (retiring !== opening) return true;
+    if (closed || retiring !== opening) return true;
     if (result !== true && result?.publication !== opening.publication.id) return false;
+    releaseSource?.(opening.sourceHold);
     if (opening.parking && !terminal) {
       if (usableStop(result)) {
         saveParked(result.position, result.stoppedAt);
@@ -212,10 +214,8 @@ export function createRoomOpening(id, {
   }
 
   function prepare() {
-    if (terminal || parked && (!resuming || expired()) || phase !== 'waiting' || retiring || unsupportedAttempt === attempt || failure === 'unavailable' ||
+    if (terminal || room()?.status !== 'ready' || parked && (!resuming || expired()) || phase !== 'waiting' || retiring || unsupportedAttempt === attempt || failure === 'unavailable' ||
         !bothCurrent()) return;
-    const admitted = source(attempt);
-    if (!admitted) return;
     phase = 'preparing';
     failure = undefined;
     const startPosition = resuming ? parked.position : 0;
@@ -231,7 +231,15 @@ export function createRoomOpening(id, {
       return !expired() && currentRoom?.attempt === attempt && currentRoom.status === 'ready' && bothCurrent();
     };
     const lost = reason => publicationFailed(opening, reason);
-    try {
+    // Restoring may outlive the seats or the original Resume window.
+    // Reserve the reader only at the synchronous transfer to the publisher.
+    function publish(admitted) {
+      if (!current()) {
+        if (active === opening) reset();
+        return;
+      }
+      if (!admitted) return lost();
+      opening.sourceHold = holdSource?.();
       opening.publication = media.prepare({ roomId: id, attempt, revision, source: admitted, startPosition, isCurrent: current,
         onLoss: reason => queueMicrotask(() => lost(reason)) });
       void opening.publication.prepared.then(() => {
@@ -239,9 +247,12 @@ export function createRoomOpening(id, {
         if (current()) phase = 'receiving';
         else refresh();
       }, lost);
-    } catch (error) {
-      lost(error);
     }
+    try {
+      const admitted = source(attempt);
+      if (admitted?.then) void admitted.then(publish).catch(lost);
+      else publish(admitted);
+    } catch (error) { lost(error); }
   }
 
   function release(opening) {
@@ -321,7 +332,7 @@ export function createRoomOpening(id, {
       }),
       unsupportedSource: unsupportedSource(),
       retiring: Boolean(retiring),
-      publication: active?.publication.id,
+      publication: active?.publication?.id,
       canCancel: role === 'host' && !terminal && !parkedPhase && !released() && !active?.dispatched && !retiring?.dispatched &&
         roles.some(role => seats[role]),
       seats: Object.fromEntries(roles.map(role => [role,
@@ -474,7 +485,8 @@ export function createRoomOpening(id, {
         settleRetirement(old, () => old.publication.reconcileClose(old.parking));
         await old.cleanup;
       }
-      return !retiring || !retiring.parking && retiring.publication.resourcesClosed();
+      closed = !retiring || !retiring.parking && retiring.publication.resourcesClosed();
+      return closed;
     },
   };
 }

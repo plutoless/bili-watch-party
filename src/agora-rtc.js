@@ -22,8 +22,8 @@ function readerPath({ launchReader, readerExecutable }) {
   throw new Error('Invalid service-controlled reader executable');
 }
 
-export function withoutAgoraCredentials(env = process.env) {
-  const { AGORA_APP_ID, AGORA_APP_CERTIFICATE, ...rest } = env;
+export function mediaProcessEnv(env = process.env) {
+  const { AGORA_APP_ID, AGORA_APP_CERTIFICATE, PRIVATE_SOURCE_S3_ACCESS_KEY_ID, PRIVATE_SOURCE_S3_SECRET_ACCESS_KEY, ...rest } = env;
   return rest;
 }
 
@@ -124,7 +124,7 @@ export function configuredAgoraRtc(env, runtime, { wallNow = Date.now } = {}) {
           publisherTaken = true;
           const bytes = Buffer.from(JSON.stringify({ appId: app, channel, uid: String(publisher), token, width, height }));
           return withPublisherInput(join(request.inputDir, 'publisher.input'), bytes, fd =>
-            transport.launchPublisher(request, cursor, { fd, env: withoutAgoraCredentials() }, sourceFd));
+            transport.launchPublisher(request, cursor, { fd, env: mediaProcessEnv() }, sourceFd));
         },
       };
     },

@@ -79,6 +79,27 @@ function completeRangeSize(range) {
   return Number.isSafeInteger(size) && Number(fields[1]) === size - 1 ? size : null;
 }
 
+async function probePreparedSource(path, duration, signal, { ffprobe = 'ffprobe', env, legacy = false } = {}) {
+  const { stdout, stderr } = await run(ffprobe, [
+    '-v', 'error', '-protocol_whitelist', 'file', ...(legacy ? ['-count_packets'] : []),
+    '-show_entries', 'stream=codec_name,codec_type,duration,nb_frames,nb_read_packets:format=duration', '-of', 'json', path,
+  ], { env, signal, timeout: legacy ? 120_000 : 30_000 });
+  const media = JSON.parse(stdout);
+  if (stderr || !(Number(media.format?.duration) > 0)) throw new ImportError('format');
+  for (const [type, codec] of [['video', 'h264'], ['audio', 'aac']]) {
+    const stream = media.streams?.find(item => item.codec_type === type && item.codec_name === codec);
+    const seconds = Number(stream?.duration);
+    if (!(seconds > 0) || seconds < duration - 2 || legacy &&
+        (!(Number(stream.nb_frames) > 0) || stream.nb_read_packets !== stream.nb_frames)) {
+      throw new ImportError('format');
+    }
+  }
+  return Number(media.format.duration);
+}
+
+export const probeLegacySource = (path, duration, signal, options) =>
+  probePreparedSource(path, duration, signal, { ...options, legacy: true });
+
 export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffprobe = 'ffprobe', env } = {}) {
   async function upstream(url, options, signal, timeout) {
     try {
@@ -204,18 +225,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
         '-protocol_whitelist', 'file', '-f', 'mov', '-i', audioFile,
         '-map', '0:v:0', '-map', '1:a:0', '-c', 'copy', '-movflags', '+faststart', output,
       ], { env, signal, timeout: 120_000 });
-      const { stdout } = await run(ffprobe, [
-        '-v', 'error', '-protocol_whitelist', 'file',
-        '-show_entries', 'stream=codec_name,codec_type,duration:format=duration', '-of', 'json', output,
-      ], { env, signal, timeout: 30_000 });
-      const media = JSON.parse(stdout);
-      const types = [['video', 'h264'], ['audio', 'aac']];
-      for (const [type, codec] of types) {
-        const stream = media.streams?.find(item => item.codec_type === type && item.codec_name === codec);
-        const seconds = Number(stream?.duration);
-        if (!(seconds > 0) || seconds < duration - 2) throw new ImportError('format');
-      }
-      return Number(media.format.duration);
+      return await probePreparedSource(output, duration, signal, { ffprobe, env });
     } catch (error) {
       if (error instanceof ImportError) throw error;
       throw new ImportError('processing');
