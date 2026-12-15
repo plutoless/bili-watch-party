@@ -2,7 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const emptyRoomMs = 60_000;
-export const resumeWindowMs = 24 * 60 * 60_000;
+export function resumeDeadline(stoppedAt) {
+  return stoppedAt + 24 * 60 * 60_000;
+}
 
 function scheduleDeadline(callback, delay) {
   const timer = setTimeout(callback, delay).unref();
@@ -46,7 +48,7 @@ export function createRoomOpening(id, {
     if (typeof adapter?.execute === 'function' && typeof adapter.completion?.then === 'function') return adapter;
   }
 
-  const expired = () => parked && now() >= parked.stoppedAt + resumeWindowMs;
+  const expired = () => parked && now() >= resumeDeadline(parked.stoppedAt);
   const unsupportedSource = () => attempt !== undefined && unsupportedAttempt === attempt;
   const parkedRoomPhase = () => expired() ? 'expired' : parked && !resuming ? 'parked' : undefined;
 
@@ -314,7 +316,7 @@ export function createRoomOpening(id, {
       revision, phase: terminal ?? (retiring?.parking ? 'parking' : parkedPhase ?? phase), failure,
       ...(parked && parkedPhase !== 'expired' && !terminal && {
         savedPosition: parked.position,
-        resumeUntil: parked.stoppedAt + resumeWindowMs,
+        resumeUntil: resumeDeadline(parked.stoppedAt),
         canResume: canResume(role, owns, parkedPhase),
       }),
       unsupportedSource: unsupportedSource(),

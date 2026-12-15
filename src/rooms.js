@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { openPairing } from './admission.js';
 import { ImportError } from './importer.js';
-import { resumeWindowMs } from './room-opening.js';
+import { resumeDeadline } from './room-opening.js';
 import { createPresence } from './presence.js';
 
 const roomColumns = 'id, bvid, part, title, partTitle, status, attempt, error, duration';
@@ -199,7 +199,7 @@ export function openRooms(dataDir, importVideo, { now }) {
       const id = newestEligibleRoom.get(pairingId)?.id;
       if (!id || pairedTerminal.get(id)) return null;
       const parked = parkedRoom.get(id);
-      return parked && now() >= parked.stoppedAt + resumeWindowMs ? null : id;
+      return parked && now() >= resumeDeadline(parked.stoppedAt) ? null : id;
     },
     guestEligible: (id, pairingId) => Boolean(pairingId && ownsGuestSeat.get(id, pairingId)),
     approvePairing(requestId) {

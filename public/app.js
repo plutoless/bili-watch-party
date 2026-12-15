@@ -116,7 +116,7 @@ function pairedTerminal(state, room) {
 
 function formatRoomTime(seconds) {
   const whole = Math.floor(seconds);
-  return Math.floor(whole / 60) + ':' + String(whole % 60).padStart(2, '0');
+  return String(Math.floor(whole / 60)).padStart(2, '0') + ':' + String(whole % 60).padStart(2, '0');
 }
 
 function renderPairedRoom(room) {
@@ -243,7 +243,7 @@ function roomFeedback(room) {
   const state = room.playback;
   if (!state) return room.presence[otherRole] ? other + '在线' : '等待' + other + '进入';
   const { phase, seats, failure, retiring, control } = state;
-  if (phase === 'parking') return '正在等待播放器确认停止位置。';
+  if (phase === 'parking') return failure === 'cleanup' ? '无法确认播放器已关闭或进度已保存。' : '正在等待播放器确认停止位置。';
   if (phase === 'parked') {
     const saved = '已保存进度 ' + formatRoomTime(state.savedPosition);
     return host ? saved + '。' : saved + '，等待房主继续。';
@@ -268,6 +268,8 @@ function roomFeedback(room) {
     : room.status === 'failed' ? (room.error?.retryable ? host ? '可以重新导入这部视频。' : '等待房主重试导入。' : '请房主另选视频。')
     : phase === 'releasing' ? '两端已就绪，正在开播…'
     : rtcNeedsGesture ? '浏览器需要你允许播放。'
+    : local === 'idle' && peer !== 'idle' ? other + '已准备。' + (host ? '点开始一起看' : '点加入观看') +
+      (Number.isFinite(state.savedPosition) ? '，从 ' + formatRoomTime(state.savedPosition) + ' 继续。' : '，两端就绪后一起开播。')
     : local === 'idle' ? (host ? '两端都准备好后，从片头一起播放。' : '点加入观看，等房主准备好后一起开播。')
     : !room.presence[otherRole] ? '等待' + other + '进入。'
     : peer === 'idle' ? '等待' + other + (host ? '加入观看。' : '开始一起看。')
@@ -307,14 +309,17 @@ function publishPairedRoom(error) {
   const parkingPhase = state?.phase === 'parking' || state?.phase === 'parked' ? state.phase : undefined;
   const status = viewing ? state.phase : parkingPhase ?? (room.error?.code === 'media-expired' ? 'media-expired' : room.status);
   const actions = roomActions(room);
+  const uncertain = state?.control?.failure === 'unconfirmed';
+  const applying = state?.control?.pending || pendingHostAction?.sharedControl;
+  const commandLabel = uncertain ? '操作结果未确认' : applying ? '操作待确认' : undefined;
   roomPresentation.show({
     phase: viewing ? 'viewing' : parkingPhase ?? 'opening',
     role: room.role, title: room.title || room.bvid + ' · P' + room.part,
-    detail: room.partTitle, status, label: statusLabels[status],
+    detail: room.partTitle, status, label: commandLabel ?? statusLabels[status],
     feedback: !viewing && rtcSelection?.lost ? '本端播放器连接已中断。' : roomFeedback(room),
     error: roomViewError || room.error?.message || '',
     duration: Number.isFinite(room.duration) ? room.duration : undefined,
-    position: Number.isFinite(state?.displayPosition) ? state.displayPosition : state?.control?.position,
+    position: commandLabel ? undefined : state?.displayPosition ?? state?.control?.position,
     savedPosition: state?.savedPosition, resumeUntil: state?.resumeUntil,
     seats: state?.seats, actions,
     openingLabel: actions.confirm || actions.resume ? openingLabel(room) : undefined,
@@ -363,7 +368,7 @@ async function refreshRoom(claim = false) {
 
 async function hostAction(action, body) {
   if (pendingHostAction) return;
-  const pending = pendingHostAction = {};
+  const pending = pendingHostAction = { sharedControl: ['pause', 'play', 'seek', 'end'].includes(body.action) };
   pollVersion++;
   clearTimeout(pollTimer);
   publishPairedRoom('');
@@ -483,4 +488,4 @@ function performRoomAction(action, position) {
   }
 }
 
-export { startRoom, performRoomAction };
+export { formatRoomTime, startRoom, performRoomAction };

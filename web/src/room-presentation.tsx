@@ -1,7 +1,8 @@
 import type { ReactNode, Ref } from 'react';
 import { Button } from './components/ui/button';
 import { WatchHeader } from './watch-header';
-import { clockTime, RoomPlayer } from './room-player';
+import { formatRoomTime as clockTime } from '../../public/app.js';
+import { RoomPlayer } from './room-player';
 import './room-presentation.css';
 
 type Control = 'enabled' | 'disabled';

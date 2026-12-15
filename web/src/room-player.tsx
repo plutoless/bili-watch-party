@@ -1,15 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ReactNode, Ref } from 'react';
+import { formatRoomTime as clockTime } from '../../public/app.js';
 import { Button } from './components/ui/button';
 import type { RoomAction, RoomView } from './room-presentation';
 
 type Active = Extract<RoomView, { actions: object }>;
 type Action = (action: RoomAction, position?: number) => void;
-
-export function clockTime(value: number) {
-  const seconds = Math.floor(value);
-  return String(Math.floor(seconds / 60)).padStart(2, '0') + ':' + String(seconds % 60).padStart(2, '0');
-}
 
 function Seek({ view, onAction }: { view: Active; onAction: Action }) {
   const dialog = useRef<HTMLDialogElement>(null);

@@ -238,6 +238,9 @@ test('candidate host controls use the latest publication and current control rev
   assert.equal(play.action, 'play');
   assert.equal(play.controlRevision, control.revision);
   assert.notEqual(play.commandId, commandId);
+  await client.reply(2, { ...room, playback: { ...playback, control: { ...control, pending: 'play' } } });
+  assert.equal(views.at(-1).position, undefined);
+  assert.equal(views.at(-1).label, '操作待确认');
 });
 
 test('paired opening keeps the local permission action through a replacement publication', async () => {
@@ -393,7 +396,11 @@ test('parked Room shows the saved time and requires an explicit host Resume', as
   await guest.reply(0, { ...room, role: 'guest', binding: randomUUID(), playback });
   assert.equal(guest.view.actions.confirm === undefined, true);
   assert.match(guest.view.feedback, /1:07.*等待房主继续/);
-  assert.equal(host.view.openingLabel, '从 1:07 继续');
+  assert.equal(host.view.openingLabel, '从 01:07 继续');
+  await guest.tick();
+  await guest.reply(1, { ...room, role: 'guest', playback: { ...playback, phase: 'waiting',
+    seats: { host: 'confirmed', guest: 'idle' } } });
+  assert.match(guest.view.feedback, /房主已准备.*01:07/);
   assert.equal(host.requests.length, 1);
   host.act('resume');
   assert.deepEqual(JSON.parse(host.requests[1].options.body), { binding, action: 'resume', revision: playback.revision });
@@ -458,13 +465,13 @@ test('candidate Room Resume uses the current parked revision and authorizes only
   await host.tick();
   assert.match(host.requests[2].path, /\/presence$/);
   await host.reply(2, { ...room, playback: parked });
-  assert.equal(views.at(-1).feedback, '已保存进度 1:07。');
+  assert.equal(views.at(-1).feedback, '已保存进度 01:07。');
   host.act('resume');
   assert.equal(host.requests.length, 3);
   await host.tick();
   await host.reply(3, { ...room, playback: { ...parked, canResume: true } });
   assert.equal(views.at(-1).phase, 'parked');
-  assert.equal(views.at(-1).openingLabel, '从 1:07 继续');
+  assert.equal(views.at(-1).openingLabel, '从 01:07 继续');
   assert.equal(views.at(-1).actions.confirm, undefined);
   host.act('resume');
   assert.deepEqual(primed, [video]);
@@ -500,7 +507,7 @@ test('candidate guest sees the parked position and stops polling at Room expiry'
     phase: 'parked', revision: randomUUID(), seats: { host: 'idle', guest: 'idle' }, savedPosition: 67,
   } });
   assert.equal(views.at(-1).phase, 'parked');
-  assert.equal(views.at(-1).feedback, '已保存进度 1:07，等待房主继续。');
+  assert.equal(views.at(-1).feedback, '已保存进度 01:07，等待房主继续。');
   assert.equal(views.at(-1).actions.resume, undefined);
   assert.equal(views.at(-1).actions.confirm, undefined);
   page.act('resume');
