@@ -47,8 +47,13 @@ const runtime = await loadPackagedRtcRuntime(env, {
       let row;
       try { row = JSON.parse(line); } catch { return; }
       if (row.kind === 'raw-source-primed') onPrimed?.();
-      if (observe && row.kind === 'real-local-sdk' && row.phase === 'source' &&
-          (row.track === 'V' && row.code === 1 || row.track === 'A' && row.code === 0)) observe.add(row.track);
+      if (!observe || row.kind !== 'real-local-sdk') return;
+      if (row.phase === 'hold') {
+        if (row.track === 'N' && row.code === 1) observe.pictures.add(row.hash);
+        if (row.track === 'A' && row.code === 0) observe.silence = true;
+        if (observe.pictures.size === 2 && observe.silence) observe.ready.resolve();
+      } else if (row.phase === 'source' && (row.track === 'V' && row.code === 1 ||
+          row.track === 'A' && row.code === 0)) observe.source.add(row.track);
     });
     return child;
   },
@@ -76,12 +81,17 @@ async function preparePlayback(mediaPath, startPosition, expected) {
 }
 async function checkControls(mediaPath) {
   const roomId = randomUUID();
-  witness = new Set();
+  // An actual Room waits for both receivers. Here the existing witness observes
+  // accepted warm and marked hold pictures plus silence before issuing Release.
+  const observed = witness = { ready: Promise.withResolvers(), pictures: new Set(), source: new Set() };
+  observed.ready.promise.catch(() => {});
   const publication = media.prepare({ roomId, attempt: 1, revision: randomUUID(),
-    source: { path: mediaPath, duration: 1 }, isCurrent: () => true, onLoss() {} });
+    source: { path: mediaPath, duration: 1 }, isCurrent: () => true, onLoss: observed.ready.reject });
   try {
     stage = 'witness preparation';
     await publication.prepared;
+    stage = 'neutral hold';
+    await observed.ready.promise;
     stage = 'witness opening';
     assert.equal(await publication.release(() => true, () => true), true, 'FD6 opening Release');
     for (const [action, playing] of [['pause', false], ['seek', false], ['play', true]]) {
@@ -99,7 +109,7 @@ async function checkControls(mediaPath) {
     const terminal = await publication.controls.completion;
     assert.equal(terminal.outcome, 'finished');
     assert.equal(terminal.seek.action, 'seek');
-    assert.deepEqual(witness, new Set(['V', 'A']));
+    assert.deepEqual(observed.source, new Set(['V', 'A']));
   } finally {
     witness = undefined;
     const retired = await publication.retire();

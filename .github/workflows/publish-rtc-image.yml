@@ -35,7 +35,7 @@ defaults:
     shell: bash
 
 concurrency:
-  group: publish-rtc-image
+  group: ${{ inputs.operation == 'qualify' && format('qualify-rtc-image-{0}', github.ref) || 'publish-rtc-image' }}
   cancel-in-progress: false
 
 jobs:
