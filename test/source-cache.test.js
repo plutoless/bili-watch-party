@@ -172,6 +172,11 @@ test('different prepared generations of the same BV and part can finish independ
   } finally { reads.resume(); }
   assert.equal((await a).path, original);
   assert.equal(await readFile(original, 'utf8'), 'original generation');
+  await writeFile(original, 'damaged');
+  assert.equal((await f.rooms.pairedSource(first, 1))?.path, next);
+  await f.restart();
+  assert.equal((await f.rooms.pairedSource(first, 1)).path, next);
+  assert.equal(f.imports, 2);
 });
 
 test('withdrawing one Room during verification preserves the other Room’s Resume', async t => {

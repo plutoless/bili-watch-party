@@ -1,3 +1,5 @@
+import { ImportError } from './importer.js';
+
 const causes = {
   'frame-rate': '播放器无法处理这段视频的帧率。',
   resolution: '播放器无法处理这段视频的画面尺寸。',
@@ -10,6 +12,7 @@ const causes = {
 };
 
 export function playbackError(error) {
+  if (error instanceof ImportError) return new ImportError(error.code).toJSON();
   if (error?.code === 'unsupported-source') {
     const code = Object.hasOwn(causes, error.reason) ? error.reason : 'format';
     const { frameRate, width, height } = error.observed ?? {};

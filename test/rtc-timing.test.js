@@ -219,7 +219,7 @@ async function mediaFixture(t, renewable = false) {
   let now = 10_000;
   let wallShift = 0;
   let atSigning;
-  const deadlines = new Set();
+  const deadlines = new Map();
   const publications = [];
   const renewals = [], replies = [];
   const pipe = Object.assign(new EventEmitter(), { write(line) {
@@ -240,8 +240,8 @@ async function mediaFixture(t, renewable = false) {
     return 1_800_000_000_000 + now + wallShift;
   } });
   const media = createRtcMedia(rtc, {
-    schedule(callback) {
-      deadlines.add(callback);
+    schedule(callback, delay) {
+      deadlines.set(callback, delay);
       return () => deadlines.delete(callback);
     },
     publisher: {
@@ -256,7 +256,7 @@ async function mediaFixture(t, renewable = false) {
           cutoff, bound: [], retired: 0, writes: 0, exact: true,
           loseTransport: authority.onLoss,
           prepared: Promise.resolve(),
-          renewPublisher: owner.renewPublisher, credentialsCurrent: owner.credentialsCurrent,
+          credentialRemainingMs: owner.credentialRemainingMs, renewPublisher: owner.renewPublisher, credentialsCurrent: owner.credentialsCurrent,
           renewAudience: (_role, binding, current) => owner.renewAudience(binding.audience.uid, current),
           bind(role, seatCurrent) {
             publication.bindStarted = now;
@@ -287,13 +287,13 @@ async function mediaFixture(t, renewable = false) {
     },
   });
   return {
-    media, publications, renewals, replies, source: { path, duration: renewable ? 100000 : 30 },
+    media, publications, renewals, replies, deadlines, source: { path, duration: renewable ? 100000 : 30 },
     advanceTo(value) { now = value; },
     shiftWall(value) { wallShift = value; },
     whenSigning(callback) { atSigning = callback; },
     fireDeadline() {
       assert.equal(deadlines.size, 1);
-      const [callback] = deadlines;
+      const [callback] = deadlines.keys();
       deadlines.delete(callback);
       return callback();
     },
@@ -1108,10 +1108,14 @@ test('a delayed renewal receipt preserves playback and can confirm only its orig
   await f.fireDeadline();
   assert.deepEqual(failures, []);
   assert.equal(pub.renewalFailed, true);
-  assert.equal(pub.retryRenewal(), true);
+  f.advanceTo(10_000 + credentialLifetimeMs - 1000);
   ack.resolve(1);
   await turn();
+  f.advanceTo(10_000 + credentialLifetimeMs);
+  assert.equal(pub.retryRenewal(), true);
+  await turn();
   assert.equal(f.renewals.length, 1);
+  assert.equal([...f.deadlines.values()][0], credentialLifetimeMs / 4);
   assert.equal(pub.renewalFailed, false);
   f.advanceTo(10_000 + credentialLifetimeMs + 1);
   assert.ok(pub.bind('guest', () => true).audience.token);

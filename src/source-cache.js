@@ -286,6 +286,21 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     upgrades.set(entry.id, job);
     return job;
   }
+  async function find(room, signal, skipped) {
+    const reusable = candidates.all(room.bvid, room.part).filter(entry =>
+      entry.id !== skipped && (skipped === undefined || entry.duration === room.duration) && (withinRetention(entry) || needsFile(entry)));
+    const tried = new Set();
+    for (const acquire of [entry => localMatch(entry, signal), restore]) {
+      for (const entry of reusable) {
+        if (tried.has(entry.id)) continue;
+        signal.throwIfAborted();
+        if (!await Promise.resolve(acquire(entry)).catch(() => false)) continue;
+        tried.add(entry.id);
+        try { return await preparedEntry(entry, signal); }
+        catch { signal.throwIfAborted(); }
+      }
+    }
+  }
   return {
     clean,
     async close() {
@@ -302,10 +317,19 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
       const known = localIdentities.get(entry.id);
       if ((entry.prepared || !prepareCached) && known && known === openingSourceIdentity(path)) return path;
       const acquisition = (async () => {
+        let failure;
         if (await localMatch(entry, stop.signal).catch(() => false) || await restore(entry)) {
-          await preparedEntry(entry, stop.signal);
-          return mediaPath(forRoom.get(id).sourceId);
+          try {
+            await preparedEntry(entry, stop.signal);
+            return mediaPath(forRoom.get(id).sourceId);
+          } catch (error) { failure = error; }
         }
+        const sibling = await find(entry, stop.signal, entry.id);
+        if (sibling) {
+          upgradeRefs.run(sibling.id, entry.id);
+          if (forRoom.get(id)?.sourceId === sibling.id) return mediaPath(sibling.id);
+        }
+        if (failure) throw failure;
       })().finally(() => acquisitions.delete(acquisition));
       acquisitions.set(acquisition, entry.id);
       return acquisition;
@@ -313,21 +337,7 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     viewingEnded: (id, at) => ended.run(at, at, id),
     hold(id) { const token = randomUUID(); hold.run(token, id); return token; },
     release: (id, token) => release.run(token, id),
-    async find(room, signal) {
-      const reusable = candidates.all(room.bvid, room.part).filter(entry =>
-        withinRetention(entry) || needsFile(entry));
-      const tried = new Set();
-      for (const acquire of [entry => localMatch(entry, signal), restore]) {
-        for (const entry of reusable) {
-          if (tried.has(entry.id)) continue;
-          signal.throwIfAborted();
-          if (!await Promise.resolve(acquire(entry)).catch(() => false)) continue;
-          tried.add(entry.id);
-          try { return await preparedEntry(entry, signal); }
-          catch { signal.throwIfAborted(); }
-        }
-      }
-    },
+    find,
     install,
     attach: (roomId, entry) => attach.run(roomId, entry.id),
   };

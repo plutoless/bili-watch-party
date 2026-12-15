@@ -480,6 +480,24 @@ for (const role of ['host', 'guest']) {
   });
 }
 
+test('a refused replacement binding is visible to both seats until the current seat reattaches', async t => {
+  const r = await releaseControlledRoom(t);
+  const issuance = r.pub.nextBinding = Promise.withResolvers();
+  await r.open('guest');
+  issuance.reject(new Error('fixture refusal'));
+  await setImmediate();
+  const host = (await r.observe('host')).playback;
+  assert.deepEqual(host.audienceFailures, ['guest']);
+  assert.equal(host.canRetryAudience, false);
+  assert.equal(host.phase, 'playing');
+  const guest = (await r.observe('guest')).playback;
+  assert.equal(guest.canRetryAudience, true);
+  assert.ok(guest.receiver);
+  const report = r.report(guest.receiver, 'audience-renewed');
+  assert.equal((await r.command('guest', report.action, report)).status, 200);
+  assert.equal((await r.observe('host')).playback.error, undefined);
+});
+
 for (const phase of ['playing', 'paused']) {
   test(`expiry of a waiting sibling preserves the same ${phase} RTC Publication and local file`, async t => {
     const r = await setupOpening(t, { controls: () => ({
@@ -1114,18 +1132,19 @@ test('RTC duration incompatibility is visible as soon as the private import is r
   assert.equal(r.rtcMedia.publications.length, 0);
 });
 
-for (const [code, permanent, observed] of [
+for (const [code, permanent, observed, cachedImport] of [
   ['frame-rate', true, { frameRate: '24/1' }], ['resolution', true, { width: 640, height: 480 }],
+  ['missing-tracks', true, undefined, true], ['access', false, undefined, true],
   ['aspect-orientation', true], ['codec', true], ['missing-tracks', true], ['rtc-service', false], ['unknown', false],
 ]) {
-  test('RTC source rejection preserves import and distinguishes ' + code, async t => {
+  test('RTC source rejection preserves import and distinguishes ' + code + (cachedImport ? ' from cached import' : ''), async t => {
     const r = await setupOpening(t);
     await r.command('host', 'confirm');
     await r.command('guest', 'confirm');
     await r.importSource();
     await r.observe('host');
     const [pub] = r.rtcMedia.publications;
-    pub.prepared.reject(Object.assign(new Error('Synthetic preparation failure'),
+    pub.prepared.reject(cachedImport ? new ImportError(code) : Object.assign(new Error('Synthetic preparation failure'),
       permanent ? { code: 'unsupported-source', reason: code, observed, stderr: '/private/path' } : { code }));
     await setImmediate();
     const view = await r.observe('host');

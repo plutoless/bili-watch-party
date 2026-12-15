@@ -72,7 +72,7 @@ export function createRtcMedia(agora, {
       });
       armWindow();
       let cancelRenewal, renewalFailed = false, retiring = false;
-      function scheduleRenewal(delay = credentialLifetimeMs / 2) {
+      function scheduleRenewal(delay = Math.min(credentialLifetimeMs, native.credentialRemainingMs?.() ?? credentialLifetimeMs) / 2) {
         cancelRenewal?.();
         if (native.renewPublisher && !retiring) cancelRenewal = schedule(renew, delay);
       }

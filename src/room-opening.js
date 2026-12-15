@@ -173,7 +173,7 @@ export function createRoomOpening(id, {
     if (active !== opening) return;
     if (reason !== 'window' && reason?.code !== 'rtc-neutral-window-expired') error ??= playbackError(reason);
     if (opening.resume && opening.dispatched || released() && controls(opening)) return terminate('failed');
-    if (reason?.code === 'unsupported-source') {
+    if (error?.retryable === false) {
       unsupportedAttempt = attempt;
       retireOpening();
       return;
@@ -307,8 +307,10 @@ export function createRoomOpening(id, {
     }
     function refused(error) {
       if (!current()) return;
-      if (released()) delete opening.receivers[role];
-      else publicationFailed(opening, error);
+      if (released()) {
+        opening.audienceFailures.add(role);
+        delete opening.receivers[role];
+      } else publicationFailed(opening, error);
     }
     try {
       const binding = opening.publication.bind(role, current);

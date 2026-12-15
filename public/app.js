@@ -278,7 +278,7 @@ function startRoom(roomPresentation) {
     const state = room.playback;
     const availability = (blocked = false) => pendingRoomAction || blocked ? 'disabled' : 'enabled';
     const actions = {};
-    if (state?.canRetryAudience && rtcSelection?.connection && !rtcSelection.lost) actions.renewAudience = availability();
+    if (state?.canRetryAudience) actions.renewAudience = availability();
     if (canConfirm(room)) actions.confirm = availability();
     if (canResume(room)) actions.resume = availability();
     if (rtcNeedsGesture && state) {
@@ -456,7 +456,8 @@ function startRoom(roomPresentation) {
         sendRtcOpening(action);
         break;
       case 'renewAudience':
-        rtcSelection?.connection?.retryRenewal();
+        if (rtcSelection?.connection && !rtcSelection.lost) rtcSelection.connection.retryRenewal();
+        else void refreshRoom();
         break;
       case 'renew':
         void roomAction('playback', { action: 'retry-renewal', revision: rtcState.revision, publication: rtcState.publication });
