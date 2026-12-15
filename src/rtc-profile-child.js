@@ -43,6 +43,7 @@ function incompatibleDecodedSource(artifacts, profile, source) {
     // measured property outside the sealed profile establishes incompatibility.
     const known = value => typeof value === 'string' && !['', 'unknown', 'N/A', 'none'].includes(value);
     return known(video.codec_name) && video.codec_name !== profile.videoCodec ||
+      audio.some(stream => known(stream.codec_name) && stream.codec_name !== 'aac') ||
       video.width > 0 && video.width !== profile.width || video.height > 0 && video.height !== profile.height ||
       known(video.pix_fmt) && video.pix_fmt !== 'yuv420p' ||
       /^[1-9]\d*\/[1-9]\d*$/.test(video.r_frame_rate) && !contract.rates.includes(video.r_frame_rate) ||
@@ -81,11 +82,12 @@ if (isMainThread) {
   });
 } else {
   const { module, input, records, artifacts, profile, duration, audioDecoder = '/usr/bin/ffmpeg' } = workerData;
-  const { prepareProfile } = await import(pathToFileURL(module).href);
   const source = { ...input, sourceFd: 4 };
   const packets = records?.map(record => record.payload
     ? { ...record, payload: Buffer.from(record.payload) } : record);
   async function result() {
+    if (workerData.classifyOnly) return incompatibleDecodedSource(artifacts, profile, source) ? 'unsupported-source' : null;
+    const { prepareProfile } = await import(pathToFileURL(module).href);
     let id;
     try {
       id = await prepareProfile({ input: source, records: packets, artifacts, profile, duration });

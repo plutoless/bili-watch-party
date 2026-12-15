@@ -167,6 +167,15 @@ export async function loadPackagedRtcRuntime(env, {
           sample, initialRecordCount, rawOpening, playbackReceipts, positionedOpening: playbackReceipts && decodedInput,
           publisherVideo: { width: profile.width, height: profile.height }, readerExecutable: artifacts.reader,
           readerLibraryDirectory: snapshot,
+          async classifyReaderFailure(input) {
+            if (closing || profileJob || profile.name !== 'decoded-source-x64' || !isCurrent()) return;
+            try {
+              profileJob = startRtcProfile({ input, artifacts, profile, classifyOnly: true });
+              await profileJob.result;
+            } catch (error) {
+              if (error.code === 'unsupported-source' && isCurrent()) throw error;
+            }
+          },
           async prepareProfile(input, records) {
             if (closing || profileJob || input.roomId !== scope.roomId || input.attempt !== scope.attempt ||
                 !isCurrent()) {
