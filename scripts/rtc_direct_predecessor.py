@@ -214,7 +214,7 @@ if __name__ == "__main__":
         # Snapshot bytes here must survive lost replies and same-generation recovery.
         directory = Path(tempfile.mkdtemp(prefix="direct-" + run + "-", dir=config))
         result = prepare_direct(home, directory, ["/usr/bin/docker", "--host", "unix:///var/run/docker.sock"],
-                                    WebChannel(run), json.loads(frame), head=head, tree=tree)
+                                WebChannel(run), json.loads(frame), head=head, tree=tree)
         send(sys.stdout.buffer, dict(generation=run, verb="sealed", **result))
     except PrivateSourceConfigError:
         send(sys.stdout.buffer, dict(generation=run, verb="private-source-config-error"))

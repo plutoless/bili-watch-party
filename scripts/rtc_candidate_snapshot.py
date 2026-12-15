@@ -1,4 +1,4 @@
-"""Generate a candidate snapshot from the verified retained Compose model, without starting containers."""
+"""Generate a candidate snapshot from the verified retained Compose model, before starting the candidate services."""
 import copy
 import json
 

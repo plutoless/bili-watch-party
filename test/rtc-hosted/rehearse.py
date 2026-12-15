@@ -106,7 +106,9 @@ def start(side, ref, caddy, release, manifest, nonce=None):
     services["caddy"]["network_mode"] = "service:app"
     services["app"].update(restart="unless-stopped", environment={"RELEASE_SHA": release, "BILI_RTC_RUNTIME": "owned",
                                        "BILI_RTC_RUNTIME_SHA256": manifest, "AGORA_APP_ID":"a"*32,
-                                       "AGORA_APP_CERTIFICATE":"b"*32, "R2_BUCKET":"fixture"},
+                                       "AGORA_APP_CERTIFICATE":"b"*32, "R2_BUCKET":"fixture",
+                                       "MEDIA_ORIGIN":"https://media.fixture.invalid", "R2_ACCOUNT_ID":"fixture-account",
+                                       "R2_ACCESS_KEY_ID":"fixture-public-id", "R2_SECRET_ACCESS_KEY":"fixture-public-secret"},
                            healthcheck={"test": ["CMD", "/node", "healthy"], "interval": "1s"})
     if nonce:
         services["app"]["labels"] = {pair.NONCE_LABEL: nonce}

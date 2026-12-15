@@ -48,8 +48,9 @@ int main(int argc, char **argv) {
     // The App's JS configuration check runs in rtc-writer.py. This image exercises its Docker boundary.
     if (argc == 4 && strcmp(argv[1], "--input-type=module") == 0 && strstr(argv[3], "configuredPrivateStore")) {
         char config[1024] = {0};
-        return !fgets(config, sizeof(config), stdin) || !strstr(config, "fixture-private") ||
-               !strstr(config, "present") || strstr(config, "fixture$key") || strstr(config, "fixture-private-id");
+        return !fgets(config, sizeof(config), stdin) ||
+               !strstr(config, "\"PRIVATE_SOURCE_S3_ACCESS_KEY_ID\": \"present\"") ||
+               !strstr(config, "\"PRIVATE_SOURCE_S3_SECRET_ACCESS_KEY\": \"present\"");
     }
     if (argc == 2 && strcmp(argv[1], "/proc/self/ns/net") == 0) {
         char ns[64];

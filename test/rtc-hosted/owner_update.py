@@ -147,10 +147,11 @@ def rehearse_owner_update(root, journal, approvals, docker, image, ref, commit, 
                 writer.run(env)
             lines = output.getvalue().splitlines()
             assert lines.index("Candidate source backup mode: " + mode) < next(i for i, line in enumerate(lines) if ": recreate." in line)
-            assert all(private[key] not in output.getvalue() for key in private)
+            assert all(value not in output.getvalue() for value in (*private.values(), "fixture-public-id", "fixture-public-secret"))
             live = json.loads(real_command([*docker, "inspect", app_name, caddy_name]))
             plan = pair.read(approvals / pair.read(journal)["generation"])
             rendered = pair.read(Path(plan["candidateSnapshot"]["path"]))["services"]["app"]["environment"]
+            assert rendered["R2_BUCKET"] == "fixture" and rendered["R2_SECRET_ACCESS_KEY"] == "fixture-public-secret"
             expected = {} if mode == "local-only" else dict(private, PRIVATE_SOURCE_S3_REGION="auto")
             assert {k: v.replace("$$", "$") for k, v in rendered.items() if k.startswith("PRIVATE_SOURCE_S3_")} == expected
             assert all(k + "=" + v in live[0]["Config"]["Env"] for k, v in expected.items())
