@@ -351,6 +351,8 @@ test('local cleanup reclaims never-played bytes as soon as the last waiting Room
   const path = await f.ready(first);
   const unrelated = join(f.root, 'paired', 'media', randomUUID() + '.mp4');
   await writeFile(unrelated, 'untracked');
+  const unowned = join(f.root, 'paired', 'media', 'manual.mp4');
+  await writeFile(unowned, 'manual');
   f.setTime(monday + day / 2);
   const second = f.submit();
   assert.equal(await f.ready(second), path);
@@ -360,11 +362,18 @@ test('local cleanup reclaims never-played bytes as soon as the last waiting Room
   assert.equal(f.rooms.getPaired(second).status, 'ready');
   assert.equal(await readFile(path, 'utf8'), 'prepared part 1');
   f.setTime(monday + day * 1.5);
-  await f.restart();
+  await f.restart(() => {
+    const db = new DatabaseSync(join(f.root, 'rooms.sqlite'));
+    try {
+      db.prepare('INSERT INTO private_sources (id,bvid,part,duration,latestEnd) VALUES (?,?,?,?,?)')
+        .run('manual', video.bvid, 1, 30, monday);
+    } finally { db.close(); }
+  });
   await assert.rejects(readFile(path), { code: 'ENOENT' });
   await f.rooms.cleanSources();
   assert.equal(f.rooms.getPaired(second).status, 'expired');
   assert.equal(await readFile(unrelated, 'utf8'), 'untracked');
+  assert.equal(await readFile(unowned, 'utf8'), 'manual');
   const successor = f.submit();
   assert.notEqual(await f.ready(successor), path);
   assert.equal(f.imports, 2);

@@ -25,6 +25,7 @@ async function fingerprint(stream, { output, limit = Infinity, signal } = {}) {
   return { size, digest: hash.digest('hex') };
 }
 
+const sourceIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const objectKey = entry => `bwp/private-sources/v1/${entry.bvid}/${entry.part}/${entry.id}.mp4`;
 const matches = (actual, entry) => actual.size === entry.size && actual.digest === entry.digest;
 
@@ -90,7 +91,7 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     for (const r of db.prepare(`SELECT r.*, p.stoppedAt, t.outcome FROM paired_rooms r
       LEFT JOIN parked_rooms p ON p.roomId = r.id LEFT JOIN paired_room_terminals t ON t.roomId = r.id
       WHERE r.status IN ('ready', 'expired')`).all()) {
-      if (!/^[0-9a-f-]{36}$/.test(r.id) || !existsSync(mediaPath(r.id))) continue;
+      if (!sourceIdPattern.test(r.id) || !existsSync(mediaPath(r.id))) continue;
       insert.run(r.id, r.bvid, r.part, r.title, r.partTitle, r.duration, null, null, r.stoppedAt ?? (r.outcome ? now() : null));
       attach.run(r.id, r.id);
       if (r.outcome === 'failed' || r.outcome === 'finished' || (r.status === 'ready' && !r.outcome && r.stoppedAt == null)) {
@@ -228,6 +229,7 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
         again = false;
         for (const entry of entries.all()) {
           if (stop.signal.aborted) return;
+          if (!sourceIdPattern.test(entry.id)) continue;
           try {
             if (store) await maintain(entry, stop.signal);
             else reclaimLocal(entry);
