@@ -142,7 +142,11 @@ export async function loadPackagedRtcRuntime(env, {
       if (!serviceStartup) throw error;
       // A cold subprocess can hit the approved profile's deadline. Re-run the same
       // probe against the same verified snapshot before opening any listener.
-      console.warn('RTC service startup: retrying the verified native profile check once');
+      // The pinned profile's known refusal is safe to report verbatim. Other exceptions
+      // may carry private paths, commands or stderr; retain only the bounded category.
+      const reason = error?.message === 'Unapproved raw opening runtime or descriptor'
+        ? error.message : 'native profile exception';
+      console.warn(`RTC service startup: ${reason}. Retrying the verified profile check once.`);
       verified = await probe();
     }
     if (verified !== true) throw new Error();

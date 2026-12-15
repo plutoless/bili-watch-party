@@ -92,12 +92,18 @@ def rehearse_owner_update(root, journal, approvals, docker, image, ref, commit, 
     def fetch(url, origin=None):
         if url.startswith(env["API_ORIGIN"] + "/"):
             assert origin == env["WEB_ORIGIN"]
-            if url.endswith("/api/session"):
+            # Enter Caddy's actual netns and reach the App over loopback. The isolated
+            # fixture has no production DNS, TLS certificates or Vercel credentials.
+            pid = real_command([*docker, "inspect", "-f", "{{.State.Pid}}", caddy_name], text=True).strip()
+            path = url.removeprefix(env["API_ORIGIN"])
+            headers = root / "backend-headers"
+            body = root / "backend-body"
+            status = real_command(["nsenter", "--target", pid, "--net", "curl", "-qsS", "--max-time", "3",
+                                   "-D", str(headers), "-o", str(body), "-w", "%{http_code}", "-H", "Origin: "+origin,
+                                   "http://127.0.0.1:3000"+path], text=True)
+            if path == "/api/session":
                 events.append("live" if alias == candidate["web"] else "backend")
-                return 401, [], b""
-            assert url.endswith("/api/release")
-            serving = real_command([*docker, "exec", app_name, "printenv", "RELEASE_SHA"], text=True).strip()
-            return 200, [("access-control-allow-origin: " + origin).encode(), b"access-control-allow-credentials: true"], json.dumps({"sha": serving}).encode()
+            return int(status), headers.read_bytes().lower().splitlines(), body.read_bytes()
         assert alias == candidate["web"] and url.startswith(alias["origin"] + "/")
         path = url.split("?")[0].removeprefix(alias["origin"] + "/")
         return 200, [], (path if path in hashes else "index.html").encode()
@@ -125,7 +131,15 @@ def rehearse_owner_update(root, journal, approvals, docker, image, ref, commit, 
         replace(transport, "pinned_ssh", side_effect=lambda *a:["env", "HOME="+str(home), "bash", "-c", a[-1]])
         replace(rtc_live_checks, "fetch", side_effect=fetch)
         owner_release.stage(env)
-        writer.run(env)
+        event_log = root / "health-events"
+        with event_log.open("w") as output:
+            capture = subprocess.Popen([*docker, "events", "--since", "5s", "--filter", "type=container",
+                                        "--format", "{{json .}}"], stdout=output)
+            try:
+                writer.run(env)
+            finally:
+                capture.terminate()
+                capture.wait(timeout=5)
     assert events == ["stage", "backend", "promote", "live"]
     state = pair.read(journal)
     assert state["phase"] == "committed" and state["candidate"]["web"] == candidate["web"]
@@ -133,6 +147,11 @@ def rehearse_owner_update(root, journal, approvals, docker, image, ref, commit, 
     app, caddy = json.loads(real_command([*docker, "inspect", app_name, caddy_name]))
     assert app["RestartCount"] == 1 and caddy["RestartCount"] == 0
     assert app["State"]["StartedAt"] < caddy["State"]["StartedAt"]
+    observed = [json.loads(line) for line in event_log.read_text().splitlines()]
+    def event_time(container, action):
+        return min(event["timeNano"] for event in observed
+                   if event["Actor"]["ID"] == container["Id"] and event["Action"] == action)
+    assert event_time(app, "health_status: healthy") <= event_time(caddy, "start")
     namespaces = [real_command([*docker, "exec", item["Id"], "readlink", "/proc/self/ns/net"]) for item in (app,caddy)]
     assert namespaces[0] == namespaces[1]
     print("Recovered from recreating with prior web; Caddy joined the healthy restarted App namespace", flush=True)

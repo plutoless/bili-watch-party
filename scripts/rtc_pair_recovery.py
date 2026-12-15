@@ -242,7 +242,8 @@ class ComposePair:
         # Read inside each container so the deploy user needs no access to host PID namespaces.
         app_ns = self.run("exec", app_id, "readlink", "/proc/self/ns/net").strip()
         require(re.fullmatch(rb"net:\[[0-9]+\]", app_ns) and
-                self.run("exec", caddy["Id"], "readlink", "/proc/self/ns/net").strip() == app_ns,
+                self.run("exec", caddy["Id"], "readlink", "/proc/self/ns/net").strip() == app_ns and
+                self.run("exec", app_id, "readlink", "/proc/self/ns/net").strip() == app_ns,
                 "Caddy is outside the serving App network namespace")
         override = json.dumps({"services": {"caddy": {"network_mode": mode}}}).encode()
         matches = set()
