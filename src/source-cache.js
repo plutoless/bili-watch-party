@@ -68,17 +68,18 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     SELECT 1 FROM room_sources r JOIN paired_rooms room ON room.id = r.roomId
     LEFT JOIN paired_room_terminals t ON t.roomId = r.roomId
     LEFT JOIN parked_rooms p ON p.roomId = r.roomId
-    WHERE r.sourceId = ? AND (
+    WHERE r.sourceId = $sourceId AND (
       EXISTS (SELECT 1 FROM source_readers h WHERE h.roomId = r.roomId)
       OR t.outcome IN ('ending','end-unconfirmed')
       OR (t.outcome IS NULL AND room.status != 'expired'
-        AND (room.firstPlaybackUntil IS NULL OR room.firstPlaybackUntil > ?)
-        AND (p.stoppedAt IS NULL OR p.stoppedAt > ?))
+        AND ($reuseAt IS NULL OR room.firstPlaybackUntil IS NULL OR room.firstPlaybackUntil > $reuseAt)
+        AND (p.stoppedAt IS NULL OR p.stoppedAt > $parkedAfter))
     ) LIMIT 1`);
   const pending = db.prepare("SELECT 1 FROM paired_rooms WHERE bvid = ? AND part = ? AND status IN ('queued','downloading','preparing') LIMIT 1");
-  function needsFile(entry) {
-    const time = now();
-    return Boolean(clients.get(entry.id, time, time - resumeWindowMs));
+  // Cleanup respects recorded Room state through an in-flight sweep. New
+  // acquisitions also check the first-playback deadline between sweeps.
+  function needsFile(entry, reuseAt = null) {
+    return Boolean(clients.get({ sourceId: entry.id, reuseAt, parkedAfter: now() - resumeWindowMs }));
   }
   const withinRetention = entry => entry.latestEnd !== null && now() < resumeDeadline(entry.latestEnd);
   const busy = entry => upgrades.has(entry.id) || restorations.has(entry.id) || [...acquisitions.values()].includes(entry.id) ||
@@ -220,7 +221,7 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
       if (withinRetention(current) || busy(entry)) return;
       // A fallback import can produce another generation of the same BV/part.
       // All its Rooms share the remote retention deadline.
-      if (candidates.all(entry.bvid, entry.part).some(needsFile)) return;
+      if (candidates.all(entry.bvid, entry.part).some(other => needsFile(other))) return;
       retiring.run(entry.id);
     }
     await store.remove(objectKey(entry), signal);
@@ -292,7 +293,8 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     return job;
   }
   function reusableSources(room) {
-    return candidates.all(room.bvid, room.part).filter(entry => withinRetention(entry) || needsFile(entry));
+    const reuseAt = now();
+    return candidates.all(room.bvid, room.part).filter(entry => withinRetention(entry) || needsFile(entry, reuseAt));
   }
 
   function verifiedPath(entry) {
