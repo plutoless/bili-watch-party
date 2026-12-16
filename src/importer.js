@@ -104,19 +104,18 @@ async function probePreparedSource(path, duration, signal, { ffprobe = 'ffprobe'
 export const probeLegacySource = (path, duration, signal, options) =>
   probePreparedSource(path, duration, signal, { ...options, legacy: true });
 
-const rateMatches = rate => ['25', '25/1', '30', '30/1', '29.970', '29.97', '30000/1001'].includes(String(rate));
+export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffprobe = 'ffprobe', env, supports25Fps = false } = {}) {
+  const rates = supports25Fps ? ['25/1', '30/1', '30000/1001'] : ['30/1', '30000/1001'];
+  const importProfile = { width: 852, height: 480, videoCodec: 'h264', rates, sampleAspects: ['1:1', '640:639'] };
 
-const importProfile = { width: 852, height: 480, videoCodec: 'h264',
-  rates: ['25/1', '30/1', '30000/1001'], sampleAspects: ['1:1', '640:639'] };
+  function videoPriority(track) {
+    const avc = track.codecs?.startsWith('avc1.');
+    const rate = String(track.frameRate ?? track.frame_rate).replace(/^(\d+)$/, '$1/1').replace(/^29\.970?$/, '30000/1001');
+    if (avc && track.width === 852 && track.height === 480 && rates.includes(rate)) return 0;
+    if (track.id <= 32) return avc ? 1 : 2;
+    return 3;
+  }
 
-function videoPriority(track) {
-  const avc = track.codecs?.startsWith('avc1.');
-  if (avc && track.width === 852 && track.height === 480 && rateMatches(track.frameRate ?? track.frame_rate)) return 0;
-  if (track.id <= 32) return avc ? 1 : 2;
-  return 3;
-}
-
-export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffprobe = 'ffprobe', env } = {}) {
   async function upstream(url, options, signal, timeout) {
     try {
       return await request(url, {
@@ -352,5 +351,5 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     }
     throw failure ?? new ImportError('missing-tracks');
   }
-  return Object.assign(importVideo, { prepareCached });
+  return Object.assign(importVideo, { prepareCached, supports25Fps });
 }

@@ -29,7 +29,7 @@ const sourceIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const objectKey = entry => `bwp/private-sources/v1/${entry.bvid}/${entry.part}/${entry.id}.mp4`;
 const matches = (actual, entry) => actual.size === entry.size && actual.digest === entry.digest;
 
-export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLegacy, prepareCached) {
+export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLegacy, prepareCached, supports25Fps) {
   const localIdentities = new Map();
   const localReads = new Map();
   const restorations = new Map();
@@ -53,17 +53,24 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     );
     CREATE INDEX IF NOT EXISTS source_reader_rooms ON source_readers(roomId);
   `);
-  if (!db.prepare('PRAGMA table_info(private_sources)').all().some(column => column.name === 'prepared')) {
-    db.exec('ALTER TABLE private_sources ADD COLUMN prepared INTEGER NOT NULL DEFAULT 0');
+  // Older apps read only "prepared". Sources admitted by the wider profile must
+  // still go through their existing local preparation path after a downgrade.
+  const columns = db.prepare('PRAGMA table_info(private_sources)').all().map(column => column.name);
+  for (const column of ['prepared', 'prepared_25']) {
+    if (!columns.includes(column)) db.exec(`ALTER TABLE private_sources ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`);
   }
-  const markPrepared = db.prepare('UPDATE private_sources SET prepared = 1 WHERE id = ?');
+  const preparedColumn = supports25Fps ? 'prepared_25' : 'prepared';
+  const preparedValue = supports25Fps ? 'max(prepared, prepared_25)' : 'prepared';
+  const sourceFields = `id,bvid,part,title,partTitle,duration,size,digest,latestEnd,destination,backup,deleting,
+    ${preparedValue} AS prepared`;
+  const markPrepared = db.prepare(`UPDATE private_sources SET ${preparedColumn} = 1 WHERE id = ?`);
   const upgradeRefs = db.prepare(`UPDATE room_sources SET sourceId = ? WHERE sourceId = ?
     AND NOT EXISTS (SELECT 1 FROM source_readers WHERE roomId = room_sources.roomId)`);
   const upgrades = new Map();
-  const insert = db.prepare('INSERT INTO private_sources (id,bvid,part,title,partTitle,duration,size,digest,latestEnd,prepared) VALUES (?,?,?,?,?,?,?,?,?,?)');
+  const insert = db.prepare(`INSERT INTO private_sources (id,bvid,part,title,partTitle,duration,size,digest,latestEnd,${preparedColumn}) VALUES (?,?,?,?,?,?,?,?,?,?)`);
   const attach = db.prepare('INSERT INTO room_sources VALUES (?,?)');
   const forRoom = db.prepare('SELECT sourceId FROM room_sources WHERE roomId = ?');
-  const candidates = db.prepare('SELECT * FROM private_sources WHERE bvid = ? AND part = ? AND deleting = 0 ORDER BY prepared DESC, rowid DESC');
+  const candidates = db.prepare(`SELECT ${sourceFields} FROM private_sources WHERE bvid = ? AND part = ? AND deleting = 0 ORDER BY prepared DESC, rowid DESC`);
   const clients = db.prepare(`
     SELECT 1 FROM room_sources r JOIN paired_rooms room ON room.id = r.roomId
     LEFT JOIN paired_room_terminals t ON t.roomId = r.roomId
@@ -86,7 +93,7 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
   const release = db.prepare('DELETE FROM source_readers WHERE token = ? AND roomId = ?');
   const setDigest = db.prepare('UPDATE private_sources SET size = ?, digest = ? WHERE id = ?');
   const entries = db.prepare('SELECT * FROM private_sources ORDER BY rowid');
-  const get = db.prepare('SELECT * FROM private_sources WHERE id = ?');
+  const get = db.prepare(`SELECT ${sourceFields} FROM private_sources WHERE id = ?`);
   const bindStore = db.prepare('UPDATE private_sources SET destination = ? WHERE id = ?');
   const backupState = db.prepare('UPDATE private_sources SET backup = ? WHERE id = ?');
   const retiring = db.prepare('UPDATE private_sources SET deleting = 1 WHERE id = ?');

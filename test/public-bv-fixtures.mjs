@@ -13,7 +13,7 @@ export const mediaCases = [
   ['p3', '852x480', '30'], ['hevc', '640x360', '25'], ['full-hd', '1920x1080', '60000/1001'], ['rotated', '640x360', '25'], ['variable', '852x480', '30'],
 ];
 
-export function publicTracks(directory, [name, size, rate], duration = name === 'native-rounded' ? 1.034 : 1) {
+export function publicTracks(directory, [name, size, rate], duration = name === 'native-rounded' ? 1.034 : 1, supports25Fps = true) {
   const file = part => join(directory, part);
   const ffmpeg = args => execFileSync('ffmpeg', ['-nostdin', '-v', 'error', '-y', ...args]);
   const corners = ['red', 'lime', 'blue', 'yellow'].map((color, index) =>
@@ -38,7 +38,7 @@ export function publicTracks(directory, [name, size, rate], duration = name === 
     height: Number(size.split('x')[1]), baseUrl: base + 'selected-video' };
   const audio = { id: 30280, codecs: 'mp4a.40.2', bandwidth: 128000, baseUrl: base + 'selected-audio' };
   const downloads = [];
-  const importer = createImporter({ fetch: async url => {
+  const importer = createImporter({ supports25Fps, fetch: async url => {
     if (url.pathname === '/x/web-interface/view') return Response.json({ code: 0, data: { title: name,
       pages: [{ page: 1, cid: 10, duration: 5 }, { page: 2, cid: 20, duration }] } });
     if (url.pathname === '/x/player/playurl') {
@@ -56,9 +56,9 @@ export function publicTracks(directory, [name, size, rate], duration = name === 
   return { importer, downloads };
 }
 
-export async function syntheticImport(directory, row) {
+export async function syntheticImport(directory, row, supports25Fps = true) {
   const [name, size] = row;
-  const { importer, downloads } = publicTracks(directory, row);
+  const { importer, downloads } = publicTracks(directory, row, undefined, supports25Fps);
   const output = join(directory, 'output.mp4');
   const duration = await importer({ source: { bvid: 'BV1TDyazeEuY', part: 2 }, workDir: directory,
     output, update() {}, signal: new AbortController().signal });

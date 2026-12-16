@@ -209,7 +209,7 @@ try {
     const dir = await mkdtemp(join(directory, 'part-'));
     try {
       const began = performance.now();
-      const { output } = await syntheticImport(dir, row);
+      const { output } = await syntheticImport(dir, row, runtime.supports25Fps);
       const imported = performance.now();
       await preparePlayback(output, 0);
       const primed = performance.now();

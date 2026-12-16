@@ -72,3 +72,23 @@ test('two pre-upgrade Rooms prepare one cached portrait rendition, including acr
   assert.equal((await rooms.pairedSource(ids[0], 1)).path, converted[0].path);
   assert.deepEqual(await readdir(join(dir, 'paired/work')), []);
 });
+
+test('switching to a publisher without 25 fps re-prepares the complete cached source locally', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'bv-publisher-change-'));
+  const { importer } = publicTracks(dir, ['broadcast', '852x480', '25']);
+  const source = { bvid: 'BV1TDyazeEuY', part: 2 };
+  let rooms = openRooms(dir, importer, { now: Date.now });
+  t.after(async () => { await rooms.close(); await rm(dir, { recursive: true, force: true }); });
+  const id = rooms.submit(source, randomUUID()).room.id;
+  for (let i = 0; rooms.getPaired(id).status !== 'ready'; i++) {
+    assert.ok(i < 200);
+    await delay(10);
+  }
+  const rate = path => execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'v:0',
+    '-show_entries', 'stream=r_frame_rate', '-of', 'csv=p=0', path], { encoding: 'utf8' }).trim();
+  assert.equal(rate((await rooms.pairedSource(id, 1)).path), '25/1');
+  await rooms.close();
+  rooms = openRooms(dir, createImporter({ supports25Fps: false,
+    fetch() { throw new Error('upstream unavailable'); } }), { now: Date.now });
+  assert.equal(rate((await rooms.pairedSource(id, 1)).path), '30/1');
+});

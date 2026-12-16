@@ -18,6 +18,7 @@ const require = createRequire(import.meta.url);
 const hash = /^[0-9a-f]{64}$/;
 const bundleDirectory = '/opt/bili-rtc';
 const manifestName = 'runtime.json';
+const direct25FpsManifest = 'eaf9223068a1cfd387626412acae617a745d1ac773fe406faee02088850bfe6b';
 // These exact manifests pin publishers qualified for FD6 control and terminal receipts.
 const playbackReceiptManifests = new Set([
   'c3b5eaac194d59927799a6a71d871d47d1b57fdd90d0be577560cb01ea4f28c2',
@@ -26,7 +27,7 @@ const playbackReceiptManifests = new Set([
   '5fbf4e31ac6d9e57511ba8daf7bedd327a8f9631b531bd7ba91acd2dc4322437',
   'b424c6850e3367483b3c2915d5d5c3a115a1b20ccdb2e63a851e387990a23975',
   '212318366773d69ff4fd33baaeaa49450f639d5c7f6b5958c30e335c72d18cab',
-  'eaf9223068a1cfd387626412acae617a745d1ac773fe406faee02088850bfe6b',
+  direct25FpsManifest,
 ]);
 const required = ['profile.mjs', 'clock-binding.node', 'reader', 'publisher'];
 const immutable = stat => (stat.mode & 0o222) === 0;
@@ -161,7 +162,7 @@ export async function loadPackagedRtcRuntime(env, {
     const supportsDuration = seconds => Number.isFinite(seconds) && seconds > 0 &&
       (renewable || Math.ceil(seconds * 1000) <= profile.maxDurationMs);
     return {
-      clockNow, close, supportsDuration,
+      clockNow, close, supportsDuration, supports25Fps: manifestDigest === direct25FpsManifest,
       acquirePublisher({ scope, duration, generation, isCurrent }) {
         if (closing) throw new Error('Owned RTC runtime is closing');
         if (!supportsDuration(duration)) {
