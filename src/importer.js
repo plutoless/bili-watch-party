@@ -454,7 +454,8 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
           const copy = (!cachedSD || shortEdge >= 720) && await directVideo(video[0], movie, signal);
           single = { video: video[0], audio: audio[0], copy };
           progressiveSDOnly = shortEdge > 0 && shortEdge <= 480 &&
-            Number.isInteger(data.quality) && data.quality > 0 && data.quality <= 32;
+            Number.isInteger(data.quality) && data.quality > 0 && data.quality <= 32 &&
+            (copy || await sdPicture(movie, video[0]));
           if (single.copy && Math.min(single.video.width, single.video.height) >= 720) return await prepareSingle();
         }
       } catch (error) {
