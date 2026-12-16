@@ -28,7 +28,7 @@ for (const row of [...mediaCases.filter(([name]) => ['hd', 'standard', 'portrait
   });
 }
 
-test('a source exceeding the opening relay packet bound uses the compatible conversion', async t => {
+test('a large opening keyframe retains native picture and sound packets', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'bv-opening-packet-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   await syntheticImport(dir, ['oversized-opening', '1280x720', '24'], true, true);

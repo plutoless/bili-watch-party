@@ -88,7 +88,7 @@ export async function syntheticImport(directory, row, supports25Fps = true, nati
     assert.ok(converted.every((pts, i) => Math.abs(pts - i / 30) < 0.000001), 'converted CFR timeline');
   }
   if (name === 'p3') assert.equal(picture.color_primaries, 'bt709');
-  const direct = nativeVideo && ['fragmented', 'film', 'film-23976', 'hd', 'standard', 'portrait', 'variable'].includes(name);
+  const direct = nativeVideo && ['oversized-opening', 'fragmented', 'film', 'film-23976', 'hd', 'standard', 'portrait', 'variable'].includes(name);
   assert.deepEqual([picture.width, picture.height], direct ? size.split('x').map(Number) : [852, 480], name);
   const direct25 = supports25Fps && name === 'broadcast';
   assert.ok(direct || (direct25 ? ['25/1'] : ['30/1', '30000/1001']).includes(picture.r_frame_rate), name + ' rate ' + picture.r_frame_rate);

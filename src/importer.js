@@ -7,7 +7,7 @@ import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 
 import { knownProperty, nativeGeometry, needsColorConversion, videoMismatch } from './decoded-video.js';
-import { maxOpeningPayloadBytes } from './opening-reader-frame.js';
+import { maxOpeningVideoBytes } from './opening-reader-frame.js';
 
 const run = promisify(execFile);
 const bilibiliApi = 'https://api.bilibili.com';
@@ -271,13 +271,12 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
           format = properties;
         }
         if (!(video.duration_ts > previous)) return false;
-        // The scoped opening relay carries at most six Annex B records of 128 KiB.
         // Measure the converted packet sizes because MP4 sample sizes omit parameter sets.
         const opening = await run(ffmpeg, ['-nostdin', '-v', 'error', ...input(path), '-map', '0:v:0',
           '-frames:v', '6', '-c:v', 'copy', '-bsf:v', 'h264_mp4toannexb', '-f', 'framecrc', '-'],
         { env, signal, timeout: 30_000 });
         const sizes = opening.stdout.split('\n').filter(row => row.startsWith('0,')).map(row => Number(row.split(',')[4]));
-        return !opening.stderr && sizes.length >= 2 && sizes.every(size => size > 0 && size <= maxOpeningPayloadBytes);
+        return !opening.stderr && sizes.length >= 2 && sizes.every(size => size > 0 && size <= maxOpeningVideoBytes);
       } catch (error) {
         signal.throwIfAborted();
         if (error.code === 'ENOENT') throw error;

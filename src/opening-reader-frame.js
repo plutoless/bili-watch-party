@@ -1,6 +1,10 @@
 import { once } from 'node:events';
 
-export const maxOpeningPayloadBytes = 128 * 1024;
+// At most six records are held for opening. The native relay checks the same
+// per-track limits before allocating from its wire header.
+export const maxOpeningVideoBytes = 2 * 1024 * 1024;
+export const maxOpeningAudioBytes = 128 * 1024;
+export const openingPayloadLimit = kind => kind === 'V' ? maxOpeningVideoBytes : maxOpeningAudioBytes;
 export const defaultOpeningRecords = 4;
 export const extendedOpeningRecords = 6;
 export const validOpeningRecordCount = count => count === defaultOpeningRecords || count === extendedOpeningRecords;
@@ -35,7 +39,7 @@ export async function readOpeningRecord(stream, signal) {
   const kind = String.fromCharCode(header[0]);
   const size = header.readUInt32LE(4);
   if (kind === 'E' && header.subarray(1).every(byte => byte === 0)) return null;
-  if (!['V', 'A'].includes(kind) || size === 0 || size > maxOpeningPayloadBytes) {
+  if (!['V', 'A'].includes(kind) || size === 0 || size > openingPayloadLimit(kind)) {
     throw new Error('Invalid opening reader record');
   }
   const pts = Number(header.readBigInt64LE(8));

@@ -38,7 +38,7 @@ func validNativeFrame(f frame) bool {
 		if f.color != nil {
 			return rawOpeningTrial && f.color.allowed() && len(f.payload) == f.color.bytes()
 		}
-		return len(f.payload) >= 4 && len(f.payload) <= maxPayload
+		return len(f.payload) >= 4 && len(f.payload) <= maxVideoPayload
 	case 'A':
 		return len(f.payload) == nativePCMBytes
 	default:
