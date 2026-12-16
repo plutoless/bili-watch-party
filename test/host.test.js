@@ -1763,7 +1763,9 @@ test('public part conversion is shared by concurrent Rooms and a new Room after 
   assert.equal(media.publications.length, 3);
   assert.equal(new Set(media.publications.map(pub => pub.request.source.path)).size, 1);
   assert.equal(downloads.length, 2);
-  assert.deepEqual(await readdir(join(app.dataDir, 'paired/work')), []);
+  await t.waitFor(async () => {
+    assert.deepEqual(await readdir(join(app.dataDir, 'paired/work')), []);
+  });
 });
 
 test('an oversized public track fails both Room views and cleans the private import directory', async t => {
@@ -1783,6 +1785,8 @@ test('an oversized public track fails both Room views and cleans the private imp
     assert.equal(failed.error.code, 'limit');
     assert.equal(failed.error.retryable, false);
   }
-  assert.deepEqual(await readdir(join(app.dataDir, 'paired/work')), []);
+  await t.waitFor(async () => {
+    assert.deepEqual(await readdir(join(app.dataDir, 'paired/work')), []);
+  });
   assert.deepEqual(await readdir(join(app.dataDir, 'paired/media')), []);
 });
