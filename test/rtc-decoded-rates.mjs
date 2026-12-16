@@ -93,14 +93,15 @@ async function preparePlayback(mediaPath, startPosition, expected, duration = 1)
     await publication.retire();
   }
 }
-async function checkControls(mediaPath, duration = 1, checkpoints) {
-  const roomId = randomUUID();
+async function withReleasedWitness(mediaPath, duration, { roomId, startPosition = 0, park, onSource }, check) {
   // An actual Room waits for both receivers. Here the existing witness observes
   // accepted warm and marked hold pictures plus silence before issuing Release.
-  const observed = witness = { ready: Promise.withResolvers(), pictures: new Set(), source: new Set() };
+  const observed = witness = { ready: Promise.withResolvers(), pictures: new Set(), source: new Set(), onSource };
   observed.ready.promise.catch(() => {});
-  const publication = media.prepare({ roomId, attempt: 1, revision: randomUUID(),
+  const publication = media.prepare({ roomId, attempt: startPosition ? 2 : 1, revision: randomUUID(), startPosition,
     source: { path: mediaPath, duration }, isCurrent: () => true, onLoss: observed.ready.reject });
+  let savePosition = false;
+  let receipt;
   try {
     stage = 'witness preparation';
     await publication.prepared;
@@ -108,6 +109,23 @@ async function checkControls(mediaPath, duration = 1, checkpoints) {
     await observed.ready.promise;
     stage = 'witness opening';
     assert.equal(await publication.release(() => true, () => true), true, 'FD6 opening Release');
+    await check(publication, observed);
+    savePosition = park === true;
+  } finally {
+    witness = undefined;
+    receipt = await publication.retire(savePosition);
+    if (savePosition) {
+      assert.equal(receipt.publication, publication.id);
+      assert.ok(Number.isFinite(receipt.position) && receipt.position > 0 && receipt.position < duration);
+    } else {
+      assert.equal(receipt, true, 'FD6 retire at ' + stage);
+    }
+  }
+  return { roomId, position: receipt.position };
+}
+async function checkControls(mediaPath, duration = 1, checkpoints) {
+  const roomId = randomUUID();
+  return withReleasedWitness(mediaPath, duration, { roomId, park: checkpoints?.park }, async (publication, observed) => {
     // Observe actual SDK submissions on both sides of the seek. An early
     // terminal receipt ends the wait immediately and preserves the failure.
     async function watchThrough(pts) {
@@ -150,18 +168,33 @@ async function checkControls(mediaPath, duration = 1, checkpoints) {
       }
     }
     if (checkpoints) await watchThrough(checkpoints.afterSeekUs);
+    if (checkpoints?.park) return;
     stage = 'terminal';
     const terminal = await publication.controls.completion;
     assert.equal(terminal.outcome, 'finished');
     assert.equal(terminal.seek.action, 'seek');
     assert.deepEqual(observed.source, new Set(['V', 'A']));
-  } finally {
-    witness = undefined;
-    const retired = await publication.retire();
-    if (!retired) console.log('Witness retirement did not confirm cleanup at', stage);
-    assert.equal(retired, true, 'FD6 retire');
-  }
+  });
 }
+
+async function checkResumedAudio(path, duration, saved) {
+  const start = Math.round(saved.position * 48000);
+  const pcm = execFileSync('ffmpeg', ['-v', 'error', '-i', path, '-map', '0:a', '-af',
+    `aresample=48000:osf=s16:ochl=mono,atrim=start_sample=${start}:end_sample=${start + 480}`, '-f', 's16le', '-']);
+  assert.equal(pcm.length, 960);
+  const first = new Map(), last = new Map();
+  await withReleasedWitness(path, duration, { roomId: saved.roomId, startPosition: saved.position, onSource(row) {
+    if (!first.has(row.track)) first.set(row.track, row);
+    last.set(row.track, row);
+  } }, async publication => {
+    assert.equal((await publication.controls.completion).outcome, 'finished');
+    assert.equal(first.get('A')?.sample, start);
+    assert.equal(first.get('A').hash, createHash('sha256').update(pcm).digest('hex'));
+    for (const track of ['A', 'V']) assert.ok(last.get(track).pts > first.get(track).pts);
+  });
+  console.log('Resume from acknowledged sample', start, 'matched sequential PCM and advanced both tracks through Finish');
+}
+
 async function check(rate, secondPTS) {
   stage = 'profile ' + rate;
   const mediaPath = join(directory, rate.replace('/', '-') + '.mp4');
@@ -245,26 +278,27 @@ try {
     const still = join(directory, 'one-second.mp4');
     execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=blue:s=852x480:r=30',
       '-t', '1', '-c:v', 'libx264', '-threads:v', '1', '-bf', '0', still]);
-    // Reuse the offline control witness with the same packet timing as
-    // the decoder regression. The seek to 28.9 s crosses the third step.
+    function steppedSource(name, rate, duration, timestamp, codecOptions = []) {
+      const path = join(directory, name);
+      execFileSync('ffmpeg', ['-v', 'error', '-stream_loop', '-1', '-i', join(directory, '30-1.mp4'),
+        '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=' + rate, '-t', String(duration), '-map', '0:v', '-map', '1:a',
+        '-c:v', 'copy', '-c:a', 'aac', ...codecOptions, '-bsf:a', 'setts=ts=' + timestamp, path]);
+      return path;
+    }
     stage = '44.1 kHz packet timestamp steps';
-    const stepped = join(directory, 'stepped.mp4');
-    execFileSync('ffmpeg', ['-v', 'error', '-stream_loop', '-1', '-i', join(directory, '30-1.mp4'),
-      '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=44100', '-t', '29.4', '-map', '0:v', '-map', '1:a',
-      '-c:v', 'copy', '-c:a', 'aac', '-bsf:a', 'setts=ts=PTS+floor((N+249)/500)', stepped]);
+    const stepped = steppedSource('stepped.mp4', 44100, 29.4, 'PTS+floor((N+249)/500)');
     // Staging two PCM blocks crosses the first timestamp step inside the
     // sealed executable, including a positioned opening exactly in the gap.
     await preparePlayback(stepped, 278623 / 48000, undefined, 29.4);
     await checkControls(stepped, 29.4, { beforePauseUs: 17_500_000, afterSeekUs: 29_150_000 });
     console.log('Stepped 44.1 kHz: SDK audio/video past 17.5 s, pause, seek to 28.9 s, continue past 29.15 s, Finish and Retire');
     stage = '48 kHz packet timestamp step';
-    const stepped48 = join(directory, 'stepped-48k.mp4');
-    execFileSync('ffmpeg', ['-v', 'error', '-stream_loop', '-1', '-i', join(directory, '30-1.mp4'),
-      '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', '4.002', '-map', '0:v', '-map', '1:a',
-      '-c:v', 'copy', '-c:a', 'aac', '-bsf:a', 'setts=ts=PTS+48*gte(N\\,100)', stepped48]);
+    const stepped48 = steppedSource('stepped-48k.mp4', 48000, 4.002,
+      'PTS+3*gte(N\\,2)+48*gte(N\\,100)', ['-aac_pns', '0']);
     await preparePlayback(stepped48, 99 * 1024 / 48000, undefined, 4.002);
-    await checkControls(stepped48, 4.002, { beforePauseUs: 2_500_000, afterSeekUs: 3_750_000 });
-    console.log('Stepped 48 kHz: positioned opening at sample 101376, SDK A/V past 2.5 s, pause, seek to 3.502 s, continue past 3.75 s, Finish and Retire');
+    const saved = await checkControls(stepped48, 4.002, { beforePauseUs: 2_500_000, afterSeekUs: 3_600_000, park: true });
+    stage = 'Resume from acknowledged position';
+    await checkResumedAudio(stepped48, 4.002, saved);
     for (const duration of [1002, 2004]) {
       stage = 'long source ' + duration;
       const path = join(directory, 'long.mp4');

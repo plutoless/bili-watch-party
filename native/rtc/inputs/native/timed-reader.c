@@ -75,9 +75,14 @@ static int emit_audio(const AVFrame *decoded) {
             check(AVERROR_INVALIDDATA, "missing decoded audio timestamp");
         AVRational input_clock = {1, decoder->sample_rate};
         int64_t at = av_rescale_q(decoded->best_effort_timestamp, audio->time_base, input_clock);
-        if (next_input_sample != AV_NOPTS_VALUE && at != next_input_sample)
-            check(AVERROR_INVALIDDATA, "mid-track discontinuity outside this scratch fixture");
-        next_input_sample = at + decoded->nb_samples;
+        // Match the publisher's quarter-block envelope, in source samples.
+        // Advance the reference by the decoded length even across a PTS step.
+        int64_t tolerance = av_rescale_q_rnd(120, sample_clock, input_clock, AV_ROUND_DOWN);
+        if (next_input_sample == AV_NOPTS_VALUE) next_input_sample = at;
+        if (at < av_sat_sub64(next_input_sample, tolerance) || at > av_sat_add64(next_input_sample, tolerance) ||
+            next_input_sample > INT64_MAX - decoded->nb_samples)
+            check(AVERROR_INVALIDDATA, "discontinuous decoded AAC samples");
+        next_input_sample += decoded->nb_samples;
         if (next_sample == AV_NOPTS_VALUE)
             next_sample = av_rescale_q(decoded->best_effort_timestamp, audio->time_base, sample_clock)
                         - av_rescale_q(origin_us, AV_TIME_BASE_Q, sample_clock);

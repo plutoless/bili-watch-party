@@ -43,13 +43,7 @@ func checkAudioSteps(t *testing.T, duration string, starts []int64, steps []int)
 	regular := filepath.Join(t.TempDir(), "regular.m4a")
 	ffmpegFixture(t, "-f", "lavfi", "-i", "sine=f=440:r=44100:d="+duration, "-c:a", "aac", regular)
 	for _, start := range starts {
-		// Match the indexed preroll and decode the reference without reblocking.
-		args := []string{"-copyts"}
-		if start != 0 {
-			args = append(args, "-seek_timestamp", "1", "-ss", fmt.Sprintf("%.6f", float64(start)/48000-2), "-noaccurate_seek")
-		}
-		filter := fmt.Sprintf("aresample=48000:osf=s16:ochl=mono,asettb=1/48000,atrim=start_pts=%d", start)
-		want := ffmpegFixture(t, append(args, "-i", regular, "-af", filter, "-f", "s16le", "-")...)
+		want := indexedReference(t, regular, start)
 		for _, step := range steps {
 			t.Run(fmt.Sprintf("start_%d/step_%d", start, step), func(t *testing.T) {
 				path := filepath.Join(t.TempDir(), "source.m4a")
@@ -60,6 +54,18 @@ func checkAudioSteps(t *testing.T, duration string, starts []int64, steps []int)
 			})
 		}
 	}
+}
+
+// An indexed AAC decoder can restart perceptual noise substitution with a
+// different noise sequence. Give the regular reference the same decoder entry.
+func indexedReference(t *testing.T, path string, start int64) []byte {
+	t.Helper()
+	args := []string{"-copyts"}
+	if start > 2*48000 {
+		args = append(args, "-seek_timestamp", "1", "-ss", fmt.Sprintf("%.6f", float64(start)/48000-2), "-noaccurate_seek")
+	}
+	filter := fmt.Sprintf("aresample=48000:osf=s16:ochl=mono,asettb=1/48000,atrim=start_pts=%d", start)
+	return ffmpegFixture(t, append(args, "-i", path, "-af", filter, "-f", "s16le", "-")...)
 }
 
 func checkDecodedPCM(t *testing.T, path string, start int64, want []byte) {
@@ -105,6 +111,44 @@ func checkDecodedPCM(t *testing.T, path string, start int64, want []byte) {
 	t.Logf("%d full blocks, %d final samples, reference PCM SHA-256 %s", n/960, last.count, digest(want))
 }
 
+func TestAudioContinuityOpeningReader(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "opening.mp4")
+	ffmpegFixture(t, "-f", "lavfi", "-i", "color=blue:s=852x480:r=30:d=1", "-f", "lavfi", "-i", "sine=r=48000:d=1",
+		"-c:v", "libx264", "-bf", "0", "-threads:v", "1", "-c:a", "aac", base)
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reference []byte
+	for _, step := range []int{0, 48, -48, 480, -480} {
+		path := filepath.Join(t.TempDir(), "remux.mp4")
+		ffmpegFixture(t, "-i", base, "-c", "copy", "-bsf:a", fmt.Sprintf("setts=ts=PTS+%d*gte(N\\,2)", step), path)
+		f, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(filepath.Join(filepath.Dir(exe), "reader"))
+		cmd.ExtraFiles = []*os.File{f}
+		cmd.Stdin = bytes.NewBufferString("NNNNNN")
+		out, err := cmd.Output()
+		f.Close()
+		if step == 480 || step == -480 {
+			if err == nil {
+				t.Errorf("opening reader admitted %+d samples", step)
+			}
+			continue
+		}
+		if err != nil || len(out) == 0 {
+			t.Fatalf("opening step %+d: %v, %d bytes", step, err, len(out))
+		}
+		if step == 0 {
+			reference = out
+		} else if !bytes.Equal(out, reference) {
+			t.Errorf("step %+d changed opening records", step)
+		}
+	}
+}
+
 func TestAudioContinuityPacketStep(t *testing.T) {
 	base := filepath.Join(t.TempDir(), "regular.m4a")
 	ffmpegFixture(t, "-f", "lavfi", "-i", "sine=f=440:r=48000:d=4.002", "-c:a", "aac", base)
@@ -133,6 +177,20 @@ func TestAudioContinuityPacketStepSeek(t *testing.T) {
 		for _, start := range []int64{boundary - 1, boundary, boundary + 1, boundary + 1000, 5 * 48000} {
 			t.Run(fmt.Sprintf("step_%d/start_%d", step, start), func(t *testing.T) {
 				checkDecodedPCM(t, path, start, want[start*2:])
+			})
+		}
+	}
+}
+
+func TestAudioContinuitySeekWithPerceptualNoise(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "regular.m4a")
+	ffmpegFixture(t, "-f", "lavfi", "-i", "sine=f=440:r=48000:d=7.002", "-c:a", "aac", base)
+	for _, step := range []int{-48, 48} {
+		path := filepath.Join(t.TempDir(), "stepped.m4a")
+		ffmpegFixture(t, "-i", base, "-c", "copy", "-bsf:a", fmt.Sprintf("setts=ts=PTS+%d*gte(N\\,100)", step), path)
+		for _, start := range []int64{72000, 101376, 240000} {
+			t.Run(fmt.Sprintf("step_%d/start_%d", step, start), func(t *testing.T) {
+				checkDecodedPCM(t, path, start, indexedReference(t, base, start))
 			})
 		}
 	}
@@ -192,7 +250,7 @@ func checkDamagedAudio(t *testing.T, path string) {
 func TestAudioContinuityDamagedAAC(t *testing.T) {
 	base := filepath.Join(t.TempDir(), "regular.m4a")
 	ffmpegFixture(t, "-f", "lavfi", "-i", "sine=f=440:r=48000:d=6", "-c:a", "aac", base)
-	for _, change := range []string{"setts=ts=PTS+N", "setts=ts=PTS-N", "noise=drop=eq(n\\,100)"} {
+	for _, change := range []string{"setts=ts=PTS+max(0\\,N-99)", "setts=ts=PTS-max(0\\,N-99)", "noise=drop=eq(n\\,100)"} {
 		t.Run(change, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "damaged.m4a")
 			ffmpegFixture(t, "-i", base, "-c", "copy", "-bsf:a", change, path)
