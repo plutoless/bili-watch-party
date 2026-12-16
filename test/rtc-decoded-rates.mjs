@@ -7,7 +7,8 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { coldSteppedImport, makeSteppedMovie, mediaCases, syntheticImport } from './public-bv-fixtures.mjs';
+import { coldSteppedImport, largeOpeningMovie, makeSteppedMovie, mediaCases, syntheticImport } from './public-bv-fixtures.mjs';
+import { createImporter } from '../src/importer.js';
 import { withPublisherInput } from '../src/publisher-input.js';
 import { configuredAgoraRtc } from '../src/agora-rtc.js';
 import { createRtcMedia } from '../src/rtc-media.js';
@@ -152,7 +153,7 @@ async function checkControls(mediaPath, duration = 1, checkpoints) {
     }
     if (checkpoints) await watchThrough(checkpoints.beforePauseUs);
     for (const [action, playing] of [['pause', false], ['seek', false], ['play', true]]) {
-      const operation = { action, playing, roomId, publication: publication.id, position: duration - 0.5 };
+      const operation = { action, playing, roomId, publication: publication.id, position: checkpoints?.seekPosition ?? duration - 0.5 };
       stage = action;
       const result = await publication.controls.execute(operation, () => true);
       assert.equal(result.outcome, 'applied', action);
@@ -170,7 +171,7 @@ async function checkControls(mediaPath, duration = 1, checkpoints) {
           'SDK refused token on the offline connection; original grant retained' : 'SDK accepted replacement locally');
       }
       if (action === 'seek') {
-        assert.equal(result.position, duration - 0.5);
+        assert.equal(result.position, operation.position);
         publication.controls.acknowledgeSeek(operation);
       }
     }
@@ -284,12 +285,47 @@ try {
   }
   if (process.argv.includes('--require-playback-receipts')) {
     assert.equal(runtime.nativeVideo, true, 'exact loaded bundle enables native video import');
+    stage = '200314-byte Annex B opening';
+    const large = largeOpeningMovie(directory);
+    const bytes = readFileSync(large);
+    const output = join(directory, 'large-ready.mp4');
+    const downloads = [];
+    const importer = createImporter({ runtime, fetch: async url => {
+      if (url.pathname.endsWith('/view')) return Response.json({ code: 0, data: { pages: [{ page: 1, cid: 10, duration: 1 }] } });
+      if (url.pathname.endsWith('/playurl')) {
+        assert.equal(url.searchParams.get('fnval'), '1');
+        return Response.json({ code: 0, data: { cid: 10, quality: 64, timelength: 1000,
+          durl: [{ size: bytes.length, url: 'https://public.bilivideo.com/movie' }] } });
+      }
+      downloads.push(url.pathname);
+      return new Response(bytes);
+    } });
+    const duration = await importer({ source: { bvid: 'BV1TDyazeEuY', part: 1 }, workDir: directory,
+      output, update() {}, signal: new AbortController().signal });
+    assert.deepEqual(downloads, ['/movie']);
+    const packets = path => execFileSync('ffprobe', ['-v', 'error', '-show_packets', '-show_data_hash', 'sha256',
+      '-show_entries', 'packet=stream_index,pts_time,dts_time,duration_time,data_hash', '-of', 'compact', path]);
+    assert.ok(packets(output).equals(packets(large)));
+    await preparePlayback(output, 0, undefined, duration);
+    await checkControls(output, duration);
+    console.log('200314-byte Annex B first packet: single progressive transfer, original A/V packets, 1280x720 production prime and offline SDK Release.');
     stage = 'synthetic 720p timing-step fixture';
     const movie = makeSteppedMovie(directory);
     stage = 'cold anonymous progressive 720p';
     const steppedHD = await coldSteppedImport(directory, movie, runtime);
     stage = 'cold legacy import comparison';
-    await coldSteppedImport(directory, movie, { supports25Fps: true });
+    const legacySD = await coldSteppedImport(directory, movie, { supports25Fps: true });
+    for (const [file, size] of [[steppedHD, '1280x720'], [legacySD, '852x480']]) {
+      const fd = openSync(file.output, 'r');
+      try {
+        const times = execFileSync('/proof/publisher-witness', ['--measure-late-seek', size], { encoding: 'utf8',
+          env: { PATH: '/usr/bin:/bin', LD_LIBRARY_PATH: bundle },
+          stdio: ['ignore', 'pipe', 'pipe', 'ignore', 'ignore', 'ignore', 'ignore', 'ignore', 'ignore', fd], timeout: 10000 });
+        console.log('672 s indexed decoder staging', size, times.trim());
+      } finally { closeSync(fd); }
+    }
+    await checkControls(legacySD.output, legacySD.duration, { startPosition: 251.75,
+      beforePauseUs: 252_280_000, seekPosition: 672, afterSeekUs: 672_250_000 });
     const hashes = execFileSync('ffmpeg', ['-v', 'error', '-i', join(directory, 'pattern.mp4'), '-map', '0:v',
       '-c:v', 'rawvideo', '-threads:v', '1', '-pix_fmt', 'yuv420p', '-f', 'framehash', '-hash', 'sha256', '-'],
       { encoding: 'utf8' }).trim().split('\n').filter(row => !row.startsWith('#')).map(row => row.split(',').at(-1).trim());
@@ -309,7 +345,7 @@ try {
       await preparePlayback(steppedHD.output, position, undefined, steppedHD.duration);
     }
     await checkControls(steppedHD.output, steppedHD.duration, { startPosition: 239.75,
-      beforePauseUs: 240_600_000, afterSeekUs: 685_850_000 });
+      beforePauseUs: 240_600_000, seekPosition: 672, afterSeekUs: 685_850_000 });
     console.log('720p SDK video and PCM crossed the half-frame step, paused, sought late, continued, finished and retired.');
     const still = join(directory, 'one-second.mp4');
     execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=blue:s=852x480:r=30',

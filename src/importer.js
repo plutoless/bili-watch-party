@@ -7,7 +7,7 @@ import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 
 import { knownProperty, nativeGeometry, needsColorConversion, videoMismatch } from './decoded-video.js';
-import { maxOpeningVideoBytes } from './opening-reader-frame.js';
+import { legacyOpeningVideoBytes, maxOpeningVideoBytes } from './opening-reader-frame.js';
 
 const run = promisify(execFile);
 const bilibiliApi = 'https://api.bilibili.com';
@@ -115,6 +115,7 @@ function videoPriority(track, rates) {
 
 export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffprobe = 'ffprobe', env, runtime,
   supports25Fps = runtime?.supports25Fps ?? false, nativeVideo = runtime?.nativeVideo ?? false } = {}) {
+  const openingVideoLimit = runtime?.openingVideoLimit ?? maxOpeningVideoBytes;
   async function upstream(url, options, signal) {
     try {
       return await request(url, {
@@ -276,7 +277,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
           '-frames:v', '6', '-c:v', 'copy', '-bsf:v', 'h264_mp4toannexb', '-f', 'framecrc', '-'],
         { env, signal, timeout: 30_000 });
         const sizes = opening.stdout.split('\n').filter(row => row.startsWith('0,')).map(row => Number(row.split(',')[4]));
-        return !opening.stderr && sizes.length >= 2 && sizes.every(size => size > 0 && size <= maxOpeningVideoBytes);
+        return !opening.stderr && sizes.length >= 2 && sizes.every(size => size > 0 && size <= openingVideoLimit);
       } catch (error) {
         signal.throwIfAborted();
         if (error.code === 'ENOENT') throw error;
@@ -345,7 +346,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     }
   }
 
-  async function importVideo({ source, workDir, output, update, signal }) {
+  async function importVideo({ source, workDir, output, update, signal, cachedSD = false, onSDOnly }) {
     const referer = videoUrl(source);
     const info = await api('/x/web-interface/view', { bvid: source.bvid }, referer, signal);
     const page = info.pages?.find(item => item.page === source.part);
@@ -437,6 +438,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
           playback.timelength / 1000 < duration - 2) throw new ImportError('access');
     } catch (error) {
       signal.throwIfAborted();
+      if (cachedSD && single) return null;
       if (single) return prepareSingle();
       throw error;
     }
@@ -448,6 +450,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     const audios = (playback.dash?.audio ?? []).filter(track => /^(mp4a\.|opus$)/i.test(track.codecs))
       .sort((a, b) => Number(b.codecs === 'mp4a.40.2') - Number(a.codecs === 'mp4a.40.2') || b.bandwidth - a.bandwidth);
     if (!playback.dash?.video?.length || !playback.dash?.audio?.length || !(duration > 0)) {
+      if (cachedSD && single) return null;
       if (single) return prepareSingle();
       throw failure ?? new ImportError('missing-tracks');
     }
@@ -455,9 +458,20 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
       const present = track => typeof track.codecs === 'string' && track.codecs.length > 0;
       const confirmed = (!videos.length && playback.dash.video.every(present)) ||
         (!audios.length && playback.dash.audio.every(present));
+      if (cachedSD && single) return null;
       if (single) return prepareSingle();
       throw failure ?? new ImportError(confirmed ? 'codec' : 'missing-tracks');
     }
+
+    // The progressive file established its dimensions and tracks. The separate
+    // response must describe a complete SD-only offer for the selected part.
+    // Missing or contradictory renditions leave the next Room free to retry.
+    const sdOffer = track => Number.isInteger(track.id) && track.id > 0 && track.id <= 32 &&
+      Number.isInteger(track.width) && track.width > 0 && Number.isInteger(track.height) && track.height > 0 &&
+      Math.min(track.width, track.height) <= 480 && cdnUrl(track.baseUrl ?? track.base_url);
+    if (nativeVideo && single?.copy && Math.min(single.video.width, single.video.height) <= 480 &&
+        pageMatches(playback.dash.duration ?? playback.timelength / 1000) &&
+        playback.dash.video.every(sdOffer) && audios.some(track => cdnUrl(track.baseUrl ?? track.base_url))) onSDOnly?.();
 
     // Probe plausible direct renditions first. Defer a conversion only while a
     // different rendition could still supply compatible original pictures.
@@ -466,7 +480,9 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     const convert = [];
     async function tryDash(tracks, fallback) {
       for await (const { stream: video, track } of candidates(tracks, videoFile, 'video')) {
+        if (cachedSD && Math.min(video.width, video.height) < 720) continue;
         const copyVideo = !fallback && await directVideo(video, videoFile, signal);
+        if (cachedSD && !copyVideo) continue;
         if (single?.copy && (fallback || copyVideo && single.video.width * single.video.height >= video.width * video.height)) {
           try { return await prepareSingle(); }
           catch (error) {
@@ -490,8 +506,12 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
         }
       }
     }
-    const direct = await tryDash(directCandidates, false);
+    // A verified local fallback only needs a compatible HD candidate. Unknown
+    // dimensions still require a probe. A quality menu alone cannot prove HD.
+    const offeredHD = track => !track.width || !track.height || Math.min(track.width, track.height) >= 720;
+    const direct = await tryDash(cachedSD ? directCandidates.filter(offeredHD) : directCandidates, false);
     if (direct) return direct;
+    if (cachedSD) return null;
     if (single?.copy) return prepareSingle();
     convert.push(...videos.filter(track => !directCandidates.includes(track)));
     if (convert.length) {
@@ -501,5 +521,12 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     if (single) return prepareSingle();
     throw failure ?? new ImportError('missing-tracks');
   }
-  return Object.assign(importVideo, { prepareCached, supports25Fps, nativeVideo });
+  async function inspectShortEdge(path, signal) {
+    const video = (await streams(path, signal)).find(stream => stream.codec_type === 'video');
+    if (!(video?.width > 0 && video.height > 0)) throw new ImportError('format');
+    return Math.min(video.width, video.height);
+  }
+  return Object.assign(importVideo, { prepareCached, supports25Fps, nativeVideo,
+    largeOpening: nativeVideo && openingVideoLimit > legacyOpeningVideoBytes,
+    inspectShortEdge: nativeVideo ? inspectShortEdge : undefined });
 }

@@ -29,7 +29,7 @@ const sourceIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const objectKey = entry => `bwp/private-sources/v1/${entry.bvid}/${entry.part}/${entry.id}.mp4`;
 const matches = (actual, entry) => actual.size === entry.size && actual.digest === entry.digest;
 
-export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLegacy, prepareCached, supports25Fps, nativeVideo) {
+export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLegacy, { prepareCached, supports25Fps, nativeVideo, inspectShortEdge, largeOpening }) {
   const localIdentities = new Map();
   const localReads = new Map();
   const restorations = new Map();
@@ -41,6 +41,9 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
       title TEXT, partTitle TEXT, duration REAL NOT NULL, size INTEGER, digest TEXT,
       latestEnd INTEGER, destination TEXT, backup TEXT NOT NULL DEFAULT 'new',
       deleting INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS anonymous_sd_checks (
+      bvid TEXT NOT NULL, part INTEGER NOT NULL, checkedAt INTEGER NOT NULL, PRIMARY KEY(bvid, part)
     );
     CREATE INDEX IF NOT EXISTS private_source_parts ON private_sources(bvid, part);
     CREATE TABLE IF NOT EXISTS room_sources (
@@ -56,12 +59,18 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
   // Older apps read only "prepared". Sources admitted by the wider profile must
   // still go through their existing local preparation path after a downgrade.
   const columns = db.prepare('PRAGMA table_info(private_sources)').all().map(column => column.name);
-  for (const column of ['prepared', 'prepared_25', 'prepared_native_video']) {
+  for (const column of ['prepared', 'prepared_25', 'prepared_native_video', 'prepared_large_opening']) {
     if (!columns.includes(column)) db.exec(`ALTER TABLE private_sources ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`);
   }
-  const preparedColumn = nativeVideo ? 'prepared_native_video' : supports25Fps ? 'prepared_25' : 'prepared';
-  const preparedValue = nativeVideo ? 'max(prepared, prepared_25, prepared_native_video)' : supports25Fps ? 'max(prepared, prepared_25)' : 'prepared';
-  const sourceFields = `id,bvid,part,title,partTitle,duration,size,digest,latestEnd,destination,backup,deleting,
+  if (!columns.includes('shortEdge')) db.exec('ALTER TABLE private_sources ADD COLUMN shortEdge INTEGER');
+  const setShortEdge = db.prepare('UPDATE private_sources SET shortEdge = ? WHERE id = ?');
+  const profiles = ['prepared'];
+  if (supports25Fps || nativeVideo) profiles.push('prepared_25');
+  if (nativeVideo) profiles.push('prepared_native_video');
+  if (largeOpening) profiles.push('prepared_large_opening');
+  const preparedColumn = profiles.at(-1);
+  const preparedValue = profiles.length > 1 ? `max(${profiles.join(',')})` : preparedColumn;
+  const sourceFields = `id,bvid,part,title,partTitle,duration,size,digest,latestEnd,destination,backup,deleting,shortEdge,
     ${preparedValue} AS prepared`;
   const markPrepared = db.prepare(`UPDATE private_sources SET ${preparedColumn} = 1 WHERE id = ?`);
   const upgradeRefs = db.prepare(`UPDATE room_sources SET sourceId = ? WHERE sourceId = ?
@@ -70,6 +79,11 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
   const insert = db.prepare(`INSERT INTO private_sources (id,bvid,part,title,partTitle,duration,size,digest,latestEnd,${preparedColumn}) VALUES (?,?,?,?,?,?,?,?,?,?)`);
   const attach = db.prepare('INSERT INTO room_sources VALUES (?,?)');
   const forRoom = db.prepare('SELECT sourceId FROM room_sources WHERE roomId = ?');
+  const lastCheck = db.prepare('SELECT checkedAt FROM anonymous_sd_checks WHERE bvid = ? AND part = ?');
+  const saveCheck = db.prepare('INSERT OR REPLACE INTO anonymous_sd_checks VALUES (?,?,?)');
+  const forgetOldChecks = db.prepare('DELETE FROM anonymous_sd_checks WHERE checkedAt <= ?');
+  const day = 24 * 60 * 60_000;
+  const checkedSD = room => (lastCheck.get(room.bvid, room.part)?.checkedAt ?? -Infinity) + day > now();
   const candidates = db.prepare(`SELECT ${sourceFields} FROM private_sources WHERE bvid = ? AND part = ? AND deleting = 0 ORDER BY prepared DESC, rowid DESC`);
   const clients = db.prepare(`
     SELECT 1 FROM room_sources r JOIN paired_rooms room ON room.id = r.roomId
@@ -244,6 +258,7 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
       again = true;
       return running;
     }
+    forgetOldChecks.run(now() - day);
     const pass = async () => {
       do {
         again = false;
@@ -310,16 +325,27 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     if (known && known === openingSourceIdentity(path)) return path;
   }
 
+  async function preferred(entry, signal) {
+    if (!inspectShortEdge) return true;
+    if (entry.shortEdge == null) {
+      entry.shortEdge = await inspectShortEdge(mediaPath(entry.id), signal);
+      setShortEdge.run(entry.shortEdge, entry.id);
+    }
+    return entry.shortEdge >= 720;
+  }
+
   async function findPreparedLocal(room, signal) {
     for (const entry of reusableSources(room)) {
       signal.throwIfAborted();
-      if (entry.prepared && entry.digest && await localMatch(entry, signal).catch(() => false)) return entry;
+      if (entry.prepared && entry.digest && await localMatch(entry, signal).catch(() => false) &&
+          await preferred(entry, signal).catch(() => false)) return entry;
     }
   }
 
   async function find(room, signal, { skipped, recordFailure } = {}) {
     const reusable = reusableSources(room).filter(entry =>
       entry.id !== skipped && (skipped === undefined || entry.duration === room.duration));
+    let fallback;
     const tried = new Set();
     for (const acquire of [entry => localMatch(entry, signal), restore]) {
       for (const entry of reusable) {
@@ -327,13 +353,17 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
         signal.throwIfAborted();
         if (!await Promise.resolve(acquire(entry)).catch(() => false)) continue;
         tried.add(entry.id);
-        try { return await preparedEntry(entry, signal); }
-        catch (error) {
+        try {
+          const prepared = await preparedEntry(entry, signal);
+          if (skipped !== undefined || await preferred(prepared, signal).catch(() => false)) return prepared;
+          fallback ??= prepared;
+        } catch (error) {
           signal.throwIfAborted();
           recordFailure?.(error);
         }
       }
     }
+    return fallback;
   }
   return {
     clean,
@@ -376,6 +406,8 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     hold(id) { const token = randomUUID(); hold.run(token, id); return token; },
     release: (id, token) => release.run(token, id),
     findPreparedLocal,
+    checkedSD,
+    recordSD: (room, at) => saveCheck.run(room.bvid, room.part, at),
     verifiedPath,
     find,
     install,

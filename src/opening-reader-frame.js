@@ -3,6 +3,7 @@ import { once } from 'node:events';
 // At most six records are held for opening. The native relay checks the same
 // per-track limits before allocating from its wire header.
 export const maxOpeningVideoBytes = 2 * 1024 * 1024;
+export const legacyOpeningVideoBytes = 128 * 1024;
 export const maxOpeningAudioBytes = 128 * 1024;
 export const openingPayloadLimit = kind => kind === 'V' ? maxOpeningVideoBytes : maxOpeningAudioBytes;
 export const defaultOpeningRecords = 4;

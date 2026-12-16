@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { openRooms } from '../src/rooms.js';
 import { createImporter } from '../src/importer.js';
-import { publicTracks, mediaCases, syntheticImport } from './public-bv-fixtures.mjs';
+import { publicTracks, mediaCases, syntheticImport, largeOpeningMovie } from './public-bv-fixtures.mjs';
 
 for (const row of mediaCases) {
   test('public DASH import prepares ' + row.join(' '), async t => {
@@ -111,9 +111,7 @@ test('switching to a publisher without 25 fps re-prepares the complete cached so
 test('anonymous progressive MP4 and DASH refer to the requested part and contain complete tracks', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'bv-progressive-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const file = join(dir, 'progressive.mp4');
-  execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=1280x720:rate=24',
-    '-f', 'lavfi', '-i', 'sine=sample_rate=48000', '-t', '1', '-c:v', 'libx264', '-threads:v', '1', '-c:a', 'aac', file]);
+  const file = largeOpeningMovie(dir);
   const bytes = await readFile(file);
   for (const [name, metadata, error] of [
     ['complete', {}, null], ['different part', { cid: 19 }, 'part'],
@@ -226,4 +224,108 @@ test('rolling back the HD publisher preserves a held generation and shares the l
   assert.equal(size(original), '1280x720');
   assert.equal(size(replacements[0].path), '852x480');
   rooms.releaseSource(ids[0], reader);
+});
+
+test('new Rooms recover progressive HD while a parked Room retains its SD file and position', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'bv-room-quality-'));
+  const source = { bvid: 'BV1TDyazeEuY', part: 2 };
+  const legacy = publicTracks(dir, ['native-30', '852x480', '30'], 1);
+  let rooms = openRooms(dir, legacy.importer, { now: Date.now });
+  t.after(async () => { await rooms.close(); await rm(dir, { recursive: true, force: true }); });
+  async function newRoom() {
+    const id = rooms.submit(source, randomUUID()).room.id;
+    await t.waitFor(() => assert.equal(rooms.getPaired(id).status, 'ready'), { timeout: 15_000 });
+    return { id, path: (await rooms.pairedSource(id, 1)).path };
+  }
+  const sd = await newRoom();
+  const saved = Date.now();
+  rooms.saveParkedRoom(sd.id, 0.5, saved);
+  await rooms.close();
+  const hd = join(dir, 'progressive.mp4');
+  execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=1280x720:r=24',
+    '-f', 'lavfi', '-i', 'sine=sample_rate=48000', '-t', '1', '-c:v', 'libx264', '-bf', '0', '-c:a', 'aac', hd]);
+  let transfers = 0;
+  rooms = openRooms(dir, createImporter({ nativeVideo: true, fetch: async url => {
+    if (url.pathname.endsWith('/view')) return Response.json({ code: 0, data: { title: 'Synthetic',
+      pages: [{ page: 2, cid: 20, duration: 1 }] } });
+    if (url.pathname.endsWith('/playurl')) return Response.json({ code: 0, data:
+      url.searchParams.get('fnval') === '1' ? { cid: 20, quality: 64, timelength: 1000,
+        durl: [{ url: 'https://public.bilivideo.com/movie' }] } :
+        { cid: 20, dash: { video: [{ id: 32, width: 852, height: 480 }] } } });
+    transfers++;
+    return new Response(await readFile(hd));
+  } }), { now: Date.now });
+  const upgraded = await newRoom();
+  assert.notEqual(upgraded.path, sd.path);
+  assert.equal(transfers, 1);
+  assert.equal((await newRoom()).path, upgraded.path);
+  assert.equal(transfers, 1);
+  assert.equal((await rooms.pairedSource(sd.id, 1)).path, sd.path);
+  assert.equal(rooms.parkedRoom(sd.id).position, 0.5);
+  assert.equal(rooms.parkedRoom(sd.id).stoppedAt, saved);
+});
+
+test('only a conclusive per-part SD check suppresses HD retries until exactly 24 hours', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'bv-quality-ttl-'));
+  const base = 'https://public.bilivideo.com/';
+  const day = 86_400_000, start = 1_800_000_000_000;
+  let time = start, outcome = 'sd', checks = 0;
+  const legacy = publicTracks(dir, ['native-30', '852x480', '30']);
+  let rooms = openRooms(dir, legacy.importer, { now: () => time });
+  t.after(async () => { await rooms.close(); await rm(dir, { recursive: true, force: true }); });
+  async function newRoom(part = 2) {
+    const id = rooms.submit({ bvid: 'BV1TDyazeEuY', part }, randomUUID()).room.id;
+    await t.waitFor(() => assert.equal(rooms.getPaired(id).status, 'ready'), { timeout: 15_000 });
+    return { id, path: (await rooms.pairedSource(id, 1)).path };
+  }
+  const sd = await newRoom();
+  rooms.saveParkedRoom(sd.id, 0.4, start);
+  const reader = rooms.holdSource(sd.id);
+  const movie = await readFile(sd.path);
+  const importer = createImporter({ nativeVideo: true, fetch: async url => {
+    if (url.pathname.endsWith('/view')) {
+      checks++;
+      if (outcome === 'timeout') throw new DOMException('deadline', 'TimeoutError');
+      return Response.json({ code: 0, data: { title: 'Synthetic',
+        pages: [1, 2].map(page => ({ page, cid: page * 10, duration: 1 })) } });
+    }
+    if (url.pathname.endsWith('/playurl')) {
+      const cid = Number(url.searchParams.get('cid'));
+      return Response.json({ code: 0, data: url.searchParams.get('fnval') === '1' ?
+        { cid, quality: outcome === 'interrupted' ? 64 : 32, timelength: 1000, durl: [{ url: base + 'movie', size: movie.length }] } :
+        { cid, dash: { duration: 1, video: [{ id: 32, width: 852, height: 480, codecs: 'avc1.42', baseUrl: base + 'video' }],
+          audio: [{ codecs: 'mp4a.40.2', baseUrl: base + 'audio' }] } } });
+    }
+    if (url.pathname === '/movie') return new Response(outcome === 'interrupted' ? movie.subarray(0, 500) : movie);
+    return new Response(movie);
+  } });
+  async function restart() {
+    await rooms.close();
+    rooms = openRooms(dir, importer, { now: () => time });
+  }
+  await restart();
+  time += 25_000;
+  const checked = time;
+  assert.equal((await newRoom()).path, sd.path);
+  assert.equal(checks, 1);
+  time = checked + day - 1;
+  await restart();
+  assert.equal((await newRoom()).path, sd.path);
+  assert.equal(checks, 1, 'restart and replay retain the original expiry');
+  await newRoom(1);
+  assert.equal(checks, 2, 'another part has its own check');
+  time++;
+  for (const result of ['timeout', 'interrupted', 'sd']) {
+    outcome = result;
+    const before = checks;
+    assert.equal((await newRoom()).path, sd.path);
+    assert.equal(checks, before + 1, result + ' starts a fresh check');
+  }
+  const db = new DatabaseSync(join(dir, 'rooms.sqlite'), { readOnly: true });
+  try {
+    assert.equal(db.prepare('SELECT latestEnd FROM private_sources JOIN room_sources ON sourceId = id WHERE roomId = ?')
+      .get(sd.id).latestEnd, start);
+  } finally { db.close(); }
+  assert.deepEqual(await readFile(sd.path), movie);
+  rooms.releaseSource(sd.id, reader);
 });

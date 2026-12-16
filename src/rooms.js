@@ -113,7 +113,7 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
     transaction(db, () => {
       migrateFirstPlayback(db);
       paired = openImportQueue(db, dataDir);
-      cache = openSourceCache(db, paired, now, privateStore, probeLegacy, importVideo.prepareCached, importVideo.supports25Fps, importVideo.nativeVideo);
+      cache = openSourceCache(db, paired, now, privateStore, probeLegacy, importVideo);
       if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'room_links'").get()) {
         // Old rows remain solely as source-retention and publisher-closure evidence.
         // Only Rooms with a new link row can be visited. Never restart a legacy import.
@@ -212,19 +212,30 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
       workDir = await mkdtemp(join(workRoot, 'import-'));
       const output = join(workDir, 'ready.mp4');
       let entry = await cache.find(room, signal);
-      if (!entry || !cache.verifiedPath(entry)) {
+      if (entry && !cache.verifiedPath(entry)) entry = undefined;
+      const cachedSD = Boolean(entry && importVideo.inspectShortEdge && !(entry.shortEdge >= 720));
+      if (!entry || cachedSD && !cache.checkedSD(room)) {
+        let checkedAt;
         const duration = await importVideo({
           source: { bvid: room.bvid, part: room.part },
           workDir,
+          cachedSD,
+          onSDOnly() { checkedAt = now(); },
           output,
           update(metadata) {
             if (metadata.status === 'preparing') setStatus.run('preparing', null, null, id);
             else setMetadata.run(metadata.title ?? null, metadata.partTitle ?? null, id);
           },
           signal,
+        }).catch(error => {
+          signal.throwIfAborted();
+          checkedAt = undefined;
+          if (cachedSD && !['part', 'access'].includes(error.code)) return null;
+          throw error;
         });
         signal.throwIfAborted();
-        entry = await cache.install(paired.find.get(id), output, duration, signal);
+        if (duration != null) entry = await cache.install(paired.find.get(id), output, duration, signal);
+        if (checkedAt !== undefined) cache.recordSD(room, checkedAt);
       }
       signal.throwIfAborted();
       markReady(id, entry);
