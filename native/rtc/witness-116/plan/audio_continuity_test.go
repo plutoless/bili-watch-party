@@ -27,6 +27,12 @@ func TestAudioContinuity(t *testing.T) {
 	checkAudioSteps(t, "30.003", []int64{0, 240000}, []int{0, 1, -1})
 }
 
+func TestAudioContinuitySeekOnStep(t *testing.T) {
+	// The first resampled span after the forward step begins at 278624;
+	// the selected sample is precisely the omitted timestamp tick.
+	checkAudioSteps(t, "6.003", []int64{278623}, []int{1})
+}
+
 func TestAudioContinuityLong(t *testing.T) {
 	// 54 authored timestamp steps accumulate to 59 samples at 48 kHz.
 	checkAudioSteps(t, "630.334", []int64{0}, []int{1})
@@ -37,11 +43,10 @@ func checkAudioSteps(t *testing.T, duration string, starts []int64, steps []int)
 	regular := filepath.Join(t.TempDir(), "regular.m4a")
 	ffmpegFixture(t, "-f", "lavfi", "-i", "sine=f=440:r=44100:d="+duration, "-c:a", "aac", regular)
 	for _, start := range starts {
-		// Match the indexed three-second seek/preroll used for a five-second
-		// recovery. Decode the reference without the publisher's block filter.
+		// Match the indexed preroll and decode the reference without reblocking.
 		args := []string{"-copyts"}
 		if start != 0 {
-			args = append(args, "-seek_timestamp", "1", "-ss", "3", "-noaccurate_seek")
+			args = append(args, "-seek_timestamp", "1", "-ss", fmt.Sprintf("%.6f", float64(start)/48000-2), "-noaccurate_seek")
 		}
 		filter := fmt.Sprintf("aresample=48000:osf=s16:ochl=mono,asettb=1/48000,atrim=start_pts=%d", start)
 		want := ffmpegFixture(t, append(args, "-i", regular, "-af", filter, "-f", "s16le", "-")...)
@@ -70,7 +75,7 @@ func checkAudioSteps(t *testing.T, duration string, starts []int64, steps []int)
 				mismatch := false
 				for f := range frames {
 					sample := start + int64(n/2)
-					if f.kind != 'A' || f.aux != sample || f.pts != sample*1000000/48000 || len(f.payload) != 960 {
+					if f.kind != 'A' || f.aux != sample || f.pts != (sample*1000000+24000)/48000 || len(f.payload) != 960 {
 						t.Errorf("unexpected PCM block at sample %d: kind %c sample %d pts %d bytes %d", sample, f.kind, f.aux, f.pts, len(f.payload))
 					}
 					end := n + len(f.payload)
@@ -159,5 +164,19 @@ func TestAudioContinuityTotalLimit(t *testing.T) {
 		if err != invalidRaw || blocks != last*span/480 {
 			t.Fatalf("direction %d: emitted %d blocks, error %v", sign, blocks, err)
 		}
+	}
+}
+
+func TestAudioContinuitySeekIntoGap(t *testing.T) {
+	const start = 278623
+	// The last two samples before the selected position are present, but
+	// the following span starts three samples late, beyond a rounding step.
+	log := bytes.NewBufferString(
+		"[ashowinfo@recoveryPCM] n:0 pts:278621 fmt:s16 channels:1 chlayout:mono rate:48000 nb_samples:2\n" +
+			"[ashowinfo@recoveryPCM] n:1 pts:278626 fmt:s16 channels:1 chlayout:mono rate:48000 nb_samples:480\n")
+	data := bytes.NewReader(make([]byte, 964))
+	_, err := reblockRecoveryPCM(data, log, start, func(frame) bool { t.Fatal("emitted PCM across a gap"); return false })
+	if err != invalidRaw {
+		t.Fatalf("error %v, want %v", err, invalidRaw)
 	}
 }

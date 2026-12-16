@@ -326,21 +326,25 @@ var audioInfo = regexp.MustCompile(`n:\s*(\d+)\s+pts:\s*(-?\d+).*\bfmt:s16\s+cha
 
 // One tick of a 44.1 kHz source can round to one or two 48 kHz samples.
 // The observed 630 s source accumulated 59 samples. Allow two at a time,
-// at most one per five seconds plus rounding slack, and never more than
+// keep net offset within one sample per five elapsed seconds plus rounding
+// slack (the measured average was one per 10.7 s), and never more than
 // 64 samples (1.33 ms) from the admitted PCM timeline.
+const rawAudioStep = 2
+
 type rawAudioClock struct {
 	start, offset int64
 }
 
-func (c *rawAudioClock) accepts(timestamp string, sample int64) bool {
+func rawAudioPTS(timestamp string) (int64, bool) {
 	pts, err := strconv.ParseInt(timestamp, 10, 64)
-	if err != nil || pts < 0 || timestamp != strconv.FormatInt(pts, 10) {
-		return false
-	}
+	return pts, err == nil && pts >= 0 && timestamp == strconv.FormatInt(pts, 10)
+}
+
+func (c *rawAudioClock) accepts(pts, sample int64) bool {
 	offset := pts - sample
-	limit := min(int64(64), 2+(sample-c.start)/240000)
-	if sample == c.start && offset != 0 || offset < -limit || offset > limit ||
-		offset < c.offset-2 || offset > c.offset+2 {
+	limit := min(int64(64), rawAudioStep+(sample-c.start)/240000)
+	if sample == c.start && offset != c.offset || offset < -limit || offset > limit ||
+		offset < c.offset-rawAudioStep || offset > c.offset+rawAudioStep {
 		return false
 	}
 	c.offset = offset
@@ -371,8 +375,11 @@ func decodeRawAudio(ctx context.Context, data, log io.Reader, output chan<- fram
 			continue
 		}
 		fields := audioInfo.FindStringSubmatch(line)
-		if partial != nil || len(fields) != 4 || fields[1] != strconv.FormatInt(sample/480, 10) ||
-			!clock.accepts(fields[2], sample) {
+		if partial != nil || len(fields) != 4 || fields[1] != strconv.FormatInt(sample/480, 10) {
+			return nil, invalidRaw
+		}
+		pts, valid := rawAudioPTS(fields[2])
+		if !valid || !clock.accepts(pts, sample) {
 			return nil, invalidRaw
 		}
 		size, err := strconv.Atoi(fields[3])

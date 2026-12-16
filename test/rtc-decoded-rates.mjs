@@ -73,11 +73,11 @@ const media = createRtcMedia(configuredAgoraRtc(env, runtime), {
     return () => clearTimeout(timer);
   },
 });
-async function preparePlayback(mediaPath, startPosition, expected) {
+async function preparePlayback(mediaPath, startPosition, expected, duration = 1) {
   const primed = Promise.withResolvers();
   onPrimed = primed.resolve;
   const publication = media.prepare({ roomId: randomUUID(), attempt: 1, revision: randomUUID(),
-    source: { path: mediaPath, duration: 1 }, startPosition, isCurrent: () => true,
+    source: { path: mediaPath, duration }, startPosition, isCurrent: () => true,
     onLoss: reason => primed.reject(reason) });
   // A reader rejection also reports loss before its preparation promise settles.
   primed.promise.catch(() => {});
@@ -93,7 +93,7 @@ async function preparePlayback(mediaPath, startPosition, expected) {
     await publication.retire();
   }
 }
-async function checkControls(mediaPath, duration = 1, steppedAudio = false) {
+async function checkControls(mediaPath, duration = 1, checkpoints) {
   const roomId = randomUUID();
   // An actual Room waits for both receivers. Here the existing witness observes
   // accepted warm and marked hold pictures plus silence before issuing Release.
@@ -119,13 +119,13 @@ async function checkControls(mediaPath, duration = 1, steppedAudio = false) {
       };
       try {
         await Promise.race([reached.promise, publication.controls.completion.then(terminal => {
-          throw new Error(`Terminal ${terminal.outcome} before both tracks reached ${pts} µs`);
+          throw new Error(`Terminal ${terminal?.outcome ?? 'lost'} before both tracks reached ${pts} µs`);
         })]);
       } finally {
         delete observed.onSource;
       }
     }
-    if (steppedAudio) await watchThrough(17_500_000);
+    if (checkpoints) await watchThrough(checkpoints.beforePauseUs);
     for (const [action, playing] of [['pause', false], ['seek', false], ['play', true]]) {
       const operation = { action, playing, roomId, publication: publication.id, position: duration - 0.5 };
       stage = action;
@@ -149,7 +149,7 @@ async function checkControls(mediaPath, duration = 1, steppedAudio = false) {
         publication.controls.acknowledgeSeek(operation);
       }
     }
-    if (steppedAudio) await watchThrough(29_150_000);
+    if (checkpoints) await watchThrough(checkpoints.afterSeekUs);
     stage = 'terminal';
     const terminal = await publication.controls.completion;
     assert.equal(terminal.outcome, 'finished');
@@ -252,7 +252,10 @@ try {
     execFileSync('ffmpeg', ['-v', 'error', '-stream_loop', '-1', '-i', join(directory, '30-1.mp4'),
       '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=44100', '-t', '29.4', '-map', '0:v', '-map', '1:a',
       '-c:v', 'copy', '-c:a', 'aac', '-bsf:a', 'setts=ts=PTS+floor((N+249)/500)', stepped]);
-    await checkControls(stepped, 29.4, true);
+    // Staging two PCM blocks crosses the first timestamp step inside the
+    // sealed executable, including a positioned opening exactly in the gap.
+    await preparePlayback(stepped, 278623 / 48000, undefined, 29.4);
+    await checkControls(stepped, 29.4, { beforePauseUs: 17_500_000, afterSeekUs: 29_150_000 });
     console.log('Stepped 44.1 kHz: SDK audio/video past 17.5 s, pause, seek to 28.9 s, continue past 29.15 s, Finish and Retire');
     for (const duration of [1002, 2004]) {
       stage = 'long source ' + duration;
