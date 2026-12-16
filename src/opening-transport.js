@@ -1,4 +1,4 @@
-import { defaultOpeningRecords, maxOpeningPayloadBytes, validOpeningRecordCount } from './opening-reader-frame.js';
+import { defaultOpeningRecords, openingPayloadLimit, validOpeningRecordCount } from './opening-reader-frame.js';
 
 const write = (stream, bytes) => new Promise((resolve, reject) => {
   stream.write(bytes, error => error ? reject(error) : resolve());
@@ -8,7 +8,7 @@ function header(record) {
   const bytes = Buffer.alloc(24);
   bytes[0] = (record?.kind ?? 'E').charCodeAt(0);
   if (record) {
-    if (record.payload.length === 0 || record.payload.length > maxOpeningPayloadBytes) throw new Error('Oversized media frame');
+    if (record.payload.length === 0 || record.payload.length > openingPayloadLimit(record.kind)) throw new Error('Oversized media frame');
     bytes[1] = Number(record.key);
     bytes.writeUInt32LE(record.payload.length, 4);
     bytes.writeBigInt64LE(BigInt(record.pts), 8);

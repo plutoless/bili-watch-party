@@ -212,21 +212,27 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
       workDir = await mkdtemp(join(workRoot, 'import-'));
       const output = join(workDir, 'ready.mp4');
       let entry = await cache.find(room, signal);
-      if (!entry || !cache.verifiedPath(entry)) {
-        let verifiedAudioTail = false;
-        const duration = await importVideo({
-          onVerifiedAudioTail() { verifiedAudioTail = true; },
-          source: { bvid: room.bvid, part: room.part },
-          workDir,
-          output,
-          update(metadata) {
-            if (metadata.status === 'preparing') setStatus.run('preparing', null, null, id);
-            else setMetadata.run(metadata.title ?? null, metadata.partTitle ?? null, id);
-          },
-          signal,
-        });
-        signal.throwIfAborted();
-        entry = await cache.install(paired.find.get(id), output, duration, signal, verifiedAudioTail);
+      if (entry && !cache.verifiedPath(entry)) entry = undefined;
+      const cachedSD = Boolean(entry && importVideo.inspectShortEdge && !(entry.shortEdge >= 720));
+      if (!entry || cachedSD && !cache.checkedSD(room)) {
+        let checkedAt, verifiedAudioTail = false;
+        try {
+          const duration = await importVideo({
+            source: { bvid: room.bvid, part: room.part }, workDir, output, signal, cachedSD, now,
+            onVerifiedAudioTail() { verifiedAudioTail = true; },
+            onSDOnly(at) { checkedAt = at; },
+            update(metadata) {
+              if (metadata.status === 'preparing') setStatus.run('preparing', null, null, id);
+              else setMetadata.run(metadata.title ?? null, metadata.partTitle ?? null, id);
+            },
+          });
+          signal.throwIfAborted();
+          if (duration != null) entry = await cache.install(paired.find.get(id), output, duration, signal, verifiedAudioTail);
+          if (checkedAt !== undefined) cache.recordSD(room, checkedAt);
+        } catch (error) {
+          signal.throwIfAborted();
+          if (!cachedSD || error instanceof ImportError && !['network', 'processing', 'interrupted', 'limit'].includes(error.code)) throw error;
+        }
       }
       signal.throwIfAborted();
       markReady(id, entry);

@@ -11,6 +11,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -54,7 +55,74 @@ func inspectSteppedPicture(sample int64) error {
 	return nil
 }
 
+// Time the two production decoder lanes concurrently, through the second
+// staged picture and PCM block. The live receipt did not identify a lane.
+func measureLateSeek(size rawSize) error {
+	if !offlineNetwork() || !size.allowed() {
+		return errors.New("invalid offline geometry")
+	}
+	source := os.NewFile(rawSourceFD, "synthetic movie")
+	defer source.Close()
+	const pts, sample = int64(672_000_000), int64(672 * 48000)
+	plan := rawVideoPlan{aspect: "1:1", endPTS: 686050000, rawSize: size}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	var wg sync.WaitGroup
+	defer func() { cancel(); wg.Wait() }()
+	picturesOut, pcmOut := make(chan frame, 1), make(chan frame, 1)
+	video, audio := picturesOut, pcmOut
+	begin := time.Now()
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		defer close(picturesOut)
+		readRawVideo(ctx, source, picturesOut, plan, pts, pts-1_000_000)
+	}()
+	go func() {
+		defer wg.Done()
+		defer close(pcmOut)
+		readRecoveryAudio(ctx, source, pcmOut, sample)
+	}()
+	var pictures, blocks int
+	for video != nil || audio != nil {
+		select {
+		case f, ok := <-video:
+			if !ok || pictures == 0 && f.pts > pts || pictures == 1 && f.pts <= pts {
+				return errors.New("missing covering pictures")
+			}
+			pictures++
+			if pictures == 2 {
+				fmt.Printf("video=%dms ", time.Since(begin).Milliseconds())
+				video = nil
+			}
+		case f, ok := <-audio:
+			if !ok || f.aux != sample+int64(blocks)*nativeSamples {
+				return errors.New("missing exact PCM block")
+			}
+			blocks++
+			if blocks == 2 {
+				fmt.Printf("audio=%dms ", time.Since(begin).Milliseconds())
+				audio = nil
+			}
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	fmt.Println()
+	return nil
+}
+
 func init() {
+	if len(os.Args) == 3 && os.Args[1] == "--measure-late-seek" {
+		var size rawSize
+		if _, err := fmt.Sscanf(os.Args[2], "%dx%d", &size.width, &size.height); err != nil {
+			os.Exit(1)
+		}
+		if err := measureLateSeek(size); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	if len(os.Args) == 3 && os.Args[1] == "--inspect-stepped-picture" {
 		sample, err := strconv.ParseInt(os.Args[2], 10, 64)
 		if err == nil {
