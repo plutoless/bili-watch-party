@@ -71,10 +71,15 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     WHERE r.sourceId = ? AND (
       EXISTS (SELECT 1 FROM source_readers h WHERE h.roomId = r.roomId)
       OR t.outcome IN ('ending','end-unconfirmed')
-      OR (t.outcome IS NULL AND room.status != 'expired' AND (p.stoppedAt IS NULL OR p.stoppedAt > ?))
+      OR (t.outcome IS NULL AND room.status != 'expired'
+        AND (room.firstPlaybackUntil IS NULL OR room.firstPlaybackUntil > ?)
+        AND (p.stoppedAt IS NULL OR p.stoppedAt > ?))
     ) LIMIT 1`);
   const pending = db.prepare("SELECT 1 FROM paired_rooms WHERE bvid = ? AND part = ? AND status IN ('queued','downloading','preparing') LIMIT 1");
-  const needsFile = entry => Boolean(clients.get(entry.id, now() - resumeWindowMs));
+  function needsFile(entry) {
+    const time = now();
+    return Boolean(clients.get(entry.id, time, time - resumeWindowMs));
+  }
   const withinRetention = entry => entry.latestEnd !== null && now() < resumeDeadline(entry.latestEnd);
   const busy = entry => upgrades.has(entry.id) || restorations.has(entry.id) || [...acquisitions.values()].includes(entry.id) ||
     needsFile(entry) || pending.get(entry.bvid, entry.part);

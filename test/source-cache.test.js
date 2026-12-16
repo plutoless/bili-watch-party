@@ -98,8 +98,8 @@ test('prepared P1 Rooms become ready while an unrelated P2 import is blocked', a
   assert.equal(f.imports, 2);
 });
 
-for (const condition of ['missing', 'damaged', 'remote-only', 'legacy']) {
-  test(`a ${condition} P1 waits for the import worker while prepared P3 is reused`, async t => {
+for (const condition of ['missing', 'damaged', 'remote-only', 'legacy', 'expired']) {
+  test(`P1 (${condition}) waits for the import worker while prepared P3 is reused`, async t => {
     const p2Import = holdPartTwo();
     let conversions = 0;
     const f = await fixture(t, {
@@ -107,6 +107,7 @@ for (const condition of ['missing', 'damaged', 'remote-only', 'legacy']) {
       prepareCached() { conversions++; return { reuse: true }; },
     });
     const original = await f.ready(f.submit());
+    f.setTime(monday + day / 2);
     const part3 = { ...video, part: 3 };
     const sentinel = await f.ready(f.submit(part3));
     await f.rooms.cleanSources();
@@ -118,12 +119,13 @@ for (const condition of ['missing', 'damaged', 'remote-only', 'legacy']) {
       });
     } else if (condition === 'damaged') {
       await writeFile(original, 'damaged! part 1');
-    } else {
+    } else if (condition !== 'expired') {
       await rm(original);
     }
 
     const p2 = f.submit({ ...video, part: 2 });
     await p2Import.entered;
+    if (condition === 'expired') f.setTime(monday + day);
     const remoteReads = f.gets.length;
     const a = f.submit(), b = f.submit();
     try {
@@ -138,7 +140,7 @@ for (const condition of ['missing', 'damaged', 'remote-only', 'legacy']) {
     const restored = await f.ready(a);
     assert.equal(await f.ready(b), restored);
     assert.equal(await readFile(restored, 'utf8'), 'prepared part 1');
-    assert.equal(f.imports, ['missing', 'damaged'].includes(condition) ? 4 : 3);
+    assert.equal(f.imports, ['missing', 'damaged', 'expired'].includes(condition) ? 4 : 3);
     assert.equal(conversions, condition === 'legacy' ? 1 : 0);
     assert.equal(f.rooms.getPaired(p2).title, 'Part 2');
   });
