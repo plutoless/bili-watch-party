@@ -29,6 +29,8 @@ export function createRoomOpening(id, {
   let attempt;
   let unsupportedAttempt;
   let seats = {};
+  let visibility = {};
+  let rolledOver = false;
   let phase = 'waiting';
   let failure;
   let error = room()?.playbackError;
@@ -41,6 +43,12 @@ export function createRoomOpening(id, {
   let acceptedEnd;
   let closed = false;
   const released = () => phase === 'playing' || phase === 'paused';
+
+  function nextRevision() {
+    revision = randomUUID();
+    visibility = {};
+    rolledOver = false;
+  }
 
   function controls(opening) {
     // RTC Media opts a specific Publication in only when it owns both a
@@ -68,7 +76,7 @@ export function createRoomOpening(id, {
     const deadline = emptySince() + emptyRoomMs;
     if (!Number.isFinite(deadline)) return;
     if (monotonic() >= deadline) {
-      revision = randomUUID();
+      nextRevision();
       seats = {};
       retireOpening(undefined, true);
     } else if (emptyTimer?.deadline !== deadline) {
@@ -108,7 +116,7 @@ export function createRoomOpening(id, {
 
   function reset(reason) {
     seats = {};
-    revision = randomUUID();
+    nextRevision();
     resuming = false;
     retireOpening(reason);
   }
@@ -179,13 +187,14 @@ export function createRoomOpening(id, {
       return;
     }
     const expired = reason === 'window' || reason?.code === 'rtc-neutral-window-expired';
-    const canRearm = expired && phase === 'receiving' && !opening.dispatched &&
-      bothCurrent() && roles.some(role => opening.receivers[role]?.permissionPending) &&
-      roles.every(role => {
-        const receiver = opening.receivers[role];
-        return receiver?.binding && receiver.seat === seats[role] && (receiver.ready || receiver.permissionPending);
-      });
-    retireOpening(canRearm ? 'window' : 'unavailable');
+    const eligible = expired && !opening.dispatched && bothCurrent();
+    const canWaitHidden = eligible && roles.some(role => visibility[role]?.hidden);
+    const canRearm = eligible && !rolledOver && phase === 'receiving' && roles.every(role => {
+      const receiver = opening.receivers[role];
+      return receiver?.binding && receiver.seat === seats[role] && (receiver.ready || receiver.pending);
+    });
+    if (canRearm && !canWaitHidden) rolledOver = true;
+    retireOpening(canRearm || canWaitHidden ? 'window' : 'unavailable');
   }
 
   function refresh() {
@@ -209,7 +218,7 @@ export function createRoomOpening(id, {
     if (current?.attempt !== attempt || obsolete.length) {
       if (active?.resume && active.dispatched) return terminate('failed');
       for (const role of obsolete) delete seats[role];
-      revision = randomUUID();
+      nextRevision();
       attempt = current?.attempt;
       retireOpening(obsolete.length ? 'seat-changed' : undefined);
     } else if (phase !== 'waiting' && current?.status !== 'ready') {
@@ -219,7 +228,7 @@ export function createRoomOpening(id, {
 
   function prepare() {
     if (terminal || room()?.status !== 'ready' || parked && (!resuming || expired()) || phase !== 'waiting' || retiring || unsupportedAttempt === attempt || error || failure === 'unavailable' ||
-        !bothCurrent()) return;
+        !bothCurrent() || roles.some(role => visibility[role]?.hidden)) return;
     phase = 'preparing';
     failure = undefined;
     const startPosition = resuming ? parked.position : 0;
@@ -349,6 +358,7 @@ export function createRoomOpening(id, {
         roles.some(role => seats[role]),
       seats: Object.fromEntries(roles.map(role => [role,
         active?.receivers[role]?.ready ? 'ready' : seats[role] ? 'confirmed' : 'idle'])),
+      ...(!released() && { hiddenSeats: roles.filter(role => visibility[role]?.hidden) }),
       ...(receiver && { receiver }),
       ...(owns && released() && slot?.seat === binding && slot.binding && { receiving: true }),
       // Display-only interpolation. Retirement and commands still use native receipts.
@@ -438,7 +448,7 @@ export function createRoomOpening(id, {
       if (!current() || !slot.binding || !active.publication.verify(role, slot.binding, proof)) return;
       return active.publication.renewAudience(role, slot.binding, current);
     },
-    command(role, binding, { action, revision: expected, publication, proof }) {
+    command(role, binding, { action, revision: expected, publication, proof, sequence = 0 }) {
       refresh();
       if (expected !== revision) return false;
       const ownsSeat = seatCurrent(role, binding);
@@ -447,7 +457,7 @@ export function createRoomOpening(id, {
         if (!canResume(role, ownsSeat, parkedPhase)) return false;
         error = undefined;
         resuming = true;
-        revision = randomUUID();
+        nextRevision();
         seats = { host: binding };
         prepare();
         return true;
@@ -470,10 +480,25 @@ export function createRoomOpening(id, {
         reset('cancelled');
         return true;
       }
+      if (action === 'hidden' || action === 'visible') {
+        if (seats[role] !== binding || active?.dispatched || !Number.isSafeInteger(sequence) ||
+            sequence <= 0 || sequence < (visibility[role]?.sequence ?? 0)) return false;
+        const hidden = action === 'hidden';
+        if (sequence === visibility[role]?.sequence) return hidden === visibility[role].hidden;
+        visibility[role] = { sequence, hidden };
+        const slot = active?.receivers[role];
+        if (slot) {
+          slot.ready = false;
+          slot.pending = true;
+          if (phase === 'releasing') retireOpening('window');
+        }
+        return true;
+      }
       if (retiring) return false;
       if (action === 'confirm') {
         if (room()?.status === 'failed' || unsupportedAttempt === attempt || (error && role !== 'host')) return false;
         error = undefined;
+        if (failure === 'unavailable') rolledOver = false;
         seats[role] ??= binding;
         failure = undefined;
         prepare();
@@ -488,14 +513,23 @@ export function createRoomOpening(id, {
         publicationFailed(active);
         return true;
       }
-      if (action === 'permission-pending') {
-        if (phase !== 'receiving' || receiver.ready) return false;
-        receiver.permissionPending = true;
+      if (!Number.isSafeInteger(sequence) || sequence < (receiver.sequence ?? 0) ||
+          sequence < (visibility[role]?.sequence ?? 0)) return false;
+      if (action === 'permission-pending' || action === 'media-pending') {
+        if (active.dispatched) return false;
+        receiver.sequence = sequence;
+        receiver.ready = false;
+        receiver.pending = true;
+        if (phase === 'releasing') {
+          retireOpening(rolledOver ? 'unavailable' : 'window');
+          rolledOver = true;
+        }
         return true;
       }
-      if (phase === 'releasing') return action === 'ready' && receiver.ready;
-      if (action !== 'ready') return false;
-      receiver.permissionPending = false;
+      if (action !== 'ready' || visibility[role]?.hidden) return false;
+      if (phase === 'releasing') return receiver.ready;
+      receiver.sequence = sequence;
+      receiver.pending = false;
       receiver.ready = true;
       if (bothCurrent() && roles.every(role => active.receivers[role]?.ready)) release(active);
       return true;
