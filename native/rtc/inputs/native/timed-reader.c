@@ -1,6 +1,9 @@
 // Scratch-only libav reader. FD 3 is the authorized MP4; each N pulls one record.
 #include <errno.h>
+#include <inttypes.h>
+#include <limits.h>
 #include <stdint.h>
+#include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -72,9 +75,14 @@ static int emit_audio(const AVFrame *decoded) {
             check(AVERROR_INVALIDDATA, "missing decoded audio timestamp");
         AVRational input_clock = {1, decoder->sample_rate};
         int64_t at = av_rescale_q(decoded->best_effort_timestamp, audio->time_base, input_clock);
-        if (next_input_sample != AV_NOPTS_VALUE && at != next_input_sample)
-            check(AVERROR_INVALIDDATA, "mid-track discontinuity outside this scratch fixture");
-        next_input_sample = at + decoded->nb_samples;
+        // Match the publisher's quarter-block envelope, in source samples.
+        // Advance the reference by the decoded length even across a PTS step.
+        int64_t tolerance = av_rescale_q_rnd(120, sample_clock, input_clock, AV_ROUND_DOWN);
+        if (next_input_sample == AV_NOPTS_VALUE) next_input_sample = at;
+        if (at < av_sat_sub64(next_input_sample, tolerance) || at > av_sat_add64(next_input_sample, tolerance) ||
+            next_input_sample > INT64_MAX - decoded->nb_samples)
+            check(AVERROR_INVALIDDATA, "discontinuous decoded AAC samples");
+        next_input_sample += decoded->nb_samples;
         if (next_sample == AV_NOPTS_VALUE)
             next_sample = av_rescale_q(decoded->best_effort_timestamp, audio->time_base, sample_clock)
                         - av_rescale_q(origin_us, AV_TIME_BASE_Q, sample_clock);
@@ -141,7 +149,54 @@ static int next_record(void) {
     }
 }
 
-int main(void) {
+// Map the first decoded packet of an indexed AAC preroll back to its sample
+// ordinal. The MOV index includes encoder priming (often a negative first DTS).
+// Opening the inherited descriptor again keeps this lookup's cursor independent.
+static int audio_preroll_offset(const char *position, const char *sample_pts) {
+    char *end;
+    errno = 0;
+    int64_t pos = strtoll(position, &end, 10);
+    if (errno || *end || pos < 0) return 1;
+    int64_t pts = strtoll(sample_pts, &end, 10);
+    if (errno || *end || pts < 0) return 1;
+    AVDictionary *options = NULL;
+    av_dict_set(&options, "protocol_whitelist", "file", 0);
+    av_dict_set(&options, "enable_drefs", "0", 0);
+    av_dict_set(&options, "probesize", "262144", 0);
+    av_dict_set(&options, "analyzeduration", "1000000", 0);
+    check(avformat_open_input(&format, "/proc/self/fd/3", av_find_input_format("mov"), &options), "open AAC index");
+    av_dict_free(&options);
+    check(avformat_find_stream_info(format, NULL), "read AAC frame size");
+    int ai = av_find_best_stream(format, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
+    check(ai, "find AAC index");
+    AVStream *stream = format->streams[ai];
+    AVCodecParameters *codec = stream->codecpar;
+    if (codec->codec_id != AV_CODEC_ID_AAC || codec->frame_size <= 0 || codec->sample_rate <= 0) return 1;
+    const AVIndexEntry *first = avformat_index_get_entry(stream, 0);
+    if (!first) return 1;
+    int64_t seek = av_rescale_q(pts, sample_clock, stream->time_base);
+    int index = av_index_search_timestamp(stream, seek, AVSEEK_FLAG_BACKWARD | AVSEEK_FLAG_ANY);
+    // Rescaling the timestamp can put the lookup one entry before the packet.
+    index = FFMAX(0, index);
+    const AVIndexEntry *entry = avformat_index_get_entry(stream, index);
+    if (entry && entry->pos != pos && index < INT_MAX)
+        entry = avformat_index_get_entry(stream, ++index);
+    if (!entry || entry->pos != pos) return 1;
+    AVRational input_clock = {1, codec->sample_rate};
+    int64_t origin = av_rescale_q(first->timestamp, stream->time_base, input_clock);
+    int64_t samples = (int64_t)index * codec->frame_size;
+    if (origin > INT64_MAX - samples) return 1;
+    int64_t nominal = av_rescale_q(origin + samples, input_clock, sample_clock);
+    int64_t actual = av_rescale_q(entry->timestamp, stream->time_base, sample_clock);
+    if (nominal < 0 || actual < 0) return 1;
+    printf("%" PRId64 "\n", actual - nominal);
+    avformat_close_input(&format);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 4 && !strcmp(argv[1], "--audio-preroll-offset"))
+        return audio_preroll_offset(argv[2], argv[3]);
     setvbuf(stdin, NULL, _IONBF, 0);
     format = avformat_alloc_context();
     uint8_t *io_buffer = av_malloc(32768);

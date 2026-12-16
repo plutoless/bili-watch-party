@@ -22,6 +22,7 @@ const direct25FpsManifests = new Set([
   'eaf9223068a1cfd387626412acae617a745d1ac773fe406faee02088850bfe6b',
   '3a2b44311d6e8f9980ff657e515845c6fe39872a4687a55a65580c10c6081e8f',
   '6f99d118a862f4119d81cb204db9aa24774b981fbe54e8f40cd79cbbe78d75a0',
+  'd9282909c84734a1de1a6b67535a17eae36a2e788054002daab649eeec765f17',
 ]);
 // These exact manifests pin publishers qualified for FD6 control and terminal receipts.
 const playbackReceiptManifests = new Set([
