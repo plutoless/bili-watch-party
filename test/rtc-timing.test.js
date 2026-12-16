@@ -1120,3 +1120,54 @@ test('a delayed renewal receipt preserves playback and can confirm only its orig
   f.advanceTo(10_000 + credentialLifetimeMs + 1);
   assert.ok(pub.bind('guest', () => true).audience.token);
 });
+
+test('a hidden confirmed seat withdraws Ready, waits across the cutoff and returns to a fresh opening', async t => {
+  const r = await receivingRoom(t);
+  const host = r.observe('host'), guest = r.observe('guest');
+  const visibility = (action, sequence) => r.room.command('host', 'host-seat', {
+    action, revision: host.revision, sequence,
+  });
+  assert.equal(r.report('host', host, 'ready'), true);
+  assert.equal(visibility('hidden', 1), true);
+  assert.equal(r.report('host', host, 'ready'), false);
+  assert.equal(r.report('guest', guest, 'ready'), true);
+  assert.deepEqual(r.observe('guest').hiddenSeats, ['host']);
+  const [first] = r.publications;
+  r.advanceTo(first.cutoff);
+  r.fireDeadline();
+  await turn();
+  assert.equal(r.observe('guest').phase, 'waiting');
+  assert.deepEqual(r.observe('host').seats, { host: 'confirmed', guest: 'confirmed' });
+  assert.equal(r.publications.length, 1);
+  assert.equal(first.retired, 1);
+  assert.equal(first.writes, 0);
+  assert.equal(visibility('visible', 2), true);
+  assert.equal(visibility('hidden', 1), false);
+  r.observe('host');
+  await turn();
+  const fresh = r.observe('host');
+  assert.notEqual(fresh.publication, host.publication);
+  assert.equal(r.report('host', host, 'ready'), false);
+  assert.equal(r.report('guest', r.observe('guest'), 'ready'), true);
+  assert.equal(r.publications[1].writes, 0);
+  assert.equal(r.room.command('host', 'host-seat', { action: 'ready', revision: fresh.revision,
+    publication: fresh.publication, proof: fresh.receiver.proof, sequence: 3 }), true);
+  await turn();
+  assert.equal(r.publications[1].writes, 1);
+});
+
+test('two current receivers waiting on media can roll over once without extending a grant', async t => {
+  const r = await receivingRoom(t);
+  for (let index = 0; index < 2; index++) {
+    for (const role of ['host', 'guest']) assert.equal(r.report(role, r.observe(role), 'media-pending'), true);
+    const pub = r.publications[index];
+    r.advanceTo(pub.cutoff);
+    r.fireDeadline();
+    await turn();
+    assert.equal(pub.writes, 0);
+    assert.equal(pub.retired, 1);
+    assert.equal(r.observe('host').failure, index ? 'unavailable' : undefined);
+    await turn();
+  }
+  assert.equal(r.publications.length, 2);
+});
