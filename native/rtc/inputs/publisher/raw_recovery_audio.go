@@ -32,6 +32,7 @@ func readRecoveryAudio(ctx context.Context, source *os.File, output chan<- frame
 
 func reblockRecoveryPCM(data, log io.Reader, start int64, emit func(frame) bool) (*rawPartial, error) {
 	lines := bufio.NewScanner(log)
+	clock := rawAudioClock{start: start}
 	expected, blockStart := start, start
 	var ordinal, size int
 	var block [nativePCMBytes]byte
@@ -41,7 +42,7 @@ func reblockRecoveryPCM(data, log io.Reader, start int64, emit func(frame) bool)
 			continue
 		}
 		fields := audioInfo.FindStringSubmatch(line)
-		if len(fields) != 4 || fields[1] != strconv.Itoa(ordinal) || fields[2] != strconv.FormatInt(expected, 10) {
+		if len(fields) != 4 || fields[1] != strconv.Itoa(ordinal) || !clock.accepts(fields[2], expected) {
 			return nil, invalidRaw
 		}
 		samples, err := strconv.Atoi(fields[3])

@@ -54,7 +54,10 @@ const runtime = await loadPackagedRtcRuntime(env, {
         if (row.track === 'A' && row.code === 0) observe.silence = true;
         if (observe.pictures.size === 2 && observe.silence) observe.ready.resolve();
       } else if (row.phase === 'source' && (row.track === 'V' && row.code === 1 ||
-          row.track === 'A' && row.code === 0)) observe.source.add(row.track);
+          row.track === 'A' && row.code === 0)) {
+        observe.source.add(row.track);
+        observe.onSource?.(row);
+      }
     });
     return child;
   },
@@ -90,7 +93,7 @@ async function preparePlayback(mediaPath, startPosition, expected) {
     await publication.retire();
   }
 }
-async function checkControls(mediaPath, duration = 1) {
+async function checkControls(mediaPath, duration = 1, steppedAudio = false) {
   const roomId = randomUUID();
   // An actual Room waits for both receivers. Here the existing witness observes
   // accepted warm and marked hold pictures plus silence before issuing Release.
@@ -105,6 +108,24 @@ async function checkControls(mediaPath, duration = 1) {
     await observed.ready.promise;
     stage = 'witness opening';
     assert.equal(await publication.release(() => true, () => true), true, 'FD6 opening Release');
+    // Observe actual SDK submissions on both sides of the seek. An early
+    // terminal receipt ends the wait immediately and preserves the failure.
+    async function watchThrough(pts) {
+      const tracks = new Set();
+      const reached = Promise.withResolvers();
+      observed.onSource = row => {
+        if (row.pts >= pts) tracks.add(row.track);
+        if (tracks.size === 2) reached.resolve();
+      };
+      try {
+        await Promise.race([reached.promise, publication.controls.completion.then(terminal => {
+          throw new Error(`Terminal ${terminal.outcome} before both tracks reached ${pts} µs`);
+        })]);
+      } finally {
+        delete observed.onSource;
+      }
+    }
+    if (steppedAudio) await watchThrough(17_500_000);
     for (const [action, playing] of [['pause', false], ['seek', false], ['play', true]]) {
       const operation = { action, playing, roomId, publication: publication.id, position: duration - 0.5 };
       stage = action;
@@ -128,6 +149,7 @@ async function checkControls(mediaPath, duration = 1) {
         publication.controls.acknowledgeSeek(operation);
       }
     }
+    if (steppedAudio) await watchThrough(29_150_000);
     stage = 'terminal';
     const terminal = await publication.controls.completion;
     assert.equal(terminal.outcome, 'finished');
@@ -223,6 +245,15 @@ try {
     const still = join(directory, 'one-second.mp4');
     execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=blue:s=852x480:r=30',
       '-t', '1', '-c:v', 'libx264', '-threads:v', '1', '-bf', '0', still]);
+    // Reuse the offline control witness with the same packet timing as
+    // the decoder regression. The seek to 28.9 s crosses the third step.
+    stage = '44.1 kHz packet timestamp steps';
+    const stepped = join(directory, 'stepped.mp4');
+    execFileSync('ffmpeg', ['-v', 'error', '-stream_loop', '-1', '-i', join(directory, '30-1.mp4'),
+      '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=44100', '-t', '29.4', '-map', '0:v', '-map', '1:a',
+      '-c:v', 'copy', '-c:a', 'aac', '-bsf:a', 'setts=ts=PTS+floor((N+249)/500)', stepped]);
+    await checkControls(stepped, 29.4, true);
+    console.log('Stepped 44.1 kHz: SDK audio/video past 17.5 s, pause, seek to 28.9 s, continue past 29.15 s, Finish and Retire');
     for (const duration of [1002, 2004]) {
       stage = 'long source ' + duration;
       const path = join(directory, 'long.mp4');

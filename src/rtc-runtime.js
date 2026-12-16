@@ -21,6 +21,7 @@ const manifestName = 'runtime.json';
 const direct25FpsManifests = new Set([
   'eaf9223068a1cfd387626412acae617a745d1ac773fe406faee02088850bfe6b',
   '3a2b44311d6e8f9980ff657e515845c6fe39872a4687a55a65580c10c6081e8f',
+  '23a6fe3ea6fc9c62b981600b2bb6c2367e53c16b6799cd69335ad056bd85174d',
 ]);
 // These exact manifests pin publishers qualified for FD6 control and terminal receipts.
 const playbackReceiptManifests = new Set([
