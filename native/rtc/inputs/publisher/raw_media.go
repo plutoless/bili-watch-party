@@ -324,6 +324,33 @@ func parseRawColor(fields []string) (rawColor, bool) {
 
 var audioInfo = regexp.MustCompile(`n:\s*(\d+)\s+pts:\s*(-?\d+).*\bfmt:s16\s+channels:1\s+chlayout:mono\s+rate:48000\s+nb_samples:(\d+)`)
 
+// One tick of a 44.1 kHz source can round to one or two 48 kHz samples.
+// The observed 630 s source accumulated 59 samples. Allow two at a time,
+// keep net offset within one sample per five elapsed seconds plus rounding
+// slack (the measured average was one per 10.7 s), and never more than
+// 64 samples (1.33 ms) from the admitted PCM timeline.
+const rawAudioStep = 2
+
+type rawAudioClock struct {
+	start, offset int64
+}
+
+func rawAudioPTS(timestamp string) (int64, bool) {
+	pts, err := strconv.ParseInt(timestamp, 10, 64)
+	return pts, err == nil && pts >= 0 && timestamp == strconv.FormatInt(pts, 10)
+}
+
+func (c *rawAudioClock) accepts(pts, sample int64) bool {
+	offset := pts - sample
+	limit := min(int64(64), rawAudioStep+(sample-c.start)/240000)
+	if sample == c.start && offset != c.offset || offset < -limit || offset > limit ||
+		offset < c.offset-rawAudioStep || offset > c.offset+rawAudioStep {
+		return false
+	}
+	c.offset = offset
+	return true
+}
+
 func readRawAudio(ctx context.Context, source *os.File, output chan<- frame) (*rawPartial, error) {
 	cmd := rawDecoder(ctx, source, 0, "-vn", "-sn", "-dn", "-map", "0:a:0", "-af",
 		"aresample=48000:osf=s16:ochl=mono,asetnsamples=n=480:p=0,asettb=1/48000,ashowinfo",
@@ -340,6 +367,7 @@ func readRawAudio(ctx context.Context, source *os.File, output chan<- frame) (*r
 func decodeRawAudio(ctx context.Context, data, log io.Reader, output chan<- frame) (*rawPartial, error) {
 	lines := bufio.NewScanner(log)
 	var sample int64
+	var clock rawAudioClock
 	var partial *rawPartial
 	for lines.Scan() {
 		line := lines.Text()
@@ -347,8 +375,11 @@ func decodeRawAudio(ctx context.Context, data, log io.Reader, output chan<- fram
 			continue
 		}
 		fields := audioInfo.FindStringSubmatch(line)
-		if partial != nil || len(fields) != 4 || fields[1] != strconv.FormatInt(sample/480, 10) ||
-			fields[2] != strconv.FormatInt(sample, 10) {
+		if partial != nil || len(fields) != 4 || fields[1] != strconv.FormatInt(sample/480, 10) {
+			return nil, invalidRaw
+		}
+		pts, valid := rawAudioPTS(fields[2])
+		if !valid || !clock.accepts(pts, sample) {
 			return nil, invalidRaw
 		}
 		size, err := strconv.Atoi(fields[3])

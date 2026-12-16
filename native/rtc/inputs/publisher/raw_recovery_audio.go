@@ -11,11 +11,11 @@ import (
 	"strings"
 )
 
-// The trim selects by authored timestamp. Read and validate its original
-// spans before grouping them into the sender's fixed 480-sample blocks.
+// Retain two samples of lookbehind to distinguish a timestamp step at the
+// selected position from a seek into a material gap.
 func readRecoveryAudio(ctx context.Context, source *os.File, output chan<- frame, start int64) (*rawPartial, error) {
-	filter := fmt.Sprintf("aresample=48000:osf=s16:ochl=mono,asettb=1/48000,atrim=start_pts=%d,ashowinfo@recoveryPCM", start)
-	// Seek the MOV index with decoder preroll; atrim still selects the exact authored sample.
+	filter := fmt.Sprintf("aresample=48000:osf=s16:ochl=mono,asettb=1/48000,atrim=start_pts=%d,ashowinfo@recoveryPCM", max(int64(0), start-rawAudioStep))
+	// Seek the MOV index with decoder preroll before trimming in source time.
 	pts, ok := pcmPTS(start)
 	if !ok {
 		return nil, invalidRaw
@@ -32,7 +32,9 @@ func readRecoveryAudio(ctx context.Context, source *os.File, output chan<- frame
 
 func reblockRecoveryPCM(data, log io.Reader, start int64, emit func(frame) bool) (*rawPartial, error) {
 	lines := bufio.NewScanner(log)
+	clock := rawAudioClock{start: start}
 	expected, blockStart := start, start
+	var lookbehindEnd int64 = -1
 	var ordinal, size int
 	var block [nativePCMBytes]byte
 	for lines.Scan() {
@@ -41,15 +43,47 @@ func reblockRecoveryPCM(data, log io.Reader, start int64, emit func(frame) bool)
 			continue
 		}
 		fields := audioInfo.FindStringSubmatch(line)
-		if len(fields) != 4 || fields[1] != strconv.Itoa(ordinal) || fields[2] != strconv.FormatInt(expected, 10) {
+		if len(fields) != 4 || fields[1] != strconv.Itoa(ordinal) {
 			return nil, invalidRaw
 		}
+		pts, valid := rawAudioPTS(fields[2])
 		samples, err := strconv.Atoi(fields[3])
-		if err != nil || samples <= 0 || samples > 8192 || expected > math.MaxInt64-int64(samples) {
+		if !valid || err != nil || samples <= 0 || samples > 8192 || pts > math.MaxInt64-int64(samples) || expected > math.MaxInt64-int64(samples) {
+			return nil, invalidRaw
+		}
+		ordinal++
+		if expected == start {
+			// Count the lookbehind once. A verified step between its spans
+			// changes their timestamps, not how much PCM remains to trim.
+			position := pts
+			if lookbehindEnd >= 0 {
+				step := pts - lookbehindEnd
+				if step < -rawAudioStep || step > rawAudioStep {
+					return nil, invalidRaw
+				}
+				position = lookbehindEnd
+			}
+			if position < start-rawAudioStep || position > start {
+				return nil, invalidRaw
+			}
+			skip := min(int64(samples), start-position)
+			if skip > 0 {
+				if _, err := io.ReadFull(data, block[:2*skip]); err != nil {
+					return nil, err
+				}
+				pts += skip
+				samples -= int(skip)
+				lookbehindEnd = position + skip
+				if samples == 0 {
+					continue
+				}
+			}
+			clock.offset = pts - start
+		}
+		if !clock.accepts(pts, expected) {
 			return nil, invalidRaw
 		}
 		expected += int64(samples)
-		ordinal++
 		for remaining := samples * 2; remaining > 0; {
 			n := min(len(block)-size, remaining)
 			if _, err := io.ReadFull(data, block[size:size+n]); err != nil {
