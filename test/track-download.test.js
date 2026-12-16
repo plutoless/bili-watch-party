@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { setImmediate, setTimeout as delay } from 'node:timers/promises';
+import { setImmediate } from 'node:timers/promises';
 import test from 'node:test';
 import { createImporter } from '../src/importer.js';
 import { openRooms } from '../src/rooms.js';
@@ -43,23 +43,20 @@ async function roomFixture(t, download, backups = []) {
   t.after(async () => { await close(); await rm(dir, { recursive: true, force: true }); });
   const id = rooms.submit(source, randomUUID()).room.id;
   async function finished() {
-    for (let count = 0; count < 500; count++) {
-      const room = rooms.getPaired(id);
-      if (['ready', 'failed'].includes(room.status)) return room;
-      await delay(10);
-    }
-    assert.fail('Download did not finish');
+    await t.waitFor(() => assert.match(rooms.getPaired(id).status, /^(ready|failed)$/),
+      { interval: 10, timeout: 15_000 });
+    return rooms.getPaired(id);
   }
   return { rooms, id, dir, paths, finished, close };
 }
 
-// Each pull represents ten seconds passing before the CDN delivers another chunk.
-function paced(media, signal, tick) {
+// Advance the fixture clock before the CDN delivers each of twenty chunks.
+function paced(media, signal, beforeChunk) {
   let offset = 0;
   return new Response(new ReadableStream({
     async pull(controller) {
       await setImmediate();
-      tick(10_000);
+      beforeChunk();
       signal.throwIfAborted();
       const end = Math.min(media.length, offset + Math.ceil(media.length / 20));
       controller.enqueue(media.subarray(offset, end));
@@ -72,7 +69,7 @@ function paced(media, signal, tick) {
 test('progressing video and audio each cross 180 seconds and make the Room ready', async t => {
   const chunks = [];
   const { finished, paths } = await roomFixture(t, (path, media, signal) =>
-    paced(media, signal, ms => { t.mock.timers.tick(ms); if (!signal.aborted) chunks.push(path); }));
+    paced(media, signal, () => { t.mock.timers.tick(10_000); if (!signal.aborted) chunks.push(path); }));
   const room = await finished();
   assert.equal(room.status, 'ready', JSON.stringify({ error: room.error?.code, received: chunks.length }));
   assert.equal(chunks.length, 40);
@@ -166,5 +163,19 @@ test('a short 200 response with a declared length cannot make the Room ready', a
   } }));
   assert.equal((await fixture.finished()).error?.code, 'network');
   assert.deepEqual(fixture.paths, ['/video']);
+  await assertEmptyImport(t, fixture);
+});
+
+test('an unannounced oversized chunk cancels the body and leaves no cached source', async t => {
+  let cancelled = false;
+  const fixture = await roomFixture(t, () => new Response(new ReadableStream({
+    start(controller) {
+      // A single zero-filled view crosses the limit before any bytes can reach disk.
+      controller.enqueue(new Uint8Array(512 * 1024 * 1024 + 1));
+    },
+    cancel() { cancelled = true; },
+  })));
+  assert.equal((await fixture.finished()).error?.code, 'limit');
+  assert.equal(cancelled, true);
   await assertEmptyImport(t, fixture);
 });

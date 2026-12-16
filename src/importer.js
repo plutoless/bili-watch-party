@@ -165,7 +165,8 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     let timer = setTimeout(expire, 30_000);
     try {
       for (let redirects = 0; redirects <= 2; redirects++) {
-        const response = await upstream(url, { headers: { Referer: referer, Range: 'bytes=0-', 'Accept-Encoding': 'identity' } }, signal);
+        const headers = { Referer: referer, Range: 'bytes=0-', 'Accept-Encoding': 'identity' };
+        const response = await upstream(url, { headers }, signal);
         if ([301, 302, 303, 307, 308].includes(response.status)) {
           const location = response.headers.get('location');
           await response.body?.cancel();
@@ -213,9 +214,9 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     const urls = new Set([track.baseUrl ?? track.base_url, ...(track.backupUrl ?? track.backup_url ?? [])]);
     const failedCandidates = new Set();
     for (const candidate of urls) {
+      if (budget.aborted) throw new ImportError('network');
       const url = cdnUrl(candidate);
       if (!url) continue;
-      if (budget.aborted) throw new ImportError('network');
       try {
         await downloadCandidate(url, destination, referer, budget);
         return;
@@ -314,6 +315,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     async function* candidates(tracks, path, type) {
       for (const track of tracks) {
         signal.throwIfAborted();
+        if (downloadBudget.aborted) throw new ImportError('network');
         try {
           await download(track, path, referer, downloadBudget);
           const stream = (await streams(path, signal)).find(stream => stream.codec_type === type);
@@ -321,7 +323,6 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
           yield stream;
         } catch (error) {
           signal.throwIfAborted();
-          if (downloadBudget.aborted) throw new ImportError('network');
           record(error);
         }
       }
