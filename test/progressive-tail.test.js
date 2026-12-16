@@ -21,6 +21,20 @@ test('a complete public P2 retains every picture and the authored audio through 
       '-of', 'compact', path]);
     assert.ok(packets(fixture.movie).equals(packets(output)), track + ' packet content and timestamps through EOF');
   }
+  await t.test('P2 with short DASH alternatives still uses the complete progressive file', async () => {
+    const small = join(dir, 'separate-picture.mp4');
+    execFileSync('ffmpeg', ['-v', 'error', '-i', fixture.movie, '-map', '0:v', '-c', 'copy', small]);
+    const picture = await readFile(small);
+    const video = [{ id: 32, width: 700, height: 480, codecs: 'avc1.42' }, { id: 16, width: 524, height: 360, codecs: 'avc1.42' },
+      { id: 32, width: 700, height: 480, codecs: 'hev1.1' }, { id: 16, width: 524, height: 360, codecs: 'hev1.1' }]
+      .map((track, i) => ({ ...track, baseUrl: 'https://public.bilivideo.com/v' + i }));
+    await rm(output);
+    let proof = false;
+    await importTailMovie(dir, fixture, { runtime, onVerifiedAudioTail() { proof = true; },
+      dash: { dash: { duration: 62, video, audio: [{ codecs: 'mp4a.40.2', baseUrl: 'https://public.bilivideo.com/a' }] } },
+      response: (path, combined) => new Response(path === '/movie' ? combined : picture) });
+    assert.equal(proof, true);
+  });
   for (const [name, options, code] of [
     ['old publisher with injected MP4 tag', { runtime: { nativeVideo: true } }, 'missing-tracks'],
     ['preview', { progressive: { is_preview: 1 } }, 'access'],
@@ -34,8 +48,32 @@ test('a complete public P2 retains every picture and the authored audio through 
   ]) await t.test(name, async () => {
     await assert.rejects(importTailMovie(dir, fixture, { runtime, ...options, onVerifiedAudioTail: assert.fail }), { code });
   });
-  await t.test('decoded audio has an interior hole', async () => {
-    const broken = makeTailMovie(dir, { short: true, audioGap: true });
+  await t.test('a larger complete DASH winner carries none of the discarded progressive proof', async () => {
+    const candidate = makeTailMovie(dir, { short: true });
+    let chosen = false;
+    await importTailMovie(dir, candidate, { runtime, onVerifiedAudioTail() { chosen = true; } });
+    assert.equal(chosen, true);
+    const larger = join(dir, 'larger.mp4');
+    execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=s=1280x720:r=25:d=5.72',
+      '-c:v', 'libx264', '-threads:v', '1', larger]);
+    const video = await readFile(larger);
+    const data = { duration: 6, video: [{ codecs: 'avc1.42', width: 1280, height: 720, baseUrl: 'https://public.bilivideo.com/v' }],
+      audio: [{ codecs: 'mp4a.40.2', baseUrl: 'https://public.bilivideo.com/a' }] };
+    await rm(output, { force: true });
+    const selected = await importTailMovie(dir, candidate, { runtime, dash: { dash: data },
+      response: (path, bytes) => new Response(path === '/v' ? video : bytes), onVerifiedAudioTail: assert.fail });
+    const width = execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'v', '-show_entries', 'stream=width',
+      '-of', 'csv=p=0', selected.output], { encoding: 'utf8' }).trim();
+    assert.equal(width, '1280');
+  });
+  for (const gap of ['videoGap', 'audioGap']) await t.test(gap + ' leaves uncovered source time', async () => {
+    const broken = makeTailMovie(dir, { short: true, [gap]: true });
     await assert.rejects(importTailMovie(dir, broken, { runtime, onVerifiedAudioTail: assert.fail }), { code: 'missing-tracks' });
+  });
+  await t.test('bounded AAC timestamp steps retain the actual samples', async () => {
+    const stepped = makeTailMovie(dir, { short: true, audioStep: true });
+    let proof = false;
+    await importTailMovie(dir, stepped, { runtime, onVerifiedAudioTail() { proof = true; } });
+    assert.equal(proof, true);
   });
 });

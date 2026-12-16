@@ -29,7 +29,8 @@ const sourceIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const objectKey = entry => `bwp/private-sources/v1/${entry.bvid}/${entry.part}/${entry.id}.mp4`;
 const matches = (actual, entry) => actual.size === entry.size && actual.digest === entry.digest;
 
-export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLegacy, prepareCached, supports25Fps, nativeVideo, supportsAudioTail) {
+export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLegacy, importer) {
+  const { prepareCached, supports25Fps, nativeVideo, supportsAudioTail } = importer;
   const localIdentities = new Map();
   const localReads = new Map();
   const restorations = new Map();

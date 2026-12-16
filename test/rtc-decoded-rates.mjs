@@ -213,8 +213,6 @@ async function checkProgressiveTail() {
   const { output, duration } = await importTailMovie(directory, fixture, { runtime, onVerifiedAudioTail() { verified = true; } });
   assert.equal(verified, true);
   const verifiedTailIdentity = openingSourceIdentity(output);
-  const pcm = execFileSync('ffmpeg', ['-v', 'error', '-i', fixture.movie, '-vn', '-af',
-    'aresample=48000:osf=s16:ochl=mono', '-f', 's16le', '-']);
   const finalPicture = execFileSync('ffmpeg', ['-v', 'error', '-i', fixture.movie, '-an', '-vf', 'select=eq(n\\,99)',
     '-fps_mode', 'passthrough', '-threads:v', '1', '-c:v', 'rawvideo', '-f', 'rawvideo', '-']);
   assert.equal(finalPicture.length, 700 * 480 * 3 / 2);
@@ -222,12 +220,19 @@ async function checkProgressiveTail() {
   const roomId = randomUUID();
   async function throughEOF(startPosition) {
     const terminal = Promise.withResolvers(), pictures = [];
-    let sample = Math.round(startPosition * 48000);
+    const firstSample = Math.round(startPosition * 48000);
+    // The 44.1 kHz resampler can start with a different phase after indexed
+    // preroll. Match the decoder entry for an independent PCM oracle (#147).
+    const seek = startPosition > 2 ? ['-seek_timestamp', '1', '-ss', (startPosition - 2).toFixed(6), '-noaccurate_seek'] : [];
+    const pcm = execFileSync('ffmpeg', ['-v', 'error', '-copyts', ...seek, '-i', fixture.movie, '-vn', '-af',
+      'aresample=48000:osf=s16:ochl=mono,asettb=1/48000,atrim=start_pts=' + firstSample, '-f', 's16le', '-']);
+    let sample = firstSample;
     let badPCM;
     const onSource = row => {
       if (row.track === 'V') pictures.push(row);
       else {
-        const hash = sha(pcm.subarray(sample * 2, sample * 2 + 960));
+        const offset = (sample - firstSample) * 2;
+        const hash = sha(pcm.subarray(offset, offset + 960));
         if (row.sample !== sample || row.hash !== hash) badPCM ??= { expectedSample: sample, actualSample: row.sample };
         sample += 480;
       }
@@ -239,7 +244,7 @@ async function checkProgressiveTail() {
         const receipt = await terminal.promise;
         assert.equal(receipt.pts / 1e6, result.position);
         assert.equal(receipt.audioBlocks * 480, sample - Math.round(startPosition * 48000));
-        const rem = pcm.subarray(sample * 2);
+        const rem = pcm.subarray((sample - firstSample) * 2);
         assert.deepEqual(receipt.pcmRemainder, { sample, samples: rem.length / 2, sha256: sha(rem) });
         assert.equal(pictures.length, startPosition ? 1 : 100);
         assert.equal(pictures.at(-1).pts, 3_960_000);
@@ -251,10 +256,15 @@ async function checkProgressiveTail() {
   }
   stage = 'progressive continuous end';
   await throughEOF(0);
+  stage = 'one PCM sample before final picture EOF';
+  await throughEOF((4 * 48000 - 1) / 48000);
   stage = 'progressive tail controls';
-  const reached = Promise.withResolvers();
+  const reached = Promise.withResolvers(), afterSeek = Promise.withResolvers();
   const saved = await withReleasedWitness(output, duration, { roomId, verifiedTailIdentity, startPosition: 3.8, park: true,
-    onSource(row) { if (row.track === 'A' && row.pts >= 4_100_000) reached.resolve(); } }, async publication => {
+    onSource(row) {
+      if (row.track === 'A' && row.pts >= 4_100_000) reached.resolve();
+      if (row.track === 'A' && row.pts >= 4_900_000) afterSeek.resolve();
+    } }, async publication => {
     await Promise.race([reached.promise, publication.controls.completion.then(() => { throw Error('early EOF'); })]);
     for (const [action, position, outcome] of [['pause', 0, 'applied'], ['seek', 5.712, 'refused'], ['seek', 4.8, 'applied']]) {
       const op = { action, playing: false, roomId, publication: publication.id, position };
@@ -262,8 +272,11 @@ async function checkProgressiveTail() {
       assert.equal(result.outcome, outcome, action + ' ' + position);
       if (action === 'seek' && outcome === 'applied') publication.controls.acknowledgeSeek(op);
     }
+    const play = { action: 'play', playing: true, roomId, publication: publication.id };
+    assert.equal((await publication.controls.execute(play, () => true)).outcome, 'applied');
+    await Promise.race([afterSeek.promise, publication.controls.completion.then(() => { throw Error('early tail EOF'); })]);
   });
-  assert.equal(saved.position, 4.8);
+  assert.ok(saved.position >= 4.9 && saved.position < duration - 0.02);
   stage = 'progressive tail Resume';
   await throughEOF(saved.position);
 }

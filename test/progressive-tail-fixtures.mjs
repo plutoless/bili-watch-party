@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createImporter } from '../src/importer.js';
 
-export function makeTailMovie(dir, { short = false, audioGap = false } = {}) {
+export function makeTailMovie(dir, { short = false, audioGap = false, audioStep = false, videoGap = false } = {}) {
   const ffmpeg = args => execFileSync('ffmpeg', ['-nostdin', '-v', 'error', '-y', ...args]);
   const picture = join(dir, 'original-picture.mp4'), movie = join(dir, 'progressive-source.mp4');
   const sound = short ? 5.718413 : 61.718413;
@@ -13,13 +13,13 @@ export function makeTailMovie(dir, { short = false, audioGap = false } = {}) {
     '-c:v', 'libx264', '-threads:v', '1', '-g', '50', '-bf', '0', '-video_track_timescale', '1000', picture]);
   const step = '+if(eq(N\\,40)\\,8\\,0)';
   ffmpeg(['-i', picture, '-f', 'lavfi', '-i', 'sine=r=44100:d=' + sound, '-map', '0:v', '-map', '1:a',
-    '-c:v', 'copy', '-bsf:v', 'setts=pts=PTS' + step + ':dts=DTS' + step, '-video_track_timescale', '1000',
-    '-c:a', 'aac', '-aac_pns', '0', ...(audioGap ? ['-af', "aselect='not(eq(n,80))'"] : []),
+    '-c:v', 'copy', '-bsf:v', 'setts=pts=PTS' + step + ':dts=DTS' + (videoGap ? '' : step), '-video_track_timescale', '1000',
+    '-c:a', 'aac', '-aac_pns', '0', ...(audioStep ? ['-bsf:a', 'setts=ts=PTS+3*between(N\\,8\\,30)'] : []), ...(audioGap ? ['-af', "aselect='not(eq(n,80))'"] : []),
     '-movflags', '+faststart+use_metadata_tags', '-metadata', 'bili_verified_audio_tail=1', movie]);
-  return { movie, sound };
+  return { movie, sound, listedMs: short ? Math.round(sound * 1000) : 62000 };
 }
 
-export async function importTailMovie(dir, { movie, sound }, {
+export async function importTailMovie(dir, { movie, sound, listedMs }, {
   runtime, progressive, dash, response, listingSize, onVerifiedAudioTail,
 } = {}) {
   const bytes = await readFile(movie);
@@ -28,7 +28,7 @@ export async function importTailMovie(dir, { movie, sound }, {
       title: 'Synthetic', pages: [{ page: 2, cid: 20, duration: Math.floor(sound) }] } });
     if (url.pathname.endsWith('/playurl')) {
       assert.equal(url.searchParams.get('cid'), '20');
-      const data = url.searchParams.get('fnval') === '1' ? { cid: 20, timelength: Math.ceil(sound) * 1000,
+      const data = url.searchParams.get('fnval') === '1' ? { cid: 20, timelength: listedMs,
         durl: [{ order: 1, size: listingSize ?? bytes.length, url: 'https://public.bilivideo.com/movie' }], ...progressive } :
         { cid: 20, timelength: Math.round(sound * 1000), dash: { duration: Math.ceil(sound) }, ...dash };
       return Response.json({ code: 0, data });
