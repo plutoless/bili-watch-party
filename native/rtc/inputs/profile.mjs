@@ -109,6 +109,15 @@ export function prepareProfile({ input, records, artifacts, profile, duration })
   const [num, den] = String(video[0].time_base).split('/').map(Number);
   const endPTS = Math.round(video[0].duration_ts * num / den * 1e6);
   if (approved.nativeVideo && (!Number.isSafeInteger(endPTS) || endPTS <= 0)) refuse();
-  const id = variantID(aspect, input.sourceIdentity, target, approved.nativeVideo && width + 'x' + height + '\n' + endPTS);
-  return approved.nativeVideo ? { id, width, height, endPTS, displayAspect: aspect === '1:1' ? null : displayRatio(width, height, aspect) } : id;
+  // The installed source generation carries the importer’s verification.
+  // Both clock bounds come from this exact read-only source descriptor.
+  let displayEndPTS;
+  if (approved.nativeVideo && input.verifiedAudioTail === true) {
+    const [audioNum, audioDen] = String(audio[0].time_base).split('/').map(Number);
+    displayEndPTS = Math.round(audio[0].duration_ts * audioNum / audioDen * 1e6);
+    if (!Number.isSafeInteger(displayEndPTS) || displayEndPTS <= endPTS || displayEndPTS - endPTS > 2_000_000) refuse();
+  }
+  const geometry = width + 'x' + height + '\n' + endPTS + (displayEndPTS ? '\n' + displayEndPTS : '');
+  const id = variantID(aspect, input.sourceIdentity, target, approved.nativeVideo && geometry);
+  return approved.nativeVideo ? { id, width, height, endPTS, displayEndPTS, displayAspect: aspect === '1:1' ? null : displayRatio(width, height, aspect) } : id;
 }

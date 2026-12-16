@@ -232,6 +232,7 @@ export async function loadPackagedRtcRuntime(env, {
                 LD_LIBRARY_PATH: snapshot, BILI_NATIVE_STARTUP: JSON.stringify(request.startup), BILI_SAME_TRACK_NEUTRAL: '1',
                 ...(renewable && { BILI_RENEW_FD: '10' }),
                 ...(exact.video.endPTS && { BILI_RAW_VIDEO_END: String(exact.video.endPTS) }),
+                ...(exact.video.displayEndPTS && { BILI_RAW_DISPLAY_END: String(exact.video.displayEndPTS) }),
                 ...(exact.target && { BILI_RAW_RECOVERY: JSON.stringify(exact.target) }),
               },
               stdio: ['pipe', 'ignore', 'ignore', 'pipe', 'pipe', 'pipe', 'pipe', fd, 'pipe',
