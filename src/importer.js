@@ -77,11 +77,12 @@ function cdnUrl(input) {
   return url;
 }
 
-function completeRangeSize(range) {
+function requestedRange(range, prefixBytes) {
   const fields = /^bytes 0-(\d+)\/([1-9]\d*)$/.exec(range ?? '');
   if (!fields) return null;
   const size = Number(fields[2]);
-  return Number.isSafeInteger(size) && Number(fields[1]) === size - 1 ? size : null;
+  const bytes = Math.min(size, prefixBytes ?? size);
+  return Number.isSafeInteger(size) && Number(fields[1]) === bytes - 1 ? { bytes, size } : null;
 }
 
 async function probePreparedSource(path, duration, signal, { ffprobe = 'ffprobe', env, legacy = false } = {}) {
@@ -151,14 +152,14 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     throw new ImportError('network');
   }
 
-  async function downloadCandidate(url, destination, referer, budget, transfer) {
+  async function downloadCandidate(url, destination, referer, budget, transfer, prefixBytes) {
     const timeout = new AbortController();
     const signal = AbortSignal.any([budget, timeout.signal]);
     const expire = () => timeout.abort();
     let timer = setTimeout(expire, 30_000);
     try {
       for (let redirects = 0; redirects <= 2; redirects++) {
-        const headers = { Referer: referer, Range: 'bytes=0-', 'Accept-Encoding': 'identity' };
+        const headers = { Referer: referer, Range: prefixBytes ? 'bytes=0-' + (prefixBytes - 1) : 'bytes=0-', 'Accept-Encoding': 'identity' };
         const response = await upstream(url, { headers }, signal);
         if ([301, 302, 303, 307, 308].includes(response.status)) {
           const location = response.headers.get('location');
@@ -167,15 +168,20 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
           if (!url) break;
           continue;
         }
-        const rangeSize = response.status === 206
-          ? completeRangeSize(response.headers.get('content-range')) : null;
-        if ((response.status !== 200 && rangeSize === null) || !response.body) {
+        const range = response.status === 206
+          ? requestedRange(response.headers.get('content-range'), prefixBytes) : null;
+        if ((response.status !== 200 && range === null) || !response.body) {
           await response.body?.cancel();
           throw new ImportError(accessStatuses.has(response.status) ? 'access' : 'network');
         }
+        const encoded = (response.headers.get('content-encoding') ?? 'identity').toLowerCase() !== 'identity';
+        if (range && range.bytes < range.size && encoded) {
+          await response.body.cancel();
+          throw new ImportError('network');
+        }
         const length = response.headers.get('content-length');
         const remaining = Math.min(trackLimit, transfer?.remaining ?? trackLimit);
-        if (Number(length) > remaining || rangeSize > remaining) {
+        if (Number(length) > remaining || range?.size > trackLimit || range?.bytes > remaining) {
           await response.body.cancel();
           throw new ImportError('limit');
         }
@@ -188,15 +194,14 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
               size += chunk.length;
               if (transfer) transfer.remaining -= chunk.length;
             }
-            if (size > remaining) callback(new ImportError('limit'));
+            if (size > remaining || range && size > range.bytes) callback(new ImportError('limit'));
             else callback(null, chunk);
           },
         });
         await pipeline(Readable.fromWeb(response.body), limit, createWriteStream(destination, { mode: 0o600 }), { signal });
         // Fetch decodes compressed bodies. Content-Length then measures wire bytes.
-        const encoded = (response.headers.get('content-encoding') ?? 'identity').toLowerCase() !== 'identity';
-        if (size > 0 && (rangeSize === null || size === rangeSize) &&
-            (length === null || encoded || size === Number(length))) return;
+        if (size > 0 && (!range || size === range.bytes) &&
+            (length === null || encoded || size === Number(length))) return !range || range.bytes === range.size;
         break;
       }
       throw new ImportError('network');
@@ -205,7 +210,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     }
   }
 
-  async function download(track, destination, referer, budget, transfer) {
+  async function download(track, destination, referer, budget, transfer, prefixBytes) {
     const urls = new Set([track.baseUrl ?? track.base_url, ...(track.backupUrl ?? track.backup_url ?? [])]);
     const failedCandidates = new Set();
     for (const candidate of urls) {
@@ -213,8 +218,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
       const url = cdnUrl(candidate);
       if (!url) continue;
       try {
-        await downloadCandidate(url, destination, referer, budget, transfer);
-        return;
+        return await downloadCandidate(url, destination, referer, budget, transfer, prefixBytes);
       } catch (error) {
         await rm(destination, { force: true });
         if (['ENOSPC', 'EACCES', 'EROFS'].includes(error.code)) throw new ImportError('processing');
@@ -365,12 +369,37 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     const audioFile = join(workDir, 'audio.m4s');
     const transfer = nativeVideo ? { remaining: trackLimit * 2 } : undefined;
     const downloadBudget = AbortSignal.any([signal, AbortSignal.timeout(30 * 60_000)]);
+    // A complete movie remains mandatory for import. A checked HTTP prefix
+    // can rule out an SD track when its decoded picture and MOV duration agree.
+    async function sdPicture(path, track) {
+      try {
+        const { stdout, stderr } = await run(ffprobe, ['-v', 'error', '-threads', '1', ...input(path),
+          '-select_streams', 'v:0', '-read_intervals', '%+#8', '-show_frames', '-show_entries',
+          'stream=width,height,duration:frame=width,height', '-of', 'json'], { env, signal, timeout: 30_000 });
+        const { frames, streams } = JSON.parse(stdout);
+        const video = streams?.[0];
+        return !stderr && pageMatches(Number(video?.duration)) && video.width === track.width && video.height === track.height &&
+          frames?.length > 0 && frames.every(frame => frame.width === video.width && frame.height === video.height);
+      } catch {
+        signal.throwIfAborted();
+        return false;
+      }
+    }
     async function* candidates(tracks, path, type) {
       for (const track of tracks) {
         signal.throwIfAborted();
         if (downloadBudget.aborted) throw new ImportError('network');
         try {
-          await download(track, path, referer, downloadBudget, transfer);
+          const inspectSD = type === 'video' && sdOffer(track) &&
+            (cachedSD || single?.copy && area(single.video) >= area(track));
+          const completeFile = await download(track, path, referer, downloadBudget, transfer, inspectSD ? 256 * 1024 : undefined);
+          if (!completeFile) {
+            if (await sdPicture(path, track)) {
+              observedSD(track);
+              continue;
+            }
+            await download(track, path, referer, downloadBudget, transfer);
+          }
           const stream = (await streams(path, signal)).find(stream => stream.codec_type === type);
           if (!(Number(stream?.duration) > 0) || (nativeVideo ? !pageMatches(Number(stream.duration)) : Number(stream.duration) < duration - 2)) throw new ImportError('missing-tracks');
           yield { stream, track };
@@ -481,6 +510,9 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
       playback.dash.video.every(sdOffer) && audios.some(track => cdnUrl(track.baseUrl ?? track.base_url))
       ? new Set(playback.dash.video) : undefined;
     let checkedAt;
+    function observedSD(track) {
+      if (sdTracks?.delete(track) && sdTracks.size === 0) checkedAt = now();
+    }
     function result(duration) {
       if (checkedAt !== undefined && !failure) onSDOnly?.(checkedAt);
       return duration;
@@ -494,7 +526,10 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     async function tryDash(tracks, fallback) {
       for await (const { stream: video, track } of candidates(tracks, videoFile, 'video')) {
         const shortEdge = Math.min(video.width, video.height);
-        if (shortEdge > 0 && shortEdge <= 480 && sdTracks?.delete(track) && sdTracks.size === 0) checkedAt = now();
+        if (shortEdge > 0 && shortEdge <= 480) {
+          observedSD(track);
+          if (sdTracks && single?.copy && area(single.video) >= area(video)) continue;
+        }
         if (cachedSD && !hd(video)) continue;
         const copyVideo = !fallback && await directVideo(video, videoFile, signal);
         if (cachedSD && !copyVideo) continue;
@@ -523,16 +558,16 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     }
     // With a retained fallback, inspect the offered files even when the listing
     // understates their dimensions. Only an actual compatible HD track replaces it.
-    const direct = await tryDash(cachedSD ? videos : directCandidates, false);
+    const direct = await tryDash(cachedSD || sdTracks && single.copy ? videos : directCandidates, false);
     if (direct) return result(direct);
     if (cachedSD) return result(null);
-    if (single?.copy) return prepareSingle();
+    if (single?.copy) return result(await prepareSingle());
     convert.push(...videos.filter(track => !directCandidates.includes(track)));
     if (convert.length) {
       const converted = await tryDash(convert, true);
       if (converted) return result(converted);
     }
-    if (single) return prepareSingle();
+    if (single) return result(await prepareSingle());
     throw failure ?? new ImportError('missing-tracks');
   }
   async function inspectShortEdge(path, signal) {

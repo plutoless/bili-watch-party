@@ -368,3 +368,44 @@ test('only a conclusive per-part SD check suppresses HD retries until exactly 24
   assert.equal(width, '1280');
   rooms.releaseSource(sd.id, reader);
 });
+
+test('cold progressive SD verifies DASH pictures with a bounded range and dates its cached result', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'bv-quality-range-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const movie = join(dir, 'sd.mp4');
+  execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=640x480:r=24',
+    '-f', 'lavfi', '-i', 'sine=sample_rate=48000', '-t', '1', '-c:v', 'libx264', '-bf', '0',
+    '-c:a', 'aac', '-movflags', '+faststart', movie]);
+  const bytes = await readFile(movie);
+  const free = Buffer.alloc(1024 * 1024);
+  free.writeUInt32BE(free.length);
+  free.write('free', 4);
+  const dash = Buffer.concat([bytes, free]);
+  const transfers = [];
+  let checks = 0;
+  const base = 'https://public.bilivideo.com/';
+  const importer = createImporter({ nativeVideo: true, fetch: async (url, options) => {
+    if (url.pathname.endsWith('/view')) {
+      checks++;
+      return Response.json({ code: 0, data: { pages: [{ page: 1, cid: 10, duration: 1 }] } });
+    }
+    if (url.pathname.endsWith('/playurl')) return Response.json({ code: 0, data:
+      url.searchParams.get('fnval') === '1' ? { cid: 10, quality: 32, timelength: 1000, durl: [{ url: base + 'movie' }] } :
+        { cid: 10, dash: { duration: 1, video: ['one', 'two'].map(name => ({ id: 32, width: 640, height: 480, codecs: 'avc1.42', baseUrl: base + name })),
+          audio: [{ codecs: 'mp4a.40.2', baseUrl: base + 'audio' }] } } });
+    if (url.pathname === '/movie') { transfers.push(bytes.length); return new Response(bytes); }
+    assert.ok(['/one', '/two'].includes(url.pathname));
+    const end = Number(/^bytes=0-(\d+)$/.exec(options.headers.Range)?.[1] ?? dash.length - 1);
+    transfers.push(end + 1);
+    return new Response(dash.subarray(0, end + 1), { status: 206, headers: {
+      'Content-Range': 'bytes 0-' + end + '/' + dash.length, 'Content-Length': String(end + 1) } });
+  } });
+  const rooms = openRooms(dir, importer, { now: Date.now });
+  t.after(() => rooms.close());
+  for (let i = 0; i < 2; i++) {
+    const id = rooms.submit({ bvid: 'BV1TDyazeEuY', part: 1 }, randomUUID()).room.id;
+    await t.waitFor(() => assert.equal(rooms.getPaired(id).status, 'ready'), { timeout: 5000 });
+  }
+  assert.equal(checks, 1);
+  assert.deepEqual(transfers, [bytes.length, 256 * 1024, 256 * 1024]);
+});
