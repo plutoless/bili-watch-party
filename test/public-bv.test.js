@@ -282,8 +282,14 @@ test('only a conclusive per-part SD check suppresses HD retries until exactly 24
   rooms.saveParkedRoom(sd.id, 0.4, start);
   const reader = rooms.holdSource(sd.id);
   const movie = await readFile(sd.path);
+  const blocked = Promise.withResolvers(), unblock = Promise.withResolvers();
   const importer = createImporter({ nativeVideo: true, fetch: async url => {
     if (url.pathname.endsWith('/view')) {
+      if (url.searchParams.get('bvid') === 'BV1TDyazeEuZ') {
+        blocked.resolve();
+        await unblock.promise;
+        throw new Error('unrelated offline transfer finished');
+      }
       checks++;
       if (outcome === 'timeout') throw new DOMException('deadline', 'TimeoutError');
       return Response.json({ code: 0, data: { title: 'Synthetic',
@@ -308,6 +314,13 @@ test('only a conclusive per-part SD check suppresses HD retries until exactly 24
   const checked = time;
   assert.equal((await newRoom()).path, sd.path);
   assert.equal(checks, 1);
+  rooms.submit({ bvid: 'BV1TDyazeEuZ', part: 2 }, randomUUID());
+  await blocked.promise;
+  try {
+    const replay = rooms.submit({ bvid: 'BV1TDyazeEuY', part: 2 }, randomUUID()).room.id;
+    await t.waitFor(() => assert.equal(rooms.getPaired(replay).status, 'ready'), { timeout: 1500 });
+    assert.equal((await rooms.pairedSource(replay, 1)).path, sd.path);
+  } finally { unblock.resolve(); }
   time = checked + day - 1;
   await restart();
   assert.equal((await newRoom()).path, sd.path);

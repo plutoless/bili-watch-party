@@ -335,10 +335,18 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
   }
 
   async function findPreparedLocal(room, signal) {
-    for (const entry of reusableSources(room)) {
+    const reusable = reusableSources(room);
+    let fallback;
+    for (const entry of reusable) {
       signal.throwIfAborted();
-      if (entry.prepared && entry.digest && await localMatch(entry, signal).catch(() => false) &&
-          await preferred(entry, signal).catch(() => false)) return entry;
+      if (!entry.prepared || !entry.digest || !await localMatch(entry, signal).catch(() => false)) continue;
+      if (await preferred(entry, signal).catch(() => false)) return entry;
+      fallback ??= entry;
+    }
+    // A remote or unclassified HD generation gets a chance in find(). A known
+    // SD-only hit can complete while the import queue is busy with another BV.
+    if (fallback && checkedSD(room) && reusable.every(entry => entry.shortEdge > 0 && entry.shortEdge < 720)) {
+      return fallback;
     }
   }
 
