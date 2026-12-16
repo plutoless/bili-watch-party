@@ -25,6 +25,7 @@ const playbackReceiptManifests = new Set([
   '97bb51f83e7ae520f3868075a474f5325480eecdbd23fe3a10cdae73fc0c3c3b',
   '5fbf4e31ac6d9e57511ba8daf7bedd327a8f9631b531bd7ba91acd2dc4322437',
   'b424c6850e3367483b3c2915d5d5c3a115a1b20ccdb2e63a851e387990a23975',
+  '212318366773d69ff4fd33baaeaa49450f639d5c7f6b5958c30e335c72d18cab',
 ]);
 const required = ['profile.mjs', 'clock-binding.node', 'reader', 'publisher'];
 const immutable = stat => (stat.mode & 0o222) === 0;
@@ -83,14 +84,17 @@ export async function loadPackagedRtcRuntime(env, {
     const manifestDigest = createHash('sha256').update(bytes).digest('hex');
     if (manifestDigest !== env.BILI_RTC_RUNTIME_SHA256) throw new Error();
     const { version, target, files, profile } = JSON.parse(bytes);
+    const renewable = profile?.renewableAccess === true && profile.name === 'decoded-source-x64' &&
+      profile.publisherInput === 'decoded-fd' && profile.roomPlaybackControls === true && profile.maxDurationMs === undefined;
     if (version !== 1 || platform !== 'linux' || target?.platform !== platform || target.arch !== arch ||
         typeof target.abi !== 'string' || !/^[\w.-]{1,120}$/.test(target.abi) ||
         !files || Array.isArray(files) ||
         !required.every(name => Object.hasOwn(files, name)) ||
         !profile || typeof profile.name !== 'string' || !/^[\w.-]{1,80}$/.test(profile.name) ||
         profile.videoCodec !== 'h264' || profile.audioSampleRate !== 48_000 ||
-        ![profile.width, profile.height, profile.maxDurationMs].every(n => Number.isSafeInteger(n) && n > 0) ||
-        profile.maxDurationMs > credentialLifetimeMs - openingWindowMs - 1000) throw new Error();
+        ![profile.width, profile.height].every(n => Number.isSafeInteger(n) && n > 0) ||
+        (!renewable && (!Number.isSafeInteger(profile.maxDurationMs) || profile.maxDurationMs <= 0 ||
+          profile.maxDurationMs > credentialLifetimeMs - openingWindowMs - 1000))) throw new Error();
     const initialRecordCount = profile.initialRecordCount === undefined ? defaultOpeningRecords : profile.initialRecordCount;
     if (!validOpeningRecordCount(initialRecordCount)) throw new Error();
     const extendedOpening = initialRecordCount !== defaultOpeningRecords;
@@ -154,7 +158,7 @@ export async function loadPackagedRtcRuntime(env, {
 
     const playbackReceipts = playbackReceiptManifests.has(manifestDigest);
     const supportsDuration = seconds => Number.isFinite(seconds) && seconds > 0 &&
-      Math.ceil(seconds * 1000) <= profile.maxDurationMs;
+      (renewable || Math.ceil(seconds * 1000) <= profile.maxDurationMs);
     return {
       clockNow, close, supportsDuration,
       acquirePublisher({ scope, duration, generation, isCurrent }) {
@@ -164,7 +168,7 @@ export async function loadPackagedRtcRuntime(env, {
         }
         let prepared, profileJob, attachedAspect;
         return {
-          sample, initialRecordCount, rawOpening, playbackReceipts, positionedOpening: playbackReceipts && decodedInput,
+          sample, initialRecordCount, rawOpening, playbackReceipts, renewableAccess: renewable, positionedOpening: playbackReceipts && decodedInput,
           publisherVideo: { width: profile.width, height: profile.height }, readerExecutable: artifacts.reader,
           readerLibraryDirectory: snapshot,
           async classifyReaderFailure(input) {
@@ -214,10 +218,11 @@ export async function loadPackagedRtcRuntime(env, {
               cwd: snapshot,
               env: {
                 LD_LIBRARY_PATH: snapshot, BILI_NATIVE_STARTUP: JSON.stringify(request.startup), BILI_SAME_TRACK_NEUTRAL: '1',
+                ...(renewable && { BILI_RENEW_FD: '10' }),
                 ...(exact.target && { BILI_RAW_RECOVERY: JSON.stringify(exact.target) }),
               },
               stdio: ['pipe', 'ignore', 'ignore', 'pipe', 'pipe', 'pipe', 'pipe', fd, 'pipe',
-                ...(rawOpening ? [sourceFd] : [])],
+                ...(rawOpening ? [sourceFd] : []), ...(renewable ? ['pipe'] : [])],
             });
           },
         };

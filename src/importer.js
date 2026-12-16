@@ -1,10 +1,12 @@
 import { execFile } from 'node:child_process';
 import { createWriteStream } from 'node:fs';
-import { rm } from 'node:fs/promises';
-import { join } from 'node:path';
+import { rm, stat } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
+
+import { knownProperty, needsColorConversion, videoMismatch } from './decoded-video.js';
 
 const run = promisify(execFile);
 const bilibiliApi = 'https://api.bilibili.com';
@@ -18,10 +20,12 @@ const failures = {
   invalid: ['请输入 B 站投稿视频链接，例如 https://www.bilibili.com/video/BV1TDyazeEuY。', false],
   part: ['该视频没有这个分 P，请在 B 站确认分 P 后重新提交。', false],
   access: ['B 站未开放此视频的公开访问。请在未登录的浏览器中确认可看正片，或换一条公开链接。', true],
+  codec: ['播放器无法解码这段视频的音频或画面格式。', false],
+  'missing-tracks': ['该分 P 没有可用的完整音轨和画面。', false],
   format: ['该视频未提供完整、兼容的音画。请选择能公开播放的普通投稿。', false],
-  limit: ['视频超出导入大小上限。请换一个较短的视频。', false],
+  limit: ['视频文件超出导入大小上限。', false],
   network: ['暂时无法从 B 站获取视频。请稍后在此房间重试。', true],
-  processing: ['视频准备失败。请检查服务端 FFmpeg、FFprobe 和磁盘空间，然后重试。', true],
+  processing: ['视频准备未完成，暂时无法确认原因。请稍后重试。', true],
   publication: ['暂时无法发布视频。请检查 R2 写入和公开媒体域设置，然后重试。', true],
   'media-expired': ['公开视频已过期。房主可以重新导入。', true],
   interrupted: ['导入因服务重启而中断。请在此房间重试。', true],
@@ -99,6 +103,24 @@ async function probePreparedSource(path, duration, signal, { ffprobe = 'ffprobe'
 
 export const probeLegacySource = (path, duration, signal, options) =>
   probePreparedSource(path, duration, signal, { ...options, legacy: true });
+
+const rateMatches = rate => ['30', '30/1', '29.970', '29.97', '30000/1001'].includes(String(rate));
+
+const importProfile = { width: 852, height: 480, videoCodec: 'h264',
+  rates: ['30/1', '30000/1001'], sampleAspects: ['1:1', '640:639'] };
+
+function directVideo(stream) {
+  return stream?.codec_name === importProfile.videoCodec && stream.pix_fmt === 'yuv420p' &&
+    stream.width > 0 && stream.height > 0 && stream.start_pts === 0 && importProfile.rates.includes(stream.r_frame_rate) &&
+    stream.r_frame_rate === stream.avg_frame_rate && !videoMismatch(stream, importProfile);
+}
+
+function videoPriority(track) {
+  const avc = track.codecs?.startsWith('avc1.');
+  if (avc && track.width === 852 && track.height === 480 && rateMatches(track.frameRate ?? track.frame_rate)) return 0;
+  if (track.id <= 32) return avc ? 1 : 2;
+  return 3;
+}
 
 export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffprobe = 'ffprobe', env } = {}) {
   async function upstream(url, options, signal, timeout) {
@@ -191,7 +213,55 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     throw new ImportError(allDenied ? 'access' : 'network');
   }
 
-  return async function importVideo({ source, workDir, output, update, signal }) {
+  const input = path => ['-protocol_whitelist', 'file', '-f', 'mov', '-enable_drefs', '0', '-i', path];
+  const outputLimit = trackLimit * 2;
+
+  async function streams(path, signal) {
+    const { stdout } = await run(ffprobe, ['-v', 'error', ...input(path), '-show_streams', '-of', 'json'],
+      { env, signal, timeout: 30_000 });
+    return JSON.parse(stdout).streams ?? [];
+  }
+
+  async function prepare(video, audio, videoFile, audioFile, output, duration, signal) {
+    // DAR includes non-square samples and FFmpeg's automatic display rotation.
+    // Fit the entire image inside a square-pixel canvas, rounding chroma to even sizes.
+    const fit = "scale=w='max(2,trunc(min(852,480*dar)/2)*2)':h='max(2,trunc(min(480,852/dar)/2)*2)'";
+    const convertColor = needsColorConversion(video);
+    const color = ['colorspace=all=bt709', ...(!knownProperty(video.color_space) ? ['ispace=bt709'] : []),
+      ...(!knownProperty(video.color_transfer) ? ['itrc=bt709'] : []),
+      ...(!knownProperty(video.color_primaries) ? ['iprimaries=bt709'] : [])].join(':');
+    const encode = ['-vf', (convertColor ? color + ',' : '') + fit + ',setsar=1,pad=852:480:(ow-iw)/2:(oh-ih)/2,fps=30:start_time=0',
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-threads:v', '2', '-preset', 'veryfast', '-crf', '23', '-bf', '0',
+      ...(convertColor ? ['-x264-params', 'colorprim=bt709:transfer=bt709:colormatrix=bt709'] : [])];
+    const audioArgs = audio.codec_name === 'aac' && audio.start_pts === 0 ? ['-c:a', 'copy'] :
+      ['-af', 'aresample=48000:async=1:first_pts=0', '-c:a', 'aac'];
+    await run(ffmpeg, ['-nostdin', '-v', 'error', '-xerror', '-copyts', '-filter_threads', '1',
+      ...input(videoFile), ...(audioFile === videoFile ? [] : input(audioFile)),
+      '-map', '0:v:0', '-map', audioFile === videoFile ? '0:a:0' : '1:a:0',
+      ...(directVideo(video) ? ['-c:v', 'copy'] : encode), ...audioArgs, '-movflags', '+faststart',
+      '-fs', String(outputLimit), output], { env, signal });
+    if ((await stat(output)).size >= outputLimit) throw new ImportError('limit');
+    return await probePreparedSource(output, duration, signal, { ffprobe, env });
+  }
+
+  async function prepareCached(path, output, duration, signal, source) {
+    try {
+      const tracks = await streams(path, signal);
+      const video = tracks.find(stream => stream.codec_type === 'video');
+      const audio = tracks.find(stream => stream.codec_type === 'audio');
+      if (!video || !audio) throw new ImportError('missing-tracks');
+      if (directVideo(video) && audio.codec_name === 'aac' && audio.start_pts === 0) return { reuse: true };
+      return { duration: await prepare(video, audio, path, path, output, duration, signal) };
+    } catch (error) {
+      signal.throwIfAborted();
+      if (['ENOSPC', 'EACCES', 'EROFS', 'ENOENT'].includes(error.code)) throw error;
+      await rm(output, { force: true });
+      // Old Rooms may be attached to a complete rendition that this decoder cannot read.
+      return { duration: await importVideo({ source, output, workDir: dirname(output), signal, update() {} }) };
+    }
+  }
+
+  async function importVideo({ source, workDir, output, update, signal }) {
     const referer = videoUrl(source);
     const info = await api('/x/web-interface/view', { bvid: source.bvid }, referer, signal);
     const page = info.pages?.find(item => item.page === source.part);
@@ -206,29 +276,60 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     }, referer, signal);
     if (playback.is_preview || playback.dash?.duration < duration - 2 ||
         playback.timelength / 1000 < duration - 2) throw new ImportError('access');
-    const video = playback.dash?.video
-      ?.filter(track => track.codecs?.startsWith('avc1.') && track.id <= 32)
-      .sort((a, b) => b.id - a.id)[0];
-    const audio = playback.dash?.audio
-      ?.filter(track => track.codecs === 'mp4a.40.2')
-      .sort((a, b) => b.bandwidth - a.bandwidth)[0];
-    if (!video || !audio || !(duration > 0)) throw new ImportError('format');
+    const videos = (playback.dash?.video ?? []).filter(track => /^(avc1|hev1|hvc1|av01)\./.test(track.codecs))
+      .sort((a, b) => videoPriority(a) - videoPriority(b) ||
+        (videoPriority(a) === 3 ? a.id - b.id : b.id - a.id));
+    const audios = (playback.dash?.audio ?? []).filter(track => /^(mp4a\.|opus$)/i.test(track.codecs))
+      .sort((a, b) => Number(b.codecs === 'mp4a.40.2') - Number(a.codecs === 'mp4a.40.2') || b.bandwidth - a.bandwidth);
+    if (!playback.dash?.video?.length || !playback.dash?.audio?.length || !(duration > 0)) {
+      throw new ImportError('missing-tracks');
+    }
+    if (!videos.length || !audios.length) {
+      const present = track => typeof track.codecs === 'string' && track.codecs.length > 0;
+      const confirmed = (!videos.length && playback.dash.video.every(present)) ||
+        (!audios.length && playback.dash.audio.every(present));
+      throw new ImportError(confirmed ? 'codec' : 'missing-tracks');
+    }
 
     const videoFile = join(workDir, 'video.m4s');
     const audioFile = join(workDir, 'audio.m4s');
-    await download(video, videoFile, referer, signal);
-    await download(audio, audioFile, referer, signal);
-    update({ status: 'preparing' });
-    try {
-      await run(ffmpeg, [
-        '-nostdin', '-v', 'error', '-protocol_whitelist', 'file', '-f', 'mov', '-i', videoFile,
-        '-protocol_whitelist', 'file', '-f', 'mov', '-i', audioFile,
-        '-map', '0:v:0', '-map', '1:a:0', '-c', 'copy', '-movflags', '+faststart', output,
-      ], { env, signal, timeout: 120_000 });
-      return await probePreparedSource(output, duration, signal, { ffprobe, env });
-    } catch (error) {
-      if (error instanceof ImportError) throw error;
-      throw new ImportError('processing');
+    async function* candidates(tracks, path, type) {
+      for (const track of tracks) {
+        signal.throwIfAborted();
+        try {
+          await download(track, path, referer, signal);
+          const stream = (await streams(path, signal)).find(stream => stream.codec_type === type);
+          if (!(Number(stream?.duration) > 0) || Number(stream.duration) < duration - 2) throw new ImportError('missing-tracks');
+          yield stream;
+        } catch (error) {
+          signal.throwIfAborted();
+          record(error);
+        }
+      }
     }
-  };
+
+    let failure;
+    function record(error) {
+      const next = error instanceof ImportError ? error : new ImportError('processing');
+      if (!failure || !failure.retryable && next.retryable) failure = next;
+    }
+    for await (const video of candidates(videos, videoFile, 'video')) {
+      let foundAudio = false;
+      for await (const audio of candidates(audios, audioFile, 'audio')) {
+        foundAudio = true;
+        update({ status: 'preparing' });
+        try {
+          return await prepare(video, audio, videoFile, audioFile, output, duration, signal);
+        } catch (error) {
+          signal.throwIfAborted();
+          if (['ENOSPC', 'EACCES', 'EROFS', 'ENOENT'].includes(error.code)) throw new ImportError('processing');
+          record(error);
+          await rm(output, { force: true });
+        }
+      }
+      if (!foundAudio) break;
+    }
+    throw failure ?? new ImportError('missing-tracks');
+  }
+  return Object.assign(importVideo, { prepareCached });
 }

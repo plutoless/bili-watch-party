@@ -1,4 +1,5 @@
 import { randomBytes, randomInt } from 'node:crypto';
+import { once } from 'node:events';
 import { accessSync, constants, lstatSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { isAbsolute, join } from 'node:path';
@@ -68,7 +69,8 @@ export function configuredAgoraRtc(env, runtime, { wallNow = Date.now } = {}) {
             Number.isSafeInteger(expiry) && expiry > issued && remaining > 0) return { issued, expiry };
       }
       let publisherTaken = false;
-      function issue(uid, publishes = false, seatCurrent) {
+      let renewalPipe, pendingRenewal;
+      function issue(uid, publishes = false, seatCurrent, issuedDeadline) {
         // Audience issuance requires a current publisher and starts its own lifetime.
         let launchDeadline, time;
         function sample() {
@@ -99,7 +101,10 @@ export function configuredAgoraRtc(env, runtime, { wallNow = Date.now } = {}) {
         builder.add_service(rtc);
         const token = builder.build();
         if (typeof token !== 'string' || !token.startsWith('007')) throw new Error('RTC token issuance failed');
-        if (publishes) publisherDeadline = launchDeadline;
+        if (publishes) {
+          if (issuedDeadline) issuedDeadline.value = launchDeadline;
+          else publisherDeadline = launchDeadline;
+        }
         return token;
       }
       return {
@@ -115,6 +120,43 @@ export function configuredAgoraRtc(env, runtime, { wallNow = Date.now } = {}) {
           receiverOffset++;
           return { app, channel, publisher, uid, token };
         },
+        renewAudience(uid, seatCurrent) {
+          if (typeof seatCurrent !== 'function' || !seatCurrent()) throw new Error('RTC audience seat is no longer current');
+          return issue(uid, false, seatCurrent);
+        },
+        ...(transport.renewableAccess && {
+          credentialRemainingMs() {
+            return Math.max(0, Math.min(publisherDeadline.monotonic - clockNow(),
+              Math.floor(publisherDeadline.wall / 1000) * 1000 - wallNow()));
+          },
+          async renewPublisher(signal) {
+            signal.throwIfAborted();
+            if (!renewalPipe || !isCurrent() || !times(wallNow(), clockNow())) throw new Error('RTC renewal unavailable');
+            // An unacknowledged write may have reached the SDK. Wait on its own
+            // reply across retries so a late acknowledgement cannot extend a different grant.
+            if (!pendingRenewal) {
+              const issued = {};
+              const token = issue(publisher, true, undefined, issued);
+              pendingRenewal = once(renewalPipe, 'data', { signal }).then(([reply]) => {
+                if (reply.length === 1 && reply[0] === 0) return false;
+                if (reply.length !== 1 || reply[0] !== 1 || !isCurrent() || signal.aborted) {
+                  throw new Error('RTC renewal unconfirmed');
+                }
+                publisherDeadline = issued.value;
+                return true;
+              });
+              renewalPipe.write(token + '\n');
+            }
+            let timer;
+            try {
+              const accepted = await Promise.race([pendingRenewal, new Promise(resolve => {
+                timer = setTimeout(resolve, 5000, undefined);
+              })]);
+              if (accepted !== undefined) pendingRenewal = undefined;
+              if (!accepted) throw Object.assign(new Error('RTC renewal pending or refused'), { code: 'rtc-service' });
+            } finally { clearTimeout(timer); }
+          },
+        }),
         launchPublisher(request, cursor, sourceFd) {
           if (publisherTaken || request.generation !== generation || request.startup?.generation !== generation ||
               request.roomId !== scope.roomId || request.attempt !== scope.attempt) {
@@ -123,8 +165,13 @@ export function configuredAgoraRtc(env, runtime, { wallNow = Date.now } = {}) {
           const token = issue(publisher, true);
           publisherTaken = true;
           const bytes = Buffer.from(JSON.stringify({ appId: app, channel, uid: String(publisher), token, width, height }));
-          return withPublisherInput(join(request.inputDir, 'publisher.input'), bytes, fd =>
+          const child = withPublisherInput(join(request.inputDir, 'publisher.input'), bytes, fd =>
             transport.launchPublisher(request, cursor, { fd, env: mediaProcessEnv() }, sourceFd));
+          if (transport.renewableAccess) {
+            renewalPipe = child.stdio[10];
+            renewalPipe.on('error', () => {}); // The active renewal or child owner handles transport loss.
+          }
+          return child;
         },
       };
     },

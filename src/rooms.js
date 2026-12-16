@@ -91,6 +91,9 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
         roomId TEXT PRIMARY KEY REFERENCES paired_rooms(id) ON DELETE CASCADE,
         outcome TEXT NOT NULL CHECK(outcome IN ('ending', 'end-unconfirmed', 'ended', 'finished', 'failed'))
       );
+      CREATE TABLE IF NOT EXISTS paired_room_terminal_errors (
+        roomId TEXT PRIMARY KEY REFERENCES paired_room_terminals(roomId) ON DELETE CASCADE, error TEXT NOT NULL
+      );
       CREATE TABLE IF NOT EXISTS parked_rooms (
         roomId TEXT PRIMARY KEY REFERENCES paired_rooms(id) ON DELETE CASCADE,
         position REAL NOT NULL,
@@ -110,7 +113,7 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
     transaction(db, () => {
       migrateFirstPlayback(db);
       paired = openImportQueue(db, dataDir);
-      cache = openSourceCache(db, paired, now, privateStore, probeLegacy);
+      cache = openSourceCache(db, paired, now, privateStore, probeLegacy, importVideo.prepareCached);
       if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'room_links'").get()) {
         // Old rows remain solely as source-retention and publisher-closure evidence.
         // Only Rooms with a new link row can be visited. Never restart a legacy import.
@@ -137,15 +140,17 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
   // Creation retries return the original links even after a lost response.
   const findCreation = db.prepare('SELECT roomId, bvid, part FROM room_creations WHERE requestId = ?');
   const insertCreation = db.prepare('INSERT INTO room_creations VALUES (?, ?, ?, ?)');
-  const pairedTerminal = db.prepare('SELECT outcome FROM paired_room_terminals WHERE roomId = ?');
+  const pairedTerminal = db.prepare(`SELECT outcome,error FROM paired_room_terminals
+    LEFT JOIN paired_room_terminal_errors USING (roomId) WHERE roomId = ?`);
   const parkedRoom = db.prepare('SELECT position, stoppedAt FROM parked_rooms WHERE roomId = ?');
   const saveParkedRoom = db.prepare(`
     INSERT INTO parked_rooms VALUES (?, ?, ?)
     ON CONFLICT(roomId) DO UPDATE SET position = excluded.position, stoppedAt = excluded.stoppedAt
   `);
   const clearParkedRoom = db.prepare('DELETE FROM parked_rooms WHERE roomId = ?');
+  const saveTerminalError = db.prepare('INSERT INTO paired_room_terminal_errors VALUES (?, ?)');
   const savePairedTerminal = db.prepare(`
-    INSERT INTO paired_room_terminals VALUES (?, ?)
+    INSERT INTO paired_room_terminals (roomId,outcome) VALUES (?, ?)
     ON CONFLICT(roomId) DO UPDATE SET outcome = excluded.outcome
     WHERE paired_room_terminals.outcome IN ('ending', 'end-unconfirmed')
       AND excluded.outcome IN ('ended', 'end-unconfirmed')
@@ -180,10 +185,12 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
       expireDue.run(time);
       room.status = 'expired';
     }
-    const playbackTerminal = pairedTerminal.get(id)?.outcome;
+    const terminal = pairedTerminal.get(id);
+    const playbackTerminal = terminal?.outcome;
     return {
       ...room, error: room.error ? new ImportError(room.error).toJSON() : null, mediaUrl: null,
       ...(playbackTerminal && { playbackTerminal }),
+      ...(terminal?.error && { playbackError: JSON.parse(terminal.error) }),
     };
   }
 
@@ -259,9 +266,10 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
       if (pair?.viewer === token) return { role: 'guest' };
     },
     getPaired,
-    savePairedTerminal: (id, outcome) => transaction(db, () => {
+    savePairedTerminal: (id, outcome, error) => transaction(db, () => {
       const prior = pairedTerminal.get(id)?.outcome;
       if (savePairedTerminal.run(id, outcome).changes && prior !== outcome && ['finished', 'failed', 'ended'].includes(outcome)) {
+        if (error && outcome === 'failed') saveTerminalError.run(id, JSON.stringify(error));
         cache.viewingEnded(id, now());
       }
       setFirstDeadline.run(null, id);

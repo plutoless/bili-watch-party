@@ -7,8 +7,8 @@ import './room-presentation.css';
 
 type Control = 'enabled' | 'disabled';
 type OpeningActions = { confirm?: Control; allow?: Control };
-type PlaybackActions = { play?: Control; pause?: Control; seek?: Control };
-type HostActions = { resume?: Control; cancel?: Control; retry?: Control; end?: Control };
+type PlaybackActions = { renewAudience?: Control; play?: Control; pause?: Control; seek?: Control };
+type HostActions = { renew?: Control; resume?: Control; cancel?: Control; retry?: Control; end?: Control };
 export type RoomAction = keyof (OpeningActions & PlaybackActions & HostActions) | 'takeover';
 
 type RoomStatus = 'queued' | 'downloading' | 'preparing' | 'publishing' | 'ready' | 'failed' | 'media-expired';
@@ -129,12 +129,14 @@ export function RoomPresentation({ view, videoRef, onAction, receiverFeedback }:
     <footer className="room-actions">
       {active && <>
         {action('allow', '允许播放', actions?.allow)}
+        {action('renewAudience', '重试本端播放授权', actions?.renewAudience)}
         {action('confirm', active.openingLabel ?? (host ? '开始一起看' : '加入观看'), actions?.confirm)}
         {host && <>
           {active.viewingLink && <RoomLinks viewingLink={active.viewingLink} />}
           {action('resume', active.openingLabel ?? '继续播放', actions?.resume)}
           {action('cancel', '取消开播', actions?.cancel, true)}
           {action('retry', '重试导入', actions?.retry)}
+          {action('renew', '重试播放授权', actions?.renew)}
           {action('end', '结束房间', actions?.end, true)}
         </>}
       </>}

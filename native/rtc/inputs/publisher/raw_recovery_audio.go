@@ -15,7 +15,12 @@ import (
 // spans before grouping them into the sender's fixed 480-sample blocks.
 func readRecoveryAudio(ctx context.Context, source *os.File, output chan<- frame, start int64) (*rawPartial, error) {
 	filter := fmt.Sprintf("aresample=48000:osf=s16:ochl=mono,asettb=1/48000,atrim=start_pts=%d,ashowinfo@recoveryPCM", start)
-	cmd := rawDecoder(ctx, source, 0, "-vn", "-sn", "-dn", "-map", "0:a:0", "-af", filter, "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1")
+	// Seek the MOV index with decoder preroll; atrim still selects the exact authored sample.
+	pts, ok := pcmPTS(start)
+	if !ok {
+		return nil, invalidRaw
+	}
+	cmd := rawDecoder(ctx, source, max(int64(0), pts-2_000_000), "-vn", "-sn", "-dn", "-map", "0:a:0", "-af", filter, "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1")
 	var partial *rawPartial
 	err := runRawDecoder(ctx, cmd, func(data, log io.Reader) error {
 		var err error

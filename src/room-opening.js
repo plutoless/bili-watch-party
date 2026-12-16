@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 
+import { playbackError } from './playback-error.js';
+
 const emptyRoomMs = 60_000;
 export const resumeWindowMs = 24 * 60 * 60_000;
 export function resumeDeadline(stoppedAt) {
@@ -29,6 +31,7 @@ export function createRoomOpening(id, {
   let seats = {};
   let phase = 'waiting';
   let failure;
+  let error = room()?.playbackError;
   let active;
   let retiring;
   let terminal = room()?.playbackTerminal;
@@ -114,7 +117,7 @@ export function createRoomOpening(id, {
     terminal = outcome;
     parked = undefined;
     retireOpening();
-    saveTerminal(outcome);
+    saveTerminal(outcome, outcome === 'failed' ? error : undefined);
   }
 
   function usableStop(result) {
@@ -168,8 +171,9 @@ export function createRoomOpening(id, {
 
   function publicationFailed(opening, reason) {
     if (active !== opening) return;
+    if (reason !== 'window' && reason?.code !== 'rtc-neutral-window-expired') error ??= playbackError(reason);
     if (opening.resume && opening.dispatched || released() && controls(opening)) return terminate('failed');
-    if (reason?.code === 'unsupported-source') {
+    if (error?.retryable === false) {
       unsupportedAttempt = attempt;
       retireOpening();
       return;
@@ -199,6 +203,7 @@ export function createRoomOpening(id, {
     }
     if (current?.status === 'ready' && media.supportsDuration?.(current.duration) === false) {
       unsupportedAttempt = current.attempt;
+      error = playbackError({ code: 'unsupported-source' });
     }
     const obsolete = roles.filter(role => seats[role] && !seatCurrent(role, seats[role]));
     if (current?.attempt !== attempt || obsolete.length) {
@@ -213,13 +218,13 @@ export function createRoomOpening(id, {
   }
 
   function prepare() {
-    if (terminal || room()?.status !== 'ready' || parked && (!resuming || expired()) || phase !== 'waiting' || retiring || unsupportedAttempt === attempt || failure === 'unavailable' ||
+    if (terminal || room()?.status !== 'ready' || parked && (!resuming || expired()) || phase !== 'waiting' || retiring || unsupportedAttempt === attempt || error || failure === 'unavailable' ||
         !bothCurrent()) return;
     phase = 'preparing';
     failure = undefined;
     const startPosition = resuming ? parked.position : 0;
     const opening = active = {
-      receivers: {}, resume: resuming,
+      receivers: {}, audienceFailures: new Set(), resume: resuming,
       control: { revision: randomUUID(), position: startPosition, accepted: new Map() },
     };
     const current = () => {
@@ -302,8 +307,10 @@ export function createRoomOpening(id, {
     }
     function refused(error) {
       if (!current()) return;
-      if (released()) delete opening.receivers[role];
-      else publicationFailed(opening, error);
+      if (released()) {
+        opening.audienceFailures.add(role);
+        delete opening.receivers[role];
+      } else publicationFailed(opening, error);
     }
     try {
       const binding = opening.publication.bind(role, current);
@@ -324,6 +331,11 @@ export function createRoomOpening(id, {
     const control = active?.control;
     const parkedPhase = room()?.status === 'expired' ? 'expired' : parkedRoomPhase();
     return {
+      ...(error && { error }),
+      ...(active?.audienceFailures.size && { error: playbackError({ code: 'rtc-service' }),
+        audienceFailures: [...active.audienceFailures], canRetryAudience: Boolean(owns && active.audienceFailures.has(role)) }),
+      ...(active?.publication?.renewalFailed && { error: playbackError({ code: 'rtc-service' }),
+        canRetryRenewal: role === 'host' && Boolean(owns) }),
       revision, phase: terminal ?? (retiring?.parking ? 'parking' : parkedPhase ?? phase), failure,
       ...(parked && parkedPhase !== 'expired' && !terminal && {
         savedPosition: parked.position,
@@ -418,6 +430,14 @@ export function createRoomOpening(id, {
       if (binding) prepare();
       return project(role, binding, includeReceiver);
     },
+    renew(role, seat, { revision: expected, publication, proof }) {
+      refresh();
+      const slot = active?.receivers[role];
+      const current = () => released() && revision === expected && active?.publication?.id === publication &&
+        active.receivers[role] === slot && slot?.seat === seat && seatCurrent(role, seat);
+      if (!current() || !slot.binding || !active.publication.verify(role, slot.binding, proof)) return;
+      return active.publication.renewAudience(role, slot.binding, current);
+    },
     command(role, binding, { action, revision: expected, publication, proof }) {
       refresh();
       if (expected !== revision) return false;
@@ -425,6 +445,7 @@ export function createRoomOpening(id, {
       const parkedPhase = parkedRoomPhase();
       if (action === 'resume') {
         if (!canResume(role, ownsSeat, parkedPhase)) return false;
+        error = undefined;
         resuming = true;
         revision = randomUUID();
         seats = { host: binding };
@@ -433,10 +454,15 @@ export function createRoomOpening(id, {
       }
       if (terminal || room()?.status === 'expired' || parkedPhase || !ownsSeat) return false;
       if (released()) {
+        if (action === 'retry-renewal') return role === 'host' && publication === active.publication.id &&
+          active.publication.retryRenewal?.() === true;
         const slot = active.receivers[role];
-        if (action !== 'lost' || active.publication.id !== publication || slot?.seat !== binding ||
+        if (!['lost', 'audience-expired', 'audience-renewal-failed', 'audience-renewed'].includes(action) ||
+            active.publication.id !== publication || slot?.seat !== binding ||
             !slot.binding || !active.publication.verify(role, slot.binding, proof, true)) return false;
-        delete active.receivers[role];
+        if (action === 'audience-renewed') active.audienceFailures.delete(role);
+        else if (action !== 'lost') active.audienceFailures.add(role);
+        if (action === 'lost' || action === 'audience-expired') delete active.receivers[role];
         return true;
       }
       if (action === 'cancel') {
@@ -446,7 +472,8 @@ export function createRoomOpening(id, {
       }
       if (retiring) return false;
       if (action === 'confirm') {
-        if (room()?.status === 'failed' || unsupportedAttempt === attempt) return false;
+        if (room()?.status === 'failed' || unsupportedAttempt === attempt || (error && role !== 'host')) return false;
+        error = undefined;
         seats[role] ??= binding;
         failure = undefined;
         prepare();

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
+import { credentialLifetimeMs } from './agora-rtc.js';
 import { openingWindowMs } from './opening-clock.js';
 import { openingSourceIdentity } from './opening-native.js';
 import { createRtcPublisher } from './rtc-publisher.js';
@@ -70,12 +71,40 @@ export function createRtcMedia(agora, {
         },
       });
       armWindow();
+      let cancelRenewal, renewalFailed = false, retiring = false;
+      function scheduleRenewal(delay = Math.min(credentialLifetimeMs, native.credentialRemainingMs?.() ?? credentialLifetimeMs) / 2) {
+        cancelRenewal?.();
+        if (native.renewPublisher && !retiring) cancelRenewal = schedule(renew, delay);
+      }
+      async function renew() {
+        if (retiring || !current() || stop.signal.aborted) return;
+        renewalFailed = false;
+        try {
+          await native.renewPublisher(stop.signal);
+          scheduleRenewal();
+        } catch (error) {
+          if (retiring || stop.signal.aborted) return;
+          if (error?.code === 'rtc-service' && native.credentialsCurrent()) {
+            renewalFailed = true;
+            scheduleRenewal(Math.min(30_000, native.credentialRemainingMs?.() ?? 30_000));
+          } else lost(Object.assign(new Error('RTC renewal failed'), { code: 'rtc-service' }));
+        }
+      }
       const authorized = () => !authorityReason(undefined, publicationTime);
       return {
         id: generation,
         prepared: native.prepared,
+        get renewalFailed() { return renewalFailed; },
+        retryRenewal() {
+          if (!renewalFailed || retiring || !current()) return false;
+          cancelRenewal?.();
+          void renew();
+          return true;
+        },
         get controls() { return native.controls; },
         bind: (role, seatCurrent) => native.bind(role === 'guest' ? 'visitor' : role, seatCurrent),
+        renewAudience: (role, binding, seatCurrent) => released && authorized() &&
+          native.renewAudience(role === 'guest' ? 'visitor' : role, binding, seatCurrent),
         verify: (role, binding, proof, withdrawal = false) => (withdrawal || authorized()) &&
           native.verify(role === 'guest' ? 'visitor' : role, binding, proof),
         async release(canRelease, dispatch) {
@@ -90,10 +119,13 @@ export function createRtcMedia(agora, {
           });
           if (receipt?.scope !== scope || !eligible()) return false;
           released = true;
+          scheduleRenewal();
           cancelDeadline();
           return true;
         },
         async retire(savePosition) {
+          retiring = true;
+          cancelRenewal?.();
           cancelDeadline();
           if (!savePosition) stop.abort();
           try {

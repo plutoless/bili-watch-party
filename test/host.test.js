@@ -13,6 +13,7 @@ import { createDetachedOpeningOwner } from '../src/detached-opening-owner.js';
 import { createImporter, ImportError } from '../src/importer.js';
 import { openingSourceIdentity } from '../src/opening-native.js';
 import { startRtcProfile } from '../src/rtc-profile.js';
+import { publicTracks } from './public-bv-fixtures.mjs';
 import { startServer } from '../src/server.js';
 
 const roleToken = link => link.split('#')[1];
@@ -87,6 +88,11 @@ function openingMedia(retireExactly, controls) {
           const deferred = publication.nextBinding;
           publication.nextBinding = undefined;
           return deferred ? deferred.promise.then(() => binding) : binding;
+        },
+        renewAudience(role, binding, current) {
+          assert.ok(current());
+          assert.equal(binding, credentials.get(role));
+          return 'renewed-for-' + role;
         },
         verify(role, binding, proof) {
           return request.isCurrent() && credentials.get(role) === binding && binding.proof === proof;
@@ -451,6 +457,17 @@ for (const role of ['host', 'guest']) {
     pause.reply.resolve({ operation: pause.operation, outcome: 'applied', position: 7, playing: false });
     const next = await r.open(role, r[role], page);
     assert.notEqual(next.binding, original);
+    const problem = r.report(next.playback.receiver, 'audience-renewal-failed');
+    assert.equal((await r.command(role, problem.action, problem)).status, 200);
+    assert.equal((await r.observe(peer)).playback.error.code, 'rtc-service');
+    assert.equal((await r.observe(peer)).playback.canRetryAudience, false);
+    assert.equal((await r.observe(role)).playback.canRetryAudience, true);
+    assert.equal((await r.command(role, 'audience-renewed', { ...problem, action: 'audience-renewed' })).status, 200);
+    assert.equal((await r.observe(peer)).playback.error, undefined);
+    const renew = r.report(next.playback.receiver, 'renew');
+    assert.equal((await r.command(role, 'renew', { ...renew, binding: original })).status, 409);
+    assert.deepEqual(await (await r.command(role, 'renew', renew)).json(), { token: 'renewed-for-' + role });
+    assert.equal((await r.command(peer, 'renew', renew)).status, 409);
     assert.equal(next.playback.phase, 'paused');
     assert.equal(next.playback.control.position, 7);
     assert.equal(next.playback.publication, other.publication);
@@ -462,6 +479,24 @@ for (const role of ['host', 'guest']) {
     assert.equal(r.pub.retirements, 0);
   });
 }
+
+test('a refused replacement binding is visible to both seats until the current seat reattaches', async t => {
+  const r = await releaseControlledRoom(t);
+  const issuance = r.pub.nextBinding = Promise.withResolvers();
+  await r.open('guest');
+  issuance.reject(new Error('fixture refusal'));
+  await setImmediate();
+  const host = (await r.observe('host')).playback;
+  assert.deepEqual(host.audienceFailures, ['guest']);
+  assert.equal(host.canRetryAudience, false);
+  assert.equal(host.phase, 'playing');
+  const guest = (await r.observe('guest')).playback;
+  assert.equal(guest.canRetryAudience, true);
+  assert.ok(guest.receiver);
+  const report = r.report(guest.receiver, 'audience-renewed');
+  assert.equal((await r.command('guest', report.action, report)).status, 200);
+  assert.equal((await r.observe('host')).playback.error, undefined);
+});
 
 for (const phase of ['playing', 'paused']) {
   test(`expiry of a waiting sibling preserves the same ${phase} RTC Publication and local file`, async t => {
@@ -1097,16 +1132,20 @@ test('RTC duration incompatibility is visible as soon as the private import is r
   assert.equal(r.rtcMedia.publications.length, 0);
 });
 
-for (const permanent of [true, false]) {
-  test('RTC source rejection preserves import and distinguishes permanent=' + permanent, async t => {
+for (const [code, permanent, observed, cachedImport] of [
+  ['frame-rate', true, { frameRate: '24/1' }], ['resolution', true, { width: 640, height: 480 }],
+  ['missing-tracks', true, undefined, true], ['access', false, undefined, true],
+  ['aspect-orientation', true], ['codec', true], ['missing-tracks', true], ['rtc-service', false], ['unknown', false],
+]) {
+  test('RTC source rejection preserves import and distinguishes ' + code + (cachedImport ? ' from cached import' : ''), async t => {
     const r = await setupOpening(t);
     await r.command('host', 'confirm');
     await r.command('guest', 'confirm');
     await r.importSource();
     await r.observe('host');
     const [pub] = r.rtcMedia.publications;
-    pub.prepared.reject(Object.assign(new Error('Synthetic preparation failure'),
-      permanent ? { code: 'unsupported-source' } : {}));
+    pub.prepared.reject(cachedImport ? new ImportError(code) : Object.assign(new Error('Synthetic preparation failure'),
+      permanent ? { code: 'unsupported-source', reason: code, observed, stderr: '/private/path' } : { code }));
     await setImmediate();
     const view = await r.observe('host');
     assert.equal(view.status, 'ready');
@@ -1115,6 +1154,11 @@ for (const permanent of [true, false]) {
     const guest = await r.observe('guest');
     assert.equal(guest.status, 'ready');
     assert.equal(guest.playback.unsupportedSource, permanent);
+    assert.equal(view.playback.error.code, code);
+    assert.equal(view.playback.error.retryable, !permanent);
+    assert.deepEqual(view.playback.error.observed, observed);
+    assert.deepEqual(guest.playback.error, view.playback.error);
+    assert.equal(JSON.stringify(guest).includes('/private/path'), false);
     assert.equal(guest.playback.failure, view.playback.failure);
     assert.equal((await r.command('host', 'confirm')).status, permanent ? 409 : 200);
   });
@@ -1581,7 +1625,10 @@ test('public access, missing part, and unsupported format have distinct actionab
   const options = [
     ['access', 1, () => ({ code: -403 })],
     ['part', 2, () => ({ code: 0, data: { title: '验收影片', pages: [{ page: 1, cid: 123 }] } })],
-    ['format', 1, url => ({ code: 0, data: url.pathname.endsWith('/view')
+    ['codec', 1, url => ({ code: 0, data: url.pathname.endsWith('/view')
+      ? { title: 'Synthetic', pages: [{ page: 1, cid: 123, duration: 818 }] }
+      : { dash: { video: [{ codecs: 'theora' }], audio: [{ codecs: 'mp4a.40.2' }] } } })],
+    ['missing-tracks', 1, url => ({ code: 0, data: url.pathname.endsWith('/view')
       ? { title: '验收影片', pages: [{ page: 1, cid: 123, duration: 818 }] }
       : { dash: { video: [{ id: 32, codecs: 'hvc1.1.6.L120.90' }] } },
     })],
@@ -1642,7 +1689,11 @@ test('media import requests full byte ranges and skips incomplete tracks', async
   const response = (body, range) => new Response(body, {
     status: 206, headers: { 'Content-Range': range },
   });
-  const importer = createImporter({ ffmpeg: 'false', fetch: async (url, options) => {
+  const probe = join(workDir, 'probe');
+  await writeFile(probe, `#!${process.execPath}
+console.log(JSON.stringify({ streams: [{ codec_type: process.argv.some(arg => arg.endsWith('audio.m4s')) ? 'audio' : 'video', duration: '4' }] }));
+`, { mode: 0o700 });
+  const importer = createImporter({ ffmpeg: 'false', ffprobe: probe, fetch: async (url, options) => {
     if (url.pathname.endsWith('/view')) {
       return Response.json({ code: 0, data: {
         title: '验收影片', pages: [{ page: 1, cid: 123, duration: 4 }],
@@ -1678,4 +1729,60 @@ test('media import requests full byte ranges and skips incomplete tracks', async
   assert.deepEqual(attempted, ['/partial', '/truncated', '/video', '/audio']);
   assert.equal(await readFile(join(workDir, 'video.m4s'), 'utf8'), 'abcd');
   assert.equal(await readFile(join(workDir, 'audio.m4s'), 'utf8'), 'xyz');
+});
+
+test('public part conversion is shared by concurrent Rooms and a new Room after restart', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'room-dash-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const { importer, downloads } = publicTracks(dir, ['portrait', '480x852', '25']);
+  const media = openingMedia();
+  const app = await setup(t, importer, { rtcMedia: media });
+  const create = async () => (await app.create(source + '?p=2'))[1];
+  const rooms = await Promise.all([create(), create()]);
+  const ready = room => app.status(roleToken(room.managementLink), room.id, 'ready');
+  await Promise.all(rooms.map(ready));
+  assert.deepEqual(downloads, ['/selected-video', '/selected-audio']);
+  await app.restart();
+  rooms.push(await create());
+  await ready(rooms[2]);
+  for (const room of rooms) {
+    const url = '/api/rooms/' + room.id;
+    for (const link of [room.managementLink, room.viewingLink]) {
+      const token = roleToken(link);
+      const state = await (await post(app, url + '/open', token,
+        { tabId: randomUUID(), pageId: randomUUID(), generation: 1 })).json();
+      const result = await post(app, url + '/playback', token,
+        { action: 'confirm', revision: state.playback.revision, binding: state.binding });
+      assert.equal(result.status, 200);
+      assert.equal((await result.json()).playback.error, undefined);
+    }
+    const pub = media.publications.at(-1);
+    pub.prepared.resolve();
+    assert.equal(pub.request.source.duration, 1);
+  }
+  assert.equal(media.publications.length, 3);
+  assert.equal(new Set(media.publications.map(pub => pub.request.source.path)).size, 1);
+  assert.equal(downloads.length, 2);
+  assert.deepEqual(await readdir(join(app.dataDir, 'paired/work')), []);
+});
+
+test('an oversized public track fails both Room views and cleans the private import directory', async t => {
+  const importer = createImporter({ fetch: async url => {
+    if (url.pathname.endsWith('/view')) return Response.json({ code: 0, data: { title: 'Limit',
+      pages: [{ page: 1, cid: 123, duration: 30 }] } });
+    if (url.pathname.endsWith('/playurl')) return Response.json({ code: 0, data: { dash: {
+      video: [{ id: 32, codecs: 'avc1.42', baseUrl: 'https://public.bilivideo.com/video' }],
+      audio: [{ codecs: 'mp4a.40.2', baseUrl: 'https://public.bilivideo.com/audio' }],
+    } } });
+    return new Response('x', { headers: { 'Content-Length': String(512 * 1024 * 1024 + 1) } });
+  } });
+  const app = await setup(t, importer);
+  const [, room] = await app.create();
+  for (const link of [room.managementLink, room.viewingLink]) {
+    const failed = await app.status(roleToken(link), room.id, 'failed');
+    assert.equal(failed.error.code, 'limit');
+    assert.equal(failed.error.retryable, false);
+  }
+  assert.deepEqual(await readdir(join(app.dataDir, 'paired/work')), []);
+  assert.deepEqual(await readdir(join(app.dataDir, 'paired/media')), []);
 });

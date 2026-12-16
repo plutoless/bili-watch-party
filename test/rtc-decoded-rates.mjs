@@ -7,6 +7,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { mediaCases, syntheticImport } from './public-bv-fixtures.mjs';
 import { withPublisherInput } from '../src/publisher-input.js';
 import { configuredAgoraRtc } from '../src/agora-rtc.js';
 import { createRtcMedia } from '../src/rtc-media.js';
@@ -58,7 +59,17 @@ const runtime = await loadPackagedRtcRuntime(env, {
     return child;
   },
 });
-const media = createRtcMedia(configuredAgoraRtc(env, runtime));
+let pendingRenewal;
+const media = createRtcMedia(configuredAgoraRtc(env, runtime), {
+  schedule(callback, delay) {
+    if (delay >= 3_600_000) {
+      pendingRenewal = callback;
+      return () => { if (pendingRenewal === callback) pendingRenewal = undefined; };
+    }
+    const timer = setTimeout(callback, delay);
+    return () => clearTimeout(timer);
+  },
+});
 async function preparePlayback(mediaPath, startPosition, expected) {
   const primed = Promise.withResolvers();
   onPrimed = primed.resolve;
@@ -79,14 +90,14 @@ async function preparePlayback(mediaPath, startPosition, expected) {
     await publication.retire();
   }
 }
-async function checkControls(mediaPath) {
+async function checkControls(mediaPath, duration = 1) {
   const roomId = randomUUID();
   // An actual Room waits for both receivers. Here the existing witness observes
   // accepted warm and marked hold pictures plus silence before issuing Release.
   const observed = witness = { ready: Promise.withResolvers(), pictures: new Set(), source: new Set() };
   observed.ready.promise.catch(() => {});
   const publication = media.prepare({ roomId, attempt: 1, revision: randomUUID(),
-    source: { path: mediaPath, duration: 1 }, isCurrent: () => true, onLoss: observed.ready.reject });
+    source: { path: mediaPath, duration }, isCurrent: () => true, onLoss: observed.ready.reject });
   try {
     stage = 'witness preparation';
     await publication.prepared;
@@ -95,13 +106,25 @@ async function checkControls(mediaPath) {
     stage = 'witness opening';
     assert.equal(await publication.release(() => true, () => true), true, 'FD6 opening Release');
     for (const [action, playing] of [['pause', false], ['seek', false], ['play', true]]) {
-      const operation = { action, playing, roomId, publication: publication.id, position: 0.5 };
+      const operation = { action, playing, roomId, publication: publication.id, position: duration - 0.5 };
       stage = action;
       const result = await publication.controls.execute(operation, () => true);
       assert.equal(result.outcome, 'applied', action);
       assert.equal(result.playing, playing, action);
+      if (duration > 1 && action === 'pause') {
+        stage = 'native token renewal';
+        assert.equal(typeof pendingRenewal, 'function');
+        const renew = pendingRenewal;
+        pendingRenewal = undefined;
+        await renew();
+        // The witness owns a real SDK object with synthetic connection callbacks.
+        // Both SDK responses are distinguishable from transport loss or a timeout.
+        assert.ok(publication.renewalFailed || pendingRenewal);
+        console.log(duration, 's paused renewal:', publication.renewalFailed ?
+          'SDK refused token on the offline connection; original grant retained' : 'SDK accepted replacement locally');
+      }
       if (action === 'seek') {
-        assert.equal(result.position, 0.5);
+        assert.equal(result.position, duration - 0.5);
         publication.controls.acknowledgeSeek(operation);
       }
     }
@@ -143,7 +166,7 @@ async function check(rate, secondPTS) {
   const prepare = (rows, target) => startRtcProfile({ input: { ...input, target }, records: rows,
     artifacts, profile: manifest.profile, duration: 1 }).result;
   if (secondPTS === undefined) {
-    await assert.rejects(prepare(records), { code: 'unsupported-source' });
+    await assert.rejects(prepare(records), { code: 'unsupported-source', reason: 'frame-rate', observed: { frameRate: rate } });
     console.log(rate, 'unsupported-source');
   } else {
     const opening = await prepare(records);
@@ -180,11 +203,46 @@ try {
   await check('30/1', 33333);
   await check('30000/1001', 33367);
   await check('24/1');
+  for (const row of mediaCases) {
+    stage = 'public import ' + row[0];
+    const dir = await mkdtemp(join(directory, 'part-'));
+    try {
+      const began = performance.now();
+      const { output } = await syntheticImport(dir, row);
+      const imported = performance.now();
+      await preparePlayback(output, 0);
+      const primed = performance.now();
+      if (process.argv.includes('--require-playback-receipts')) await checkControls(output);
+      console.log(row.join(' '), 'import+geometry ms', Math.round(imported - began), 'production prime ms',
+        Math.round(primed - imported), process.argv.includes('--require-playback-receipts') ?
+          'SDK source A/V, pause/seek/play/Finish/Retire ms ' + Math.round(performance.now() - primed) : '');
+    } finally { await rm(dir, { recursive: true, force: true }); }
+  }
+  if (process.argv.includes('--require-playback-receipts')) {
+    const still = join(directory, 'one-second.mp4');
+    execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=blue:s=852x480:r=30',
+      '-t', '1', '-c:v', 'libx264', '-threads:v', '1', '-bf', '0', still]);
+    for (const duration of [1002, 2004]) {
+      stage = 'long source ' + duration;
+      const path = join(directory, 'long.mp4');
+      execFileSync('ffmpeg', ['-v', 'error', '-stream_loop', '-1', '-i', still, '-f', 'lavfi',
+        '-i', 'sine=frequency=440:sample_rate=48000', '-t', String(duration), '-map', '0:v', '-map', '1:a',
+        '-c:v', 'copy', '-c:a', 'aac', '-b:a', '32k', '-threads:a', '1', path]);
+      await checkControls(path, duration);
+      console.log(duration, 's source: SDK audio/video, pause, seek to', duration - 0.5, 's, continue, Finish, Retire');
+      await rm(path);
+    }
+  }
   const lateAudio = join(directory, 'late-audio.mp4');
   const original = join(directory, '30-1.mp4');
   execFileSync('/usr/bin/ffmpeg', ['-nostdin', '-v', 'error', '-i', original, '-itsoffset', '0.5',
     '-i', original, '-map', '0:v', '-map', '1:a', '-c', 'copy', lateAudio]);
   await preparePlayback(lateAudio, 0, { code: 'unsupported-source' });
+  const wrongGeometry = join(directory, 'source-geometry.mp4');
+  execFileSync('ffmpeg', ['-v', 'error', '-i', original, '-vf', 'scale=640:480,setsar=1',
+    '-c:v', 'libx264', '-threads:v', '1', '-bf', '0', '-c:a', 'copy', wrongGeometry]);
+  await preparePlayback(wrongGeometry, 0, { code: 'unsupported-source', reason: 'resolution',
+    observed: { width: 640, height: 480 } });
   const unreadable = join(directory, 'invalid.mp4');
   await writeFile(unreadable, 'synthetic unreadable input');
   await preparePlayback(unreadable, 0, error => !error.code);

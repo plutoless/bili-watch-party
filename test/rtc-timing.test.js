@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -113,6 +113,29 @@ test('RTC runtime gate exposes playback receipts for the qualified manifest', {
   }
 });
 
+test('qualified decoded publisher admits long sources independent of the first grant', async t => {
+  const profile = { name: 'decoded-source-x64', width: 852, height: 480, initialRecordCount: 6,
+    renewableAccess: true, publisherInput: 'decoded-fd', roomPlaybackControls: true, videoCodec: 'h264', audioSampleRate: 48000 };
+  const contents = { 'profile.mjs': 'export const verifyRuntime=()=>true, prepareProfile=()=>{}, rawDisplayAspect=()=>null;',
+    'clock-binding.node': 'fixture', reader: 'reader', publisher: 'publisher' };
+  const directory = await temporaryDirectory(t);
+  const sha = value => createHash('sha256').update(value).digest('hex');
+  const manifest = JSON.stringify({ version: 1, target: { platform: 'linux', arch: 'x64', abi: 'fixture' },
+    files: Object.fromEntries(Object.entries(contents).map(([key, value]) => [key, sha(value)])), profile });
+  for (const [name, bytes] of Object.entries({ ...contents, 'runtime.json': manifest })) {
+    await writeFile(join(directory, name), bytes, { mode: 0o500 });
+  }
+  await chmod(directory, 0o500);
+  try {
+    const runtime = await loadPackagedRtcRuntime({ BILI_RTC_RUNTIME: 'owned', BILI_RTC_BUNDLE_DIR: directory,
+      BILI_RTC_RUNTIME_SHA256: sha(manifest) }, { platform: 'linux', arch: 'x64',
+      loadClock: () => ({ sample: () => ({ domain: 'linux-boottime:abcd:time:[1]', ns: 1n }) }) });
+    try {
+      for (const seconds of [3600, 100000]) assert.equal(runtime.supportsDuration(seconds), true);
+    } finally { await runtime.close(); }
+  } finally { await chmod(directory, 0o700); }
+});
+
 test('RTC publisher and both audience roles receive separate 24-hour credentials', async t => {
   const inputDir = await temporaryDirectory(t);
   const certificate = '1'.repeat(32);
@@ -189,20 +212,27 @@ test('RTC publisher and both audience roles receive separate 24-hour credentials
 });
 
 
-async function mediaFixture(t) {
+async function mediaFixture(t, renewable = false) {
   const inputDir = await temporaryDirectory(t);
   const path = join(inputDir, 'source');
   await writeFile(path, 'synthetic private source');
   let now = 10_000;
   let wallShift = 0;
   let atSigning;
-  const deadlines = new Set();
+  const deadlines = new Map();
   const publications = [];
+  const renewals = [], replies = [];
+  const pipe = Object.assign(new EventEmitter(), { write(line) {
+    renewals.push(line.trim());
+    const next = replies.shift() ?? 1;
+    Promise.resolve(next).then(value => pipe.emit('data', Buffer.from([value])));
+  } });
   const rtc = configuredAgoraRtc({
     BILI_RTC_RUNTIME: 'owned', AGORA_APP_ID: '0'.repeat(32), AGORA_APP_CERTIFICATE: '1'.repeat(32),
   }, {
     clockNow: () => now,
-    acquirePublisher: () => ({ publisherVideo: { width: 852, height: 480 }, launchPublisher() {} }),
+    acquirePublisher: () => ({ publisherVideo: { width: 852, height: 480 }, renewableAccess: renewable,
+      launchPublisher() { return { stdio: { 10: pipe } }; } }),
   }, { wallNow() {
     const next = atSigning;
     atSigning = undefined;
@@ -210,8 +240,8 @@ async function mediaFixture(t) {
     return 1_800_000_000_000 + now + wallShift;
   } });
   const media = createRtcMedia(rtc, {
-    schedule(callback) {
-      deadlines.add(callback);
+    schedule(callback, delay) {
+      deadlines.set(callback, delay);
       return () => deadlines.delete(callback);
     },
     publisher: {
@@ -226,19 +256,20 @@ async function mediaFixture(t) {
           cutoff, bound: [], retired: 0, writes: 0, exact: true,
           loseTransport: authority.onLoss,
           prepared: Promise.resolve(),
-          credentialsCurrent: owner.credentialsCurrent,
+          credentialRemainingMs: owner.credentialRemainingMs, renewPublisher: owner.renewPublisher, credentialsCurrent: owner.credentialsCurrent,
+          renewAudience: (_role, binding, current) => owner.renewAudience(binding.audience.uid, current),
           bind(role, seatCurrent) {
             publication.bindStarted = now;
             try {
               const audience = owner.audience(role, seatCurrent);
               publication.bound.push(role);
-              return { scope, proof: role + '-proof', audience };
+              return { scope, proof: renewable ? randomUUID() : role + '-proof', audience };
             } catch (error) {
               publication.lastRefusal = error;
               throw error;
             }
           },
-          verify(role, binding, proof) { return binding.proof === proof && proof === role + '-proof'; },
+          verify(role, binding, proof) { return binding.proof === proof && (renewable || proof === role + '-proof'); },
           async release(grant) {
             await publication.beforeWrite?.promise;
             if (!grant.dispatch()) return;
@@ -256,15 +287,15 @@ async function mediaFixture(t) {
     },
   });
   return {
-    media, publications, source: { path, duration: 30 },
+    media, publications, renewals, replies, deadlines, source: { path, duration: renewable ? 100000 : 30 },
     advanceTo(value) { now = value; },
     shiftWall(value) { wallShift = value; },
     whenSigning(callback) { atSigning = callback; },
     fireDeadline() {
       assert.equal(deadlines.size, 1);
-      const [callback] = deadlines;
+      const [callback] = deadlines.keys();
       deadlines.delete(callback);
-      callback();
+      return callback();
     },
   };
 }
@@ -968,4 +999,124 @@ test('RTC timer rollover requires track evidence from both current receivers', a
   await turn();
   assert.equal(r.observe('guest').failure, 'unavailable');
   assert.equal(r.publications.length, 2);
+});
+
+for (const phase of ['playing', 'paused']) {
+  test('released ' + phase + ' Room renews authorized UIDs across grant expiry', async t => {
+    const f = await mediaFixture(t, true);
+    const { AccessToken2, ServiceRtc } = createRequire(import.meta.url)('agora-token/src/AccessToken2');
+    const seats = { host: 'h', guest: 'g' };
+    const terminal = Promise.withResolvers(), finish = Promise.withResolvers();
+    let position = 0, seek;
+    const room = createRoomOpening('long-room', {
+      media: { prepare(args) {
+        const publication = f.media.prepare(args);
+        f.publications[0].controls = { completion: finish.promise,
+          async execute(operation) {
+            if (operation.action === 'pause') position = 9;
+            if (operation.action === 'seek') { position = operation.position; seek = operation; }
+            return { operation, outcome: 'applied', playing: operation.playing, position };
+          } };
+        return publication;
+      } },
+      room: () => ({ attempt: 1, status: 'ready', duration: 100000 }), source: () => f.source,
+      seatCurrent: (role, seat) => seats[role] === seat, saveTerminal: terminal.resolve,
+    });
+    t.after(() => room.close());
+    const view = role => room.observe(role, seats[role]);
+    for (const role of ['host', 'guest']) room.command(role, seats[role], { action: 'confirm', revision: view(role).revision });
+    await turn();
+    const claim = role => {
+      const state = view(role);
+      return { revision: state.revision, publication: state.publication, proof: state.receiver.proof };
+    };
+    for (const role of ['host', 'guest']) room.command(role, seats[role], { action: 'ready', ...claim(role) });
+    await turn();
+    const control = async (action, target) => {
+      const state = view('host');
+      assert.equal(room.control('host', seats.host, { action, position: target, publication: state.publication,
+        controlRevision: state.control.revision, commandId: randomUUID() }), true);
+      await turn();
+    };
+    if (phase === 'paused') await control('pause');
+    f.advanceTo(10_000 + credentialLifetimeMs / 2);
+    await f.fireDeadline();
+    assert.equal(f.renewals.length, 1);
+    const readToken = serialized => {
+      const token = new AccessToken2();
+      assert.ok(token.from_string(serialized));
+      assert.equal(token.verifySignature('1'.repeat(32)), true);
+      return token;
+    };
+    const publisher = readToken(f.renewals[0]);
+    assert.ok(publisher.services[0].__privileges[ServiceRtc.kPrivilegePublishVideoStream]);
+    f.advanceTo(10_000 + credentialLifetimeMs + 1000);
+    assert.equal(view('host').phase, phase);
+    if (phase === 'paused') assert.equal(view('guest').control.position, 9);
+    for (const role of ['host', 'guest']) {
+      const original = view(role).receiver.audience;
+      const token = readToken(room.renew(role, seats[role], claim(role)));
+      assert.equal(token.services[0].__channel_name.toString(), original.channel);
+      assert.equal(token.services[0].__uid.toString(), String(original.uid));
+      assert.equal(token.services[0].__privileges[ServiceRtc.kPrivilegePublishVideoStream], undefined);
+      assert.ok(token.issueTs >= readToken(original.token).issueTs + 86400);
+    }
+    const previous = claim('guest');
+    seats.guest = 'replacement';
+    assert.equal(room.renew('guest', 'g', previous), undefined);
+    assert.equal(room.renew('guest', seats.guest, previous), undefined);
+    assert.notEqual(view('guest').receiver.proof, previous.proof);
+    assert.equal(room.renew('guest', seats.guest, previous), undefined);
+    if (phase === 'paused') await control('play');
+    await control('seek', 99999.5);
+    assert.equal(view('guest').control.position, 99999.5);
+    finish.resolve({ publication: view('host').publication, outcome: 'finished', position: 100000, seek });
+    assert.equal(await terminal.promise, 'finished');
+  });
+}
+
+test('a refused publisher renewal keeps the old grant until a successful retry', async t => {
+  const f = await mediaFixture(t, true);
+  const failures = [];
+  const pub = f.media.prepare({ roomId: 'renewal', attempt: 1, revision: 'revision', source: f.source,
+    isCurrent: () => true, onLoss: error => failures.push(error) });
+  t.after(() => pub.retire());
+  await pub.prepared;
+  assert.equal(await pub.release(() => true, () => true), true);
+  f.advanceTo(10_000 + credentialLifetimeMs / 2);
+  f.replies.push(0);
+  await f.fireDeadline();
+  assert.equal(failures.length, 0);
+  assert.equal(pub.renewalFailed, true);
+  assert.equal(pub.retryRenewal(), true);
+  await turn();
+  assert.equal(pub.renewalFailed, false);
+  assert.equal(f.renewals.length, 2);
+});
+
+test('a delayed renewal receipt preserves playback and can confirm only its original grant', async t => {
+  const f = await mediaFixture(t, true);
+  const failures = [];
+  const pub = f.media.prepare({ roomId: 'late', attempt: 1, revision: 'revision', source: f.source,
+    isCurrent: () => true, onLoss: error => failures.push(error) });
+  t.after(() => pub.retire());
+  await pub.prepared;
+  assert.ok(await pub.release(() => true, () => true));
+  f.advanceTo(10_000 + credentialLifetimeMs / 2);
+  const ack = Promise.withResolvers();
+  f.replies.push(ack.promise);
+  await f.fireDeadline();
+  assert.deepEqual(failures, []);
+  assert.equal(pub.renewalFailed, true);
+  f.advanceTo(10_000 + credentialLifetimeMs - 1000);
+  ack.resolve(1);
+  await turn();
+  f.advanceTo(10_000 + credentialLifetimeMs);
+  assert.equal(pub.retryRenewal(), true);
+  await turn();
+  assert.equal(f.renewals.length, 1);
+  assert.equal([...f.deadlines.values()][0], credentialLifetimeMs / 4);
+  assert.equal(pub.renewalFailed, false);
+  f.advanceTo(10_000 + credentialLifetimeMs + 1);
+  assert.ok(pub.bind('guest', () => true).audience.token);
 });

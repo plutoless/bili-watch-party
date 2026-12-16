@@ -701,3 +701,29 @@ test('a retired Room poll and media authorization cannot reach the next mounted 
   assert.deepEqual(JSON.parse(page.requests[4].options.body), { binding: b.room.binding });
   next.dispose();
 });
+
+test('a returning Room page renders the current cause, measurements and role-specific action', async () => {
+  for (const role of ['host', 'guest']) {
+    for (const [code, message, observed, retryable] of [
+      ['frame-rate', '播放器无法处理这段视频的帧率。', { frameRate: '24/1' }, false],
+      ['resolution', '播放器无法处理这段视频的画面尺寸。', { width: 640, height: 480 }, false],
+      ['missing-tracks', '该分 P 没有可用的完整音轨和画面。', undefined, false],
+      ['rtc-service', '播放服务连接暂时中断。', undefined, true],
+      ['unknown', '播放器未能完成准备，原因尚未确定。', undefined, true],
+    ]) {
+      const page = roomPage();
+      const error = { code, observed, message, retryable };
+      const imported = code !== 'missing-tracks';
+      await page.reply(0, { id: 'synthetic', role, status: imported ? 'ready' : 'failed',
+        binding: randomUUID(), presence: { host: true, guest: true }, error: imported ? null : error,
+        playback: { phase: 'waiting', seats: { host: 'idle', guest: 'idle' }, error: imported ? error : undefined,
+          unsupportedSource: imported && !retryable } });
+      assert.ok(page.view.feedback.includes(message));
+      if (observed) assert.ok(page.view.feedback.includes(observed.frameRate ?? '640×480'));
+      assert.ok(page.view.feedback.includes(retryable ? '重试' : '视频'));
+      assert.equal(page.view.actions.confirm, role === 'host' && retryable ? 'enabled' : undefined);
+      assert.equal(page.view.actions.retry, undefined);
+      page.dispose();
+    }
+  }
+});

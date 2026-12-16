@@ -9,12 +9,13 @@ import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { createRoomOpening } from '../src/room-opening.js';
+import { ImportError } from '../src/importer.js';
 import { openRooms } from '../src/rooms.js';
 
 const monday = Date.parse('2026-12-14T20:00:00Z');
 const day = 86_400_000;
 const video = { bvid: 'BV1TDyazeEuY', part: 1 };
-async function fixture(t, { localOnly = false, media = part => 'prepared part ' + part } = {}) {
+async function fixture(t, { localOnly = false, prepareCached, media = part => 'prepared part ' + part } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'private-sources-'));
   const objects = new Map();
   const gets = [];
@@ -30,12 +31,14 @@ async function fixture(t, { localOnly = false, media = part => 'prepared part ' 
   };
   let time = monday, imports = 0, rooms;
   function start() {
-    rooms = openRooms(root, async ({ source, output, update }) => {
+    const importVideo = async ({ source, output, update }) => {
       imports++;
       update({ title: 'Part ' + source.part });
       await writeFile(output, media(source.part));
       return 30;
-    }, { now: () => time, privateStore: localOnly ? undefined : store });
+    };
+    importVideo.prepareCached = prepareCached;
+    rooms = openRooms(root, importVideo, { now: () => time, privateStore: localOnly ? undefined : store });
   }
   start();
   t.after(async () => { await rooms.close(); await rm(root, { recursive: true, force: true }); });
@@ -172,6 +175,26 @@ test('different prepared generations of the same BV and part can finish independ
   } finally { reads.resume(); }
   assert.equal((await a).path, original);
   assert.equal(await readFile(original, 'utf8'), 'original generation');
+  await writeFile(original, 'damaged');
+  assert.equal((await f.rooms.pairedSource(first, 1))?.path, next);
+  await f.restart();
+  assert.equal((await f.rooms.pairedSource(first, 1)).path, next);
+  assert.equal(f.imports, 2);
+});
+
+test('a missing attached generation preserves the last available sibling’s verified refusal', async t => {
+  const f = await fixture(t, { localOnly: true, prepareCached() { throw new ImportError('codec'); } });
+  const first = f.submit();
+  const original = await f.ready(first);
+  await rm(original);
+  const second = f.submit();
+  await f.ready(second);
+  await f.restart(() => {
+    const db = new DatabaseSync(join(f.root, 'rooms.sqlite'));
+    db.exec('UPDATE private_sources SET prepared = 0');
+    db.close();
+  });
+  await assert.rejects(f.rooms.pairedSource(first, 1), { code: 'codec', retryable: false });
 });
 
 test('withdrawing one Room during verification preserves the other Room’s Resume', async t => {

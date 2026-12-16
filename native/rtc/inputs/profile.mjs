@@ -25,7 +25,7 @@ function contract(artifacts, profile) {
   const approved = JSON.parse(bytes);
   if (sha(bytes) !== profileId || approved.version !== 1 ||
       profile.publisherInput !== 'decoded-fd' || approved.windowMS !== undefined ||
-      ['name', 'width', 'height', 'initialRecordCount', 'maxDurationMs', 'publisherInput', 'roomPlaybackControls'].some(key => profile[key] !== approved[key]) ||
+      ['name', 'width', 'height', 'initialRecordCount', 'maxDurationMs', 'renewableAccess', 'publisherInput', 'roomPlaybackControls'].some(key => profile[key] !== approved[key]) ||
       profile.videoCodec !== 'h264' || profile.audioSampleRate !== 48000) refuse();
   return { approved, bytes };
 }
@@ -80,7 +80,7 @@ export function prepareProfile({ input, records, artifacts, profile, duration })
   const stillSame = () => exact(fstatSync(input.sourceFd, { bigint: true })) && exact(lstatSync(input.mediaPath, { bigint: true }));
   const target = input.target;
   if (!stillSame() || !Number.isFinite(duration) || duration <= 0 ||
-      duration * 1000 > approved.maxDurationMs || records?.length !== approved.initialRecordCount ||
+      (approved.renewableAccess !== true && duration * 1000 > approved.maxDurationMs) || records?.length !== approved.initialRecordCount ||
       records[0]?.kind !== 'V' || !records[0].key || records[0].pts !== 0 ||
       !records.some(row => row.kind === 'A' && row.aux === 0 && row.pts === 0 && row.payload.length >= 960)) refuse();
   if (target !== undefined && (!Number.isSafeInteger(target?.sample) || target.sample <= 0 ||

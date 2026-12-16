@@ -84,8 +84,8 @@ jobs:
       contents: read
       packages: read
     env:
-      # Decoded 30/1 and 30000/1001 source profile for the sealed AMD64 publisher.
-      EXPECTED_PLAYBACK_MANIFEST: b424c6850e3367483b3c2915d5d5c3a115a1b20ccdb2e63a851e387990a23975
+      # Qualified AMD64 publisher with renewable credentials and indexed late seeks.
+      EXPECTED_PLAYBACK_MANIFEST: 212318366773d69ff4fd33baaeaa49450f639d5c7f6b5958c30e335c72d18cab
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:

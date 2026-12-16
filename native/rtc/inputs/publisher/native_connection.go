@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -63,6 +66,7 @@ type nativeConnectionOps struct {
 	registerLocal                       func() error
 	admitConnect                        func() bool
 	connect, publishVideo, publishAudio func() int
+	renewToken                          func(string) int
 	release                             func()
 	releaseService                      func() error
 	calls                               sdkCalls
@@ -312,6 +316,9 @@ func (o *preparedNativeConnection) run(ctx context.Context, endPreparation func(
 		o.requestStop(err)
 	}
 	endPreparation()
+	if err == nil && os.Getenv("BILI_RENEW_FD") == "10" {
+		o.serveRenewals(ops.renewToken)
+	}
 	<-o.stopping
 	o.mu.Lock()
 	var sendDone <-chan struct{}
@@ -353,6 +360,59 @@ func (o *preparedNativeConnection) run(ctx context.Context, endPreparation func(
 	defer o.mu.Unlock()
 	o.closeEvidence = result
 	close(o.done)
+}
+
+// One private duplex descriptor belongs to this publisher for its lifetime. The
+// lifecycle worker owns RenewToken and finishes it before disconnect or release.
+func (o *preparedNativeConnection) serveRenewals(renew func(string) int) {
+	if renew == nil || validatePublisherPipe(10, true) != nil || syscall.SetNonblock(10, true) != nil {
+		o.requestStop(errNativeConnectionLost)
+		return
+	}
+	pipe := os.NewFile(10, "rtc-renewal")
+	defer pipe.Close()
+	tokens := make(chan string)
+	go func() {
+		defer close(tokens)
+		scanner := bufio.NewScanner(pipe)
+		scanner.Buffer(make([]byte, 1024), 8192)
+		for scanner.Scan() {
+			select {
+			case tokens <- scanner.Text():
+			case <-o.stopping:
+				return
+			}
+		}
+	}()
+	for {
+		select {
+		case <-o.stopping:
+			return
+		case token, ok := <-tokens:
+			if !ok || !o.available() || len(token) < 4 {
+				o.requestStop(errNativeConnectionLost)
+				return
+			}
+			code, returned := invokeSDK(func() int { return renew(token) })
+			if !returned {
+				o.requestStop(errNativeConnectionLost)
+				return
+			}
+			if err := pipe.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
+				o.requestStop(errNativeConnectionLost)
+				return
+			}
+			// A refused replacement leaves the prior grant in force.
+			var reply byte
+			if code == 0 {
+				reply = 1
+			}
+			if _, err := pipe.Write([]byte{reply}); err != nil {
+				o.requestStop(errNativeConnectionLost)
+				return
+			}
+		}
+	}
 }
 
 func (o *preparedNativeConnection) waitReady(ctx context.Context) error {

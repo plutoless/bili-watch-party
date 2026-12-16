@@ -84,6 +84,13 @@ func runLocalNative(generation int, clock openingClock, timer func(*peer) (func(
 		}
 	}
 	note("local-native-entry")
+	if os.Getenv("BILI_RENEW_FD") == "10" {
+		if validatePublisherPipe(10, true) != nil || validatePublisherPipe(10, false) != nil {
+			return 2
+		}
+		// Only this process may exchange grants. Decoders inherit the source FD alone.
+		syscall.CloseOnExec(10)
+	}
 	if generation <= 0 || clock == nil || timer == nil || open == nil {
 		return 2
 	}

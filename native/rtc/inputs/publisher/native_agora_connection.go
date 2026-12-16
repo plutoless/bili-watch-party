@@ -56,6 +56,7 @@ func agoraConnectionFactory(scope nativeConnectionScope, join agoraJoin) func() 
 			publishVideo: connection.PublishVideo,
 			publishAudio: connection.PublishAudio,
 			release:      connection.Release,
+			renewToken:   connection.RenewToken,
 		}
 		local := connection.GetLocalUser()
 		if local == nil {

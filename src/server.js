@@ -119,7 +119,7 @@ export async function startServer({
           releaseSource: token => rooms.releaseSource(id, token),
           saveParked: (position, stoppedAt) => rooms.saveParkedRoom(id, position, stoppedAt),
           clearParked: () => rooms.clearParkedRoom(id),
-          saveTerminal: outcome => rooms.savePairedTerminal(id, outcome),
+          saveTerminal: (outcome, error) => rooms.savePairedTerminal(id, outcome, error),
         }));
       }
       return openings.get(id);
@@ -159,12 +159,17 @@ export async function startServer({
     }
     opening()?.refresh();
     if (action === 'playback') {
-      const receiverActions = ['ready', 'lost', 'permission-pending'];
-      if (!isUuid(body.revision) || !['confirm', 'cancel', 'resume', ...receiverActions].includes(body.action) ||
+      if (body.action === 'renew' && [body.revision, body.publication, body.proof].every(isUuid)) {
+        const token = opening().renew(role, body.binding, body);
+        if (!token) return send(res, 409, { playbackConflict: true });
+        return send(res, 200, { token });
+      }
+      const receiverActions = ['ready', 'lost', 'permission-pending', 'audience-expired', 'audience-renewal-failed', 'audience-renewed'];
+      if (!isUuid(body.revision) || !['confirm', 'cancel', 'resume', 'retry-renewal', ...receiverActions].includes(body.action) ||
           (receiverActions.includes(body.action) && (!isUuid(body.publication) || !isUuid(body.proof)))) {
         throw new HttpError(400, '观影操作无效。');
       }
-      if (role !== 'host' && ['cancel', 'resume'].includes(body.action)) {
+      if (role !== 'host' && ['cancel', 'resume', 'retry-renewal'].includes(body.action)) {
         throw new HttpError(403, '只有房主可以操作观影。');
       }
       if (!opening().command(role, body.binding, body)) {
