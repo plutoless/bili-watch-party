@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setImmediate, setTimeout as delay } from 'node:timers/promises';
@@ -38,7 +38,9 @@ async function roomFixture(t, download, backups = []) {
     return download(url.pathname, media, signal);
   } });
   const rooms = openRooms(dir, importer, { now: Date.now });
-  t.after(async () => { await rooms.close(); await rm(dir, { recursive: true, force: true }); });
+  let closing;
+  const close = () => closing ??= rooms.close();
+  t.after(async () => { await close(); await rm(dir, { recursive: true, force: true }); });
   const id = rooms.submit(source, randomUUID()).room.id;
   async function finished() {
     for (let count = 0; count < 500; count++) {
@@ -48,7 +50,7 @@ async function roomFixture(t, download, backups = []) {
     }
     assert.fail('Download did not finish');
   }
-  return { rooms, id, dir, paths, finished };
+  return { rooms, id, dir, paths, finished, close };
 }
 
 // Each pull represents ten seconds passing before the CDN delivers another chunk.
@@ -75,4 +77,94 @@ test('progressing video and audio each cross 180 seconds and make the Room ready
   assert.equal(room.status, 'ready', JSON.stringify({ error: room.error?.code, received: chunks.length }));
   assert.equal(chunks.length, 40);
   assert.deepEqual(paths, ['/video', '/audio']);
+});
+
+function silentBody(waiting, signal, firstChunk) {
+  return new Response(new ReadableStream({
+    pull(controller) {
+      if (firstChunk) {
+        controller.enqueue(firstChunk);
+        firstChunk = null;
+      } else {
+        waiting.resolve(signal);
+      }
+    },
+  }, { highWaterMark: 0 }));
+}
+
+async function assertEmptyImport(t, fixture) {
+  assert.equal(await fixture.rooms.pairedSource(fixture.id, 1), undefined);
+  await t.waitFor(async () => assert.deepEqual(await readdir(join(fixture.dir, 'paired/work')), []));
+  assert.deepEqual(await readdir(join(fixture.dir, 'paired/media')), []);
+}
+
+for (const stage of ['connection', 'first byte', 'body']) {
+  test('silent ' + stage + ' fails the Room and releases the partial download', async t => {
+    const waiting = Promise.withResolvers();
+    const fixture = await roomFixture(t, (path, media, signal) => {
+      if (stage === 'connection') {
+        waiting.resolve(signal);
+        return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+      }
+      return silentBody(waiting, signal, stage === 'body' ? media.subarray(0, 8) : new Uint8Array());
+    });
+    const signal = await waiting.promise;
+    t.mock.timers.tick((stage === 'body' ? 60_000 : 30_000) - 1);
+    assert.equal(signal.aborted, false);
+    assert.equal(fixture.rooms.getPaired(fixture.id).status, 'downloading');
+    t.mock.timers.tick(1);
+    const room = await fixture.finished();
+    assert.equal(room.error?.code, 'network');
+    assert.equal(room.error.retryable, true);
+    assert.equal(signal.aborted, true);
+    await assertEmptyImport(t, fixture);
+  });
+}
+
+test('a stalled video releases its partial file and a complete backup makes the Room ready', async t => {
+  const waiting = Promise.withResolvers();
+  const fixture = await roomFixture(t, (path, media, signal) => path === '/video'
+    ? silentBody(waiting, signal, Buffer.from('partial')) : new Response(media), ['/backup']);
+  const signal = await waiting.promise;
+  t.mock.timers.tick(60_000);
+  assert.equal((await fixture.finished()).status, 'ready');
+  assert.equal(signal.aborted, true);
+  assert.deepEqual(fixture.paths, ['/video', '/backup', '/audio']);
+  assert.ok(await fixture.rooms.pairedSource(fixture.id, 1));
+  await t.waitFor(async () => assert.deepEqual(await readdir(join(fixture.dir, 'paired/work')), []));
+});
+
+test('cancelling a partial track stops the request and skips its backup', async t => {
+  const waiting = Promise.withResolvers();
+  const fixture = await roomFixture(t, (path, media, signal) => silentBody(waiting, signal, media), ['/backup']);
+  const signal = await waiting.promise;
+  await fixture.close();
+  assert.equal(signal.aborted, true);
+  assert.deepEqual(fixture.paths, ['/video']);
+  assert.deepEqual(await readdir(join(fixture.dir, 'paired/work')), []);
+  assert.deepEqual(await readdir(join(fixture.dir, 'paired/media')), []);
+});
+
+test('video and audio share a finite download budget, including backups', async t => {
+  const fixture = await roomFixture(t, (path, media, signal) => {
+    if (path === '/video') return new Response(null, { status: 503 });
+    let chunks = 0;
+    return paced(media, signal, () => {
+      t.mock.timers.tick(chunks === 0 ? 10_000 : 50_000);
+      chunks++;
+    });
+  }, ['/backup']);
+  const room = await fixture.finished();
+  assert.equal(room.error?.code, 'network');
+  assert.deepEqual(fixture.paths, ['/video', '/backup', '/audio']);
+  await assertEmptyImport(t, fixture);
+});
+
+test('a short 200 response with a declared length cannot make the Room ready', async t => {
+  const fixture = await roomFixture(t, (path, media) => new Response(media, { headers: {
+    'Content-Length': String(path === '/video' ? media.length + 1 : media.length),
+  } }));
+  assert.equal((await fixture.finished()).error?.code, 'network');
+  assert.deepEqual(fixture.paths, ['/video']);
+  await assertEmptyImport(t, fixture);
 });

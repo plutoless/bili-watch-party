@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { createWriteStream } from 'node:fs';
 import { rm, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { Transform } from 'node:stream';
+import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 
@@ -123,12 +123,12 @@ function videoPriority(track) {
 }
 
 export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffprobe = 'ffprobe', env } = {}) {
-  async function upstream(url, options, signal, timeout) {
+  async function upstream(url, options, signal) {
     try {
       return await request(url, {
         ...options,
         redirect: 'manual',
-        signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]),
+        signal,
       });
     } catch {
       throw new ImportError('network');
@@ -138,7 +138,8 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
   async function api(path, params, referer, signal) {
     const url = new URL(path, bilibiliApi);
     url.search = new URLSearchParams(params).toString();
-    const response = await upstream(url, { headers: { Referer: referer } }, signal, 20_000);
+    const response = await upstream(url, { headers: { Referer: referer } },
+      AbortSignal.any([signal, AbortSignal.timeout(20_000)]));
     if (!response.ok) {
       await response.body?.cancel();
       if (accessStatuses.has(response.status)) throw new ImportError('access');
@@ -157,57 +158,73 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     throw new ImportError('network');
   }
 
-  async function download(track, destination, referer, signal) {
-    const urls = new Set([track.baseUrl ?? track.base_url, ...(track.backupUrl ?? track.backup_url ?? [])]);
-    const failedCandidates = new Set();
-    for (const candidate of urls) {
-      let url = cdnUrl(candidate);
-      if (!url) continue;
-      let failure = 'network';
-      for (let redirects = 0; url && redirects <= 2; redirects++) {
-        if (signal.aborted) throw new ImportError('network');
-        let response;
-        try {
-          response = await upstream(url, { headers: { Referer: referer, Range: 'bytes=0-' } }, signal, 180_000);
-        } catch {
-          break;
-        }
+  async function downloadCandidate(url, destination, referer, budget) {
+    const timeout = new AbortController();
+    const signal = AbortSignal.any([budget, timeout.signal]);
+    const expire = () => timeout.abort();
+    let timer = setTimeout(expire, 30_000);
+    try {
+      for (let redirects = 0; redirects <= 2; redirects++) {
+        const response = await upstream(url, { headers: { Referer: referer, Range: 'bytes=0-', 'Accept-Encoding': 'identity' } }, signal);
         if ([301, 302, 303, 307, 308].includes(response.status)) {
           const location = response.headers.get('location');
           await response.body?.cancel();
           url = location && URL.canParse(location, url) ? cdnUrl(new URL(location, url).href) : null;
+          if (!url) break;
           continue;
         }
         const rangeSize = response.status === 206
           ? completeRangeSize(response.headers.get('content-range')) : null;
         if ((response.status !== 200 && rangeSize === null) || !response.body) {
           await response.body?.cancel();
-          if (accessStatuses.has(response.status)) failure = 'access';
-          break;
+          throw new ImportError(accessStatuses.has(response.status) ? 'access' : 'network');
         }
-        if (Number(response.headers.get('content-length')) > trackLimit || rangeSize > trackLimit) {
+        const length = response.headers.get('content-length');
+        if (Number(length) > trackLimit || rangeSize > trackLimit) {
           await response.body.cancel();
           throw new ImportError('limit');
         }
         let size = 0;
         const limit = new Transform({
           transform(chunk, encoding, callback) {
-            size += chunk.length;
+            if (chunk.length > 0) {
+              clearTimeout(timer);
+              timer = setTimeout(expire, 60_000);
+              size += chunk.length;
+            }
             if (size > trackLimit) callback(new ImportError('limit'));
             else callback(null, chunk);
           },
         });
-        try {
-          await pipeline(response.body, limit, createWriteStream(destination, { mode: 0o600 }), { signal });
-          if (size > 0 && (rangeSize === null || size === rangeSize)) return;
-        } catch (error) {
-          if (error instanceof ImportError) throw error;
-          if (['ENOSPC', 'EACCES', 'EROFS'].includes(error.code)) throw new ImportError('processing');
-        }
-        await rm(destination, { force: true });
+        await pipeline(Readable.fromWeb(response.body), limit, createWriteStream(destination, { mode: 0o600 }), { signal });
+        // Fetch decodes compressed bodies. Content-Length then measures wire bytes.
+        const encoded = (response.headers.get('content-encoding') ?? 'identity').toLowerCase() !== 'identity';
+        if (size > 0 && (rangeSize === null || size === rangeSize) &&
+            (length === null || encoded || size === Number(length))) return;
         break;
       }
-      failedCandidates.add(failure);
+      throw new ImportError('network');
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function download(track, destination, referer, budget) {
+    const urls = new Set([track.baseUrl ?? track.base_url, ...(track.backupUrl ?? track.backup_url ?? [])]);
+    const failedCandidates = new Set();
+    for (const candidate of urls) {
+      const url = cdnUrl(candidate);
+      if (!url) continue;
+      if (budget.aborted) throw new ImportError('network');
+      try {
+        await downloadCandidate(url, destination, referer, budget);
+        return;
+      } catch (error) {
+        await rm(destination, { force: true });
+        if (['ENOSPC', 'EACCES', 'EROFS'].includes(error.code)) throw new ImportError('processing');
+        if (error.code === 'limit') throw error;
+        failedCandidates.add(error.code === 'access' ? 'access' : 'network');
+      }
     }
     const allDenied = failedCandidates.size === 1 && failedCandidates.has('access');
     throw new ImportError(allDenied ? 'access' : 'network');
@@ -293,16 +310,18 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
 
     const videoFile = join(workDir, 'video.m4s');
     const audioFile = join(workDir, 'audio.m4s');
+    const downloadBudget = AbortSignal.any([signal, AbortSignal.timeout(30 * 60_000)]);
     async function* candidates(tracks, path, type) {
       for (const track of tracks) {
         signal.throwIfAborted();
         try {
-          await download(track, path, referer, signal);
+          await download(track, path, referer, downloadBudget);
           const stream = (await streams(path, signal)).find(stream => stream.codec_type === type);
           if (!(Number(stream?.duration) > 0) || Number(stream.duration) < duration - 2) throw new ImportError('missing-tracks');
           yield stream;
         } catch (error) {
           signal.throwIfAborted();
+          if (downloadBudget.aborted) throw new ImportError('network');
           record(error);
         }
       }
