@@ -78,7 +78,7 @@ func init() {
 						}
 					}
 					if f.color != nil {
-						d["width"], d["height"], d["matrix"], d["level"] = rawWidth, rawHeight, f.color.matrix, f.color.level
+						d["width"], d["height"], d["matrix"], d["level"] = f.color.width, f.color.height, f.color.matrix, f.color.level
 					}
 					data, _ := json.Marshal(d)
 					fmt.Fprintln(os.Stderr, string(data))

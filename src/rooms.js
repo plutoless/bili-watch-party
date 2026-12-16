@@ -113,7 +113,7 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
     transaction(db, () => {
       migrateFirstPlayback(db);
       paired = openImportQueue(db, dataDir);
-      cache = openSourceCache(db, paired, now, privateStore, probeLegacy, importVideo.prepareCached, importVideo.supports25Fps);
+      cache = openSourceCache(db, paired, now, privateStore, probeLegacy, importVideo.prepareCached, importVideo.supports25Fps, importVideo.nativeVideo);
       if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'room_links'").get()) {
         // Old rows remain solely as source-retention and publisher-closure evidence.
         // Only Rooms with a new link row can be visited. Never restart a legacy import.

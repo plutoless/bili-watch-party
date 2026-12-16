@@ -36,7 +36,7 @@ func validNativeFrame(f frame) bool {
 	switch f.kind {
 	case 'V':
 		if f.color != nil {
-			return rawOpeningTrial && len(f.payload) == rawFrameBytes
+			return rawOpeningTrial && f.color.allowed() && len(f.payload) == f.color.bytes()
 		}
 		return len(f.payload) >= 4 && len(f.payload) <= maxPayload
 	case 'A':

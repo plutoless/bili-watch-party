@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
-import { mkdtemp, readdir, rename, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, rename, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -16,6 +16,15 @@ for (const row of mediaCases) {
     const dir = await mkdtemp(join(tmpdir(), 'bv-format-'));
     t.after(() => rm(dir, { recursive: true, force: true }));
     await syntheticImport(dir, row);
+  });
+}
+
+for (const row of [...mediaCases.filter(([name]) => ['hd', 'standard', 'portrait', 'film', 'variable'].includes(name)),
+  ['film-23976', '852x480', '24000/1001']]) {
+  test('qualified publisher retains picture and sound packets for ' + row[0], async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'bv-native-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    await syntheticImport(dir, row, true, true);
   });
 }
 
@@ -91,4 +100,49 @@ test('switching to a publisher without 25 fps re-prepares the complete cached so
   rooms = openRooms(dir, createImporter({ supports25Fps: false,
     fetch() { throw new Error('upstream unavailable'); } }), { now: Date.now });
   assert.equal(rate((await rooms.pairedSource(id, 1)).path), '30/1');
+});
+
+test('anonymous progressive MP4 and DASH refer to the requested part and contain complete tracks', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'bv-progressive-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, 'progressive.mp4');
+  execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=1280x720:rate=24',
+    '-f', 'lavfi', '-i', 'sine=sample_rate=48000', '-t', '1', '-c:v', 'libx264', '-threads:v', '1', '-c:a', 'aac', file]);
+  const bytes = await readFile(file);
+  for (const [name, metadata, error] of [
+    ['complete', {}, null], ['different part', { cid: 19 }, 'part'],
+    ['preview', { is_preview: 1 }, 'access'], ['incomplete', { timelength: 100 }, 'access'],
+    ['segments', { durl: [{}, {}] }, 'missing-tracks'],
+  ]) {
+    await t.test(name, async () => {
+      const attempted = [];
+      const importer = createImporter({ nativeVideo: true, fetch: async url => {
+        if (url.pathname.endsWith('/view')) return Response.json({ code: 0, data: {
+          title: 'Synthetic', pages: [{ page: 2, cid: 20, duration: 1 }] } });
+        if (url.pathname.endsWith('/playurl')) {
+          assert.equal(url.searchParams.get('cid'), '20');
+          assert.equal(url.searchParams.get('qn'), '64');
+          const data = url.searchParams.get('fnval') === '1' ? { quality: 64, timelength: 1000,
+            durl: [{ order: 1, size: bytes.length, url: 'https://public.bilivideo.com/movie' }], ...metadata } :
+            { accept_quality: [64], dash: {} };
+          return Response.json({ code: 0, data });
+        }
+        attempted.push(url.href);
+        return new Response(bytes);
+      } });
+      const output = join(dir, 'ready.mp4');
+      const importing = importer({ source: { bvid: 'BV1TDyazeEuY', part: 2 }, workDir: dir, output,
+        update() {}, signal: new AbortController().signal });
+      if (error) {
+        await assert.rejects(importing, { code: error });
+        assert.deepEqual(attempted, []);
+      } else {
+        await importing;
+        assert.deepEqual(attempted, ['https://public.bilivideo.com/movie']);
+        const packets = path => execFileSync('ffprobe', ['-v', 'error', '-show_packets', '-show_data_hash', 'sha256',
+          '-show_entries', 'packet=stream_index,pts_time,dts_time,data_hash', '-of', 'compact', path]).toString();
+        assert.equal(packets(output), packets(file));
+      }
+    });
+  }
 });

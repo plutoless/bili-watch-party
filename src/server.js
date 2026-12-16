@@ -302,7 +302,7 @@ export async function startService(env) {
       publicOrigin: env.PUBLIC_ORIGIN,
       webOrigin: env.WEB_ORIGIN,
       releaseSha: env.RELEASE_SHA,
-      importVideo: createImporter({ ...importTools, supports25Fps: runtime?.supports25Fps }),
+      importVideo: createImporter({ ...importTools, supports25Fps: runtime?.supports25Fps, nativeVideo: runtime?.nativeVideo }),
       privateStore: configuredPrivateStore(env),
       probeLegacy: (path, duration, signal) => probeLegacySource(path, duration, signal, importTools),
       rtcMedia: agora && createRtcMedia(agora),

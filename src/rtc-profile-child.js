@@ -15,7 +15,7 @@ function decodedSourceContract(artifacts, profile) {
     const rates = contract.sourceFrameRates ?? [contract.sourceFrameRate];
     if (contract.version === 1 && contract.name === profile.name && Array.isArray(contract.sampleAspects) &&
         contract.sampleAspects.length && Array.isArray(rates) && rates.length &&
-        rates.every(rate => /^[1-9]\d*\/[1-9]\d*$/.test(rate))) return { rates, sampleAspects: contract.sampleAspects };
+        rates.every(rate => /^[1-9]\d*\/[1-9]\d*$/.test(rate))) return { rates, sampleAspects: contract.sampleAspects, nativeVideo: contract.nativeVideo === true };
   } catch {
     return;
   }
@@ -93,6 +93,8 @@ if (isMainThread) {
       return incompatibleDecodedSource(artifacts, profile, source) ||
         (error?.code === 'unsupported-source' ? 'unsupported-source' : null);
     }
+    if (profile.name === 'decoded-source-x64' && decodedSourceContract(artifacts, profile)?.nativeVideo &&
+        id && /^[a-f0-9]{64}$/.test(id.id)) return id;
     if (typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id)) return null;
     // Retain the ARM64 opening-audio qualification for previously sealed bundles.
     if (profile.name !== 'decoded-source-arm64' || !decodedSourceContract(artifacts, profile)) return id;

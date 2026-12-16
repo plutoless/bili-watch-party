@@ -162,6 +162,7 @@ export function configuredAgoraRtc(env, runtime, { wallNow = Date.now } = {}) {
               request.roomId !== scope.roomId || request.attempt !== scope.attempt) {
             throw new Error('Invalid owned RTC publisher launch');
           }
+          const { width, height } = transport.publisherVideo;
           const token = issue(publisher, true);
           publisherTaken = true;
           const bytes = Buffer.from(JSON.stringify({ appId: app, channel, uid: String(publisher), token, width, height }));

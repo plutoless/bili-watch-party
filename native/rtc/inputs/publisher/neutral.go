@@ -266,7 +266,7 @@ func (n *neutralAuthority) wait(o *preparedNativeConnection, due uint64) string 
 
 func (n *neutralAuthority) validVideo(f frame) bool {
 	if n.raw != nil {
-		return n.video < rawFPS*5 && f.color == n.raw && len(f.payload) == rawFrameBytes
+		return n.video < rawFPS*5 && f.color == n.raw && len(f.payload) == n.raw.bytes()
 	}
 	return n.video < 120 && len(f.payload) <= 1024 && n.videoBytes+len(f.payload) <= 8192
 }

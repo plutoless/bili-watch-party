@@ -173,9 +173,10 @@ export async function loadPackagedRtcRuntime(env, {
           throw Object.assign(new Error('Source is outside the approved RTC duration'), { code: 'unsupported-source' });
         }
         let prepared, profileJob, attachedAspect;
+        const defaultVideo = { width: profile.width, height: profile.height };
         return {
           sample, initialRecordCount, rawOpening, playbackReceipts, renewableAccess: renewable, positionedOpening: playbackReceipts && decodedInput,
-          publisherVideo: { width: profile.width, height: profile.height }, readerExecutable: artifacts.reader,
+          get publisherVideo() { return prepared?.video ?? defaultVideo; }, readerExecutable: artifacts.reader,
           readerLibraryDirectory: snapshot,
           async classifyReaderFailure(input) {
             if (closing || profileJob || profile.name !== 'decoded-source-x64' || !isCurrent()) return;
@@ -195,11 +196,13 @@ export async function loadPackagedRtcRuntime(env, {
               throw new Error('Prepared RTC records do not match the approved profile');
             }
             profileJob = startRtcProfile({ input, records, artifacts, profile, duration });
-            const id = await profileJob.result;
+            const result = await profileJob.result;
+            const geometry = typeof result === 'object' && result;
+            const id = geometry ? geometry.id : result;
             if (typeof id !== 'string' || !hash.test(id) || !isCurrent()) throw new Error('Unsupported RTC source profile');
-            const displayAspect = rawOpening ? rawDisplayAspect(id, artifacts, profile, input.sourceIdentity, input.target) : null;
+            const displayAspect = geometry ? geometry.displayAspect : rawOpening ? rawDisplayAspect(id, artifacts, profile, input.sourceIdentity, input.target) : null;
             if (displayAspect === undefined) throw new Error('Missing verified raw display geometry');
-            prepared = { id, inputDir: input.inputDir, mediaPath: input.mediaPath,
+            prepared = { id, video: geometry || defaultVideo, inputDir: input.inputDir, mediaPath: input.mediaPath,
               sourceIdentity: input.sourceIdentity, records, displayAspect, target: input.target };
             return id;
           },
@@ -225,6 +228,7 @@ export async function loadPackagedRtcRuntime(env, {
               env: {
                 LD_LIBRARY_PATH: snapshot, BILI_NATIVE_STARTUP: JSON.stringify(request.startup), BILI_SAME_TRACK_NEUTRAL: '1',
                 ...(renewable && { BILI_RENEW_FD: '10' }),
+                ...(exact.video.endPTS && { BILI_RAW_VIDEO_END: String(exact.video.endPTS) }),
                 ...(exact.target && { BILI_RAW_RECOVERY: JSON.stringify(exact.target) }),
               },
               stdio: ['pipe', 'ignore', 'ignore', 'pipe', 'pipe', 'pipe', 'pipe', fd, 'pipe',

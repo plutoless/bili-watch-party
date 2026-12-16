@@ -29,14 +29,14 @@ const env = { BILI_RTC_RUNTIME: 'owned', BILI_RTC_RUNTIME_SHA256: createHash('sh
   .update(readFileSync(join(bundle, 'runtime.json'))).digest('hex'),
   AGORA_APP_ID: '1'.repeat(32), AGORA_APP_CERTIFICATE: '2'.repeat(32) };
 let onPrimed, witness;
-const witnessInput = Buffer.from(JSON.stringify({ appId: '1'.repeat(32), token: 'offline-constructor-only',
-  channel: 'offline-only', uid: '1', width: 852, height: 480 }));
+const witnessInput = size => Buffer.from(JSON.stringify({ appId: '1'.repeat(32), token: 'offline-constructor-only',
+  channel: 'offline-only', uid: '1', ...size }));
 const runtime = await loadPackagedRtcRuntime(env, {
   spawnPublisher(executable, args, options) {
     const stdio = [...options.stdio];
     stdio[2] = 'pipe';
     const observe = witness;
-    const child = observe ? withPublisherInput(join(directory, 'witness.input'), witnessInput, fd => {
+    const child = observe ? withPublisherInput(join(directory, 'witness.input'), witnessInput(observe.size), fd => {
       stdio[7] = fd;
       return spawn('/proof/publisher-witness', args, { ...options, cwd: directory,
         env: { ...options.env, LD_LIBRARY_PATH: bundle }, stdio });
@@ -49,6 +49,11 @@ const runtime = await loadPackagedRtcRuntime(env, {
       try { row = JSON.parse(line); } catch { return; }
       if (row.kind === 'raw-source-primed') onPrimed?.();
       if (!observe || row.kind !== 'real-local-sdk') return;
+      if (['N', 'V'].includes(row.track)) {
+        assert.equal(row.width, observe.size.width);
+        assert.equal(row.height, observe.size.height);
+        assert.equal(row.bytes, row.width * row.height * 3 / 2);
+      }
       if (row.phase === 'hold') {
         if (row.track === 'N' && row.code === 1) observe.pictures.add(row.hash);
         if (row.track === 'A' && row.code === 0) observe.silence = true;
@@ -97,7 +102,9 @@ async function checkControls(mediaPath, duration = 1, checkpoints) {
   const roomId = randomUUID();
   // An actual Room waits for both receivers. Here the existing witness observes
   // accepted warm and marked hold pictures plus silence before issuing Release.
-  const observed = witness = { ready: Promise.withResolvers(), pictures: new Set(), source: new Set() };
+  const { width, height } = JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'v:0',
+    '-show_entries', 'stream=width,height', '-of', 'json', mediaPath])).streams[0];
+  const observed = witness = { size: { width, height }, ready: Promise.withResolvers(), pictures: new Set(), source: new Set() };
   observed.ready.promise.catch(() => {});
   const publication = media.prepare({ roomId, attempt: 1, revision: randomUUID(),
     source: { path: mediaPath, duration }, isCurrent: () => true, onLoss: observed.ready.reject });
@@ -193,9 +200,9 @@ async function check(rate, secondPTS) {
   } else {
     const opening = await prepare(records);
     const recovered = await prepare(records, { sample: 24000, pts: 500000 });
-    assert.match(opening, /^[0-9a-f]{64}$/);
-    assert.match(recovered, /^[0-9a-f]{64}$/);
-    assert.notEqual(recovered, opening);
+    assert.match(opening.id, /^[0-9a-f]{64}$/);
+    assert.match(recovered.id, /^[0-9a-f]{64}$/);
+    assert.notEqual(recovered.id, opening.id);
     await assert.rejects(prepare([]), error => error.code === undefined);
     await preparePlayback(mediaPath, 0);
     if (process.argv.includes('--require-playback-receipts')) {
@@ -225,13 +232,14 @@ try {
   await check('25/1', 40000);
   await check('30/1', 33333);
   await check('30000/1001', 33367);
-  await check('24/1');
+  await check('24/1', 41667);
+  await check('24000/1001', 41708);
   for (const row of mediaCases) {
     stage = 'public import ' + row[0];
     const dir = await mkdtemp(join(directory, 'part-'));
     try {
       const began = performance.now();
-      const { output } = await syntheticImport(dir, row, runtime.supports25Fps);
+      const { output } = await syntheticImport(dir, row, runtime.supports25Fps, runtime.nativeVideo);
       const imported = performance.now();
       await preparePlayback(output, 0);
       const primed = performance.now();
@@ -274,10 +282,10 @@ try {
     '-i', original, '-map', '0:v', '-map', '1:a', '-c', 'copy', lateAudio]);
   await preparePlayback(lateAudio, 0, { code: 'unsupported-source' });
   const wrongGeometry = join(directory, 'source-geometry.mp4');
-  execFileSync('ffmpeg', ['-v', 'error', '-i', original, '-vf', 'scale=640:480,setsar=1',
+  execFileSync('ffmpeg', ['-v', 'error', '-i', original, '-vf', 'scale=1440:810,setsar=1',
     '-c:v', 'libx264', '-threads:v', '1', '-bf', '0', '-c:a', 'copy', wrongGeometry]);
   await preparePlayback(wrongGeometry, 0, { code: 'unsupported-source', reason: 'resolution',
-    observed: { width: 640, height: 480 } });
+    observed: { width: 1440, height: 810 } });
   const unreadable = join(directory, 'invalid.mp4');
   await writeFile(unreadable, 'synthetic unreadable input');
   await preparePlayback(unreadable, 0, error => !error.code);

@@ -18,14 +18,14 @@ type rawRoomPlayback struct {
 	lastID   int  // guarded by peer.mu
 	terminal bool // guarded by peer.mu
 	source   *rawMedia
-	aspect   string
-	prepare  func(context.Context, context.Context, *os.File, string, *rawRecovery) (*rawMedia, error)
+	plan     rawVideoPlan
+	prepare  func(context.Context, context.Context, *os.File, rawVideoPlan, *rawRecovery) (*rawMedia, error)
 }
 
-func newRawRoomPlayback(parent context.Context, source *rawMedia, aspect string) *rawRoomPlayback {
+func newRawRoomPlayback(parent context.Context, source *rawMedia, plan rawVideoPlan) *rawRoomPlayback {
 	ctx, cancel := context.WithCancel(parent)
 	return &rawRoomPlayback{ctx: ctx, cancel: cancel, commands: make(chan command, 1),
-		done: make(chan struct{}), source: source, aspect: aspect, prepare: prepareRawMedia}
+		done: make(chan struct{}), source: source, plan: plan, prepare: prepareRawMedia}
 }
 
 func (p *peer) cancelRawPlayback() {
@@ -211,7 +211,7 @@ func (p *peer) playRawRoom(at uint64, origin int64) {
 					}
 					expiry, _ := strconv.ParseUint(cmd.ExpiryNS, 10, 64)
 					ctx, cancel := context.WithTimeout(r.ctx, time.Duration(min(expiry-now, uint64(3*time.Second))))
-					replacement, err := r.prepare(r.ctx, ctx, r.source.source, r.aspect, target)
+					replacement, err := r.prepare(r.ctx, ctx, r.source.source, r.plan, target)
 					cancel()
 					if err != nil && err != invalidRaw {
 						preparationClosed = false

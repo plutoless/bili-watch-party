@@ -25,6 +25,7 @@ var rawProfileManifest []byte
 
 type decodedSourceProfile struct {
 	SampleAspects        []string
+	NativeVideo          bool
 	PublisherInput       string
 	WindowMS             uint64
 	RoomPlaybackControls bool
@@ -42,9 +43,36 @@ var rawProfile = func() decodedSourceProfile {
 	return profile
 }()
 
-func rawAspectForID(id string) string {
+type rawSize struct{ width, height int }
+
+func (s rawSize) allowed() bool {
+	if !rawProfile.NativeVideo {
+		return s == (rawSize{rawWidth, rawHeight})
+	}
+	return s.width >= 2 && s.height >= 2 && s.width%2 == 0 && s.height%2 == 0 &&
+		max(s.width, s.height) <= 1280 && min(s.width, s.height) <= 720
+}
+
+func (s rawSize) bytes() int     { return s.width * s.height * 3 / 2 }
+func (s rawSize) String() string { return fmt.Sprintf("%dx%d", s.width, s.height) }
+
+type rawVideoPlan struct {
+	aspect string
+	endPTS int64
+	rawSize
+}
+
+func (s rawSize) binding(aspect string) string {
+	binding := digest(rawProfileManifest) + "\n" + aspect
+	if rawProfile.NativeVideo {
+		binding += "\n" + s.String() + "\n" + os.Getenv("BILI_RAW_VIDEO_END")
+	}
+	return binding
+}
+
+func (s rawSize) rawAspectForID(id string) string {
 	for _, aspect := range rawProfile.SampleAspects {
-		if digest([]byte(digest(rawProfileManifest)+"\n"+aspect)) == id {
+		if digest([]byte(s.binding(aspect))) == id {
 			return aspect
 		}
 	}
@@ -56,13 +84,13 @@ type rawRecovery struct {
 	Sample int64 `json:"sample"`
 }
 
-func rawRecoveryAspect(id, identity string, target rawRecovery) string {
+func (s rawSize) rawRecoveryAspect(id, identity string, target rawRecovery) string {
 	pts, ok := pcmPTS(target.Sample)
 	if !ok || target.Sample <= 0 || pts <= 0 || pts != target.PTS || identity == "" {
 		return ""
 	}
 	for _, aspect := range rawProfile.SampleAspects {
-		binding := fmt.Sprintf("%s\n%s\nrecovery\n%s\n%d\n%d", digest(rawProfileManifest), aspect, identity, target.PTS, target.Sample)
+		binding := fmt.Sprintf("%s\nrecovery\n%s\n%d\n%d", s.binding(aspect), identity, target.PTS, target.Sample)
 		if digest([]byte(binding)) == id {
 			return aspect
 		}
@@ -70,18 +98,23 @@ func rawRecoveryAspect(id, identity string, target rawRecovery) string {
 	return ""
 }
 
-func verifiedRawPlan(id string) (string, *rawRecovery) {
+func (s rawSize) verifiedRawPlan(id string) (rawVideoPlan, *rawRecovery) {
+	endValue := os.Getenv("BILI_RAW_VIDEO_END")
+	end, err := strconv.ParseInt(endValue, 10, 64)
+	if !s.allowed() || rawProfile.NativeVideo && (err != nil || end <= 0 || endValue != strconv.FormatInt(end, 10)) {
+		return rawVideoPlan{}, nil
+	}
 	value, present := os.LookupEnv("BILI_RAW_RECOVERY")
 	if !present {
-		return rawAspectForID(id), nil
+		return rawVideoPlan{s.rawAspectForID(id), end, s}, nil
 	}
 	var target rawRecovery
 	decoder := json.NewDecoder(strings.NewReader(value))
 	decoder.DisallowUnknownFields()
 	if len(value) > 128 || decoder.Decode(&target) != nil || decoder.Decode(new(any)) != io.EOF {
-		return "", nil
+		return rawVideoPlan{}, nil
 	}
-	return rawRecoveryAspect(id, rawSourceIdentity(rawSourceFD), target), &target
+	return rawVideoPlan{s.rawRecoveryAspect(id, rawSourceIdentity(rawSourceFD), target), end, s}, &target
 }
 
 const (
@@ -90,15 +123,17 @@ const (
 	rawHeight   = 480
 	// The SDK takes an integer encoder setting. Presentation is paced from
 	// each source record's timestamp, independent of this nominal rate.
-	rawFPS        = 30
-	rawFrameBytes = rawWidth * rawHeight * 3 / 2
-	rawWindow     = 8 * time.Second
+	rawFPS    = 30
+	rawWindow = 8 * time.Second
 )
 
 var invalidRaw = errors.New("raw opening media refused")
 var rawCloseUnconfirmed = errors.New("raw decoder closure unconfirmed")
 
-type rawColor struct{ primaries, transfer, matrix, level int }
+type rawColor struct {
+	primaries, transfer, matrix, level int
+	rawSize
+}
 
 type rawPartial struct {
 	sample int64
@@ -122,6 +157,7 @@ type rawMedia struct {
 	video, audio         rawLane
 	failure              error
 	lastPicturePTS       int64
+	videoEndPTS          int64
 	pictureInterval      int64
 	nextVideo, nextAudio frame
 	staged               [4]frame
@@ -225,17 +261,17 @@ func rawDecoderTerminal(ctx context.Context, err error) error {
 	return err
 }
 
-func readRawVideo(ctx context.Context, source *os.File, output chan<- frame, sampleAspect string, target, seekPTS int64) error {
+func readRawVideo(ctx context.Context, source *os.File, output chan<- frame, plan rawVideoPlan, target, seekPTS int64) error {
 	const name = "showinfo@raw"
 	cmd := rawDecoder(ctx, source, seekPTS, "-an", "-sn", "-dn", "-map", "0:v:0",
 		"-vf", "settb=AVTB,"+name, "-c:v", "rawvideo", "-pix_fmt", "+yuv420p",
 		"-fps_mode", "passthrough", "-threads:v", "1", "-f", "rawvideo", "pipe:1")
 	return runRawDecoder(ctx, cmd, func(data, log io.Reader) error {
-		return decodeRawVideo(ctx, data, log, output, sampleAspect, target, seekPTS)
+		return decodeRawVideo(ctx, data, log, output, plan, target, seekPTS)
 	})
 }
 
-func decodeRawVideo(ctx context.Context, data, log io.Reader, output chan<- frame, sampleAspect string, target, seekPTS int64) error {
+func decodeRawVideo(ctx context.Context, data, log io.Reader, output chan<- frame, plan rawVideoPlan, target, seekPTS int64) error {
 	const name = "showinfo@raw"
 	lines := bufio.NewScanner(log)
 	var parsed []string
@@ -243,7 +279,7 @@ func decodeRawVideo(ctx context.Context, data, log io.Reader, output chan<- fram
 	var previous int64 = -1
 	var covering frame
 	var started bool
-	wantSAR := strings.Replace(sampleAspect, ":", "/", 1)
+	wantSAR := strings.Replace(plan.aspect, ":", "/", 1)
 	for lines.Scan() {
 		line := lines.Text()
 		if !strings.Contains(line, name) {
@@ -263,20 +299,21 @@ func decodeRawVideo(ctx context.Context, data, log io.Reader, output chan<- fram
 			if !ok || indexErr != nil || ptsErr != nil || index != count ||
 				pts <= previous || count == 0 && (seekPTS == 0 && pts != 0 || pts > target) ||
 				parsed[3] != "yuv420p" || (parsed[4] != wantSAR && !(wantSAR == "1/1" && parsed[4] == "0/1")) ||
-				parsed[5] != "852x480" {
+				parsed[5] != plan.String() {
 				return invalidRaw
 			}
 			parsed = nil
 			pixels := covering.payload
 			holding := target > 0 && pts <= target
 			if !holding || pixels == nil {
-				pixels = make([]byte, rawFrameBytes)
+				pixels = make([]byte, plan.bytes())
 			}
 			if _, err := io.ReadFull(data, pixels); err != nil {
 				return err
 			}
 			count++
 			previous = pts
+			color.rawSize = plan.rawSize
 			current := frame{kind: 'V', pts: pts, aux: pts, payload: pixels, color: &color}
 			if holding {
 				covering = current
@@ -305,6 +342,13 @@ func decodeRawVideo(ctx context.Context, data, log io.Reader, output chan<- fram
 	if err := lines.Err(); err != nil {
 		return err
 	}
+	if parsed == nil && !started && covering.payload != nil && target < plan.endPTS {
+		covering.key = true
+		if !putRaw(ctx, output, covering) {
+			return ctx.Err()
+		}
+		started = true
+	}
 	if parsed != nil || !started {
 		return io.ErrUnexpectedEOF
 	}
@@ -319,7 +363,7 @@ func parseRawColor(fields []string) (rawColor, bool) {
 	matrix, matrixOK := map[string]int{"unknown": 2, "bt709": 1, "fcc": 4, "bt470bg": 5, "smpte170m": 6, "smpte240m": 7, "bt2020nc": 9, "bt2020c": 10}[fields[2]]
 	primaries, primariesOK := map[string]int{"unknown": 2, "bt709": 1, "bt470m": 4, "bt470bg": 5, "smpte170m": 6, "smpte240m": 7, "film": 8, "bt2020": 9}[fields[3]]
 	transfer, transferOK := map[string]int{"unknown": 2, "bt709": 1, "gamma22": 4, "gamma28": 5, "smpte170m": 6, "smpte240m": 7, "linear": 8, "iec61966-2-1": 13, "bt2020-10": 14, "bt2020-12": 15, "smpte2084": 16, "arib-std-b67": 18}[fields[4]]
-	return rawColor{primaries, transfer, matrix, rangeID}, levelOK && matrixOK && primariesOK && transferOK
+	return rawColor{primaries: primaries, transfer: transfer, matrix: matrix, level: rangeID}, levelOK && matrixOK && primariesOK && transferOK
 }
 
 var audioInfo = regexp.MustCompile(`n:\s*(\d+)\s+pts:\s*(-?\d+).*\bfmt:s16\s+channels:1\s+chlayout:mono\s+rate:48000\s+nb_samples:(\d+)`)
@@ -408,8 +452,8 @@ func decodeRawAudio(ctx context.Context, data, log io.Reader, output chan<- fram
 
 // Only exact, bound intermediates cross the existing encoded transport. The
 // read-only source stays with this process and its two direct decoder children.
-func openRawMedia(parent, startup context.Context, sampleAspect string, position *rawRecovery) (*rawMedia, error) {
-	if sampleAspect == "" {
+func openRawMedia(parent, startup context.Context, plan rawVideoPlan, position *rawRecovery) (*rawMedia, error) {
+	if plan.aspect == "" || !plan.allowed() {
 		return nil, invalidRaw
 	}
 	var stat syscall.Stat_t
@@ -420,7 +464,7 @@ func openRawMedia(parent, startup context.Context, sampleAspect string, position
 	}
 	syscall.CloseOnExec(rawSourceFD)
 	source := os.NewFile(rawSourceFD, "admitted raw source")
-	media, err := prepareRawMedia(parent, startup, source, sampleAspect, position)
+	media, err := prepareRawMedia(parent, startup, source, plan, position)
 	if err != nil {
 		_ = source.Close()
 	} else {
@@ -431,11 +475,11 @@ func openRawMedia(parent, startup context.Context, sampleAspect string, position
 
 // The peer owns the admitted descriptor. Replacing a decoder never replaces
 // the file or closes the descriptor used by the next decoder.
-func prepareRawMedia(parent, startup context.Context, source *os.File, sampleAspect string, position *rawRecovery) (*rawMedia, error) {
+func prepareRawMedia(parent, startup context.Context, source *os.File, plan rawVideoPlan, position *rawRecovery) (*rawMedia, error) {
 	ctx, cancel := context.WithCancel(parent)
 	video, audio := make(chan frame, 1), make(chan frame, 1)
 	media := &rawMedia{cancel: cancel, done: make(chan struct{}), ctx: ctx, video: rawLane{frames: video}, audio: rawLane{frames: audio},
-		position: position, authoredPacing: rawProfile.usesGenerationLifetime()}
+		position: position, videoEndPTS: plan.endPTS, authoredPacing: rawProfile.usesGenerationLifetime()}
 	var audioStart, targetPTS, videoSeekPTS int64
 	if position != nil {
 		targetPTS, audioStart = position.PTS, position.Sample
@@ -451,7 +495,7 @@ func prepareRawMedia(parent, startup context.Context, source *os.File, sampleAsp
 	go func() {
 		defer wg.Done()
 		defer close(video)
-		media.video.err = readRawVideo(ctx, source, video, sampleAspect, targetPTS, videoSeekPTS)
+		media.video.err = readRawVideo(ctx, source, video, plan, targetPTS, videoSeekPTS)
 	}()
 	go func() {
 		defer wg.Done()
@@ -472,6 +516,10 @@ func prepareRawMedia(parent, startup context.Context, source *os.File, sampleAsp
 				media.staged[i] = f
 				continue
 			}
+			if i == 3 && media.video.err == nil && position != nil && targetPTS < plan.endPTS {
+				media.video.eof = true
+				continue
+			}
 		case <-preparation.Done():
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -482,8 +530,8 @@ func prepareRawMedia(parent, startup context.Context, source *os.File, sampleAsp
 		return nil, invalidRaw
 	}
 	first, next := media.staged[0], media.staged[3]
-	if first.color == nil || next.color == nil || *first.color != *next.color ||
-		first.pts > targetPTS || targetPTS >= next.pts ||
+	if first.color == nil || !media.video.eof && (next.color == nil || *first.color != *next.color || targetPTS >= next.pts) ||
+		first.pts > targetPTS ||
 		media.staged[1].aux != audioStart || media.staged[2].aux != audioStart+nativeSamples {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
@@ -566,6 +614,9 @@ func (m *rawMedia) paceEndPTS(f frame) (int64, bool) {
 		if !m.video.eof {
 			return m.nextVideo.pts, true
 		}
+		if m.videoEndPTS > 0 {
+			return m.videoEndPTS, m.videoEndPTS > f.pts
+		}
 		if m.pictureInterval <= 0 || f.pts > math.MaxInt64-m.pictureInterval {
 			return 0, false
 		}
@@ -582,16 +633,16 @@ func pcmBlockEndPTS(f frame) (int64, bool) {
 	return pcmPTS(f.aux + samples)
 }
 
-func rawHold(marked bool) []byte {
+func (s rawSize) rawHold(marked bool) []byte {
 	luma := byte(16)
-	pixels := bytes.Repeat([]byte{128}, rawFrameBytes)
-	for i := 0; i < rawWidth*rawHeight; i++ {
+	pixels := bytes.Repeat([]byte{128}, s.bytes())
+	for i := 0; i < s.width*s.height; i++ {
 		pixels[i] = luma
 	}
 	if marked {
-		for row := 110; row < 130; row++ {
-			for x := 40; x < 72; x++ {
-				pixels[row*rawWidth+x] = 92
+		for row := s.height * 110 / rawHeight; row < max(1, s.height*130/rawHeight); row++ {
+			for x := s.width * 40 / rawWidth; x < max(1, s.width*72/rawWidth); x++ {
+				pixels[row*s.width+x] = 92
 			}
 		}
 	}
@@ -609,7 +660,7 @@ func (m *rawMedia) close(ctx context.Context) bool {
 }
 
 func rawProbe(sampleAspect string) int {
-	media, err := openRawMedia(context.Background(), context.Background(), sampleAspect, nil)
+	media, err := openRawMedia(context.Background(), context.Background(), rawVideoPlan{aspect: sampleAspect, rawSize: rawSize{rawWidth, rawHeight}}, nil)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1

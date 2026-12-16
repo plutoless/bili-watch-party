@@ -29,7 +29,7 @@ const sourceIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const objectKey = entry => `bwp/private-sources/v1/${entry.bvid}/${entry.part}/${entry.id}.mp4`;
 const matches = (actual, entry) => actual.size === entry.size && actual.digest === entry.digest;
 
-export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLegacy, prepareCached, supports25Fps) {
+export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLegacy, prepareCached, supports25Fps, nativeVideo) {
   const localIdentities = new Map();
   const localReads = new Map();
   const restorations = new Map();
@@ -56,11 +56,11 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
   // Older apps read only "prepared". Sources admitted by the wider profile must
   // still go through their existing local preparation path after a downgrade.
   const columns = db.prepare('PRAGMA table_info(private_sources)').all().map(column => column.name);
-  for (const column of ['prepared', 'prepared_25']) {
+  for (const column of ['prepared', 'prepared_25', 'prepared_native_video']) {
     if (!columns.includes(column)) db.exec(`ALTER TABLE private_sources ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`);
   }
-  const preparedColumn = supports25Fps ? 'prepared_25' : 'prepared';
-  const preparedValue = supports25Fps ? 'max(prepared, prepared_25)' : 'prepared';
+  const preparedColumn = nativeVideo ? 'prepared_native_video' : supports25Fps ? 'prepared_25' : 'prepared';
+  const preparedValue = nativeVideo ? 'max(prepared, prepared_25, prepared_native_video)' : supports25Fps ? 'max(prepared, prepared_25)' : 'prepared';
   const sourceFields = `id,bvid,part,title,partTitle,duration,size,digest,latestEnd,destination,backup,deleting,
     ${preparedValue} AS prepared`;
   const markPrepared = db.prepare(`UPDATE private_sources SET ${preparedColumn} = 1 WHERE id = ?`);

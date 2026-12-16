@@ -48,7 +48,8 @@ func verifiedProfileID(authority localStartupInput) string {
 func trialOpeningRecordCount(authority localStartupInput, input localNativeInput) int {
 	id := verifiedProfileID(authority)
 	if rawOpeningTrial {
-		if aspect, _ := verifiedRawPlan(id); aspect != "" && input.Width == rawWidth && input.Height == rawHeight {
+		size := rawSize{input.Width, input.Height}
+		if plan, _ := size.verifiedRawPlan(id); plan.aspect != "" {
 			return p1OpeningRecords
 		}
 		return 0
