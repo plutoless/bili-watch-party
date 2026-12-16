@@ -104,16 +104,10 @@ async function probePreparedSource(path, duration, signal, { ffprobe = 'ffprobe'
 export const probeLegacySource = (path, duration, signal, options) =>
   probePreparedSource(path, duration, signal, { ...options, legacy: true });
 
-const rateMatches = rate => ['30', '30/1', '29.970', '29.97', '30000/1001'].includes(String(rate));
+const rateMatches = rate => ['25', '25/1', '30', '30/1', '29.970', '29.97', '30000/1001'].includes(String(rate));
 
 const importProfile = { width: 852, height: 480, videoCodec: 'h264',
-  rates: ['30/1', '30000/1001'], sampleAspects: ['1:1', '640:639'] };
-
-function directVideo(stream) {
-  return stream?.codec_name === importProfile.videoCodec && stream.pix_fmt === 'yuv420p' &&
-    stream.width > 0 && stream.height > 0 && stream.start_pts === 0 && importProfile.rates.includes(stream.r_frame_rate) &&
-    stream.r_frame_rate === stream.avg_frame_rate && !videoMismatch(stream, importProfile);
-}
+  rates: ['25/1', '30/1', '30000/1001'], sampleAspects: ['1:1', '640:639'] };
 
 function videoPriority(track) {
   const avc = track.codecs?.startsWith('avc1.');
@@ -222,7 +216,32 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     return JSON.parse(stdout).streams ?? [];
   }
 
-  async function prepare(video, audio, videoFile, audioFile, output, duration, signal) {
+  async function directVideo(video, path, signal) {
+    if (video.codec_name !== importProfile.videoCodec || video.pix_fmt !== 'yuv420p' ||
+        !(video.width > 0 && video.height > 0) || video.start_pts !== 0 ||
+        !importProfile.rates.includes(video.r_frame_rate) || videoMismatch(video, importProfile)) return false;
+
+    // MP4 can store a millisecond-rounded grid in a much finer track time base.
+    // Check display order (H.264 B frames can arrive out of order) and the final frame end.
+    const [rateNumerator, rateDenominator] = video.r_frame_rate.split('/').map(Number);
+    const [timeNumerator, timeDenominator] = String(video.time_base).split('/').map(Number);
+    const onGrid = (pts, frame) => Number.isSafeInteger(pts) &&
+      Math.abs(pts * timeNumerator * rateNumerator - frame * rateDenominator * timeDenominator) * 1000 <=
+        timeDenominator * rateNumerator;
+    try {
+      const { stdout, stderr } = await run(ffprobe, ['-v', 'error', ...input(path), '-select_streams', 'v:0',
+        '-show_entries', 'packet=pts', '-of', 'csv=p=0'], { env, signal, timeout: 120_000, maxBuffer: 16 * 1024 * 1024 });
+      const packets = stdout.trim().split('\n').map(value => /^-?\d+$/.test(value) ? Number(value) : NaN);
+      packets.sort((a, b) => a - b);
+      return !stderr && onGrid(video.duration_ts, packets.length) && packets.every(onGrid);
+    } catch (error) {
+      signal.throwIfAborted();
+      if (error.code === 'ENOENT') throw error;
+      return false;
+    }
+  }
+
+  async function prepare(copyVideo, video, audio, videoFile, audioFile, output, duration, signal) {
     // DAR includes non-square samples and FFmpeg's automatic display rotation.
     // Fit the entire image inside a square-pixel canvas, rounding chroma to even sizes.
     const fit = "scale=w='max(2,trunc(min(852,480*dar)/2)*2)':h='max(2,trunc(min(480,852/dar)/2)*2)'";
@@ -238,7 +257,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     await run(ffmpeg, ['-nostdin', '-v', 'error', '-xerror', '-copyts', '-filter_threads', '1',
       ...input(videoFile), ...(audioFile === videoFile ? [] : input(audioFile)),
       '-map', '0:v:0', '-map', audioFile === videoFile ? '0:a:0' : '1:a:0',
-      ...(directVideo(video) ? ['-c:v', 'copy'] : encode), ...audioArgs, '-movflags', '+faststart',
+      ...(copyVideo ? ['-c:v', 'copy'] : encode), ...audioArgs, '-movflags', '+faststart',
       '-fs', String(outputLimit), output], { env, signal });
     if ((await stat(output)).size >= outputLimit) throw new ImportError('limit');
     return await probePreparedSource(output, duration, signal, { ffprobe, env });
@@ -250,8 +269,9 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
       const video = tracks.find(stream => stream.codec_type === 'video');
       const audio = tracks.find(stream => stream.codec_type === 'audio');
       if (!video || !audio) throw new ImportError('missing-tracks');
-      if (directVideo(video) && audio.codec_name === 'aac' && audio.start_pts === 0) return { reuse: true };
-      return { duration: await prepare(video, audio, path, path, output, duration, signal) };
+      const copyVideo = await directVideo(video, path, signal);
+      if (copyVideo && audio.codec_name === 'aac' && audio.start_pts === 0) return { reuse: true };
+      return { duration: await prepare(copyVideo, video, audio, path, path, output, duration, signal) };
     } catch (error) {
       signal.throwIfAborted();
       if (['ENOSPC', 'EACCES', 'EROFS', 'ENOENT'].includes(error.code)) throw error;
@@ -319,7 +339,8 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
         foundAudio = true;
         update({ status: 'preparing' });
         try {
-          return await prepare(video, audio, videoFile, audioFile, output, duration, signal);
+          const copyVideo = await directVideo(video, videoFile, signal);
+          return await prepare(copyVideo, video, audio, videoFile, audioFile, output, duration, signal);
         } catch (error) {
           signal.throwIfAborted();
           if (['ENOSPC', 'EACCES', 'EROFS', 'ENOENT'].includes(error.code)) throw new ImportError('processing');

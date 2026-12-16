@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, rename, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -18,6 +18,24 @@ for (const row of mediaCases) {
     await syntheticImport(dir, row);
   });
 }
+
+test('preparing a delayed audio track keeps the tone at its source position', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'bv-audio-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const { importer } = publicTracks(dir, ['native-rounded', '852x480', '30']);
+  const audio = join(dir, 'sound.m4a'), delayed = join(dir, 'delayed.m4a'), output = join(dir, 'output.mp4');
+  execFileSync('ffmpeg', ['-v', 'error', '-i', audio, '-c', 'copy', '-output_ts_offset', '0.25', delayed]);
+  await rename(delayed, audio);
+  await importer({ source: { bvid: 'BV1TDyazeEuY', part: 2 }, workDir: dir, output,
+    update() {}, signal: new AbortController().signal });
+  const stream = JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'a:0', '-show_streams',
+    '-of', 'json', output])).streams[0];
+  assert.equal(stream.start_pts, 0);
+  const pcm = execFileSync('ffmpeg', ['-v', 'error', '-i', output, '-map', '0:a:0', '-f', 's16le', '-']);
+  let sample = 0;
+  while (sample < pcm.length / 2 && Math.abs(pcm.readInt16LE(sample * 2)) < 500) sample++;
+  assert.ok(Math.abs(sample / 48000 - 0.25) < 0.002, 'first audible tone at 250 ms');
+});
 
 test('two pre-upgrade Rooms prepare one cached portrait rendition, including across restart', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'bv-cached-'));
