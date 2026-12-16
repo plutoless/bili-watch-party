@@ -14,7 +14,10 @@ test('a complete public P2 retains every picture and the authored audio through 
   let proofs = 0;
   const { output, duration } = await importTailMovie(dir, fixture, { runtime, onVerifiedAudioTail() { proofs++; } });
   assert.equal(proofs, 1);
-  assert.ok(Math.abs(duration - 61.718413) < 0.002);
+  const authored = Number(execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'a', '-show_entries',
+    'stream=duration', '-of', 'csv=p=0', fixture.movie], { encoding: 'utf8' }).trim());
+  assert.equal(duration, authored);
+  assert.ok((await readFile(output)).equals(await readFile(fixture.movie)));
   for (const track of ['v', 'a']) {
     const packets = path => execFileSync('ffprobe', ['-v', 'error', '-select_streams', track,
       '-show_packets', '-show_entries', 'packet=pts_time,dts_time,duration_time,data_hash', '-show_data_hash', 'sha256',
@@ -65,6 +68,18 @@ test('a complete public P2 retains every picture and the authored audio through 
     const width = execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'v', '-show_entries', 'stream=width',
       '-of', 'csv=p=0', selected.output], { encoding: 'utf8' }).trim();
     assert.equal(width, '1280');
+  });
+  await t.test('B-frame decode order preserves complete irregular presentation intervals', async () => {
+    const candidate = makeTailMovie(dir, { short: true });
+    const reordered = join(dir, 'reordered.mp4');
+    execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'smptebars=s=700x480:r=25:d=4', '-i', candidate.movie,
+      '-map', '0:v', '-map', '1:a', '-vf', 'settb=1/16000,setpts=PTS-16*floor(N/31)',
+      '-fps_mode', 'passthrough', '-enc_time_base:v', '1/16000', '-c:v', 'libx264', '-threads:v', '1',
+      '-bf', '3', '-x264-params', 'b-adapt=0', '-video_track_timescale', '16000', '-c:a', 'copy', reordered]);
+    await rm(output, { force: true });
+    let proof = false;
+    await importTailMovie(dir, { ...candidate, movie: reordered }, { runtime, onVerifiedAudioTail() { proof = true; } });
+    assert.equal(proof, true);
   });
   for (const gap of ['videoGap', 'audioGap']) await t.test(gap + ' leaves uncovered source time', async () => {
     const broken = makeTailMovie(dir, { short: true, [gap]: true });
