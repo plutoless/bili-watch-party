@@ -85,6 +85,31 @@ function requestedRange(range, prefixBytes) {
   return Number.isSafeInteger(size) && Number(fields[1]) === bytes - 1 ? { bytes, size } : null;
 }
 
+function pictureCoverage(decode, presentation, duration) {
+  if (!Number.isSafeInteger(duration) || duration <= 0) return false;
+  // MOV stores time-to-sample deltas in decode order. FFprobe 5.1 can
+  // report their average as packet.duration; read the actual table clock.
+  const widths = decode.map((dts, i) => (decode[i + 1] ?? decode[0] + duration) - dts);
+  if (widths.some(ticks => ticks <= 0)) return false;
+  const widthAt = new Map(presentation.map((pts, i) => [pts, widths[i]]));
+  const order = [...presentation].sort((a, b) => a - b);
+  if (order[0] !== 0 || widthAt.size !== order.length) return false;
+  const displayed = order.map((pts, i) => (order[i + 1] ?? duration) - pts);
+  if (displayed.every((ticks, i) => ticks === widthAt.get(order[i]))) return true;
+
+  // B-frame decode can assign the next display slot to an earlier packet.
+  // Prove the shared, ordered clock after decoder preroll. Once DTS runs
+  // out, each remaining picture must cover its own final display interval.
+  const first = decode.indexOf(0);
+  if (first <= 0 || presentation.every((pts, i) => pts === order[i])) return false;
+  const last = decode.length - first - 1;
+  if (!order.every((pts, i) => (i > last || pts === decode[first + i]) &&
+      (i < last || displayed[i] === widthAt.get(pts)))) return false;
+  widths.sort((a, b) => a - b);
+  displayed.sort((a, b) => a - b);
+  return widths.every((ticks, i) => ticks === displayed[i]);
+}
+
 async function probePreparedSource(path, duration, signal, { ffprobe = 'ffprobe', env, legacy = false } = {}) {
   const { stdout, stderr } = await run(ffprobe, [
     '-v', 'error', '-protocol_whitelist', 'file', ...(legacy ? ['-count_packets'] : []),
@@ -115,7 +140,8 @@ function videoPriority(track, rates) {
 }
 
 export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffprobe = 'ffprobe', env, runtime,
-  supports25Fps = runtime?.supports25Fps ?? false, nativeVideo = runtime?.nativeVideo ?? false } = {}) {
+  supports25Fps = runtime?.supports25Fps ?? false, nativeVideo = runtime?.nativeVideo ?? false,
+  supportsAudioTail = runtime?.supportsAudioTail ?? false } = {}) {
   const openingVideoLimit = runtime?.openingVideoLimit ?? maxOpeningVideoBytes;
   async function upstream(url, options, signal) {
     try {
@@ -310,6 +336,49 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     }
   }
 
+  async function completeProgressiveTail(movie, video, audio, signal) {
+    if (!await directVideo(video, movie, signal)) return false;
+    const probe = await run(ffprobe, ['-v', 'error', ...input(movie), '-show_packets', '-show_entries',
+      'packet=stream_index,pts,dts', '-of', 'csv=p=1'], { env, signal, timeout: 120_000, maxBuffer: 48 * 1024 * 1024 });
+    if (probe.stderr) return false;
+    const decode = [], presentation = [];
+    let audioPackets = 0;
+    for (const line of probe.stdout.trim().split('\n')) {
+      if (!line.startsWith('packet,')) continue;
+      const [index, pts, dts] = line.slice(7).split(',').map(Number);
+      if (index === audio.index && Number.isSafeInteger(pts) && Number.isSafeInteger(dts)) audioPackets++;
+      if (index !== video.index) continue;
+      if (!Number.isSafeInteger(pts) || !Number.isSafeInteger(dts)) return false;
+      decode.push(dts);
+      presentation.push(pts);
+    }
+    if (!decode.length || decode.length !== Number(video.nb_frames) || audioPackets !== Number(audio.nb_frames)) return false;
+    if (!pictureCoverage(decode, presentation, video.duration_ts)) return false;
+    const pcm = await run(ffprobe, ['-v', 'error', '-threads', '1', ...input(movie), '-select_streams', 'a:0',
+      '-show_frames', '-show_entries', 'frame=pts,nb_samples', '-of', 'csv=p=0'],
+    { env, signal, timeout: 300_000, maxBuffer: 32 * 1024 * 1024 });
+    const [num, den] = String(audio.time_base).split('/').map(Number);
+    const rate = Number(audio.sample_rate);
+    if (pcm.stderr || !(num > 0 && den > 0 && rate > 0)) return false;
+    // The publisher permits a quarter of a 10 ms PCM block of source-clock
+    // drift, independent of elapsed time (rawAudioTolerance).
+    const tolerance = rate * 0.0025;
+    let samples = 0, lastBlock = 0;
+    for (const row of pcm.stdout.trim().split('\n')) {
+      const [pts, count] = row.split(',').map(Number);
+      if (!Number.isSafeInteger(pts) || !Number.isSafeInteger(count) || count <= 0 ||
+          Math.abs(pts * num / den * rate - samples) > tolerance) return false;
+      samples += count;
+      lastBlock = count;
+    }
+    // The last AAC access unit may contain encoder padding beyond its edit.
+    const end = Number(audio.duration_ts) * num / den * rate;
+    if (!Number.isFinite(end) || end > samples + tolerance || end <= samples - lastBlock - tolerance) return false;
+    const decoded = await run(ffmpeg, ['-nostdin', '-v', 'error', '-xerror', '-threads', '1', ...input(movie),
+      '-map', '0:v:0', '-map', '0:a:0', '-fps_mode', 'passthrough', '-enc_time_base:v', video.time_base, '-f', 'null', '-'], { env, signal, timeout: 300_000 });
+    return !decoded.stderr;
+  }
+
   async function prepare(copyVideo, video, audio, videoFile, audioFile, output, duration, signal) {
     // DAR includes non-square samples and FFmpeg's automatic display rotation.
     // Fit the entire image inside a square-pixel canvas, rounding chroma to even sizes.
@@ -332,8 +401,9 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     return await probePreparedSource(output, duration, signal, { ffprobe, env });
   }
 
-  async function prepareCached(path, output, duration, signal, source) {
+  async function prepareCached(path, output, duration, signal, source, { verifiedAudioTail = false } = {}) {
     try {
+      if (verifiedAudioTail && !supportsAudioTail) throw new ImportError('missing-tracks');
       const tracks = await streams(path, signal);
       const video = tracks.find(stream => stream.codec_type === 'video');
       const audio = tracks.find(stream => stream.codec_type === 'audio');
@@ -346,11 +416,14 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
       if (['ENOSPC', 'EACCES', 'EROFS', 'ENOENT'].includes(error.code)) throw error;
       await rm(output, { force: true });
       // Old Rooms may be attached to a complete rendition that this decoder cannot read.
-      return { duration: await importVideo({ source, output, workDir: dirname(output), signal, update() {} }) };
+      const result = {};
+      result.duration = await importVideo({ source, output, workDir: dirname(output), signal, update() {},
+        onVerifiedAudioTail() { result.verifiedAudioTail = true; } });
+      return result;
     }
   }
 
-  async function importVideo({ source, workDir, output, update, signal, cachedSD = false, onSDOnly, now = Date.now }) {
+  async function importVideo({ source, workDir, output, update, signal, onVerifiedAudioTail, cachedSD = false, onSDOnly, now = Date.now }) {
     const referer = videoUrl(source);
     const info = await api('/x/web-interface/view', { bvid: source.bvid }, referer, signal);
     const page = info.pages?.find(item => item.page === source.part);
@@ -417,7 +490,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
       const next = error instanceof ImportError ? error : new ImportError('processing');
       if (!failure || !failure.retryable && next.retryable) failure = next;
     }
-    let single, progressiveSDOnly = false;
+    let single, pendingTail, progressiveSDOnly = false;
     const movie = join(workDir, 'progressive.mp4.download');
     // The page reports whole seconds; playurl timelength measures the selected part in milliseconds.
     const pageMatches = seconds => Number.isFinite(seconds) && seconds > 0 &&
@@ -426,6 +499,15 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
       Math.abs(Number(stream.duration) - seconds) <= Math.min(2, Math.max(0.1, seconds * 0.02));
     async function prepareSingle() {
       update({ status: 'preparing' });
+      if (single.verifiedAudioTail) {
+        // The verified file is already the desired two-track MP4. Remuxing
+        // with FFmpeg 5.1 can replace the true last sample duration by its mean.
+        await probePreparedSource(movie, duration, signal, { ffprobe, env });
+        await rename(movie, output);
+        onVerifiedAudioTail?.();
+        // The movie header can round up to whole milliseconds.
+        return Number(single.audio.duration);
+      }
       return prepare(single.copy, single.video, single.audio, movie, movie, output, duration, signal);
     }
     if (nativeVideo && duration > 0) {
@@ -443,11 +525,20 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
           const tracks = await streams(movie, signal);
           const video = tracks.filter(stream => stream.codec_type === 'video');
           const audio = tracks.filter(stream => stream.codec_type === 'audio');
-          if (video.length !== 1 || audio.length !== 1 || !complete(video[0], seconds) || !complete(audio[0], seconds)) {
+          if (video.length !== 1 || audio.length !== 1 || !complete(audio[0], seconds)) {
             throw new ImportError('missing-tracks');
           }
           if (!['h264', 'hevc', 'av1'].includes(video[0].codec_name) || !['aac', 'opus'].includes(audio[0].codec_name)) {
             throw new ImportError('codec');
+          }
+          if (!complete(video[0], seconds)) {
+            const picture = Number(video[0].duration), sound = Number(audio[0].duration);
+            if (supportsAudioTail && tracks.length === 2 && Number(part.size) > 0 && video[0].codec_name === 'h264' && audio[0].codec_name === 'aac' &&
+                video[0].start_pts === 0 && audio[0].start_pts === 0 && picture >= duration - 2 &&
+                picture < sound && sound - picture <= 2 && pageMatches(sound)) {
+              pendingTail = { video: video[0], audio: audio[0] };
+            }
+            throw new ImportError('missing-tracks');
           }
           update({ status: 'preparing' });
           const shortEdge = Math.min(video[0].width, video[0].height);
@@ -474,6 +565,17 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
       signal.throwIfAborted();
       if (single) return cachedSD ? null : prepareSingle();
       throw error;
+    }
+    // The progressive listing supplies the checked byte length and the DASH
+    // listing independently measures this part's complete duration. No DASH
+    // track needs to be fetched to establish the progressive file's coverage.
+    if (pendingTail && pageMatches(Number(playback.dash?.duration)) &&
+        Math.round(Number(pendingTail.audio.duration) * 1000) === Number(playback.timelength)) {
+      try {
+        if (await completeProgressiveTail(movie, pendingTail.video, pendingTail.audio, signal)) {
+          single = { ...pendingTail, copy: true, verifiedAudioTail: true };
+        }
+      } catch (error) { record(error); }
     }
     const hd = track => Math.min(track.width, track.height) >= 720;
     const area = track => track.width * track.height;
@@ -584,7 +686,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     if (!(video?.width > 0 && video.height > 0)) throw new ImportError('format');
     return Math.min(video.width, video.height);
   }
-  return Object.assign(importVideo, { prepareCached, supports25Fps, nativeVideo,
+  return Object.assign(importVideo, { prepareCached, supportsAudioTail, supports25Fps, nativeVideo,
     largeOpening: nativeVideo && openingVideoLimit > legacyOpeningVideoBytes,
     inspectShortEdge: nativeVideo ? inspectShortEdge : undefined });
 }

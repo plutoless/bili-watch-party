@@ -15,7 +15,7 @@ import { openRooms } from '../src/rooms.js';
 const monday = Date.parse('2026-12-14T20:00:00Z');
 const day = 86_400_000;
 const video = { bvid: 'BV1TDyazeEuY', part: 1 };
-async function fixture(t, { localOnly = false, prepareCached, media = part => 'prepared part ' + part } = {}) {
+async function fixture(t, { localOnly = false, prepareCached, verifyTail = () => false, supportsAudioTail = false, media = part => 'prepared part ' + part } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'private-sources-'));
   const objects = new Map();
   const gets = [];
@@ -31,13 +31,15 @@ async function fixture(t, { localOnly = false, prepareCached, media = part => 'p
   };
   let time = monday, imports = 0, rooms;
   function start() {
-    const importVideo = async ({ source, output, update }) => {
+    const importVideo = async ({ source, output, update, onVerifiedAudioTail }) => {
       imports++;
       update({ title: 'Part ' + source.part });
       await writeFile(output, await media(source.part));
+      if (verifyTail(imports)) onVerifiedAudioTail();
       return 30;
     };
     importVideo.prepareCached = prepareCached;
+    importVideo.supportsAudioTail = supportsAudioTail;
     rooms = openRooms(root, importVideo, { now: () => time, privateStore: localOnly ? undefined : store });
   }
   start();
@@ -56,6 +58,7 @@ async function fixture(t, { localOnly = false, prepareCached, media = part => 'p
     async restart(whileStopped, options = {}) {
       await rooms.close();
       localOnly = options.localOnly ?? localOnly;
+      supportsAudioTail = options.supportsAudioTail ?? supportsAudioTail;
       whileStopped?.();
       start();
     },
@@ -238,7 +241,7 @@ test('a transient local read failure allows a retry of the unchanged file', asyn
 
 test('different prepared generations of the same BV and part can finish independently', async t => {
   let media = 'original generation';
-  const f = await fixture(t, { localOnly: true, media: () => media });
+  const f = await fixture(t, { localOnly: true, media: () => media, supportsAudioTail: true, verifyTail: count => count === 1 });
   const first = f.submit();
   const original = await f.ready(first);
   await rename(original, original + '.saved');
@@ -254,13 +257,15 @@ test('different prepared generations of the same BV and part can finish independ
   await reads.entered;
   try {
     const b = await f.rooms.pairedSource(second, 1);
-    assert.equal(b.path, next);
+    assert.deepEqual(b, { path: next, duration: 30 });
     assert.equal(await readFile(b.path, 'utf8'), 'another generation');
   } finally { reads.resume(); }
-  assert.equal((await a).path, original);
+  const verified = await a;
+  assert.equal(verified.path, original);
+  assert.ok(verified.verifiedTailIdentity);
   assert.equal(await readFile(original, 'utf8'), 'original generation');
   await writeFile(original, 'damaged');
-  assert.equal((await f.rooms.pairedSource(first, 1))?.path, next);
+  assert.deepEqual(await f.rooms.pairedSource(first, 1), { path: next, duration: 30 });
   await f.restart();
   assert.equal((await f.rooms.pairedSource(first, 1)).path, next);
   assert.equal(f.imports, 2);
@@ -703,8 +708,9 @@ console.log(JSON.stringify({format:{duration:'30'}, streams:[['video','h264'],['
   } finally { await app.close(); }
 });
 
-test('the original Parked Room restores damaged local bytes directly from its verified backup', async t => {
-  const f = await fixture(t);
+for (const verifiedAudioTail of [false, true]) test('the original Parked Room restores its ' +
+  (verifiedAudioTail ? 'verified audio tail' : 'ordinary source') + ' with the exact backup bytes', async t => {
+  const f = await fixture(t, { supportsAudioTail: true, verifyTail: () => verifiedAudioTail });
   const id = f.submit();
   const path = await f.ready(id);
   f.rooms.saveParkedRoom(id, 16.25, monday);
@@ -712,9 +718,24 @@ test('the original Parked Room restores damaged local bytes directly from its ve
   await writeFile(path, 'damaged');
   await f.restart();
   const source = await f.rooms.pairedSource(id, 1);
+  assert.equal(Boolean(source.verifiedTailIdentity), verifiedAudioTail);
   assert.equal(await readFile(source.path, 'utf8'), 'prepared part 1');
   assert.equal(f.rooms.parkedRoom(id).position, 16.25);
   assert.equal(f.imports, 1);
+});
+
+test('rolling back the publisher keeps a verified tail out of ordinary prepared playback', async t => {
+  const f = await fixture(t, { localOnly: true, supportsAudioTail: true, verifyTail: () => true,
+    prepareCached(_path, _output, _duration, _signal, _source, evidence) {
+      assert.equal(evidence.verifiedAudioTail, true);
+      throw new ImportError('missing-tracks');
+    } });
+  const id = f.submit();
+  await f.ready(id);
+  await f.restart(undefined, { supportsAudioTail: false });
+  await assert.rejects(f.rooms.pairedSource(id, 1), { code: 'missing-tracks' });
+  await f.restart(undefined, { supportsAudioTail: true });
+  assert.ok((await f.rooms.pairedSource(id, 1)).verifiedTailIdentity);
 });
 
 test('a missing verified backup is replenished from retained bytes on a later cleanup pass', async t => {

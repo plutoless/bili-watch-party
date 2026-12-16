@@ -131,11 +131,12 @@ if [[ $wrong_exit != 1 ]] ||
 fi
 if [[ $qualification == --check-decoded-rates ]]; then
   phase=decoded-rate-qualification
-  git archive "$release" -- test/rtc-decoded-rates.mjs test/public-bv-fixtures.mjs native/rtc/witness-116/plan/zz_amd64_witness.go \
+  git archive "$release" -- test/rtc-decoded-rates.mjs test/public-bv-fixtures.mjs test/progressive-tail-fixtures.mjs native/rtc/witness-116/plan/zz_amd64_witness.go \
     native/rtc/witness-116/plan/{neutral,audio_continuity}_test.go |
     tar --extract --no-same-owner --same-permissions --directory "$work/source"
   checks=()
   mounts=(--mount "type=bind,src=$work/source/test/rtc-decoded-rates.mjs,dst=/app/test/rtc-decoded-rates.mjs,readonly"
+    --mount "type=bind,src=$work/source/test/progressive-tail-fixtures.mjs,dst=/app/test/progressive-tail-fixtures.mjs,readonly"
     --mount "type=bind,src=$work/source/test/public-bv-fixtures.mjs,dst=/app/test/public-bv-fixtures.mjs,readonly")
   if [[ -n $expected_manifest ]]; then
     phase=offline-witness-build

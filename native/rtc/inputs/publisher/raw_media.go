@@ -57,8 +57,9 @@ func (s rawSize) bytes() int     { return s.width * s.height * 3 / 2 }
 func (s rawSize) String() string { return fmt.Sprintf("%dx%d", s.width, s.height) }
 
 type rawVideoPlan struct {
-	aspect string
-	endPTS int64
+	aspect        string
+	endPTS        int64
+	displayEndPTS int64
 	rawSize
 }
 
@@ -66,6 +67,9 @@ func (s rawSize) binding(aspect string) string {
 	binding := digest(rawProfileManifest) + "\n" + aspect
 	if rawProfile.NativeVideo {
 		binding += "\n" + s.String() + "\n" + os.Getenv("BILI_RAW_VIDEO_END")
+		if displayEnd := os.Getenv("BILI_RAW_DISPLAY_END"); displayEnd != "" {
+			binding += "\n" + displayEnd
+		}
 	}
 	return binding
 }
@@ -104,9 +108,19 @@ func (s rawSize) verifiedRawPlan(id string) (rawVideoPlan, *rawRecovery) {
 	if !s.allowed() || rawProfile.NativeVideo && (err != nil || end <= 0 || endValue != strconv.FormatInt(end, 10)) {
 		return rawVideoPlan{}, nil
 	}
+	plan := rawVideoPlan{rawSize: s, endPTS: end, displayEndPTS: end}
+	if display, present := os.LookupEnv("BILI_RAW_DISPLAY_END"); present {
+		displayEnd, err := strconv.ParseInt(display, 10, 64)
+		if !rawProfile.NativeVideo || err != nil || display != strconv.FormatInt(displayEnd, 10) ||
+			displayEnd <= end || displayEnd-end > 2_000_000 {
+			return rawVideoPlan{}, nil
+		}
+		plan.displayEndPTS = displayEnd
+	}
 	value, present := os.LookupEnv("BILI_RAW_RECOVERY")
 	if !present {
-		return rawVideoPlan{s.rawAspectForID(id), end, s}, nil
+		plan.aspect = s.rawAspectForID(id)
+		return plan, nil
 	}
 	var target rawRecovery
 	decoder := json.NewDecoder(strings.NewReader(value))
@@ -114,7 +128,8 @@ func (s rawSize) verifiedRawPlan(id string) (rawVideoPlan, *rawRecovery) {
 	if len(value) > 128 || decoder.Decode(&target) != nil || decoder.Decode(new(any)) != io.EOF {
 		return rawVideoPlan{}, nil
 	}
-	return rawVideoPlan{s.rawRecoveryAspect(id, rawSourceIdentity(rawSourceFD), target), end, s}, &target
+	plan.aspect = s.rawRecoveryAspect(id, rawSourceIdentity(rawSourceFD), target)
+	return plan, &target
 }
 
 const (
@@ -342,7 +357,7 @@ func decodeRawVideo(ctx context.Context, data, log io.Reader, output chan<- fram
 	if err := lines.Err(); err != nil {
 		return err
 	}
-	if parsed == nil && !started && covering.payload != nil && target < plan.endPTS {
+	if parsed == nil && !started && covering.payload != nil && target < max(plan.endPTS, plan.displayEndPTS) {
 		covering.key = true
 		if !putRaw(ctx, output, covering) {
 			return ctx.Err()
@@ -416,7 +431,7 @@ func prepareRawMedia(parent, startup context.Context, source *os.File, plan rawV
 	ctx, cancel := context.WithCancel(parent)
 	video, audio := make(chan frame, 1), make(chan frame, 1)
 	media := &rawMedia{cancel: cancel, done: make(chan struct{}), ctx: ctx, video: rawLane{frames: video}, audio: rawLane{frames: audio},
-		position: position, videoEndPTS: plan.endPTS, authoredPacing: rawProfile.usesGenerationLifetime()}
+		position: position, videoEndPTS: max(plan.endPTS, plan.displayEndPTS), authoredPacing: rawProfile.usesGenerationLifetime()}
 	var audioStart, targetPTS, videoSeekPTS int64
 	if position != nil {
 		targetPTS, audioStart = position.PTS, position.Sample
@@ -424,7 +439,18 @@ func prepareRawMedia(parent, startup context.Context, source *os.File, plan rawV
 			// Seek before the desired picture: H.264 packets can be
 			// indexed in decode order ahead of their presentation time.
 			const videoPreroll = int64(time.Second / time.Microsecond)
-			videoSeekPTS = max(0, targetPTS-videoPreroll)
+			videoTarget := targetPTS
+			if plan.displayEndPTS > plan.endPTS && targetPTS >= plan.endPTS {
+				// The PCM cursor stays at the requested sample. A fresh
+				// receiver needs the last real picture once, even after
+				// that track ends. Keep the two-block priming contract.
+				if targetPTS > plan.displayEndPTS-20_000 {
+					cancel()
+					return nil, invalidRaw
+				}
+				videoTarget = plan.endPTS
+			}
+			videoSeekPTS = max(0, videoTarget-videoPreroll)
 		}
 	}
 	var wg sync.WaitGroup
@@ -453,7 +479,7 @@ func prepareRawMedia(parent, startup context.Context, source *os.File, plan rawV
 				media.staged[i] = f
 				continue
 			}
-			if i == 3 && media.video.err == nil && position != nil && targetPTS < plan.endPTS {
+			if i == 3 && media.video.err == nil && position != nil && targetPTS < max(plan.endPTS, plan.displayEndPTS) {
 				media.video.eof = true
 				continue
 			}

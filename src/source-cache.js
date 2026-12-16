@@ -29,7 +29,7 @@ const sourceIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const objectKey = entry => `bwp/private-sources/v1/${entry.bvid}/${entry.part}/${entry.id}.mp4`;
 const matches = (actual, entry) => actual.size === entry.size && actual.digest === entry.digest;
 
-export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLegacy, { prepareCached, supports25Fps, nativeVideo, inspectShortEdge, largeOpening }) {
+export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLegacy, { prepareCached, supports25Fps, nativeVideo, inspectShortEdge, largeOpening, supportsAudioTail }) {
   const localIdentities = new Map();
   const localReads = new Map();
   const restorations = new Map();
@@ -59,7 +59,7 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
   // Older apps read only "prepared". Sources admitted by the wider profile must
   // still go through their existing local preparation path after a downgrade.
   const columns = db.prepare('PRAGMA table_info(private_sources)').all().map(column => column.name);
-  for (const column of ['prepared', 'prepared_25', 'prepared_native_video', 'prepared_large_opening']) {
+  for (const column of ['prepared', 'prepared_25', 'prepared_native_video', 'prepared_large_opening', 'verified_audio_tail']) {
     if (!columns.includes(column)) db.exec(`ALTER TABLE private_sources ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`);
   }
   if (!columns.includes('shortEdge')) db.exec('ALTER TABLE private_sources ADD COLUMN shortEdge INTEGER');
@@ -71,12 +71,13 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
   const preparedColumn = profiles.at(-1);
   const preparedValue = profiles.length > 1 ? `max(${profiles.join(',')})` : preparedColumn;
   const sourceFields = `id,bvid,part,title,partTitle,duration,size,digest,latestEnd,destination,backup,deleting,shortEdge,
-    ${preparedValue} AS prepared`;
+    verified_audio_tail AS verifiedAudioTail,
+    CASE WHEN verified_audio_tail = 1 THEN ${supportsAudioTail ? 1 : 0} ELSE ${preparedValue} END AS prepared`;
   const markPrepared = db.prepare(`UPDATE private_sources SET ${preparedColumn} = 1 WHERE id = ?`);
   const upgradeRefs = db.prepare(`UPDATE room_sources SET sourceId = ? WHERE sourceId = ?
     AND NOT EXISTS (SELECT 1 FROM source_readers WHERE roomId = room_sources.roomId)`);
   const upgrades = new Map();
-  const insert = db.prepare(`INSERT INTO private_sources (id,bvid,part,title,partTitle,duration,size,digest,latestEnd,${preparedColumn}) VALUES (?,?,?,?,?,?,?,?,?,?)`);
+  const insert = db.prepare(`INSERT INTO private_sources (id,bvid,part,title,partTitle,duration,size,digest,latestEnd,${preparedColumn},verified_audio_tail) VALUES (?,?,?,?,?,?,?,?,?,?,?)`);
   const attach = db.prepare('INSERT INTO room_sources VALUES (?,?)');
   const forRoom = db.prepare('SELECT sourceId FROM room_sources WHERE roomId = ?');
   const lastCheck = db.prepare('SELECT checkedAt FROM anonymous_sd_checks WHERE bvid = ? AND part = ?');
@@ -126,7 +127,7 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
       LEFT JOIN parked_rooms p ON p.roomId = r.id LEFT JOIN paired_room_terminals t ON t.roomId = r.id
       WHERE r.status IN ('ready', 'expired')`).all()) {
       if (!sourceIdPattern.test(r.id) || !existsSync(mediaPath(r.id))) continue;
-      insert.run(r.id, r.bvid, r.part, r.title, r.partTitle, r.duration, null, null, r.stoppedAt ?? (r.outcome ? now() : null), 0);
+      insert.run(r.id, r.bvid, r.part, r.title, r.partTitle, r.duration, null, null, r.stoppedAt ?? (r.outcome ? now() : null), 0, 0);
       attach.run(r.id, r.id);
       if (r.outcome === 'failed' || r.outcome === 'finished' || (r.status === 'ready' && !r.outcome && r.stoppedAt == null)) {
         hold.run(randomUUID(), r.id);
@@ -281,14 +282,14 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     return running;
   }
 
-  async function install(room, output, duration, signal) {
+  async function install(room, output, duration, signal, verifiedAudioTail = false) {
     const id = randomUUID();
     const { size, digest } = await fingerprint(createReadStream(output), { signal });
-    insert.run(id, room.bvid, room.part, room.title, room.partTitle, duration, size, digest, room.latestEnd ?? null, 1);
+    insert.run(id, room.bvid, room.part, room.title, room.partTitle, duration, size, digest, room.latestEnd ?? null, verifiedAudioTail ? 0 : 1, verifiedAudioTail ? 1 : 0);
     try { renameSync(output, mediaPath(id)); }
     catch (error) { forget.run(id); throw error; }
     localIdentities.set(id, openingSourceIdentity(mediaPath(id)));
-    return { id, prepared: 1, duration, title: room.title, partTitle: room.partTitle };
+    return { id, prepared: 1, verifiedAudioTail, duration, title: room.title, partTitle: room.partTitle };
   }
 
   function preparedEntry(entry, signal) {
@@ -298,13 +299,13 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
       const directory = await mkdtemp(join(workRoot, 'prepare-'));
       try {
         const output = join(directory, 'prepared.mp4');
-        const result = await prepareCached(mediaPath(entry.id), output, entry.duration, signal, { bvid: entry.bvid, part: entry.part });
+        const result = await prepareCached(mediaPath(entry.id), output, entry.duration, signal, { bvid: entry.bvid, part: entry.part }, { verifiedAudioTail: Boolean(entry.verifiedAudioTail) });
         signal.throwIfAborted();
         if (result.reuse) {
           markPrepared.run(entry.id);
           return entry;
         }
-        const replacement = await install(entry, output, result.duration, signal);
+        const replacement = await install(entry, output, result.duration, signal, result.verifiedAudioTail);
         // A historical unconfirmed reader retains its original bytes. All eligible
         // Rooms switch together after the new immutable generation is complete.
         upgradeRefs.run(replacement.id, entry.id);
@@ -333,6 +334,13 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
       setShortEdge.run(entry.shortEdge, entry.id);
     }
     return entry.shortEdge >= 720;
+  }
+
+  function verifiedSource(entry) {
+    const path = verifiedPath(entry);
+    if (!path || entry.verifiedAudioTail && !supportsAudioTail) return;
+    return { path, duration: entry.duration,
+      ...(entry.verifiedAudioTail && { verifiedTailIdentity: localIdentities.get(entry.id) }) };
   }
 
   async function findPreparedLocal(room, signal) {
@@ -381,14 +389,14 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
       await Promise.allSettled([running, ...acquisitions.keys(), ...restorations.values(), ...upgrades.values()]);
       store?.close?.();
     },
-    pathForRoom(id) {
+    sourceForRoom(id) {
       const ref = forRoom.get(id);
       if (stop.signal.aborted || !ref) return;
       const entry = get.get(ref.sourceId);
       if (entry.deleting) return;
       if (entry.prepared || !prepareCached) {
-        const path = verifiedPath(entry);
-        if (path) return path;
+        const source = verifiedSource(entry);
+        if (source) return source;
       }
       const acquisition = (async () => {
         let failure;
@@ -398,13 +406,13 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
         if (await localMatch(entry, stop.signal).catch(() => false) || await restore(entry)) {
           try {
             await preparedEntry(entry, stop.signal);
-            return mediaPath(forRoom.get(id).sourceId);
+            return verifiedSource(get.get(forRoom.get(id).sourceId));
           } catch (error) { recordFailure(error); }
         }
         const sibling = await find(entry, stop.signal, { skipped: entry.id, recordFailure });
         if (sibling) {
           upgradeRefs.run(sibling.id, entry.id);
-          if (forRoom.get(id)?.sourceId === sibling.id) return mediaPath(sibling.id);
+          if (forRoom.get(id)?.sourceId === sibling.id) return verifiedSource(sibling);
         }
         if (failure) throw failure;
       })().finally(() => acquisitions.delete(acquisition));

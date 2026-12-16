@@ -215,10 +215,11 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
       if (entry && !cache.verifiedPath(entry)) entry = undefined;
       const cachedSD = Boolean(entry && importVideo.inspectShortEdge && !(entry.shortEdge >= 720));
       if (!entry || cachedSD && !cache.checkedSD(room)) {
-        let checkedAt;
+        let checkedAt, verifiedAudioTail = false;
         try {
           const duration = await importVideo({
             source: { bvid: room.bvid, part: room.part }, workDir, output, signal, cachedSD, now,
+            onVerifiedAudioTail() { verifiedAudioTail = true; },
             onSDOnly(at) { checkedAt = at; },
             update(metadata) {
               if (metadata.status === 'preparing') setStatus.run('preparing', null, null, id);
@@ -226,7 +227,7 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
             },
           });
           signal.throwIfAborted();
-          if (duration != null) entry = await cache.install(paired.find.get(id), output, duration, signal);
+          if (duration != null) entry = await cache.install(paired.find.get(id), output, duration, signal, verifiedAudioTail);
           if (checkedAt !== undefined) cache.recordSD(room, checkedAt);
         } catch (error) {
           signal.throwIfAborted();
@@ -304,10 +305,9 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
       const eligible = room => room?.status === 'ready' && room.attempt === attempt && !room.playbackTerminal;
       const room = getPaired(id);
       if (!eligible(room)) return;
-      const describe = path => path && { path, duration: room.duration };
-      const path = cache.pathForRoom(id);
-      if (!path?.then) return describe(path);
-      return path.then(resolved => eligible(getPaired(id)) ? describe(resolved) : undefined);
+      const source = cache.sourceForRoom(id);
+      if (!source?.then) return source;
+      return source.then(resolved => eligible(getPaired(id)) ? resolved : undefined);
     },
     submit({ bvid, part }, requestId) {
       const existing = findCreation.get(requestId);

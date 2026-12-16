@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { coldSteppedImport, largeOpeningMovie, makeSteppedMovie, mediaCases, syntheticImport } from './public-bv-fixtures.mjs';
 import { createImporter } from '../src/importer.js';
+import { importTailMovie, makeTailMovie } from './progressive-tail-fixtures.mjs';
 import { withPublisherInput } from '../src/publisher-input.js';
 import { configuredAgoraRtc } from '../src/agora-rtc.js';
 import { createRtcMedia } from '../src/rtc-media.js';
@@ -42,6 +43,10 @@ const runtime = await loadPackagedRtcRuntime(env, {
       return spawn('/proof/publisher-witness', args, { ...options, cwd: directory,
         env: { ...options.env, LD_LIBRARY_PATH: bundle }, stdio });
     }) : spawn(executable, args, { ...options, stdio });
+    if (observe?.terminal) createInterface({ input: child.stdio[6] }).on('line', line => {
+      const reply = JSON.parse(line);
+      if (reply.event === 'playback-terminal') observe.terminal.resolve(reply);
+    });
     createInterface({ input: child.stderr }).on('line', line => {
       // The production executable emits this only after validating its grant
       // and decoding the protected video and audio at the requested position.
@@ -99,15 +104,15 @@ async function preparePlayback(mediaPath, startPosition, expected, duration = 1)
     await publication.retire();
   }
 }
-async function withReleasedWitness(mediaPath, duration, { roomId, startPosition = 0, park, onSource }, check) {
+async function withReleasedWitness(mediaPath, duration, { roomId, startPosition = 0, park, onSource, verifiedTailIdentity, terminal }, check) {
   // An actual Room waits for both receivers. Here the existing witness observes
   // accepted warm and marked hold pictures plus silence before issuing Release.
   const { width, height } = JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'v:0',
     '-show_entries', 'stream=width,height', '-of', 'json', mediaPath])).streams[0];
-  const observed = witness = { size: { width, height }, ready: Promise.withResolvers(), pictures: new Set(), source: new Set(), onSource };
+  const observed = witness = { size: { width, height }, ready: Promise.withResolvers(), pictures: new Set(), source: new Set(), onSource, terminal };
   observed.ready.promise.catch(() => {});
   const publication = media.prepare({ roomId, attempt: startPosition ? 2 : 1, revision: randomUUID(), startPosition,
-    source: { path: mediaPath, duration }, isCurrent: () => true, onLoss: observed.ready.reject });
+    source: { path: mediaPath, duration, verifiedTailIdentity }, isCurrent: () => true, onLoss: observed.ready.reject });
   let savePosition = false;
   let receipt;
   try {
@@ -203,6 +208,79 @@ async function checkResumedAudio(path, duration, saved) {
   console.log('Resume from acknowledged sample', start, 'matched sequential PCM and advanced both tracks through Finish');
 }
 
+async function checkProgressiveTail() {
+  const fixture = makeTailMovie(directory, { short: true });
+  let verified = false;
+  const { output, duration } = await importTailMovie(directory, fixture, { runtime, onVerifiedAudioTail() { verified = true; } });
+  assert.equal(verified, true);
+  const verifiedTailIdentity = openingSourceIdentity(output);
+  const finalPicture = execFileSync('ffmpeg', ['-v', 'error', '-i', fixture.movie, '-an', '-vf', 'select=eq(n\\,99)',
+    '-fps_mode', 'passthrough', '-threads:v', '1', '-c:v', 'rawvideo', '-f', 'rawvideo', '-']);
+  assert.equal(finalPicture.length, 700 * 480 * 3 / 2);
+  const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+  const roomId = randomUUID();
+  async function throughEOF(startPosition) {
+    const terminal = Promise.withResolvers(), pictures = [];
+    const firstSample = Math.round(startPosition * 48000);
+    // The 44.1 kHz resampler can start with a different phase after indexed
+    // preroll. Match the decoder entry for an independent PCM oracle (#147).
+    const seek = startPosition > 2 ? ['-seek_timestamp', '1', '-ss', (startPosition - 2).toFixed(6), '-noaccurate_seek'] : [];
+    const pcm = execFileSync('ffmpeg', ['-v', 'error', '-copyts', ...seek, '-i', fixture.movie, '-vn', '-af',
+      'aresample=48000:osf=s16:ochl=mono,asettb=1/48000,atrim=start_pts=' + firstSample, '-f', 's16le', '-']);
+    let sample = firstSample;
+    let badPCM;
+    const onSource = row => {
+      if (row.track === 'V') pictures.push(row);
+      else {
+        const offset = (sample - firstSample) * 2;
+        const hash = sha(pcm.subarray(offset, offset + 960));
+        if (row.sample !== sample || row.hash !== hash) badPCM ??= { expectedSample: sample, actualSample: row.sample };
+        sample += 480;
+      }
+    };
+    await withReleasedWitness(output, duration, { roomId, startPosition, verifiedTailIdentity, terminal, onSource },
+      async publication => {
+        const result = await publication.controls.completion;
+        assert.equal(result?.outcome, 'finished');
+        const receipt = await terminal.promise;
+        assert.equal(receipt.pts / 1e6, result.position);
+        assert.equal(receipt.audioBlocks * 480, sample - Math.round(startPosition * 48000));
+        const rem = pcm.subarray((sample - firstSample) * 2);
+        assert.deepEqual(receipt.pcmRemainder, { sample, samples: rem.length / 2, sha256: sha(rem) });
+        assert.equal(pictures.length, startPosition ? 1 : 100);
+        assert.equal(pictures.at(-1).pts, 3_960_000);
+        assert.equal(pictures.at(-1).hash, sha(finalPicture));
+        assert.equal(badPCM, undefined, JSON.stringify(badPCM));
+        console.log('Progressive tail:', startPosition, 'to', sample + rem.length / 2,
+          'PCM samples including', rem.length / 2, 'in EOF receipt;', pictures.length, 'actual pictures');
+      });
+  }
+  stage = 'progressive continuous end';
+  await throughEOF(0);
+  stage = 'one PCM sample before final picture EOF';
+  await throughEOF((4 * 48000 - 1) / 48000);
+  stage = 'progressive tail controls';
+  const reached = Promise.withResolvers(), afterSeek = Promise.withResolvers();
+  const saved = await withReleasedWitness(output, duration, { roomId, verifiedTailIdentity, startPosition: 3.8, park: true,
+    onSource(row) {
+      if (row.track === 'A' && row.pts >= 4_100_000) reached.resolve();
+      if (row.track === 'A' && row.pts >= 4_900_000) afterSeek.resolve();
+    } }, async publication => {
+    await Promise.race([reached.promise, publication.controls.completion.then(() => { throw Error('early EOF'); })]);
+    for (const [action, position, outcome] of [['pause', 0, 'applied'], ['seek', 5.712, 'refused'], ['seek', 4.8, 'applied']]) {
+      const op = { action, playing: false, roomId, publication: publication.id, position };
+      const result = await publication.controls.execute(op, () => true);
+      assert.equal(result.outcome, outcome, action + ' ' + position);
+      if (action === 'seek' && outcome === 'applied') publication.controls.acknowledgeSeek(op);
+    }
+    const play = { action: 'play', playing: true, roomId, publication: publication.id };
+    assert.equal((await publication.controls.execute(play, () => true)).outcome, 'applied');
+    await Promise.race([afterSeek.promise, publication.controls.completion.then(() => { throw Error('early tail EOF'); })]);
+  });
+  assert.ok(saved.position >= 4.9 && saved.position < duration - 0.02);
+  stage = 'progressive tail Resume';
+  await throughEOF(saved.position);
+}
 async function check(rate, secondPTS) {
   stage = 'profile ' + rate;
   const mediaPath = join(directory, rate.replace('/', '-') + '.mp4');
@@ -309,6 +387,7 @@ try {
     await preparePlayback(output, 0, undefined, duration);
     await checkControls(output, duration);
     console.log('200314-byte Annex B first packet: single progressive transfer, original A/V packets, 1280x720 production prime and offline SDK Release.');
+    await checkProgressiveTail();
     stage = 'synthetic 720p timing-step fixture';
     const movie = makeSteppedMovie(directory);
     stage = 'cold anonymous progressive 720p';
