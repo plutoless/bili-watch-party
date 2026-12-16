@@ -17,7 +17,7 @@ function replaceOnce(text, before, after) {
 if (phase === 'build') {
   const raw = JSON.parse(read(join(inputs, 'publisher/raw-profile.json')));
   raw.name = 'decoded-source-x64';
-  raw.sourceFrameRates = [raw.sourceFrameRate, '30/1'];
+  raw.sourceFrameRates = [raw.sourceFrameRate, '30/1', '25/1'];
   delete raw.sourceFrameRate;
   delete raw.maxDurationMs;
   raw.renewableAccess = true;

@@ -200,6 +200,7 @@ async function check(rate, secondPTS) {
   assert.equal(openingSourceIdentity(mediaPath), input.sourceIdentity);
 }
 try {
+  await check('25/1', 40000);
   await check('30/1', 33333);
   await check('30000/1001', 33367);
   await check('24/1');
