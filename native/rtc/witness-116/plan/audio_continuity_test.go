@@ -120,7 +120,7 @@ func TestAudioContinuityOpeningReader(t *testing.T) {
 		t.Fatal(err)
 	}
 	var reference []byte
-	for _, step := range []int{0, 48, -48, 480, -480} {
+	for _, step := range []int{0, 48, -48, 120, -120, 121, -121, 480, -480} {
 		path := filepath.Join(t.TempDir(), "remux.mp4")
 		ffmpegFixture(t, "-i", base, "-c", "copy", "-bsf:a", fmt.Sprintf("setts=ts=PTS+%d*gte(N\\,2)", step), path)
 		f, err := os.Open(path)
@@ -132,7 +132,7 @@ func TestAudioContinuityOpeningReader(t *testing.T) {
 		cmd.Stdin = bytes.NewBufferString("NNNNNN")
 		out, err := cmd.Output()
 		f.Close()
-		if step == 480 || step == -480 {
+		if step > 120 || step < -120 {
 			if err == nil {
 				t.Errorf("opening reader admitted %+d samples", step)
 			}
@@ -153,7 +153,7 @@ func TestAudioContinuityPacketStep(t *testing.T) {
 	base := filepath.Join(t.TempDir(), "regular.m4a")
 	ffmpegFixture(t, "-f", "lavfi", "-i", "sine=f=440:r=48000:d=4.002", "-c:a", "aac", base)
 	want := ffmpegFixture(t, "-i", base, "-af", "aresample=48000:osf=s16:ochl=mono", "-f", "s16le", "-")
-	for _, step := range []int{0, 1, 2, 3, 4, 48, -1, -2, -3, -4, -48} {
+	for _, step := range []int{0, 1, 2, 3, 4, 48, 120, -1, -2, -3, -4, -48, -120} {
 		t.Run(fmt.Sprint(step), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "stepped.m4a")
 			ffmpegFixture(t, "-i", base, "-c", "copy", "-bsf:a",
