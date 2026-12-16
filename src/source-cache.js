@@ -286,10 +286,26 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     upgrades.set(entry.id, job);
     return job;
   }
+  function reusableSources(room) {
+    return candidates.all(room.bvid, room.part).filter(entry => withinRetention(entry) || needsFile(entry));
+  }
+
+  function verifiedPath(entry) {
+    const path = mediaPath(entry.id);
+    const known = localIdentities.get(entry.id);
+    if (known && known === openingSourceIdentity(path)) return path;
+  }
+
+  async function findPreparedLocal(room, signal) {
+    for (const entry of reusableSources(room)) {
+      signal.throwIfAborted();
+      if (entry.prepared && entry.digest && await localMatch(entry, signal).catch(() => false)) return entry;
+    }
+  }
+
   async function find(room, signal, { skipped, recordFailure } = {}) {
-    const reusable = candidates.all(room.bvid, room.part).filter(entry =>
-      entry.id !== skipped && (skipped === undefined || entry.duration === room.duration) &&
-      (withinRetention(entry) || needsFile(entry)));
+    const reusable = reusableSources(room).filter(entry =>
+      entry.id !== skipped && (skipped === undefined || entry.duration === room.duration));
     const tried = new Set();
     for (const acquire of [entry => localMatch(entry, signal), restore]) {
       for (const entry of reusable) {
@@ -317,9 +333,10 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
       if (stop.signal.aborted || !ref) return;
       const entry = get.get(ref.sourceId);
       if (entry.deleting) return;
-      const path = mediaPath(entry.id);
-      const known = localIdentities.get(entry.id);
-      if ((entry.prepared || !prepareCached) && known && known === openingSourceIdentity(path)) return path;
+      if (entry.prepared || !prepareCached) {
+        const path = verifiedPath(entry);
+        if (path) return path;
+      }
       const acquisition = (async () => {
         let failure;
         function recordFailure(error) {
@@ -344,6 +361,8 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     viewingEnded: (id, at) => ended.run(at, at, id),
     hold(id) { const token = randomUUID(); hold.run(token, id); return token; },
     release: (id, token) => release.run(token, id),
+    findPreparedLocal,
+    verifiedPath,
     find,
     install,
     attach: (roomId, entry) => attach.run(roomId, entry.id),
