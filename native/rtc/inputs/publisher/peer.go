@@ -20,7 +20,8 @@ import (
 	"syscall"
 )
 
-const maxPayload = 128 * 1024
+const maxVideoPayload = 2 * 1024 * 1024
+const maxAudioPayload = 128 * 1024
 const demandFD = 4
 const defaultOpeningRecords = 4
 const p1OpeningRecords = 6
@@ -338,7 +339,7 @@ func (p *peer) readFrame(started string) (frame, error) {
 	if kind == 'E' && n == 0 {
 		return frame{kind: kind}, nil
 	}
-	if (kind != 'V' && kind != 'A') || n == 0 || n > maxPayload || (kind == 'A' && n%2 != 0) {
+	if (kind != 'V' && kind != 'A') || n == 0 || n > maxVideoPayload || (kind == 'A' && (n > maxAudioPayload || n%2 != 0)) {
 		return frame{}, fmt.Errorf("%w: %c %d", errMalformedFrame, kind, n)
 	}
 	f := frame{

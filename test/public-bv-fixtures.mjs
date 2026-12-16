@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFileSync, statSync } from 'node:fs';
+import { readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createImporter } from '../src/importer.js';
 
@@ -12,6 +12,31 @@ export const mediaCases = [
   ['film-wide', '1920x800', '24000/1001'], ['square', '480x480', '50'],
   ['p3', '852x480', '30'], ['hevc', '640x360', '25'], ['full-hd', '1920x1080', '60000/1001'], ['rotated', '640x360', '25'], ['variable', '852x480', '30'],
 ];
+
+// Add a valid H.264 filler-data NAL to a synthetic opening picture. Measuring
+// after MP4-to-Annex-B conversion includes the codec parameter sets.
+export function largeOpeningMovie(directory) {
+  const movie = join(directory, 'large-opening.mp4');
+  const raw = join(directory, 'picture.h264');
+  const ffmpeg = args => execFileSync('ffmpeg', ['-v', 'error', '-y', ...args]);
+  ffmpeg(['-f', 'lavfi', '-i', 'testsrc2=size=1280x720:rate=24', '-t', '1',
+    '-c:v', 'libx264', '-bf', '0', '-threads:v', '1', '-pix_fmt', 'yuv420p', raw]);
+  const original = readFileSync(raw);
+  const first = Number(execFileSync('ffprobe', ['-v', 'error', '-show_entries', 'packet=size', '-of', 'csv=p=0',
+    '-read_intervals', '%+#1', raw]).toString().trim());
+  const mux = () => ffmpeg(['-r', '24', '-i', raw, '-f', 'lavfi', '-i', 'sine=sample_rate=48000',
+    '-t', '1', '-map', '0:v', '-map', '1:a', '-c:v', 'copy', '-c:a', 'aac', movie]);
+  const openingBytes = () => Number(ffmpeg(['-i', movie, '-map', '0:v:0', '-frames:v', '1', '-c:v', 'copy',
+    '-bsf:v', 'h264_mp4toannexb', '-f', 'framecrc', '-']).toString().split('\n').find(row => row.startsWith('0,')).split(',')[4]);
+  mux();
+  const filler = Buffer.alloc(200314 - openingBytes(), 0xff);
+  filler.set([0, 0, 1, 12]);
+  filler[filler.length - 1] = 0x80;
+  writeFileSync(raw, Buffer.concat([original.subarray(0, first), filler, original.subarray(first)]));
+  mux();
+  assert.equal(openingBytes(), 200314, 'first Annex B access unit');
+  return movie;
+}
 
 export function publicTracks(directory, [name, size, rate], duration = name === 'native-rounded' ? 1.034 : 1, supports25Fps = true, nativeVideo = false) {
   const file = part => join(directory, part);
@@ -88,7 +113,7 @@ export async function syntheticImport(directory, row, supports25Fps = true, nati
     assert.ok(converted.every((pts, i) => Math.abs(pts - i / 30) < 0.000001), 'converted CFR timeline');
   }
   if (name === 'p3') assert.equal(picture.color_primaries, 'bt709');
-  const direct = nativeVideo && ['fragmented', 'film', 'film-23976', 'hd', 'standard', 'portrait', 'variable'].includes(name);
+  const direct = nativeVideo && ['oversized-opening', 'fragmented', 'film', 'film-23976', 'hd', 'standard', 'portrait', 'variable'].includes(name);
   assert.deepEqual([picture.width, picture.height], direct ? size.split('x').map(Number) : [852, 480], name);
   const direct25 = supports25Fps && name === 'broadcast';
   assert.ok(direct || (direct25 ? ['25/1'] : ['30/1', '30000/1001']).includes(picture.r_frame_rate), name + ' rate ' + picture.r_frame_rate);
