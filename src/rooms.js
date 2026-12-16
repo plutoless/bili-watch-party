@@ -216,26 +216,22 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
       const cachedSD = Boolean(entry && importVideo.inspectShortEdge && !(entry.shortEdge >= 720));
       if (!entry || cachedSD && !cache.checkedSD(room)) {
         let checkedAt;
-        const duration = await importVideo({
-          source: { bvid: room.bvid, part: room.part },
-          workDir,
-          cachedSD,
-          onSDOnly() { checkedAt = now(); },
-          output,
-          update(metadata) {
-            if (metadata.status === 'preparing') setStatus.run('preparing', null, null, id);
-            else setMetadata.run(metadata.title ?? null, metadata.partTitle ?? null, id);
-          },
-          signal,
-        }).catch(error => {
+        try {
+          const duration = await importVideo({
+            source: { bvid: room.bvid, part: room.part }, workDir, output, signal, cachedSD, now,
+            onSDOnly(at) { checkedAt = at; },
+            update(metadata) {
+              if (metadata.status === 'preparing') setStatus.run('preparing', null, null, id);
+              else setMetadata.run(metadata.title ?? null, metadata.partTitle ?? null, id);
+            },
+          });
           signal.throwIfAborted();
-          checkedAt = undefined;
-          if (cachedSD && !['part', 'access'].includes(error.code)) return null;
-          throw error;
-        });
-        signal.throwIfAborted();
-        if (duration != null) entry = await cache.install(paired.find.get(id), output, duration, signal);
-        if (checkedAt !== undefined) cache.recordSD(room, checkedAt);
+          if (duration != null) entry = await cache.install(paired.find.get(id), output, duration, signal);
+          if (checkedAt !== undefined) cache.recordSD(room, checkedAt);
+        } catch (error) {
+          signal.throwIfAborted();
+          if (!cachedSD || error instanceof ImportError && !['network', 'processing', 'interrupted', 'limit'].includes(error.code)) throw error;
+        }
       }
       signal.throwIfAborted();
       markReady(id, entry);

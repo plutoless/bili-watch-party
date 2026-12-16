@@ -3,9 +3,9 @@ import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
-import { mkdtemp, readFile, readdir, rename, rm } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, readdir, rename, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { openRooms } from '../src/rooms.js';
 import { createImporter } from '../src/importer.js';
@@ -244,9 +244,9 @@ test('new Rooms recover progressive HD while a parked Room retains its SD file a
   const hd = join(dir, 'progressive.mp4');
   execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=1280x720:r=24',
     '-f', 'lavfi', '-i', 'sine=sample_rate=48000', '-t', '1', '-c:v', 'libx264', '-bf', '0', '-c:a', 'aac', hd]);
-  let transfers = 0;
+  let transfers = 0, rights = {};
   rooms = openRooms(dir, createImporter({ nativeVideo: true, fetch: async url => {
-    if (url.pathname.endsWith('/view')) return Response.json({ code: 0, data: { title: 'Synthetic',
+    if (url.pathname.endsWith('/view')) return Response.json({ code: 0, data: { title: 'Synthetic', rights,
       pages: [{ page: 2, cid: 20, duration: 1 }] } });
     if (url.pathname.endsWith('/playurl')) return Response.json({ code: 0, data:
       url.searchParams.get('fnval') === '1' ? { cid: 20, quality: 64, timelength: 1000,
@@ -255,6 +255,19 @@ test('new Rooms recover progressive HD while a parked Room retains its SD file a
     transfers++;
     return new Response(await readFile(hd));
   } }), { now: Date.now });
+  rights = { is_stein_gate: 1, pay: 1 };
+  const denied = rooms.submit(source, randomUUID()).room.id;
+  await t.waitFor(() => assert.equal(rooms.getPaired(denied).status, 'failed'), { timeout: 5000 });
+  assert.equal(rooms.getPaired(denied).error.code, 'format');
+  assert.equal(transfers, 0);
+  rights = {};
+  if (process.getuid?.() > 0) {
+    await chmod(dirname(sd.path), 0o500);
+    try { assert.equal((await newRoom()).path, sd.path); }
+    finally { await chmod(dirname(sd.path), 0o700); }
+    assert.equal(transfers, 1, 'HD installation failed with SD still usable');
+    transfers = 0;
+  }
   const upgraded = await newRoom();
   assert.notEqual(upgraded.path, sd.path);
   assert.equal(transfers, 1);
@@ -282,6 +295,11 @@ test('only a conclusive per-part SD check suppresses HD retries until exactly 24
   rooms.saveParkedRoom(sd.id, 0.4, start);
   const reader = rooms.holdSource(sd.id);
   const movie = await readFile(sd.path);
+  const hdMovie = await readFile(largeOpeningMovie(dir));
+  const hevc = join(dir, 'sd-hevc.mp4');
+  execFileSync('ffmpeg', ['-v', 'error', '-i', sd.path, '-c:v', 'libx265',
+    '-x265-params', 'pools=1:frame-threads=1:log-level=error', '-c:a', 'copy', hevc]);
+  const sdMovie = await readFile(hevc);
   const blocked = Promise.withResolvers(), unblock = Promise.withResolvers();
   const importer = createImporter({ nativeVideo: true, fetch: async url => {
     if (url.pathname.endsWith('/view')) {
@@ -298,11 +316,12 @@ test('only a conclusive per-part SD check suppresses HD retries until exactly 24
     if (url.pathname.endsWith('/playurl')) {
       const cid = Number(url.searchParams.get('cid'));
       return Response.json({ code: 0, data: url.searchParams.get('fnval') === '1' ?
-        { cid, quality: outcome === 'interrupted' ? 64 : 32, timelength: 1000, durl: [{ url: base + 'movie', size: movie.length }] } :
-        { cid, dash: { duration: 1, video: [{ id: 32, width: 852, height: 480, codecs: 'avc1.42', baseUrl: base + 'video' }],
+        { cid, quality: ['interrupted', 'inconsistent'].includes(outcome) ? 64 : 32, timelength: 1000, durl: [{ url: base + 'movie', size: sdMovie.length }] } :
+        { cid, dash: { duration: 1, video: [{ id: outcome === 'mislabeled HD' ? 64 : 32, width: 852, height: 480, codecs: 'avc1.42', baseUrl: base + 'video' }],
           audio: [{ codecs: 'mp4a.40.2', baseUrl: base + 'audio' }] } } });
     }
-    if (url.pathname === '/movie') return new Response(outcome === 'interrupted' ? movie.subarray(0, 500) : movie);
+    if (url.pathname === '/movie') return new Response(outcome === 'interrupted' ? sdMovie.subarray(0, 500) : sdMovie);
+    if (outcome === 'mislabeled HD' && url.pathname === '/video') return new Response(hdMovie);
     return new Response(movie);
   } });
   async function restart() {
@@ -328,7 +347,7 @@ test('only a conclusive per-part SD check suppresses HD retries until exactly 24
   await newRoom(1);
   assert.equal(checks, 2, 'another part has its own check');
   time++;
-  for (const result of ['timeout', 'interrupted', 'sd']) {
+  for (const result of ['timeout', 'interrupted', 'inconsistent', 'sd']) {
     outcome = result;
     const before = checks;
     assert.equal((await newRoom()).path, sd.path);
@@ -340,5 +359,12 @@ test('only a conclusive per-part SD check suppresses HD retries until exactly 24
       .get(sd.id).latestEnd, start);
   } finally { db.close(); }
   assert.deepEqual(await readFile(sd.path), movie);
+  time += day;
+  outcome = 'mislabeled HD';
+  const recovered = await newRoom();
+  assert.notEqual(recovered.path, sd.path);
+  const width = execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width',
+    '-of', 'csv=p=0', recovered.path], { encoding: 'utf8' }).trim();
+  assert.equal(width, '1280');
   rooms.releaseSource(sd.id, reader);
 });

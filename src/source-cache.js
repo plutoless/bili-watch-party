@@ -285,7 +285,8 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     const id = randomUUID();
     const { size, digest } = await fingerprint(createReadStream(output), { signal });
     insert.run(id, room.bvid, room.part, room.title, room.partTitle, duration, size, digest, room.latestEnd ?? null, 1);
-    renameSync(output, mediaPath(id));
+    try { renameSync(output, mediaPath(id)); }
+    catch (error) { forget.run(id); throw error; }
     localIdentities.set(id, openingSourceIdentity(mediaPath(id)));
     return { id, prepared: 1, duration, title: room.title, partTitle: room.partTitle };
   }
@@ -357,7 +358,7 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     const tried = new Set();
     for (const acquire of [entry => localMatch(entry, signal), restore]) {
       for (const entry of reusable) {
-        if (tried.has(entry.id)) continue;
+        if (tried.has(entry.id) || fallback && entry.shortEdge > 0 && entry.shortEdge < 720) continue;
         signal.throwIfAborted();
         if (!await Promise.resolve(acquire(entry)).catch(() => false)) continue;
         tried.add(entry.id);
