@@ -166,6 +166,12 @@ static int audio_preroll_offset(const char *position, const char *sample_pts) {
     av_dict_set(&options, "analyzeduration", "1000000", 0);
     check(avformat_open_input(&format, "/proc/self/fd/3", av_find_input_format("mov"), &options), "open AAC index");
     av_dict_free(&options);
+    // Only the AAC index is needed here. Large opening pictures can consume
+    // the entire probe budget before the decoder sees an audio packet.
+    for (unsigned int i = 0; i < format->nb_streams; i++) {
+        if (format->streams[i]->codecpar->codec_type != AVMEDIA_TYPE_AUDIO)
+            format->streams[i]->discard = AVDISCARD_ALL;
+    }
     check(avformat_find_stream_info(format, NULL), "read AAC frame size");
     int ai = av_find_best_stream(format, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
     check(ai, "find AAC index");

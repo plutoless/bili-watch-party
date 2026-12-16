@@ -19,10 +19,13 @@ const hash = /^[0-9a-f]{64}$/;
 const bundleDirectory = '/opt/bili-rtc';
 const manifestName = 'runtime.json';
 const nativeVideoManifest = 'a2100950f9f0b365332581d31ed6518a9df853316b7896043a0052da285cb451';
-const verifiedTailManifest = 'c6dd4e4d82a1a60157f8c7931c8d99612436fd4f49dbb2551541ae13ab7fadd3';
+const verifiedTailManifests = new Set([
+  'c6dd4e4d82a1a60157f8c7931c8d99612436fd4f49dbb2551541ae13ab7fadd3',
+  '745e2d6483385a91a0341fcb5c70de8ce618ac3e445ddf50f7c6bc66fcd283d3',
+]);
 const largeOpeningManifest = '8caf10ff59d5653e18ac449add7973cca2317c23e188d08b9f54c85884004117';
 const direct25FpsManifests = new Set([
-  nativeVideoManifest, largeOpeningManifest, verifiedTailManifest,
+  nativeVideoManifest, largeOpeningManifest, ...verifiedTailManifests,
   'eaf9223068a1cfd387626412acae617a745d1ac773fe406faee02088850bfe6b',
   '3a2b44311d6e8f9980ff657e515845c6fe39872a4687a55a65580c10c6081e8f',
   '6f99d118a862f4119d81cb204db9aa24774b981fbe54e8f40cd79cbbe78d75a0',
@@ -168,12 +171,14 @@ export async function loadPackagedRtcRuntime(env, {
     if (verified !== true) throw new Error();
 
     const playbackReceipts = playbackReceiptManifests.has(manifestDigest);
+    const supportsAudioTail = verifiedTailManifests.has(manifestDigest);
+    const largeOpening = supportsAudioTail || manifestDigest === largeOpeningManifest;
     const supportsDuration = seconds => Number.isFinite(seconds) && seconds > 0 &&
       (renewable || Math.ceil(seconds * 1000) <= profile.maxDurationMs);
     return {
-      clockNow, close, supportsDuration, nativeVideo: [nativeVideoManifest, largeOpeningManifest, verifiedTailManifest].includes(manifestDigest),
-      openingVideoLimit: [largeOpeningManifest, verifiedTailManifest].includes(manifestDigest) ? maxOpeningVideoBytes : legacyOpeningVideoBytes,
-      supportsAudioTail: manifestDigest === verifiedTailManifest,
+      clockNow, close, supportsDuration, nativeVideo: largeOpening || manifestDigest === nativeVideoManifest,
+      openingVideoLimit: largeOpening ? maxOpeningVideoBytes : legacyOpeningVideoBytes,
+      supportsAudioTail,
       supports25Fps: direct25FpsManifests.has(manifestDigest),
       acquirePublisher({ scope, duration, generation, isCurrent }) {
         if (closing) throw new Error('Owned RTC runtime is closing');
