@@ -13,14 +13,15 @@ func agoraRawFrame(f frame) *rtc.ExternalVideoFrame {
 	color := f.color
 	return &rtc.ExternalVideoFrame{
 		Type: rtc.VideoBufferRawData, Format: rtc.VideoPixelI420, Buffer: f.payload,
-		Stride: rawWidth, Height: rawHeight, Timestamp: f.sdkTimestamp,
+		Stride: color.width, Height: color.height, Timestamp: f.sdkTimestamp,
 		ColorSpace: rtc.ColorSpaceType{PrimariesId: color.primaries, TransferId: color.transfer,
 			MatrixId: color.matrix, RangeId: color.level},
 	}
 }
 
 func bindAgoraRawSender(connection *rtc.RtcConnection, width, height int) (*nativePublisher, error) {
-	if connection == nil || width != rawWidth || height != rawHeight {
+	size := rawSize{width, height}
+	if connection == nil || !size.allowed() {
 		return nil, errors.New("raw encoder requires its approved display size")
 	}
 	if connection.SetVideoEncoderConfiguration(&rtc.VideoEncoderConfiguration{
@@ -31,7 +32,7 @@ func bindAgoraRawSender(connection *rtc.RtcConnection, width, height int) (*nati
 	}
 	return &nativePublisher{calls: sdkCalls{
 		video: func(f frame) int {
-			if f.color == nil || len(f.payload) != rawFrameBytes {
+			if f.color == nil || f.color.rawSize != size || len(f.payload) != size.bytes() {
 				return -1
 			}
 			code := connection.PushVideoFrame(agoraRawFrame(f))

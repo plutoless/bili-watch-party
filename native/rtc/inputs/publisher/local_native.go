@@ -185,18 +185,19 @@ func runLocalNative(generation int, clock openingClock, timer func(*peer) (func(
 		p.neutral = newNeutralAuthority(clock, sample.domain, int(localStartupStopFD))
 		p.neutral.p1Trial = p.p1Trial
 		if rawOpeningTrial {
-			if p.openingRecords != p1OpeningRecords || input.Width != rawWidth || input.Height != rawHeight {
+			if p.openingRecords != p1OpeningRecords {
 				startup.closeReceipt(replies, "not-acquired")
 				return 2
 			}
-			aspect, target := verifiedRawPlan(verifiedProfileID(startup.input))
+			size := rawSize{input.Width, input.Height}
+			plan, target := size.verifiedRawPlan(verifiedProfileID(startup.input))
 			sourceLife := parent
 			if rawProfile.usesGenerationLifetime() {
 				// The decoder stays owned after startup expires. Its prime
 				// still observes startup and FD 8 still revokes its lifetime.
 				sourceLife = startup.sourceLife
 			}
-			p.raw, err = openRawMedia(sourceLife, parent, aspect, target)
+			p.raw, err = openRawMedia(sourceLife, parent, plan, target)
 			if err != nil {
 				if !errors.Is(err, rawCloseUnconfirmed) {
 					startup.closeReceipt(replies, "not-acquired")
@@ -205,7 +206,7 @@ func runLocalNative(generation int, clock openingClock, timer func(*peer) (func(
 			}
 			defer p.raw.source.Close()
 			if rawProfile.RoomPlaybackControls && rawProfile.usesGenerationLifetime() {
-				p.roomPlayback = newRawRoomPlayback(startup.sourceLife, p.raw, aspect)
+				p.roomPlayback = newRawRoomPlayback(startup.sourceLife, p.raw, plan)
 			}
 			defer func() {
 				ctx, cancel := context.WithTimeout(context.Background(), time.Second)

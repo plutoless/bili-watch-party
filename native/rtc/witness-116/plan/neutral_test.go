@@ -37,7 +37,7 @@ func TestNeutralOpening(t *testing.T) {
 			n := newNeutralAuthority(func() (clockSample, error) {
 				return clockSample{domain: "test", ns: now}, nil
 			}, "test", pipe[0])
-			n.raw = &rawColor{}
+			n.raw = &rawColor{rawSize: rawSize{rawWidth, rawHeight}}
 			stalled := false
 			n.waitUntil = func(due uint64) bool {
 				now = max(now, due)

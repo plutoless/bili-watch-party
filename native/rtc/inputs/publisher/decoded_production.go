@@ -11,5 +11,5 @@ func (n *neutralAuthority) neutralMedia() (warm, steady []byte, offsets []int, p
 	if n.raw == nil || n.p1Trial != nil {
 		return nil, nil, nil, nil, 0
 	}
-	return rawHold(false), rawHold(true), []int{0, rawFrameBytes}, make([]byte, nativePCMBytes), rawFPS
+	return n.raw.rawHold(false), n.raw.rawHold(true), []int{0, n.raw.bytes()}, make([]byte, nativePCMBytes), rawFPS
 }

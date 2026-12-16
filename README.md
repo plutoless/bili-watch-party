@@ -76,7 +76,7 @@ Cleanup runs at startup and every minute. On local-only installations, a never-p
 
 - The importer accepts public BV submissions such as `https://www.bilibili.com/video/BV1TDyazeEuY`. Add `?p=2` for part 2. The default is part 1. Retrying a create request returns its original Room. Submitting the same part as a new viewing creates a different Room.
 - Import status progresses through queueing, download and preparation, then reports readiness or failure. Retry recoverable failures in the same Room. Repeating a retry for the displayed failed attempt starts only one new attempt.
-- The importer uses publicly available separate H.264 and AAC tracks, up to 480p and 512 MiB per track.
+- With the native-video AMD64 bundle, the importer requests anonymous 720p and checks the selected part's complete progressive MP4 or separate video and audio. Compatible 720p and lower-resolution pictures keep their dimensions and presentation times. Each download is limited to 512 MiB and all media bodies for the import share a 1 GiB budget. Older bundles use their existing import profile.
 
 A CDN candidate has 30 seconds to connect, follow redirects and deliver its first media byte. After that, each nonempty chunk starts a fresh 60-second wait, allowing slow transfers to finish while freeing the worker if a transfer stalls. The importer can try the next available source after either timeout. Video, audio, redirects and alternate sources share a 30-minute wall-clock deadline from the start of track acquisition, so even a trickling source cannot keep the worker downloading indefinitely. This deadline applies to CDN requests. Once both tracks are complete, media preparation can finish.
 

@@ -53,8 +53,9 @@ export function verifyRuntime({ artifacts, profile, target }) {
 
 // The variant ID seals the verified sample aspect into the existing native
 // startup grant. The browser only needs the corresponding reduced display ratio.
-function variantID(sampleAspect, identity, target) {
+function variantID(sampleAspect, identity, target, geometry) {
   const fields = [profileId, sampleAspect];
+  if (geometry) fields.push(geometry);
   if (target) fields.push('recovery', identity, target.pts, target.sample);
   return sha(fields.join('\n'));
 }
@@ -91,16 +92,23 @@ export function prepareProfile({ input, records, artifacts, profile, duration })
   { stdio: ['ignore', 'pipe', 'pipe', input.sourceFd] }));
   const video = streams.filter(stream => stream.codec_type === 'video');
   const audio = streams.filter(stream => stream.codec_type === 'audio');
+  const { width, height } = video[0] ?? {};
+  const geometryOK = approved.nativeVideo ? [width, height].every(n => Number.isInteger(n) && n >= 2 && n % 2 === 0) &&
+    Math.max(width, height) <= 1280 && Math.min(width, height) <= 720 : width === profile.width && height === profile.height;
   if (video.length !== 1 || audio.length !== 1 || video[0].codec_name !== 'h264' ||
-      video[0].width !== profile.width || video[0].height !== profile.height ||
-      video[0].pix_fmt !== 'yuv420p' || !(approved.sourceFrameRates ?? [approved.sourceFrameRate]).includes(video[0].r_frame_rate) ||
+      !geometryOK ||
+      video[0].pix_fmt !== 'yuv420p' || !approved.nativeVideo && !(approved.sourceFrameRates ?? [approved.sourceFrameRate]).includes(video[0].r_frame_rate) ||
       video[0].side_data_list?.some(side => side.side_data_type === 'Display Matrix') ||
       video[0].start_pts !== 0 || audio[0].start_pts !== 0 || !stillSame()) refuse();
   const declared = video[0].sample_aspect_ratio;
   const aspect = declared ?? '1:1';
   if (!approved.sampleAspects.includes(aspect) || declared && !/^([1-9]\d{0,3}):([1-9]\d{0,3})$/.test(declared) ||
       video[0].display_aspect_ratio !== undefined &&
-        video[0].display_aspect_ratio !== displayRatio(profile.width, profile.height, aspect) ||
+        video[0].display_aspect_ratio !== displayRatio(width, height, aspect) ||
       aspect !== '1:1' && video[0].display_aspect_ratio === undefined) refuse();
-  return variantID(aspect, input.sourceIdentity, target);
+  const [num, den] = String(video[0].time_base).split('/').map(Number);
+  const endPTS = Math.round(video[0].duration_ts * num / den * 1e6);
+  if (approved.nativeVideo && (!Number.isSafeInteger(endPTS) || endPTS <= 0)) refuse();
+  const id = variantID(aspect, input.sourceIdentity, target, approved.nativeVideo && width + 'x' + height + '\n' + endPTS);
+  return approved.nativeVideo ? { id, width, height, endPTS, displayAspect: aspect === '1:1' ? null : displayRatio(width, height, aspect) } : id;
 }
