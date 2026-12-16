@@ -18,7 +18,9 @@ const require = createRequire(import.meta.url);
 const hash = /^[0-9a-f]{64}$/;
 const bundleDirectory = '/opt/bili-rtc';
 const manifestName = 'runtime.json';
+const nativeVideoManifest = 'd455937a416cd7a154b3ac8a41736dbbe4256d17d5eae8788dd6b2e5345ceb1c';
 const direct25FpsManifests = new Set([
+  nativeVideoManifest,
   'eaf9223068a1cfd387626412acae617a745d1ac773fe406faee02088850bfe6b',
   '3a2b44311d6e8f9980ff657e515845c6fe39872a4687a55a65580c10c6081e8f',
   '6f99d118a862f4119d81cb204db9aa24774b981fbe54e8f40cd79cbbe78d75a0',
@@ -166,7 +168,7 @@ export async function loadPackagedRtcRuntime(env, {
     const supportsDuration = seconds => Number.isFinite(seconds) && seconds > 0 &&
       (renewable || Math.ceil(seconds * 1000) <= profile.maxDurationMs);
     return {
-      clockNow, close, supportsDuration, supports25Fps: direct25FpsManifests.has(manifestDigest),
+      clockNow, close, supportsDuration, nativeVideo: manifestDigest === nativeVideoManifest, supports25Fps: direct25FpsManifests.has(manifestDigest),
       acquirePublisher({ scope, duration, generation, isCurrent }) {
         if (closing) throw new Error('Owned RTC runtime is closing');
         if (!supportsDuration(duration)) {

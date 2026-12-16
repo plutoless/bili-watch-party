@@ -11,6 +11,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 )
 
 func offlineNetwork() bool {
@@ -30,7 +31,38 @@ func offlineNetwork() bool {
 	return loopback
 }
 
+// Run the positioned production decoder on the synthetic 686.05 s qualification
+// fixture. The independent oracle compares its staged I420 picture with the GOP.
+func inspectSteppedPicture(sample int64) error {
+	pts, valid := pcmPTS(sample)
+	if !offlineNetwork() || !valid || sample <= 0 {
+		return errors.New("invalid offline sample")
+	}
+	video := rawVideoPlan{aspect: "1:1", endPTS: 686050000, rawSize: rawSize{1280, 720}}
+	source, err := openRawMedia(context.Background(), context.Background(), video, &rawRecovery{pts, sample})
+	if err != nil {
+		return err
+	}
+	defer source.source.Close()
+	defer func() { source.cancel(); <-source.done }()
+	first := source.staged[0]
+	fmt.Printf("%d %s %d\n", first.pts, digest(first.payload), source.staged[1].aux)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if !source.close(ctx) {
+		return errors.New("decoder did not close")
+	}
+	return nil
+}
+
 func init() {
+	if len(os.Args) == 3 && os.Args[1] == "--inspect-stepped-picture" {
+		sample, err := strconv.ParseInt(os.Args[2], 10, 64)
+		if err != nil || inspectSteppedPicture(sample) != nil {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
 	real := openLocalNativeService
 	openLocalNativeService = func(ctx context.Context, scope nativeConnectionScope, input localNativeInput) (func() (nativeConnectionOps, error), func() error, error) {
 		if !offlineNetwork() ||

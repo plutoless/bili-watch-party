@@ -20,7 +20,7 @@ for (const row of mediaCases) {
 }
 
 for (const row of [...mediaCases.filter(([name]) => ['hd', 'standard', 'portrait', 'film', 'variable'].includes(name)),
-  ['film-23976', '852x480', '24000/1001']]) {
+  ['fragmented', '1280x720', '24'], ['film-23976', '852x480', '24000/1001']]) {
   test('qualified publisher retains picture and sound packets for ' + row[0], async t => {
     const dir = await mkdtemp(join(tmpdir(), 'bv-native-'));
     t.after(() => rm(dir, { recursive: true, force: true }));

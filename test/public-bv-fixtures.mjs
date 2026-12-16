@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { createImporter } from '../src/importer.js';
 
@@ -20,6 +20,7 @@ export function publicTracks(directory, [name, size, rate], duration = name === 
     `drawbox=x=${index % 2 ? 'iw*0.8' : '0'}:y=${index >= 2 ? 'ih*0.8' : '0'}:w=iw*0.2:h=ih*0.2:c=${color}:t=fill`);
   ffmpeg(['-f', 'lavfi', '-i', 'testsrc2=size=' + size + ':rate=' + rate, '-t', String(duration),
     '-vf', [...corners, ...(name === 'variable' ? ["select='not(eq(mod(n,5),2))'"] : [])].join(','),
+    ...(name === 'fragmented' ? ['-movflags', '+frag_keyframe+empty_moov'] : []),
     ...(name === 'native-rounded' ? ['-video_track_timescale', '1000'] : []),
     ...(name === 'variable' ? ['-fps_mode', 'vfr'] : []),
     ...(name === 'native-film-primaries' ? ['-x264-params', 'colorprim=film:transfer=bt709:colormatrix=bt709'] : []),
@@ -44,7 +45,7 @@ export function publicTracks(directory, [name, size, rate], duration = name === 
     if (url.pathname === '/x/player/playurl') {
       assert.equal(url.searchParams.get('cid'), '20');
       return Response.json({ code: 0, data: { dash: { duration,
-        video: [...(name === 'native' ? [{ ...video, id: 32, width: 854, baseUrl: base + 'nonmatch' }] : []),
+        video: [...(name === 'native' && !nativeVideo ? [{ ...video, id: 32, width: 854, baseUrl: base + 'nonmatch' }] : []),
           { ...video, id: 120, width: 3840, height: 2160, codecs: 'hev1.1.6.L153', baseUrl: base + '4k' }, video],
         audio: [{ ...audio, id: 30216, bandwidth: 32000, baseUrl: base + 'lower-audio' }, audio] } } });
     }
@@ -81,7 +82,7 @@ export async function syntheticImport(directory, row, supports25Fps = true, nati
     assert.ok(converted.every((pts, i) => Math.abs(pts - i / 30) < 0.000001), 'converted CFR timeline');
   }
   if (name === 'p3') assert.equal(picture.color_primaries, 'bt709');
-  const direct = nativeVideo && ['film', 'film-23976', 'hd', 'standard', 'portrait', 'variable'].includes(name);
+  const direct = nativeVideo && ['fragmented', 'film', 'film-23976', 'hd', 'standard', 'portrait', 'variable'].includes(name);
   assert.deepEqual([picture.width, picture.height], direct ? size.split('x').map(Number) : [852, 480], name);
   const direct25 = supports25Fps && name === 'broadcast';
   assert.ok(direct || (direct25 ? ['25/1'] : ['30/1', '30000/1001']).includes(picture.r_frame_rate), name + ' rate ' + picture.r_frame_rate);
@@ -110,5 +111,71 @@ export async function syntheticImport(directory, row, supports25Fps = true, nati
       assert.deepEqual(packets(output, stream), packets(join(directory, original), stream), name + ' ' + stream);
     }
   }
+  return { output, duration };
+}
+
+// Native-sized color bars keep fine edges while the inset pattern changes every picture.
+// Loop the one-second GOP without re-encoding, then shift the authored packet timeline.
+export function makeSteppedMovie(directory) {
+  const second = join(directory, 'pattern.mp4'), movie = join(directory, 'stepped-hd.mp4');
+  const run = args => execFileSync('ffmpeg', ['-nostdin', '-v', 'error', ...args]);
+  run(['-f', 'lavfi', '-i', 'smptebars=size=1280x720:rate=30', '-f', 'lavfi', '-i', 'testsrc2=s=96x96:r=30',
+    '-filter_complex', '[0:v][1:v]overlay=10:10', '-t', '1', '-c:v', 'libx264', '-threads:v', '1', '-g', '30',
+    '-bf', '0', '-pix_fmt', 'yuv420p', '-video_track_timescale', '16000', second]);
+  const pts = n => 'round((' + n + '-0.5*gte(' + n + '\\,7211))*16000/30)';
+  run(['-stream_loop', '-1', '-i', second, '-f', 'lavfi', '-i', 'sine=sample_rate=48000', '-t', '686.05',
+    '-map', '0:v', '-map', '1:a', '-c:v', 'copy', '-bsf:v', 'setts=time_base=1/16000:ts=' + pts('N') +
+      ':duration=' + pts('N+1') + '-' + pts('N'), '-video_track_timescale', '16000', '-c:a', 'aac', '-b:a', '32k', movie]);
+  return movie;
+}
+
+export async function coldSteppedImport(directory, movie, runtime) {
+  const source = { bvid: 'BV1TDyazeEuY', part: 2 };
+  const combined = readFileSync(movie);
+  const paths = {};
+  for (const [type, suffix] of [['v', 'mp4'], ['a', 'm4a']]) {
+    const path = join(directory, 'original-' + type + '.' + suffix);
+    execFileSync('ffmpeg', ['-v', 'error', '-y', '-i', movie, '-map', '0:' + type, '-c', 'copy', path]);
+    paths['/' + type] = readFileSync(path);
+  }
+  paths['/movie'] = combined;
+  let downloaded = 0, preparing;
+  const importer = createImporter({ runtime, fetch: async url => {
+    if (url.pathname.endsWith('/view')) return Response.json({ code: 0, data: { title: 'Synthetic timeline',
+      pages: [{ page: 2, cid: 20, duration: 686 }] } });
+    if (url.pathname.endsWith('/playurl')) {
+      assert.equal(url.searchParams.get('cid'), '20');
+      const base = 'https://public.bilivideo.com/';
+      const data = url.searchParams.get('fnval') === '1' ? { quality: 64, timelength: 686050,
+        durl: [{ order: 1, size: combined.length, url: base + 'movie' }] } : { dash: { duration: 686,
+          video: [{ id: 64, width: 1280, height: 720, codecs: 'avc1.64001f', baseUrl: base + 'v' }],
+          audio: [{ codecs: 'mp4a.40.2', baseUrl: base + 'a' }] } };
+      return Response.json({ code: 0, data });
+    }
+    const bytes = paths[url.pathname];
+    downloaded += bytes.length;
+    return new Response(bytes);
+  } });
+  const output = join(directory, runtime.nativeVideo ? 'native-ready.mp4' : 'legacy-ready.mp4');
+  const begin = performance.now();
+  const duration = await importer({ source, workDir: directory, output, update(event) {
+    if (event.status === 'preparing') preparing ??= performance.now();
+  }, signal: new AbortController().signal });
+  const end = performance.now();
+  const { streams } = JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-show_streams', '-of', 'json', output]));
+  const video = streams.find(track => track.codec_type === 'video');
+  const summary = { width: video.width, height: video.height, frames: Number(video.nb_frames), timeBase: video.time_base,
+    downloaded, bytes: statSync(output).size, downloadMs: Math.round(preparing - begin),
+    processingMs: Math.round(end - preparing), totalMs: Math.round(end - begin) };
+  console.log(JSON.stringify(summary));
+  if (runtime.nativeVideo) {
+    assert.deepEqual([video.width, video.height, video.time_base, Number(video.nb_frames)], [1280, 720, '1/16000', 20582]);
+    for (const type of ['v', 'a']) {
+      const packets = path => execFileSync('ffprobe', ['-v', 'error', '-select_streams', type, '-show_packets',
+        '-show_entries', 'packet=pts_time,dts_time,duration_time,data_hash', '-show_data_hash', 'sha256',
+        '-of', 'compact', path], { maxBuffer: 12 * 1024 * 1024 });
+      assert.ok(packets(output).equals(packets(movie)), type + ' packet hashes and timestamps through EOF');
+    }
+  } else assert.deepEqual([video.width, video.height], [852, 480]);
   return { output, duration };
 }

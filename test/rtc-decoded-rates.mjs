@@ -7,7 +7,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { mediaCases, syntheticImport } from './public-bv-fixtures.mjs';
+import { coldSteppedImport, makeSteppedMovie, mediaCases, syntheticImport } from './public-bv-fixtures.mjs';
 import { withPublisherInput } from '../src/publisher-input.js';
 import { configuredAgoraRtc } from '../src/agora-rtc.js';
 import { createRtcMedia } from '../src/rtc-media.js';
@@ -107,7 +107,7 @@ async function checkControls(mediaPath, duration = 1, checkpoints) {
   const observed = witness = { size: { width, height }, ready: Promise.withResolvers(), pictures: new Set(), source: new Set() };
   observed.ready.promise.catch(() => {});
   const publication = media.prepare({ roomId, attempt: 1, revision: randomUUID(),
-    source: { path: mediaPath, duration }, isCurrent: () => true, onLoss: observed.ready.reject });
+    source: { path: mediaPath, duration }, startPosition: checkpoints?.startPosition, isCurrent: () => true, onLoss: observed.ready.reject });
   try {
     stage = 'witness preparation';
     await publication.prepared;
@@ -250,6 +250,31 @@ try {
     } finally { await rm(dir, { recursive: true, force: true }); }
   }
   if (process.argv.includes('--require-playback-receipts')) {
+    assert.equal(runtime.nativeVideo, true, 'exact loaded bundle enables native video import');
+    const movie = makeSteppedMovie(directory);
+    stage = 'cold anonymous progressive 720p';
+    const steppedHD = await coldSteppedImport(directory, movie, runtime);
+    const hashes = execFileSync('ffmpeg', ['-v', 'error', '-i', join(directory, 'pattern.mp4'), '-map', '0:v',
+      '-c:v', 'rawvideo', '-threads:v', '1', '-pix_fmt', 'yuv420p', '-f', 'framehash', '-hash', 'sha256', '-'],
+      { encoding: 'utf8' }).trim().split('\n').filter(row => !row.startsWith('#')).map(row => row.split(',').at(-1).trim());
+    assert.equal(hashes.length, 30);
+    for (const [position, index] of [[240.349, 7210], [240.35, 7211], [240.351, 7211], [685.55, 20567], [686.022, 20581]]) {
+      const sample = Math.round(position * 48000);
+      const fd = openSync(steppedHD.output, 'r');
+      try {
+        const report = execFileSync('/proof/publisher-witness', ['--inspect-stepped-picture', String(sample)], {
+          encoding: 'utf8', cwd: directory, env: { PATH: '/usr/bin:/bin', LD_LIBRARY_PATH: bundle },
+          stdio: ['ignore', 'pipe', 'pipe', 'ignore', 'ignore', 'ignore', 'ignore', 'ignore', 'ignore', fd], timeout: 8000,
+        }).trim();
+        const sourcePTS = Math.round((index - (index >= 7211 ? 0.5 : 0)) * 16000 / 30);
+        assert.equal(report, [Math.round(sourcePTS * 1e6 / 16000), hashes[index % 30], sample].join(' '));
+      } finally { closeSync(fd); }
+      stage = 'positioned 720p recovery ' + position;
+      await preparePlayback(steppedHD.output, position, undefined, steppedHD.duration);
+    }
+    await checkControls(steppedHD.output, steppedHD.duration, { startPosition: 239.75,
+      beforePauseUs: 240_600_000, afterSeekUs: 685_850_000 });
+    console.log('720p SDK video and PCM crossed the half-frame step, paused, sought late, continued, finished and retired.');
     const still = join(directory, 'one-second.mp4');
     execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=blue:s=852x480:r=30',
       '-t', '1', '-c:v', 'libx264', '-threads:v', '1', '-bf', '0', still]);

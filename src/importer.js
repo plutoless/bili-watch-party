@@ -6,7 +6,7 @@ import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 
-import { knownProperty, needsColorConversion, videoMismatch } from './decoded-video.js';
+import { knownProperty, nativeGeometry, needsColorConversion, videoMismatch } from './decoded-video.js';
 
 const run = promisify(execFile);
 const bilibiliApi = 'https://api.bilibili.com';
@@ -112,7 +112,8 @@ function videoPriority(track, rates) {
   return 3;
 }
 
-export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffprobe = 'ffprobe', env, supports25Fps = false, nativeVideo = false } = {}) {
+export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffprobe = 'ffprobe', env, runtime,
+  supports25Fps = runtime?.supports25Fps ?? false, nativeVideo = runtime?.nativeVideo ?? false } = {}) {
   async function upstream(url, options, signal) {
     try {
       return await request(url, {
@@ -148,7 +149,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     throw new ImportError('network');
   }
 
-  async function downloadCandidate(url, destination, referer, budget) {
+  async function downloadCandidate(url, destination, referer, budget, transfer) {
     const timeout = new AbortController();
     const signal = AbortSignal.any([budget, timeout.signal]);
     const expire = () => timeout.abort();
@@ -171,7 +172,8 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
           throw new ImportError(accessStatuses.has(response.status) ? 'access' : 'network');
         }
         const length = response.headers.get('content-length');
-        if (Number(length) > trackLimit || rangeSize > trackLimit) {
+        const remaining = Math.min(trackLimit, transfer?.remaining ?? trackLimit);
+        if (Number(length) > remaining || rangeSize > remaining) {
           await response.body.cancel();
           throw new ImportError('limit');
         }
@@ -182,8 +184,9 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
               clearTimeout(timer);
               timer = setTimeout(expire, 60_000);
               size += chunk.length;
+              if (transfer) transfer.remaining -= chunk.length;
             }
-            if (size > trackLimit) callback(new ImportError('limit'));
+            if (size > remaining) callback(new ImportError('limit'));
             else callback(null, chunk);
           },
         });
@@ -200,7 +203,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     }
   }
 
-  async function download(track, destination, referer, budget) {
+  async function download(track, destination, referer, budget, transfer) {
     const urls = new Set([track.baseUrl ?? track.base_url, ...(track.backupUrl ?? track.backup_url ?? [])]);
     const failedCandidates = new Set();
     for (const candidate of urls) {
@@ -208,7 +211,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
       const url = cdnUrl(candidate);
       if (!url) continue;
       try {
-        await downloadCandidate(url, destination, referer, budget);
+        await downloadCandidate(url, destination, referer, budget, transfer);
         return;
       } catch (error) {
         await rm(destination, { force: true });
@@ -243,14 +246,14 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
       // not mean the RTC encoder must sustain more than its 30 fps capacity.
       const [num, den] = String(video.time_base).split('/').map(Number);
       const expected = Number(video.nb_frames);
-      if (!(num > 0 && den > 0 && expected >= 2)) return false;
+      if (!(num > 0 && den > 0)) return false;
       try {
         const { stdout, stderr } = await run(ffprobe, ['-v', 'error', '-threads', '1', ...input(path),
           '-select_streams', 'v:0', '-show_frames', '-show_entries',
           'frame=pts,width,height,pix_fmt,sample_aspect_ratio,color_space,color_range,color_transfer,color_primaries:frame_side_data=',
           '-of', 'compact=p=0:nk=0'], { env, signal, timeout: 300_000, maxBuffer: 48 * 1024 * 1024 });
         const frames = stdout.split('\n').filter(line => line.startsWith('pts='));
-        if (stderr || frames.length !== expected) return false;
+        if (stderr || frames.length < 2 || Number.isFinite(expected) && frames.length !== expected) return false;
         let previous = -1;
         const window = [];
         let format;
@@ -350,27 +353,19 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     }, referer, signal);
     const wrongPart = data => data.cid != null && String(data.cid) !== String(page.cid) ||
       data.bvid && data.bvid !== source.bvid;
-    const playback = await playurl(16);
-    if (wrongPart(playback)) throw new ImportError('part');
-    if (playback.is_preview || playback.dash?.duration < duration - 2 ||
-        playback.timelength / 1000 < duration - 2) throw new ImportError('access');
-    const videos = (playback.dash?.video ?? []).filter(track => /^(avc1|hev1|hvc1|av01)\./.test(track.codecs))
-      .sort((a, b) => (nativeVideo ? Number(b.id === 64) - Number(a.id === 64) : 0) || videoPriority(a, rates) - videoPriority(b, rates) ||
-        (videoPriority(a, rates) === 3 ? a.id - b.id : b.id - a.id));
-    const audios = (playback.dash?.audio ?? []).filter(track => /^(mp4a\.|opus$)/i.test(track.codecs))
-      .sort((a, b) => Number(b.codecs === 'mp4a.40.2') - Number(a.codecs === 'mp4a.40.2') || b.bandwidth - a.bandwidth);
     const videoFile = join(workDir, 'video.m4s');
     const audioFile = join(workDir, 'audio.m4s');
+    const transfer = nativeVideo ? { remaining: trackLimit * 2 } : undefined;
     const downloadBudget = AbortSignal.any([signal, AbortSignal.timeout(30 * 60_000)]);
     async function* candidates(tracks, path, type) {
       for (const track of tracks) {
         signal.throwIfAborted();
         if (downloadBudget.aborted) throw new ImportError('network');
         try {
-          await download(track, path, referer, downloadBudget);
+          await download(track, path, referer, downloadBudget, transfer);
           const stream = (await streams(path, signal)).find(stream => stream.codec_type === type);
           if (!(Number(stream?.duration) > 0) || Number(stream.duration) < duration - 2) throw new ImportError('missing-tracks');
-          yield stream;
+          yield { stream, track };
         } catch (error) {
           signal.throwIfAborted();
           record(error);
@@ -380,6 +375,8 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
 
     let failure;
     function record(error) {
+      signal.throwIfAborted();
+      if (['ENOSPC', 'EACCES', 'EROFS', 'ENOENT'].includes(error.code)) throw new ImportError('processing');
       const next = error instanceof ImportError ? error : new ImportError('processing');
       if (!failure || !failure.retryable && next.retryable) failure = next;
     }
@@ -400,7 +397,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
         }
         const part = data.durl?.length === 1 && data.durl[0];
         if (part && (!part.order || part.order === 1) && Number(data.timelength) > 0) {
-          await download({ baseUrl: part.url, backupUrl: part.backup_url }, movie, referer, downloadBudget);
+          await download({ baseUrl: part.url, backupUrl: part.backup_url }, movie, referer, downloadBudget, transfer);
           if (part.size > 0 && Number(part.size) !== (await stat(movie)).size) throw new ImportError('network');
           const tracks = await streams(movie, signal);
           const video = tracks.filter(stream => stream.codec_type === 'video');
@@ -409,17 +406,34 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
             throw new ImportError('missing-tracks');
           }
           if (video[0].codec_name !== 'h264' || audio[0].codec_name !== 'aac') throw new ImportError('codec');
+          update({ status: 'preparing' });
           single = { video: video[0], audio: audio[0], copy: await directVideo(video[0], movie, signal) };
           if (single.copy && Math.min(single.video.width, single.video.height) >= 720) return await prepareSingle();
         }
       } catch (error) {
-        signal.throwIfAborted();
-        if (['ENOSPC', 'EACCES', 'EROFS', 'ENOENT'].includes(error.code)) throw new ImportError('processing');
         record(error);
         single = undefined;
         await rm(output, { force: true });
       }
     }
+    let playback;
+    try {
+      playback = await playurl(16);
+      if (wrongPart(playback)) throw new ImportError('part');
+      if (playback.is_preview || playback.dash?.duration < duration - 2 ||
+          playback.timelength / 1000 < duration - 2) throw new ImportError('access');
+    } catch (error) {
+      signal.throwIfAborted();
+      if (single) return prepareSingle();
+      throw error;
+    }
+    const area = track => nativeGeometry(track.width, track.height) && track.codecs?.startsWith('avc1.')
+      ? track.width * track.height : 0;
+    const videos = (playback.dash?.video ?? []).filter(track => /^(avc1|hev1|hvc1|av01)\./.test(track.codecs))
+      .sort((a, b) => (nativeVideo ? area(b) - area(a) : 0) || videoPriority(a, rates) - videoPriority(b, rates) ||
+        (videoPriority(a, rates) === 3 ? a.id - b.id : b.id - a.id));
+    const audios = (playback.dash?.audio ?? []).filter(track => /^(mp4a\.|opus$)/i.test(track.codecs))
+      .sort((a, b) => Number(b.codecs === 'mp4a.40.2') - Number(a.codecs === 'mp4a.40.2') || b.bandwidth - a.bandwidth);
     if (!playback.dash?.video?.length || !playback.dash?.audio?.length || !(duration > 0)) {
       if (single) return prepareSingle();
       throw failure ?? new ImportError('missing-tracks');
@@ -432,31 +446,44 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
       throw failure ?? new ImportError(confirmed ? 'codec' : 'missing-tracks');
     }
 
-    for await (const video of candidates(videos, videoFile, 'video')) {
-      if (single?.copy && single.video.width * single.video.height >= video.width * video.height) {
-        try { return await prepareSingle(); }
-        catch (error) {
-          signal.throwIfAborted();
-          record(error);
-          single = undefined;
-          await rm(output, { force: true });
+    // Probe plausible direct renditions first. Defer a conversion only while a
+    // different rendition could still supply compatible original pictures.
+    const directCandidates = nativeVideo ? videos.filter(track => track.codecs.startsWith('avc1.') &&
+      (!track.width || !track.height || nativeGeometry(track.width, track.height))) : videos;
+    const convert = [];
+    async function tryDash(tracks, fallback) {
+      for await (const { stream: video, track } of candidates(tracks, videoFile, 'video')) {
+        const copyVideo = !fallback && await directVideo(video, videoFile, signal);
+        if (single?.copy && (fallback || copyVideo && single.video.width * single.video.height >= video.width * video.height)) {
+          try { return await prepareSingle(); }
+          catch (error) {
+            record(error);
+            single = undefined;
+            await rm(output, { force: true });
+          }
+        }
+        if (nativeVideo && !copyVideo && !fallback && (track !== tracks.at(-1) || single?.copy)) {
+          convert.push(track);
+          continue;
+        }
+        for await (const { stream: audio } of candidates(audios, audioFile, 'audio')) {
+          update({ status: 'preparing' });
+          try {
+            return await prepare(copyVideo, video, audio, videoFile, audioFile, output, duration, signal);
+          } catch (error) {
+            record(error);
+            await rm(output, { force: true });
+          }
         }
       }
-      let foundAudio = false;
-      for await (const audio of candidates(audios, audioFile, 'audio')) {
-        foundAudio = true;
-        update({ status: 'preparing' });
-        try {
-          const copyVideo = await directVideo(video, videoFile, signal);
-          return await prepare(copyVideo, video, audio, videoFile, audioFile, output, duration, signal);
-        } catch (error) {
-          signal.throwIfAborted();
-          if (['ENOSPC', 'EACCES', 'EROFS', 'ENOENT'].includes(error.code)) throw new ImportError('processing');
-          record(error);
-          await rm(output, { force: true });
-        }
-      }
-      if (!foundAudio) break;
+    }
+    const direct = await tryDash(directCandidates, false);
+    if (direct) return direct;
+    if (single?.copy) return prepareSingle();
+    convert.push(...videos.filter(track => !directCandidates.includes(track)));
+    if (convert.length) {
+      const converted = await tryDash(convert, true);
+      if (converted) return converted;
     }
     if (single) return prepareSingle();
     throw failure ?? new ImportError('missing-tracks');
