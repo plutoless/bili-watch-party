@@ -431,7 +431,7 @@ func prepareRawMedia(parent, startup context.Context, source *os.File, plan rawV
 	ctx, cancel := context.WithCancel(parent)
 	video, audio := make(chan frame, 1), make(chan frame, 1)
 	media := &rawMedia{cancel: cancel, done: make(chan struct{}), ctx: ctx, video: rawLane{frames: video}, audio: rawLane{frames: audio},
-		position: position, videoEndPTS: plan.endPTS, authoredPacing: rawProfile.usesGenerationLifetime()}
+		position: position, videoEndPTS: max(plan.endPTS, plan.displayEndPTS), authoredPacing: rawProfile.usesGenerationLifetime()}
 	var audioStart, targetPTS, videoSeekPTS int64
 	if position != nil {
 		targetPTS, audioStart = position.PTS, position.Sample
@@ -449,7 +449,6 @@ func prepareRawMedia(parent, startup context.Context, source *os.File, plan rawV
 					return nil, invalidRaw
 				}
 				videoTarget = plan.endPTS
-				media.videoEndPTS = plan.displayEndPTS
 			}
 			videoSeekPTS = max(0, videoTarget-videoPreroll)
 		}
