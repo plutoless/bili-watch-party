@@ -2,7 +2,7 @@
 const colorFields = {
   color_range: ['tv', 'pc'],
   color_space: ['bt709', 'fcc', 'bt470bg', 'smpte170m', 'smpte240m', 'bt2020nc', 'bt2020c'],
-  color_primaries: ['bt709', 'bt470m', 'bt470bg', 'smpte170m', 'smpte240m', 'bt2020'],
+  color_primaries: ['bt709', 'bt470m', 'bt470bg', 'smpte170m', 'smpte240m', 'film', 'bt2020'],
   color_transfer: ['bt709', 'gamma22', 'gamma28', 'smpte170m', 'smpte240m', 'linear', 'iec61966-2-1',
     'bt2020-10', 'bt2020-12', 'smpte2084', 'arib-std-b67'],
 };
