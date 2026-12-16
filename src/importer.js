@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createWriteStream } from 'node:fs';
-import { rm, stat } from 'node:fs/promises';
+import { rename, rm, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -523,37 +523,41 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     const directCandidates = nativeVideo ? videos.filter(track => track.codecs.startsWith('avc1.') &&
       (!track.width || !track.height || nativeGeometry(track.width, track.height))) : videos;
     const convert = [];
+    let bestSD;
+    const sdFile = join(workDir, 'fallback-video.m4s');
+    async function prepareDash(copyVideo, video, path) {
+      for await (const { stream: audio } of candidates(audios, audioFile, 'audio')) {
+        update({ status: 'preparing' });
+        try {
+          return await prepare(copyVideo, video, audio, path, audioFile, output, duration, signal);
+        } catch (error) {
+          record(error);
+          await rm(output, { force: true });
+        }
+      }
+    }
     async function tryDash(tracks, fallback) {
       for await (const { stream: video, track } of candidates(tracks, videoFile, 'video')) {
         const shortEdge = Math.min(video.width, video.height);
-        if (shortEdge > 0 && shortEdge <= 480) {
-          observedSD(track);
-          if (sdTracks && single?.copy && area(single.video) >= area(video)) continue;
-        }
+        if (shortEdge > 0 && shortEdge <= 480 && sdTracks?.has(track) && await sdPicture(videoFile, track)) observedSD(track);
         if (cachedSD && !hd(video)) continue;
         const copyVideo = !fallback && await directVideo(video, videoFile, signal);
         if (cachedSD && !copyVideo) continue;
-        if (single?.copy && (fallback || copyVideo && (hd(single.video) || !hd(video)) && area(single.video) >= area(video))) {
-          try { return await prepareSingle(); }
-          catch (error) {
-            record(error);
-            single = undefined;
-            await rm(output, { force: true });
+        if (nativeVideo && copyVideo && !hd(video)) {
+          // A later listing may understate its true dimensions. Keep the best
+          // direct SD video on disk until all potential HD tracks are checked.
+          if ((!single?.copy || area(video) > area(single.video)) && (!bestSD || area(video) > area(bestSD))) {
+            await rename(videoFile, sdFile);
+            bestSD = video;
           }
+          continue;
         }
-        if (nativeVideo && !copyVideo && !fallback && (track !== tracks.at(-1) || single?.copy)) {
+        if (nativeVideo && !copyVideo && !fallback && (track !== tracks.at(-1) || single?.copy || bestSD)) {
           convert.push(track);
           continue;
         }
-        for await (const { stream: audio } of candidates(audios, audioFile, 'audio')) {
-          update({ status: 'preparing' });
-          try {
-            return await prepare(copyVideo, video, audio, videoFile, audioFile, output, duration, signal);
-          } catch (error) {
-            record(error);
-            await rm(output, { force: true });
-          }
-        }
+        const prepared = await prepareDash(copyVideo, video, videoFile);
+        if (prepared) return prepared;
       }
     }
     // With a retained fallback, inspect the offered files even when the listing
@@ -561,6 +565,10 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     const direct = await tryDash(cachedSD || sdTracks && single.copy ? videos : directCandidates, false);
     if (direct) return result(direct);
     if (cachedSD) return result(null);
+    if (bestSD) {
+      const prepared = await prepareDash(true, bestSD, sdFile);
+      if (prepared) return result(prepared);
+    }
     if (single?.copy) return result(await prepareSingle());
     convert.push(...videos.filter(track => !directCandidates.includes(track)));
     if (convert.length) {

@@ -382,6 +382,11 @@ test('cold progressive SD verifies DASH pictures with a bounded range and dates 
   free.write('free', 4);
   const dash = Buffer.concat([bytes, free]);
   const transfers = [];
+  const mdat = bytes.indexOf(Buffer.from('mdat'));
+  assert.ok(mdat > 4);
+  const emptyVideo = Buffer.from(bytes.subarray(0, mdat + 4));
+  emptyVideo.writeUInt32BE(8, mdat - 4);
+  let empty = false;
   let checks = 0;
   const base = 'https://public.bilivideo.com/';
   const importer = createImporter({ nativeVideo: true, fetch: async (url, options) => {
@@ -395,6 +400,7 @@ test('cold progressive SD verifies DASH pictures with a bounded range and dates 
           audio: [{ codecs: 'mp4a.40.2', baseUrl: base + 'audio' }] } } });
     if (url.pathname === '/movie') { transfers.push(bytes.length); return new Response(bytes); }
     assert.ok(['/one', '/two'].includes(url.pathname));
+    if (empty) return new Response(emptyVideo);
     const end = Number(/^bytes=0-(\d+)$/.exec(options.headers.Range)?.[1] ?? dash.length - 1);
     transfers.push(end + 1);
     return new Response(dash.subarray(0, end + 1), { status: 206, headers: {
@@ -408,4 +414,37 @@ test('cold progressive SD verifies DASH pictures with a bounded range and dates 
   }
   assert.equal(checks, 1);
   assert.deepEqual(transfers, [bytes.length, 256 * 1024, 256 * 1024]);
+  empty = true;
+  for (let i = 0; i < 2; i++) {
+    const id = rooms.submit({ bvid: 'BV1TDyazeEuZ', part: 1 }, randomUUID()).room.id;
+    await t.waitFor(() => assert.equal(rooms.getPaired(id).status, 'ready'), { timeout: 5000 });
+  }
+  assert.equal(checks, 3, 'complete HTTP responses with headers but no decodable picture are inconclusive');
+});
+
+test('cold import checks later DASH files for HD before choosing the best SD alternative', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'bv-later-hd-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const base = 'https://public.bilivideo.com/';
+  const tracks = {};
+  for (const [path, geometry] of [['movie', '640x360'], ['one', '852x480'], ['two', '1280x720']]) {
+    const movie = join(dir, path + '.mp4');
+    execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=' + geometry + ':r=24',
+      '-f', 'lavfi', '-i', 'sine=sample_rate=48000', '-t', '1', '-c:v', 'libx264', '-bf', '0', '-c:a', 'aac', movie]);
+    tracks['/' + path] = await readFile(movie);
+  }
+  const importer = createImporter({ nativeVideo: true, fetch: async url => {
+    if (url.pathname.endsWith('/view')) return Response.json({ code: 0, data: { pages: [{ page: 1, cid: 10, duration: 1 }] } });
+    if (url.pathname.endsWith('/playurl')) return Response.json({ code: 0, data:
+      url.searchParams.get('fnval') === '1' ? { cid: 10, quality: 32, timelength: 1000, durl: [{ url: base + 'movie' }] } :
+        { cid: 10, dash: { duration: 1, video: ['one', 'two'].map(name => ({ id: 32, width: 852, height: 480,
+          codecs: 'avc1.42', baseUrl: base + name })), audio: [{ codecs: 'mp4a.40.2', baseUrl: base + 'movie' }] } } });
+    return new Response(tracks[url.pathname]);
+  } });
+  const output = join(dir, 'ready.mp4');
+  await importer({ source: { bvid: 'BV1TDyazeEuY', part: 1 }, workDir: dir, output,
+    update() {}, signal: new AbortController().signal });
+  const hashes = path => execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_packets',
+    '-show_entries', 'packet=data_hash', '-show_data_hash', 'sha256', '-of', 'compact', path]);
+  assert.ok(hashes(output).equals(hashes(join(dir, 'two.mp4'))), 'the later original 720p packets survive');
 });
