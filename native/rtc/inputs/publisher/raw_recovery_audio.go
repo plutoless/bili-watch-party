@@ -34,7 +34,7 @@ func reblockRecoveryPCM(data, log io.Reader, start int64, emit func(frame) bool)
 	lines := bufio.NewScanner(log)
 	clock := rawAudioClock{start: start}
 	expected, blockStart := start, start
-	var previousEnd int64 = -1
+	var lookbehindEnd int64 = -1
 	var ordinal, size int
 	var block [nativePCMBytes]byte
 	for lines.Scan() {
@@ -53,26 +53,32 @@ func reblockRecoveryPCM(data, log io.Reader, start int64, emit func(frame) bool)
 		}
 		ordinal++
 		if expected == start {
-			if pts < start-rawAudioStep {
+			// Count the lookbehind once. A verified step between its spans
+			// changes their timestamps, not how much PCM remains to trim.
+			position := pts
+			if lookbehindEnd >= 0 {
+				step := pts - lookbehindEnd
+				if step < -rawAudioStep || step > rawAudioStep {
+					return nil, invalidRaw
+				}
+				position = lookbehindEnd
+			}
+			if position < start-rawAudioStep || position > start {
 				return nil, invalidRaw
 			}
-			if pts < start {
-				skip := min(int64(samples), start-pts)
+			skip := min(int64(samples), start-position)
+			if skip > 0 {
 				if _, err := io.ReadFull(data, block[:2*skip]); err != nil {
 					return nil, err
 				}
 				pts += skip
 				samples -= int(skip)
-				previousEnd = pts
+				lookbehindEnd = position + skip
 				if samples == 0 {
 					continue
 				}
 			}
-			// A first timestamp ahead of the target is admissible only
-			// when the preceding decoded span witnesses the entire step.
-			if pts > start && previousEnd >= 0 && pts-previousEnd <= rawAudioStep {
-				clock.offset = pts - start
-			}
+			clock.offset = pts - start
 		}
 		if !clock.accepts(pts, expected) {
 			return nil, invalidRaw

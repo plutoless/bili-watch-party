@@ -28,9 +28,9 @@ func TestAudioContinuity(t *testing.T) {
 }
 
 func TestAudioContinuitySeekOnStep(t *testing.T) {
-	// The first resampled span after the forward step begins at 278624;
-	// the selected sample is precisely the omitted timestamp tick.
-	checkAudioSteps(t, "6.003", []int64{278623}, []int{1})
+	// The next resampled span begins at 278624 or 278622 instead of
+	// 278623. Preserve its first sample across both kinds of step.
+	checkAudioSteps(t, "6.003", []int64{278623}, []int{1, -1})
 }
 
 func TestAudioContinuityLong(t *testing.T) {
