@@ -51,6 +51,12 @@ test('host candidate keeps the public split HTTPS homepage and Room handoff in d
     const policy = await page.locator('meta[http-equiv="Content-Security-Policy"]').getAttribute('content');
     assert.match(policy, /^default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self';/);
     assert.ok(policy.includes('connect-src ' + apiOrigin));
+    const connections = policy.split('; ').find(rule => rule.startsWith('connect-src ')).split(' ');
+    assert.deepEqual(connections.filter(source => source.includes(':*')).sort(), [
+      'wss://*.edge.agora.io:*', 'wss://*.edge.rtesvc.com:*',
+      'wss://*.edge.rtnsvc.com:*', 'wss://*.edge.sd-rtn.com:*',
+    ]);
+    assert.ok(!connections.some(source => ['*', 'ws:', 'wss:'].includes(source)));
     assert.equal(await page.evaluate(() => fetch('/style.css').then(() => false, () => true)), true);
     await page.locator('script[type="module"][src^="/assets/"]').waitFor({ state: 'attached' });
     await indexPage.goto(webOrigin + '/index.html');
