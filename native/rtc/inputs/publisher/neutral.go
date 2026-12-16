@@ -11,6 +11,7 @@ import (
 const neutralLimit = uint64(5 * time.Second)
 const neutralPCMPeriod = uint64(10 * time.Millisecond)
 const neutralDelayLimit = uint64(5 * time.Millisecond)
+const neutralReadinessLimit = uint64(500 * time.Millisecond)
 
 type neutralStop string
 
@@ -22,7 +23,7 @@ type neutralPacingFact struct {
 	check string
 }
 
-const skippedNeutralPCM neutralStop = "skipped-neutral-pcm"
+const skippedNeutralSlot neutralStop = "skipped-neutral-slot"
 
 // The private and synthetic fixtures have independent send limits. The
 // approved decoded source follows the existing owned generation lifetime.
@@ -146,7 +147,11 @@ func (n *neutralAuthority) send(o *preparedNativeConnection, f frame, call func(
 			return 0, n.pacingExit(o, phase, lane, "before-due")
 		case now >= limit:
 			return 0, n.pacingExit(o, phase, lane, "sample-cutoff")
-		case late && (video || now-due >= neutralPCMPeriod):
+		case n.raw != nil && phase == "warmup":
+			// Raw warmup has no source timestamps or reference dependencies.
+			// Send at the actual admission time, never backdate a late call.
+			due, late = now, false
+		case late && n.raw == nil && (video || now-due >= neutralPCMPeriod):
 			return 0, n.pacingExit(o, phase, lane, "missed-slot")
 		}
 		if !n.pipeLive() {
@@ -173,13 +178,13 @@ func (n *neutralAuthority) send(o *preparedNativeConnection, f frame, call func(
 			return 0, "neutral-admission"
 		}
 		if late {
-			// Qualified silence has no frame dependencies. Omit this block without
-			// charging a send, and leave the next audio and video deadlines intact.
+			// Omit stale silence and independent raw hold pictures. Neither
+			// needs catch-up sends or changes to the original clock grid.
 			if n.qualified {
 				n.lastNS = now
 				o.mu.Unlock()
 				n.mu.Unlock()
-				return 0, skippedNeutralPCM
+				return 0, skippedNeutralSlot
 			}
 			n.observeExitLocked(o, "neutral-pacing", neutralPacingFact{phase, lane, "missed-slot"})
 			o.mu.Unlock()
@@ -270,13 +275,13 @@ func (n *neutralAuthority) emit(o *preparedNativeConnection, calls sdkCalls) (re
 	if o.firstStop != nil {
 		defer func() { n.observeExit(o, reason) }()
 	}
-	start, valid := n.sample()
-	if !valid {
-		return n.pacingExit(o, "warmup", "none", "clock")
-	}
 	warm, steady, offsets, pcm, fps := n.neutralMedia()
 	if fps == 0 {
 		return "neutral-admission"
+	}
+	start, valid := n.sample()
+	if !valid {
+		return n.pacingExit(o, "warmup", "none", "clock")
 	}
 	silence := frame{kind: 'A', payload: pcm}
 	black := frame{kind: 'N', key: true, payload: warm, color: n.raw}
@@ -288,21 +293,33 @@ func (n *neutralAuthority) emit(o *preparedNativeConnection, calls sdkCalls) (re
 	n.mu.Lock()
 	start = n.startNS
 	n.mu.Unlock()
+	// A slow initial SDK call must not turn five silence blocks into a
+	// burst. Keep the same absolute readiness deadline for the whole warmup.
+	warmupEnd := start + 60_000_000
+	if n.raw != nil {
+		warmupEnd = start + neutralReadinessLimit
+	}
+	due := start
 	for i := uint64(0); i < 5; i++ {
-		due := start + i*neutralPCMPeriod
 		if failure := n.wait(o, due); failure != "" {
 			return n.pacingExit(o, "warmup", "audio", failure)
 		}
-		if _, reason = n.send(o, silence, calls.audio, due, start+60_000_000, "warmup", "audio"); reason != "" {
+		if _, reason = n.send(o, silence, calls.audio, due, warmupEnd, "warmup", "audio"); reason != "" {
 			return reason
 		}
+		if n.raw != nil {
+			n.mu.Lock()
+			due = n.lastNS
+			n.mu.Unlock()
+		}
+		due += neutralPCMPeriod
 	}
 	if !videoAccepted {
 		due := start + uint64(time.Second)/fps
 		if failure := n.wait(o, due); failure != "" {
 			return n.pacingExit(o, "warmup", "video", failure)
 		}
-		if code, reason = n.send(o, black, calls.video, due, start+60_000_000, "warmup", "video"); reason != "" || code != 1 {
+		if code, reason = n.send(o, black, calls.video, due, warmupEnd, "warmup", "video"); reason != "" || code != 1 {
 			if reason == "" {
 				return "neutral-send"
 			}
@@ -312,7 +329,11 @@ func (n *neutralAuthority) emit(o *preparedNativeConnection, calls sdkCalls) (re
 	if failure := n.wait(o, start+60_000_000); failure != "" {
 		return n.pacingExit(o, "warmup", "none", failure)
 	}
-	callback := time.NewTimer(440 * time.Millisecond)
+	now, valid := n.sample()
+	if !valid || now < start || now >= start+neutralReadinessLimit {
+		return "neutral-readiness"
+	}
+	callback := time.NewTimer(time.Duration(start + neutralReadinessLimit - now))
 	defer callback.Stop()
 	select {
 	case <-o.ready:
@@ -323,17 +344,20 @@ func (n *neutralAuthority) emit(o *preparedNativeConnection, calls sdkCalls) (re
 	case <-callback.C:
 		return "neutral-readiness"
 	}
-	now, valid := n.sample()
-	if !valid || now >= start+500_000_000 {
+	now, valid = n.sample()
+	if !valid || now < start || now >= start+neutralReadinessLimit {
 		return "neutral-readiness"
 	}
 	n.mu.Lock()
 	n.qualified = true
 	n.mu.Unlock()
-	// Align to the next original slot. Begin at the pinned IDR and abort on
-	// a subsequent missed video slot to keep H.264 reference order intact.
+	// Keep the original grid. Encoded fixtures still require IDR order.
 	videoSlot := (now-start)*fps/uint64(time.Second) + 1
 	audioSlot := (now-start)/neutralPCMPeriod + 1
+	if n.raw != nil {
+		// A delayed last warmup block still needs its full 10 ms.
+		audioSlot = max(audioSlot, (due-start+neutralPCMPeriod-1)/neutralPCMPeriod)
+	}
 	for index := 0; ; {
 		videoDue := start + videoSlot*uint64(time.Second)/fps
 		audioDue := start + audioSlot*neutralPCMPeriod
@@ -350,16 +374,20 @@ func (n *neutralAuthority) emit(o *preparedNativeConnection, calls sdkCalls) (re
 		}
 		if lane == "video" {
 			frame := frame{kind: 'N', key: index == 0, payload: steady[offsets[index]:offsets[index+1]], color: n.raw}
-			if code, reason := n.send(o, frame, calls.video, due, start+neutralLimit, "steady", lane); reason != "" || code != 1 {
+			code, reason := n.send(o, frame, calls.video, due, start+neutralLimit, "steady", lane)
+			videoSlot++
+			if reason == skippedNeutralSlot {
+				continue
+			}
+			if reason != "" || code != 1 {
 				if reason == "" {
 					return "neutral-send"
 				}
 				return reason
 			}
 			index = (index + 1) % (len(offsets) - 1)
-			videoSlot++
 		} else {
-			if _, reason := n.send(o, silence, calls.audio, due, start+neutralLimit, "steady", lane); reason != "" && reason != skippedNeutralPCM {
+			if _, reason := n.send(o, silence, calls.audio, due, start+neutralLimit, "steady", lane); reason != "" && reason != skippedNeutralSlot {
 				return reason
 			}
 			audioSlot++

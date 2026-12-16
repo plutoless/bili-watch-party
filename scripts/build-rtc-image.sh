@@ -131,7 +131,8 @@ if [[ $wrong_exit != 1 ]] ||
 fi
 if [[ $qualification == --check-decoded-rates ]]; then
   phase=decoded-rate-qualification
-  git archive "$release" -- test/rtc-decoded-rates.mjs test/public-bv-fixtures.mjs native/rtc/witness-116/plan/zz_amd64_witness.go |
+  git archive "$release" -- test/rtc-decoded-rates.mjs test/public-bv-fixtures.mjs native/rtc/witness-116/plan/zz_amd64_witness.go \
+    native/rtc/witness-116/plan/neutral_test.go |
     tar --extract --no-same-owner --same-permissions --directory "$work/source"
   checks=()
   mounts=(--mount "type=bind,src=$work/source/test/rtc-decoded-rates.mjs,dst=/app/test/rtc-decoded-rates.mjs,readonly"
@@ -147,9 +148,13 @@ if [[ $qualification == --check-decoded-rates ]]; then
       --tmpfs /output:rw,exec,nosuid,nodev,size=256m,uid=1000,gid=1000,mode=0700 \
       --mount "type=bind,src=$input,dst=/input,readonly" --mount "type=bind,src=$recipe,dst=/recipe,readonly" \
       --mount "type=bind,src=$rtc/witness-116/plan/zz_amd64_witness.go,dst=/witness.go,readonly" \
+      --mount "type=bind,src=$rtc/witness-116/plan/neutral_test.go,dst=/neutral_test.go,readonly" \
       --entrypoint /bin/bash "$builder" -ec '
         source /recipe/build-source-only.sh >&2
         [[ $(cat /output/runtime.sha256) == "$1" ]]
+        cp /neutral_test.go .
+        go_command test -trimpath -buildvcs=false -mod=mod -tags agora_native,raw_opening_trial,bili_decoded_production \
+          -exec "env LD_LIBRARY_PATH=/input/sdk/agora_sdk" -run "^TestNeutralOpening$" -count=1 -v . >&2
         cp /witness.go zz_amd64_witness.go
         go_command build -trimpath -buildvcs=false -mod=mod -tags agora_native,raw_opening_trial,bili_decoded_production,bili_amd64_witness -o /build/witness .
         cat /build/witness
