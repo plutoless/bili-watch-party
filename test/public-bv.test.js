@@ -204,7 +204,12 @@ test('rolling back the HD publisher preserves a held generation and shares the l
   let rooms = openRooms(dir, importer, { now: Date.now });
   t.after(async () => { await rooms.close(); await rm(dir, { recursive: true, force: true }); });
   const ids = Array.from({ length: 3 }, () => rooms.submit(source, randomUUID()).room.id);
-  for (const id of ids) await t.waitFor(() => assert.equal(rooms.getPaired(id).status, 'ready'));
+  for (const id of ids) {
+    await t.waitFor(() => assert.match(rooms.getPaired(id).status, /^(ready|failed)$/),
+      { interval: 50, timeout: 15_000 });
+    const room = rooms.getPaired(id);
+    assert.equal(room.status, 'ready', room.error?.code);
+  }
   const original = (await rooms.pairedSource(ids[0], 1)).path;
   const bytes = await readFile(original);
   const reader = rooms.holdSource(ids[0]);
