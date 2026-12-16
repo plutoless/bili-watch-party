@@ -251,9 +251,12 @@ try {
   }
   if (process.argv.includes('--require-playback-receipts')) {
     assert.equal(runtime.nativeVideo, true, 'exact loaded bundle enables native video import');
+    stage = 'synthetic 720p timing-step fixture';
     const movie = makeSteppedMovie(directory);
     stage = 'cold anonymous progressive 720p';
     const steppedHD = await coldSteppedImport(directory, movie, runtime);
+    stage = 'cold legacy import comparison';
+    await coldSteppedImport(directory, movie, { supports25Fps: true });
     const hashes = execFileSync('ffmpeg', ['-v', 'error', '-i', join(directory, 'pattern.mp4'), '-map', '0:v',
       '-c:v', 'rawvideo', '-threads:v', '1', '-pix_fmt', 'yuv420p', '-f', 'framehash', '-hash', 'sha256', '-'],
       { encoding: 'utf8' }).trim().split('\n').filter(row => !row.startsWith('#')).map(row => row.split(',').at(-1).trim());
@@ -305,7 +308,7 @@ try {
   const original = join(directory, '30-1.mp4');
   execFileSync('/usr/bin/ffmpeg', ['-nostdin', '-v', 'error', '-i', original, '-itsoffset', '0.5',
     '-i', original, '-map', '0:v', '-map', '1:a', '-c', 'copy', lateAudio]);
-  await preparePlayback(lateAudio, 0, { code: 'unsupported-source' });
+  await preparePlayback(lateAudio, 0, { code: 'unsupported-source', reason: 'timing' });
   const wrongGeometry = join(directory, 'source-geometry.mp4');
   execFileSync('ffmpeg', ['-v', 'error', '-i', original, '-vf', 'scale=1440:810,setsar=1',
     '-c:v', 'libx264', '-threads:v', '1', '-bf', '0', '-c:a', 'copy', wrongGeometry]);

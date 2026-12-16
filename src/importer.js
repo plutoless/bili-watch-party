@@ -7,6 +7,7 @@ import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 
 import { knownProperty, nativeGeometry, needsColorConversion, videoMismatch } from './decoded-video.js';
+import { maxOpeningPayloadBytes } from './opening-reader-frame.js';
 
 const run = promisify(execFile);
 const bilibiliApi = 'https://api.bilibili.com';
@@ -269,7 +270,14 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
           previous = pts;
           format = properties;
         }
-        return video.duration_ts > previous;
+        if (!(video.duration_ts > previous)) return false;
+        // The scoped opening relay carries at most six Annex B records of 128 KiB.
+        // Measure the converted packet sizes because MP4 sample sizes omit parameter sets.
+        const opening = await run(ffmpeg, ['-nostdin', '-v', 'error', ...input(path), '-map', '0:v:0',
+          '-frames:v', '6', '-c:v', 'copy', '-bsf:v', 'h264_mp4toannexb', '-f', 'framecrc', '-'],
+        { env, signal, timeout: 30_000 });
+        const sizes = opening.stdout.split('\n').filter(row => row.startsWith('0,')).map(row => Number(row.split(',')[4]));
+        return !opening.stderr && sizes.length >= 2 && sizes.every(size => size > 0 && size <= maxOpeningPayloadBytes);
       } catch (error) {
         signal.throwIfAborted();
         if (error.code === 'ENOENT') throw error;
@@ -364,7 +372,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
         try {
           await download(track, path, referer, downloadBudget, transfer);
           const stream = (await streams(path, signal)).find(stream => stream.codec_type === type);
-          if (!(Number(stream?.duration) > 0) || Number(stream.duration) < duration - 2) throw new ImportError('missing-tracks');
+          if (!(Number(stream?.duration) > 0) || (nativeVideo ? !pageMatches(Number(stream.duration)) : Number(stream.duration) < duration - 2)) throw new ImportError('missing-tracks');
           yield { stream, track };
         } catch (error) {
           signal.throwIfAborted();
@@ -382,8 +390,11 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     }
     let single;
     const movie = join(workDir, 'progressive.mp4.download');
-    const complete = stream => Number(stream?.duration) > 0 &&
-      Math.abs(Number(stream.duration) - duration) <= Math.min(2, Math.max(0.1, duration * 0.02));
+    // The page reports whole seconds; playurl timelength measures the selected part in milliseconds.
+    const pageMatches = seconds => Number.isFinite(seconds) && seconds > 0 &&
+      seconds >= duration - Math.min(1, duration * 0.1) && seconds <= duration + 1;
+    const complete = (stream, seconds) => Number(stream?.duration) > 0 &&
+      Math.abs(Number(stream.duration) - seconds) <= Math.min(2, Math.max(0.1, seconds * 0.02));
     async function prepareSingle() {
       update({ status: 'preparing' });
       return prepare(single.copy, single.video, single.audio, movie, movie, output, duration, signal);
@@ -392,7 +403,8 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
       try {
         const data = await playurl(1);
         if (wrongPart(data)) throw new ImportError('part');
-        if (data.is_preview || Number(data.timelength) / 1000 < duration - Math.min(2, duration * 0.02)) {
+        const seconds = Number(data.timelength) / 1000;
+        if (data.is_preview || data.durl?.length && !pageMatches(seconds)) {
           throw new ImportError('access');
         }
         const part = data.durl?.length === 1 && data.durl[0];
@@ -402,10 +414,12 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
           const tracks = await streams(movie, signal);
           const video = tracks.filter(stream => stream.codec_type === 'video');
           const audio = tracks.filter(stream => stream.codec_type === 'audio');
-          if (video.length !== 1 || audio.length !== 1 || !complete(video[0]) || !complete(audio[0])) {
+          if (video.length !== 1 || audio.length !== 1 || !complete(video[0], seconds) || !complete(audio[0], seconds)) {
             throw new ImportError('missing-tracks');
           }
-          if (video[0].codec_name !== 'h264' || audio[0].codec_name !== 'aac') throw new ImportError('codec');
+          if (!['h264', 'hevc', 'av1'].includes(video[0].codec_name) || !['aac', 'opus'].includes(audio[0].codec_name)) {
+            throw new ImportError('codec');
+          }
           update({ status: 'preparing' });
           single = { video: video[0], audio: audio[0], copy: await directVideo(video[0], movie, signal) };
           if (single.copy && Math.min(single.video.width, single.video.height) >= 720) return await prepareSingle();

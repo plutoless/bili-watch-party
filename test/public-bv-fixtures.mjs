@@ -19,7 +19,8 @@ export function publicTracks(directory, [name, size, rate], duration = name === 
   const corners = ['red', 'lime', 'blue', 'yellow'].map((color, index) =>
     `drawbox=x=${index % 2 ? 'iw*0.8' : '0'}:y=${index >= 2 ? 'ih*0.8' : '0'}:w=iw*0.2:h=ih*0.2:c=${color}:t=fill`);
   ffmpeg(['-f', 'lavfi', '-i', 'testsrc2=size=' + size + ':rate=' + rate, '-t', String(duration),
-    '-vf', [...corners, ...(name === 'variable' ? ["select='not(eq(mod(n,5),2))'"] : [])].join(','),
+    '-vf', [...(name === 'oversized-opening' ? ['noise=alls=100:allf=t'] : []), ...corners, ...(name === 'variable' ? ["select='not(eq(mod(n,5),2))'"] : [])].join(','),
+    ...(name === 'oversized-opening' ? ['-crf', '8'] : []),
     ...(name === 'fragmented' ? ['-movflags', '+frag_keyframe+empty_moov'] : []),
     ...(name === 'native-rounded' ? ['-video_track_timescale', '1000'] : []),
     ...(name === 'variable' ? ['-fps_mode', 'vfr'] : []),
@@ -66,6 +67,11 @@ export async function syntheticImport(directory, row, supports25Fps = true, nati
   assert.deepEqual(downloads, ['/selected-video', '/selected-audio']);
   const streams = JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-show_streams', '-of', 'json', output])).streams;
   const picture = streams.find(s => s.codec_type === 'video');
+  if (name === 'oversized-opening') {
+    const size = execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'packet=size',
+      '-read_intervals', '%+#1', '-of', 'csv=p=0', join(directory, 'sample.mp4')], { encoding: 'utf8' });
+    assert.ok(Number(size.trim()) > 128 * 1024);
+  }
   if (name === 'native-film-primaries') {
     assert.equal(picture.color_primaries, 'film');
     const rgbHash = path => execFileSync('ffmpeg', ['-v', 'error', '-i', path, '-map', '0:v:0', '-pix_fmt', 'rgb24',
@@ -122,8 +128,12 @@ export function makeSteppedMovie(directory) {
   run(['-f', 'lavfi', '-i', 'smptebars=size=1280x720:rate=30', '-f', 'lavfi', '-i', 'testsrc2=s=96x96:r=30',
     '-filter_complex', '[0:v][1:v]overlay=10:10', '-t', '1', '-c:v', 'libx264', '-threads:v', '1', '-g', '30',
     '-bf', '0', '-pix_fmt', 'yuv420p', '-video_track_timescale', '16000', second]);
+  // FFmpeg 5.1 flushes bitstream filters at each stream_loop EOF. Assemble the GOPs
+  // first so the timestamp filter sees one continuous input.
+  const loop = join(directory, 'pattern-loop.mp4');
+  run(['-stream_loop', '-1', '-i', second, '-map', '0:v', '-frames:v', '20582', '-c:v', 'copy', loop]);
   const pts = n => 'round((' + n + '-0.5*gte(' + n + '\\,7211))*16000/30)';
-  run(['-stream_loop', '-1', '-i', second, '-f', 'lavfi', '-i', 'sine=sample_rate=48000', '-t', '686.05',
+  run(['-i', loop, '-f', 'lavfi', '-i', 'sine=sample_rate=48000', '-t', '686.05',
     '-map', '0:v', '-map', '1:a', '-c:v', 'copy', '-bsf:v', 'setts=time_base=1/16000:ts=' + pts('N') +
       ':duration=' + pts('N+1') + '-' + pts('N'), '-video_track_timescale', '16000', '-c:a', 'aac', '-b:a', '32k', movie]);
   return movie;

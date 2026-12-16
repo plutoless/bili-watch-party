@@ -167,7 +167,7 @@ if [[ $qualification == --check-decoded-rates ]]; then
   fi
   phase=offline-source-and-controls
   "${docker[@]}" run --init "${isolation[@]}" --tmpfs /tmp:rw,exec,nosuid,nodev,size=192m,mode=1777 \
-    "${mounts[@]}" --entrypoint /usr/bin/timeout "$image" --kill-after=3s 240s node /app/test/rtc-decoded-rates.mjs "${checks[@]}" >&3
+    "${mounts[@]}" --entrypoint /usr/bin/timeout "$image" --kill-after=3s 480s node /app/test/rtc-decoded-rates.mjs "${checks[@]}" >&3
 fi
 phase=receipt
 jq -n --arg sourceSha "$release" --arg imageId "$image" --arg manifestSha256 "$manifest" \

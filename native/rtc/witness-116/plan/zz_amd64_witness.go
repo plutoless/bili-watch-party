@@ -44,7 +44,6 @@ func inspectSteppedPicture(sample int64) error {
 		return err
 	}
 	defer source.source.Close()
-	defer func() { source.cancel(); <-source.done }()
 	first := source.staged[0]
 	fmt.Printf("%d %s %d\n", first.pts, digest(first.payload), source.staged[1].aux)
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -58,7 +57,11 @@ func inspectSteppedPicture(sample int64) error {
 func init() {
 	if len(os.Args) == 3 && os.Args[1] == "--inspect-stepped-picture" {
 		sample, err := strconv.ParseInt(os.Args[2], 10, 64)
-		if err != nil || inspectSteppedPicture(sample) != nil {
+		if err == nil {
+			err = inspectSteppedPicture(sample)
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "synthetic positioned decoder", sample, err)
 			os.Exit(1)
 		}
 		os.Exit(0)
