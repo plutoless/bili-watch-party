@@ -78,6 +78,8 @@ Cleanup runs at startup and every minute. On local-only installations, a never-p
 - Import status progresses through queueing, download and preparation, then reports readiness or failure. Retry recoverable failures in the same Room. Repeating a retry for the displayed failed attempt starts only one new attempt.
 - The importer uses publicly available separate H.264 and AAC tracks, up to 480p and 512 MiB per track.
 
+A CDN candidate has 30 seconds to connect, follow redirects and deliver its first media byte. After that, each nonempty chunk starts a fresh 60-second wait, allowing slow transfers to finish while freeing the worker if a transfer stalls. The importer can try the next available source after either timeout. Video, audio, redirects and alternate sources share a 30-minute wall-clock deadline from the start of track acquisition, so even a trickling source cannot keep the worker downloading indefinitely. This deadline applies to CDN requests. Once both tracks are complete, media preparation can finish.
+
 ## Validation
 
 ```sh
