@@ -81,7 +81,7 @@ test('a complete public P2 retains every picture and the authored audio through 
     await importTailMovie(dir, { ...candidate, movie: reordered }, { runtime, onVerifiedAudioTail() { proof = true; } });
     assert.equal(proof, true);
   });
-  for (const gap of ['videoGap', 'audioGap']) await t.test(gap + ' leaves uncovered source time', async () => {
+  for (const gap of ['videoGap', 'displacedDTS', 'audioGap']) await t.test(gap + ' leaves uncovered source time', async () => {
     const broken = makeTailMovie(dir, { short: true, [gap]: true });
     await assert.rejects(importTailMovie(dir, broken, { runtime, onVerifiedAudioTail: assert.fail }), { code: 'missing-tracks' });
   });

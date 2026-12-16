@@ -84,6 +84,31 @@ function completeRangeSize(range) {
   return Number.isSafeInteger(size) && Number(fields[1]) === size - 1 ? size : null;
 }
 
+function pictureCoverage(decode, presentation, duration) {
+  if (!Number.isSafeInteger(duration) || duration <= 0) return false;
+  // MOV stores time-to-sample deltas in decode order. FFprobe 5.1 can
+  // report their average as packet.duration; read the actual table clock.
+  const widths = decode.map((dts, i) => (decode[i + 1] ?? decode[0] + duration) - dts);
+  if (widths.some(ticks => ticks <= 0)) return false;
+  const widthAt = new Map(presentation.map((pts, i) => [pts, widths[i]]));
+  const order = [...presentation].sort((a, b) => a - b);
+  if (order[0] !== 0 || widthAt.size !== order.length) return false;
+  const displayed = order.map((pts, i) => (order[i + 1] ?? duration) - pts);
+  if (displayed.every((ticks, i) => ticks === widthAt.get(order[i]))) return true;
+
+  // B-frame decode can assign the next display slot to an earlier packet.
+  // Prove the shared, ordered clock after decoder preroll. Once DTS runs
+  // out, each remaining picture must cover its own final display interval.
+  const first = decode.indexOf(0);
+  if (first <= 0 || presentation.every((pts, i) => pts === order[i])) return false;
+  const last = decode.length - first - 1;
+  if (!order.every((pts, i) => (i > last || pts === decode[first + i]) &&
+      (i < last || displayed[i] === widthAt.get(pts)))) return false;
+  widths.sort((a, b) => a - b);
+  displayed.sort((a, b) => a - b);
+  return widths.every((ticks, i) => ticks === displayed[i]);
+}
+
 async function probePreparedSource(path, duration, signal, { ffprobe = 'ffprobe', env, legacy = false } = {}) {
   const { stdout, stderr } = await run(ffprobe, [
     '-v', 'error', '-protocol_whitelist', 'file', ...(legacy ? ['-count_packets'] : []),
@@ -324,17 +349,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
       presentation.push(pts);
     }
     if (!decode.length || decode.length !== Number(video.nb_frames) || audioPackets !== Number(audio.nb_frames)) return false;
-    presentation.sort((a, b) => a - b);
-    if (presentation[0] !== 0 || !Number.isSafeInteger(video.duration_ts)) return false;
-    // MOV's decode-time table assigns intervals in decode order. B-frames
-    // reorder those intervals for display. FFprobe 5.1 can report the average
-    // packet duration here, so use successive DTS and the declared track span.
-    function intervals(times) {
-      const end = times[0] + video.duration_ts;
-      return times.map((pts, i) => (times[i + 1] ?? end) - pts).sort((a, b) => a - b);
-    }
-    const authored = intervals(decode), displayed = intervals(presentation);
-    if (!authored.every((ticks, i) => ticks > 0 && displayed[i] === ticks)) return false;
+    if (!pictureCoverage(decode, presentation, video.duration_ts)) return false;
     const pcm = await run(ffprobe, ['-v', 'error', '-threads', '1', ...input(movie), '-select_streams', 'a:0',
       '-show_frames', '-show_entries', 'frame=pts,nb_samples', '-of', 'csv=p=0'],
     { env, signal, timeout: 300_000, maxBuffer: 32 * 1024 * 1024 });
