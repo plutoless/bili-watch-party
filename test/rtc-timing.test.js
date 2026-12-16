@@ -1121,40 +1121,49 @@ test('a delayed renewal receipt preserves playback and can confirm only its orig
   assert.ok(pub.bind('guest', () => true).audience.token);
 });
 
-test('a hidden confirmed seat withdraws Ready, waits across the cutoff and returns to a fresh opening', async t => {
-  const r = await receivingRoom(t);
-  const host = r.observe('host'), guest = r.observe('guest');
-  const visibility = (action, sequence) => r.room.command('host', 'host-seat', {
-    action, revision: host.revision, sequence,
+for (const returnsBeforeCutoff of [true, false]) {
+  test('a hidden Ready seat returns ' + (returnsBeforeCutoff ? 'before' : 'after') + ' the cutoff', async t => {
+    const r = await receivingRoom(t);
+    const host = r.observe('host'), guest = r.observe('guest');
+    const visibility = (action, sequence) => r.room.command('host', 'host-seat', {
+      action, revision: host.revision, sequence,
+    });
+    assert.equal(r.report('host', host, 'ready'), true);
+    assert.equal(visibility('hidden', 1), true);
+    assert.equal(r.report('host', host, 'ready'), false);
+    assert.equal(r.report('guest', guest, 'ready'), true);
+    assert.deepEqual(r.observe('guest').hiddenSeats, ['host']);
+    const [first] = r.publications;
+    if (returnsBeforeCutoff) {
+      r.advanceTo(first.cutoff - 1);
+      assert.equal(visibility('visible', 2), true);
+      assert.equal(r.report('host', host, 'ready'), false);
+    }
+    r.advanceTo(first.cutoff);
+    r.fireDeadline();
+    await turn();
+    if (!returnsBeforeCutoff) {
+      assert.equal(r.observe('guest').phase, 'waiting');
+      assert.equal(r.publications.length, 1);
+    }
+    assert.deepEqual(r.observe('host').seats, { host: 'confirmed', guest: 'confirmed' });
+    assert.equal(first.retired, 1);
+    assert.equal(first.writes, 0);
+    assert.equal(visibility('visible', 2), true);
+    assert.equal(visibility('hidden', 1), false);
+    r.observe('host');
+    await turn();
+    const fresh = r.observe('host');
+    assert.notEqual(fresh.publication, host.publication);
+    assert.equal(r.report('host', host, 'ready'), false);
+    assert.equal(r.report('guest', r.observe('guest'), 'ready'), true);
+    assert.equal(r.publications[1].writes, 0);
+    assert.equal(r.room.command('host', 'host-seat', { action: 'ready', revision: fresh.revision,
+      publication: fresh.publication, proof: fresh.receiver.proof, sequence: 3 }), true);
+    await turn();
+    assert.equal(r.publications[1].writes, 1);
   });
-  assert.equal(r.report('host', host, 'ready'), true);
-  assert.equal(visibility('hidden', 1), true);
-  assert.equal(r.report('host', host, 'ready'), false);
-  assert.equal(r.report('guest', guest, 'ready'), true);
-  assert.deepEqual(r.observe('guest').hiddenSeats, ['host']);
-  const [first] = r.publications;
-  r.advanceTo(first.cutoff);
-  r.fireDeadline();
-  await turn();
-  assert.equal(r.observe('guest').phase, 'waiting');
-  assert.deepEqual(r.observe('host').seats, { host: 'confirmed', guest: 'confirmed' });
-  assert.equal(r.publications.length, 1);
-  assert.equal(first.retired, 1);
-  assert.equal(first.writes, 0);
-  assert.equal(visibility('visible', 2), true);
-  assert.equal(visibility('hidden', 1), false);
-  r.observe('host');
-  await turn();
-  const fresh = r.observe('host');
-  assert.notEqual(fresh.publication, host.publication);
-  assert.equal(r.report('host', host, 'ready'), false);
-  assert.equal(r.report('guest', r.observe('guest'), 'ready'), true);
-  assert.equal(r.publications[1].writes, 0);
-  assert.equal(r.room.command('host', 'host-seat', { action: 'ready', revision: fresh.revision,
-    publication: fresh.publication, proof: fresh.receiver.proof, sequence: 3 }), true);
-  await turn();
-  assert.equal(r.publications[1].writes, 1);
-});
+}
 
 test('two current receivers waiting on media can roll over once without extending a grant', async t => {
   const r = await receivingRoom(t);
@@ -1171,3 +1180,41 @@ test('two current receivers waiting on media can roll over once without extendin
   }
   assert.equal(r.publications.length, 2);
 });
+
+test('a visible report arriving ahead of its hidden report still withdraws the old Ready', async t => {
+  const r = await receivingRoom(t);
+  const host = r.observe('host'), guest = r.observe('guest');
+  assert.equal(r.report('host', host, 'ready'), true);
+  const visibility = (action, sequence) => r.room.command('host', 'host-seat', {
+    action, sequence, revision: host.revision,
+  });
+  assert.equal(visibility('visible', 2), true);
+  assert.equal(visibility('hidden', 1), false);
+  assert.equal(r.report('guest', guest, 'ready'), true);
+  await turn();
+  assert.equal(r.publications[0].writes, 0);
+  assert.equal(r.observe('host').seats.host, 'confirmed');
+  assert.equal(r.room.command('host', 'host-seat', { action: 'ready', revision: host.revision,
+    publication: host.publication, proof: host.receiver.proof, sequence: 3 }), true);
+  await turn();
+  assert.equal(r.publications[0].writes, 1);
+});
+
+for (const action of ['hidden', 'media-pending']) {
+  test(action + ' arriving before dispatch fences both Ready reports and the pending write', async t => {
+    const r = await receivingRoom(t);
+    const host = r.observe('host'), guest = r.observe('guest');
+    const first = r.publications[0];
+    first.beforeWrite = Promise.withResolvers();
+    assert.equal(r.report('host', host, 'ready'), true);
+    assert.equal(r.report('guest', guest, 'ready'), true);
+    await turn();
+    assert.equal(r.room.command('host', 'host-seat', { action, sequence: 1, revision: host.revision,
+      publication: host.publication, proof: host.receiver.proof }), true);
+    first.beforeWrite.resolve();
+    await turn();
+    assert.equal(first.writes, 0);
+    assert.equal(r.report('guest', guest, 'ready'), false);
+    assert.equal(first.retired, 1);
+  });
+}

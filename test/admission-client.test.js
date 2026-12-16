@@ -734,13 +734,17 @@ test('a returning Room page renders the current cause, measurements and role-spe
 
 test('a tab switch while authorizing withdraws readiness and requires a new visible frame on return', async t => {
   const attempts = [];
+  let onLoss;
   let detaches = 0;
   const page = roomPage({ createRtcReceiver: () => ({
     canAttach: () => true,
-    attach: () => ({ tracksReady: Promise.resolve(), tracksPresent: () => true,
-      authorize() { const p = Promise.withResolvers(); attempts.push(p); return p.promise; },
-      detach() { detaches++; },
-    }),
+    attach(options) {
+      onLoss = options.onLoss;
+      return { tracksReady: Promise.resolve(), tracksPresent: () => true,
+        authorize() { const p = Promise.withResolvers(); attempts.push(p); return p.promise; },
+        detach() { detaches++; },
+      };
+    },
   }) });
   t.after(page.dispose);
   const scope = { roomId: 'synthetic', attempt: 1, epoch: randomUUID(), version: 0, generation: randomUUID() };
@@ -765,4 +769,51 @@ test('a tab switch while authorizing withdraws readiness and requires a new visi
   await page.tick();
   assert.equal(action(3), 'ready');
   assert.equal(detaches, 0);
+  await page.reply(3, room);
+  onLoss();
+  page.visibility(true);
+  assert.equal(action(4), 'hidden');
+  await page.reply(4, room);
+  await page.tick();
+  assert.equal(action(5), 'lost');
+  assert.equal(detaches, 1);
+});
+
+test('a playback permission prompt waits for a reconnecting receiver before allowing retry', async t => {
+  let live = true;
+  let interrupt;
+  let detaches = 0;
+  const page = roomPage({ createRtcReceiver: () => ({
+    canAttach: () => true,
+    attach({ onInterruption }) {
+      interrupt = onInterruption;
+      return { tracksReady: Promise.resolve(), tracksPresent: () => live,
+        async authorize({ gesture }) {
+          if (!live) throw new Error('Tracks unavailable');
+          if (!gesture) throw new DOMException('Allow playback', 'NotAllowedError');
+        },
+        detach() { detaches++; },
+      };
+    },
+  }) });
+  t.after(page.dispose);
+  const scope = { roomId: 'synthetic', attempt: 1, epoch: randomUUID(), version: 0, generation: randomUUID() };
+  const room = { id: scope.roomId, role: 'host', status: 'ready', attempt: 1, binding: randomUUID(),
+    presence: { host: true, guest: true }, playback: { phase: 'receiving', revision: scope.epoch,
+      publication: scope.generation, seats: { host: 'confirmed', guest: 'ready' },
+      receiver: { scope, proof: randomUUID() } } };
+  await page.reply(0, room);
+  assert.equal(page.view.actions.allow, 'enabled');
+  live = false;
+  interrupt();
+  assert.equal(page.view.actions.allow, 'disabled');
+  page.act('allow');
+  assert.equal(detaches, 0);
+  live = true;
+  await page.reply(1, room);
+  assert.equal(page.view.actions.allow, 'enabled');
+  page.act('allow');
+  await turn();
+  await page.tick();
+  assert.equal(JSON.parse(page.requests[2].options.body).action, 'ready');
 });

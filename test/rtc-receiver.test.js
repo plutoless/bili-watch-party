@@ -393,3 +393,25 @@ test('opening can receive the second track at 4.6 seconds', async t => {
   assert.equal(await ready, binding.proof);
   assert.equal(r.losses(), 0);
 });
+
+for (const loss of ['reconnect timeout', 'disconnected', 'expired']) {
+  test('released receiver leaves once on ' + loss, async t => {
+    const r = await selectedReceiver(t, () => false);
+    await attachPublishedPair(r);
+    if (loss === 'reconnect timeout') {
+      t.mock.timers.enable({ apis: ['setTimeout'] });
+      r.sdk.connectionState = 'RECONNECTING';
+      r.emit('connection-state-change', 'RECONNECTING');
+      t.mock.timers.tick(7999);
+      assert.equal(r.losses(), 0);
+      t.mock.timers.tick(1);
+    } else if (loss === 'disconnected') {
+      r.sdk.connectionState = 'DISCONNECTED';
+      r.emit('connection-state-change', 'DISCONNECTED');
+    } else r.emit('token-privilege-did-expire');
+    await setImmediate();
+    assert.equal(r.attachment.tracksPresent(), false);
+    assert.equal(r.losses(), 1);
+    assert.equal(r.closes(), 1);
+  });
+}

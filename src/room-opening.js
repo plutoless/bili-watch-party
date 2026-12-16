@@ -44,6 +44,12 @@ export function createRoomOpening(id, {
   let closed = false;
   const released = () => phase === 'playing' || phase === 'paused';
 
+  function nextRevision() {
+    revision = randomUUID();
+    visibility = {};
+    rolledOver = false;
+  }
+
   function controls(opening) {
     // RTC Media opts a specific Publication in only when it owns both a
     // dispatch/receipt interface and a qualified natural completion receipt.
@@ -70,7 +76,7 @@ export function createRoomOpening(id, {
     const deadline = emptySince() + emptyRoomMs;
     if (!Number.isFinite(deadline)) return;
     if (monotonic() >= deadline) {
-      revision = randomUUID();
+      nextRevision();
       seats = {};
       retireOpening(undefined, true);
     } else if (emptyTimer?.deadline !== deadline) {
@@ -110,9 +116,7 @@ export function createRoomOpening(id, {
 
   function reset(reason) {
     seats = {};
-    visibility = {};
-    rolledOver = false;
-    revision = randomUUID();
+    nextRevision();
     resuming = false;
     retireOpening(reason);
   }
@@ -213,10 +217,8 @@ export function createRoomOpening(id, {
     const obsolete = roles.filter(role => seats[role] && !seatCurrent(role, seats[role]));
     if (current?.attempt !== attempt || obsolete.length) {
       if (active?.resume && active.dispatched) return terminate('failed');
-      visibility = {};
-      rolledOver = false;
       for (const role of obsolete) delete seats[role];
-      revision = randomUUID();
+      nextRevision();
       attempt = current?.attempt;
       retireOpening(obsolete.length ? 'seat-changed' : undefined);
     } else if (phase !== 'waiting' && current?.status !== 'ready') {
@@ -455,7 +457,7 @@ export function createRoomOpening(id, {
         if (!canResume(role, ownsSeat, parkedPhase)) return false;
         error = undefined;
         resuming = true;
-        revision = randomUUID();
+        nextRevision();
         seats = { host: binding };
         prepare();
         return true;
@@ -482,9 +484,12 @@ export function createRoomOpening(id, {
         if (seats[role] !== binding || active?.dispatched || !Number.isSafeInteger(sequence) ||
             sequence <= 0 || sequence < (visibility[role]?.sequence ?? 0)) return false;
         const hidden = action === 'hidden';
+        if (sequence === visibility[role]?.sequence) return hidden === visibility[role].hidden;
         visibility[role] = { sequence, hidden };
-        if (hidden && active?.receivers[role]) {
-          active.receivers[role].ready = false;
+        const slot = active?.receivers[role];
+        if (slot) {
+          slot.ready = false;
+          slot.pending = true;
           if (phase === 'releasing') retireOpening('window');
         }
         return true;

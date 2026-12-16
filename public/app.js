@@ -155,7 +155,12 @@ function startRoom(roomPresentation) {
     selected.lost = true;
     selected.connection?.detach();
     publishPairedRoom();
-    queueRtcReport(selected, reason === 'rtc-credentials-expired' ? 'audience-expired' : 'lost');
+    queueRtcReport(selected, rtcActive(rtcState) && reason === 'rtc-credentials-expired' ? 'audience-expired' : 'lost');
+  }
+
+  function invalidateAuthorization(selected) {
+    selected.authorized = false;
+    selected.authorizing = undefined;
   }
 
   async function authorizeRtc(selected, gesture) {
@@ -222,8 +227,7 @@ function startRoom(roomPresentation) {
           onRenewal: ok => queueRtcReport(selected, ok ? 'audience-renewed' : 'audience-renewal-failed'),
           onInterruption() {
             if (rtcSelection !== selected || selected.lost) return;
-            selected.authorizing = undefined;
-            selected.authorized = false;
+            invalidateAuthorization(selected);
             if (!rtcActive(rtcState)) {
               queueRtcReport(selected, 'media-pending');
               if (!pendingRoomAction) void refreshRoom();
@@ -258,11 +262,10 @@ function startRoom(roomPresentation) {
     if (hidden === lastHidden) return;
     lastHidden = hidden;
     if (rtcSelection) {
-      rtcSelection.authorized = false;
-      rtcSelection.authorizing = undefined;
+      invalidateAuthorization(rtcSelection);
       rtcSelection.connection?.setOpeningHidden?.(hidden);
     }
-    rtcReport = undefined;
+    if (!rtcSelection?.lost) rtcReport = undefined;
     visibilityReport = { action: hidden ? 'hidden' : 'visible', revision: rtcState.revision, sequence: ++sequence };
   }
 
@@ -308,7 +311,7 @@ function startRoom(roomPresentation) {
       : state.hiddenSeats?.includes(otherRole) ? '等待' + other + '返回观影页面。'
       : lastHidden ? '返回此页面后将继续准备开播。'
       : phase === 'releasing' ? '两端已就绪，正在开播…'
-      : rtcNeedsGesture ? '浏览器需要你允许播放。'
+      : needsGesture ? '浏览器需要你允许播放。'
       : local === 'idle' && peer !== 'idle' ? other + '已准备。' + (host ? '点开始一起看' : '点加入观看') +
         (Number.isFinite(state.savedPosition) ? '，从 ' + formatRoomTime(state.savedPosition) + ' 继续。' : '，两端就绪后一起开播。')
       : local === 'idle' ? (host ? '两端都准备好后，从片头一起播放。' : '点加入观看，等房主准备好后一起开播。')
@@ -326,7 +329,8 @@ function startRoom(roomPresentation) {
     if (canConfirm(room)) actions.confirm = availability();
     if (canResume(room)) actions.resume = availability();
     if (rtcNeedsGesture && state) {
-      actions.allow = rtcSelection?.tracksReady && !rtcSelection.lost && !rtcSelection.authorizing
+      actions.allow = rtcSelection?.tracksReady && !rtcSelection.lost && !rtcSelection.authorizing &&
+        !lastHidden && !visibilityReport && rtcSelection.connection.tracksPresent()
         ? 'enabled' : 'disabled';
     }
     if (room.role === 'host') {
