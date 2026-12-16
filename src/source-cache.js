@@ -75,13 +75,19 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     SELECT 1 FROM room_sources r JOIN paired_rooms room ON room.id = r.roomId
     LEFT JOIN paired_room_terminals t ON t.roomId = r.roomId
     LEFT JOIN parked_rooms p ON p.roomId = r.roomId
-    WHERE r.sourceId = ? AND (
+    WHERE r.sourceId = $sourceId AND (
       EXISTS (SELECT 1 FROM source_readers h WHERE h.roomId = r.roomId)
       OR t.outcome IN ('ending','end-unconfirmed')
-      OR (t.outcome IS NULL AND room.status != 'expired' AND (p.stoppedAt IS NULL OR p.stoppedAt > ?))
+      OR (t.outcome IS NULL AND room.status != 'expired'
+        AND ($reuseAt IS NULL OR room.firstPlaybackUntil IS NULL OR room.firstPlaybackUntil > $reuseAt)
+        AND (p.stoppedAt IS NULL OR p.stoppedAt > $parkedAfter))
     ) LIMIT 1`);
   const pending = db.prepare("SELECT 1 FROM paired_rooms WHERE bvid = ? AND part = ? AND status IN ('queued','downloading','preparing') LIMIT 1");
-  const needsFile = entry => Boolean(clients.get(entry.id, now() - resumeWindowMs));
+  // Cleanup respects recorded Room state through an in-flight sweep. New
+  // acquisitions also check the first-playback deadline between sweeps.
+  function needsFile(entry, reuseAt = null) {
+    return Boolean(clients.get({ sourceId: entry.id, reuseAt, parkedAfter: now() - resumeWindowMs }));
+  }
   const withinRetention = entry => entry.latestEnd !== null && now() < resumeDeadline(entry.latestEnd);
   const busy = entry => upgrades.has(entry.id) || restorations.has(entry.id) || [...acquisitions.values()].includes(entry.id) ||
     needsFile(entry) || pending.get(entry.bvid, entry.part);
@@ -222,7 +228,7 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
       if (withinRetention(current) || busy(entry)) return;
       // A fallback import can produce another generation of the same BV/part.
       // All its Rooms share the remote retention deadline.
-      if (candidates.all(entry.bvid, entry.part).some(needsFile)) return;
+      if (candidates.all(entry.bvid, entry.part).some(other => needsFile(other))) return;
       retiring.run(entry.id);
     }
     await store.remove(objectKey(entry), signal);
@@ -293,10 +299,27 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     upgrades.set(entry.id, job);
     return job;
   }
+  function reusableSources(room) {
+    const reuseAt = now();
+    return candidates.all(room.bvid, room.part).filter(entry => withinRetention(entry) || needsFile(entry, reuseAt));
+  }
+
+  function verifiedPath(entry) {
+    const path = mediaPath(entry.id);
+    const known = localIdentities.get(entry.id);
+    if (known && known === openingSourceIdentity(path)) return path;
+  }
+
+  async function findPreparedLocal(room, signal) {
+    for (const entry of reusableSources(room)) {
+      signal.throwIfAborted();
+      if (entry.prepared && entry.digest && await localMatch(entry, signal).catch(() => false)) return entry;
+    }
+  }
+
   async function find(room, signal, { skipped, recordFailure } = {}) {
-    const reusable = candidates.all(room.bvid, room.part).filter(entry =>
-      entry.id !== skipped && (skipped === undefined || entry.duration === room.duration) &&
-      (withinRetention(entry) || needsFile(entry)));
+    const reusable = reusableSources(room).filter(entry =>
+      entry.id !== skipped && (skipped === undefined || entry.duration === room.duration));
     const tried = new Set();
     for (const acquire of [entry => localMatch(entry, signal), restore]) {
       for (const entry of reusable) {
@@ -324,9 +347,10 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
       if (stop.signal.aborted || !ref) return;
       const entry = get.get(ref.sourceId);
       if (entry.deleting) return;
-      const path = mediaPath(entry.id);
-      const known = localIdentities.get(entry.id);
-      if ((entry.prepared || !prepareCached) && known && known === openingSourceIdentity(path)) return path;
+      if (entry.prepared || !prepareCached) {
+        const path = verifiedPath(entry);
+        if (path) return path;
+      }
       const acquisition = (async () => {
         let failure;
         function recordFailure(error) {
@@ -351,6 +375,8 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     viewingEnded: (id, at) => ended.run(at, at, id),
     hold(id) { const token = randomUUID(); hold.run(token, id); return token; },
     release: (id, token) => release.run(token, id),
+    findPreparedLocal,
+    verifiedPath,
     find,
     install,
     attach: (roomId, entry) => attach.run(roomId, entry.id),

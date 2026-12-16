@@ -34,7 +34,7 @@ async function fixture(t, { localOnly = false, prepareCached, media = part => 'p
     const importVideo = async ({ source, output, update }) => {
       imports++;
       update({ title: 'Part ' + source.part });
-      await writeFile(output, media(source.part));
+      await writeFile(output, await media(source.part));
       return 30;
     };
     importVideo.prepareCached = prepareCached;
@@ -60,6 +60,90 @@ async function fixture(t, { localOnly = false, prepareCached, media = part => 'p
       start();
     },
   };
+}
+
+function holdPartTwo() {
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  return {
+    entered: entered.promise, release: release.resolve,
+    async media(part) {
+      if (part === 2) {
+        entered.resolve();
+        await release.promise;
+      }
+      return 'prepared part ' + part;
+    },
+  };
+}
+
+test('prepared P1 Rooms become ready while an unrelated P2 import is blocked', async t => {
+  const p2Import = holdPartTwo();
+  const f = await fixture(t, { localOnly: true, media: p2Import.media });
+  const first = f.submit();
+  const path = await f.ready(first);
+  await f.restart();
+  const p2 = f.submit({ ...video, part: 2 });
+  await p2Import.entered;
+  try {
+    const a = f.submit(), b = f.submit();
+    assert.deepEqual(await Promise.all([f.ready(a), f.ready(b)]), [path, path]);
+    assert.equal(f.rooms.getPaired(p2).status, 'downloading');
+    assert.equal(f.imports, 2);
+    f.rooms.savePairedTerminal(a, 'ended');
+    assert.equal(f.rooms.getPaired(b).playbackTerminal, undefined);
+    assert.equal((await f.rooms.pairedSource(b, 1)).path, path);
+  } finally { p2Import.release(); }
+  assert.notEqual(await f.ready(p2), path);
+  assert.equal(f.rooms.getPaired(p2).title, 'Part 2');
+  assert.equal(f.imports, 2);
+});
+
+for (const condition of ['missing', 'damaged', 'remote-only', 'legacy', 'expired']) {
+  test(`P1 (${condition}) waits for the import worker while prepared P3 is reused`, async t => {
+    const p2Import = holdPartTwo();
+    let conversions = 0;
+    const f = await fixture(t, {
+      localOnly: condition !== 'remote-only', media: p2Import.media,
+      prepareCached() { conversions++; return { reuse: true }; },
+    });
+    const original = await f.ready(f.submit());
+    f.setTime(monday + day / 2);
+    const part3 = { ...video, part: 3 };
+    const sentinel = await f.ready(f.submit(part3));
+    await f.rooms.cleanSources();
+    if (condition === 'legacy') {
+      await f.restart(() => {
+        const db = new DatabaseSync(join(f.root, 'rooms.sqlite'));
+        try { db.exec('UPDATE private_sources SET prepared = 0 WHERE part = 1'); }
+        finally { db.close(); }
+      });
+    } else if (condition === 'damaged') {
+      await writeFile(original, 'damaged! part 1');
+    } else if (condition !== 'expired') {
+      await rm(original);
+    }
+
+    const p2 = f.submit({ ...video, part: 2 });
+    await p2Import.entered;
+    if (condition === 'expired') f.setTime(monday + day);
+    const remoteReads = f.gets.length;
+    const a = f.submit(), b = f.submit();
+    try {
+      assert.equal(await f.ready(f.submit(part3)), sentinel);
+      assert.equal(f.rooms.getPaired(p2).status, 'downloading');
+      for (const id of [a, b]) assert.equal(f.rooms.getPaired(id).status, 'queued');
+      assert.equal(f.imports, 3);
+      assert.equal(f.gets.length, remoteReads);
+      assert.equal(conversions, 0);
+    } finally { p2Import.release(); }
+
+    const restored = await f.ready(a);
+    assert.equal(await f.ready(b), restored);
+    assert.equal(await readFile(restored, 'utf8'), 'prepared part 1');
+    assert.equal(f.imports, ['missing', 'damaged', 'expired'].includes(condition) ? 4 : 3);
+    assert.equal(conversions, condition === 'legacy' ? 1 : 0);
+    assert.equal(f.rooms.getPaired(p2).title, 'Part 2');
+  });
 }
 
 async function sharedRooms(t) {
