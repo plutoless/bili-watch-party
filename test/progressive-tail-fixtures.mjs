@@ -14,7 +14,7 @@ export function makeTailMovie(dir, { short = false, audioGap = false, audioStep 
   const step = '+if(eq(N\\,40)\\,8\\,0)';
   ffmpeg(['-i', picture, '-f', 'lavfi', '-i', 'sine=r=44100:d=' + sound, '-map', '0:v', '-map', '1:a',
     '-c:v', 'copy', '-bsf:v', 'setts=pts=PTS' + step + ':dts=DTS' + (displacedDTS ? '-if(eq(N\\,30)\\,8\\,0)' : videoGap ? '' : step), '-video_track_timescale', '1000',
-    '-c:a', 'aac', '-aac_pns', '0', ...(audioStep ? ['-bsf:a', 'setts=ts=PTS+3*between(N\\,8\\,30)'] : []), ...(audioGap ? ['-af', "aselect='not(eq(n,80))'"] : []),
+    '-c:a', 'aac', '-aac_pns', '0', ...(audioStep ? ['-bsf:a', 'setts=ts=PTS+3*between(N\\,8\\,30)'] : []), ...(audioGap ? ['-bsf:a', 'noise=drop=eq(n\\,80)'] : []),
     '-movflags', '+faststart+use_metadata_tags', '-metadata', 'bili_verified_audio_tail=1', movie]);
   return { movie, sound, listedMs: short ? Math.round(sound * 1000) : 62000 };
 }

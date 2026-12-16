@@ -83,6 +83,13 @@ test('a complete public P2 retains every picture and the authored audio through 
   });
   for (const gap of ['videoGap', 'displacedDTS', 'audioGap']) await t.test(gap + ' leaves uncovered source time', async () => {
     const broken = makeTailMovie(dir, { short: true, [gap]: true });
+    if (gap === 'audioGap') {
+      const rows = execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'a:0', '-show_frames',
+        '-show_entries', 'frame=pts,nb_samples', '-of', 'csv=p=0', broken.movie], { encoding: 'utf8' })
+        .trim().split('\n').map(line => line.split(',').map(Number));
+      assert.ok(rows.some(([pts], i) => i && pts - rows[i - 1][0] - rows[i - 1][1] >= 1024),
+        'one encoded AAC access unit is genuinely absent');
+    }
     await assert.rejects(importTailMovie(dir, broken, { runtime, onVerifiedAudioTail: assert.fail }), { code: 'missing-tracks' });
   });
   await t.test('bounded AAC timestamp steps retain the actual samples', async () => {
