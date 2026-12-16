@@ -26,6 +26,7 @@ const playbackReceiptManifests = new Set([
   '5fbf4e31ac6d9e57511ba8daf7bedd327a8f9631b531bd7ba91acd2dc4322437',
   'b424c6850e3367483b3c2915d5d5c3a115a1b20ccdb2e63a851e387990a23975',
   '212318366773d69ff4fd33baaeaa49450f639d5c7f6b5958c30e335c72d18cab',
+  'eaf9223068a1cfd387626412acae617a745d1ac773fe406faee02088850bfe6b',
 ]);
 const required = ['profile.mjs', 'clock-binding.node', 'reader', 'publisher'];
 const immutable = stat => (stat.mode & 0o222) === 0;
