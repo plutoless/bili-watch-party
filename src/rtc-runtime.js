@@ -19,7 +19,7 @@ const hash = /^[0-9a-f]{64}$/;
 const bundleDirectory = '/opt/bili-rtc';
 const manifestName = 'runtime.json';
 const nativeVideoManifest = 'a2100950f9f0b365332581d31ed6518a9df853316b7896043a0052da285cb451';
-const verifiedTailManifest = 'baf76ba7ae0472d2774491f865d15b1236057b0d15c6c223017626c3846316df';
+const verifiedTailManifest = 'f3ba91f88e9a8da369eda8deac66791522562e1b6da2921632f31f7d5a00c4a2';
 const direct25FpsManifests = new Set([
   nativeVideoManifest, verifiedTailManifest,
   'eaf9223068a1cfd387626412acae617a745d1ac773fe406faee02088850bfe6b',

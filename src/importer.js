@@ -310,12 +310,13 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
   async function completeProgressiveTail(movie, video, audio, signal) {
     if (!await directVideo(video, movie, signal)) return false;
     const probe = await run(ffprobe, ['-v', 'error', ...input(movie), '-show_packets', '-show_entries',
-      'packet=stream_index,pts,dts', '-of', 'csv=p=0'], { env, signal, timeout: 120_000, maxBuffer: 48 * 1024 * 1024 });
+      'packet=stream_index,pts,dts', '-of', 'csv=p=1'], { env, signal, timeout: 120_000, maxBuffer: 48 * 1024 * 1024 });
     if (probe.stderr) return false;
     const decode = [], presentation = [];
     let audioPackets = 0;
     for (const line of probe.stdout.trim().split('\n')) {
-      const [index, pts, dts] = line.split(',').map(Number);
+      if (!line.startsWith('packet,')) continue;
+      const [index, pts, dts] = line.slice(7).split(',').map(Number);
       if (index === audio.index && Number.isSafeInteger(pts) && Number.isSafeInteger(dts)) audioPackets++;
       if (index !== video.index) continue;
       if (!Number.isSafeInteger(pts) || !Number.isSafeInteger(dts)) return false;
