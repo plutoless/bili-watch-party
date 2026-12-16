@@ -299,21 +299,22 @@ func (n *neutralAuthority) emit(o *preparedNativeConnection, calls sdkCalls) (re
 	if n.raw != nil {
 		warmupEnd = start + neutralReadinessLimit
 	}
-	due := start
+	nextAudioDue := start
 	for i := uint64(0); i < 5; i++ {
-		if failure := n.wait(o, due); failure != "" {
+		if failure := n.wait(o, nextAudioDue); failure != "" {
 			return n.pacingExit(o, "warmup", "audio", failure)
 		}
-		if _, reason = n.send(o, silence, calls.audio, due, warmupEnd, "warmup", "audio"); reason != "" {
+		if _, reason = n.send(o, silence, calls.audio, nextAudioDue, warmupEnd, "warmup", "audio"); reason != "" {
 			return reason
 		}
 		if n.raw != nil {
 			n.mu.Lock()
-			due = n.lastNS
+			nextAudioDue = n.lastNS
 			n.mu.Unlock()
 		}
-		due += neutralPCMPeriod
+		nextAudioDue += neutralPCMPeriod
 	}
+	nextVideoDue := start
 	if !videoAccepted {
 		due := start + uint64(time.Second)/fps
 		if failure := n.wait(o, due); failure != "" {
@@ -325,12 +326,21 @@ func (n *neutralAuthority) emit(o *preparedNativeConnection, calls sdkCalls) (re
 			}
 			return reason
 		}
+		if n.raw != nil {
+			n.mu.Lock()
+			nextVideoDue = n.lastNS + uint64(time.Second)/fps
+			n.mu.Unlock()
+		}
 	}
 	if failure := n.wait(o, start+60_000_000); failure != "" {
 		return n.pacingExit(o, "warmup", "none", failure)
 	}
-	now, valid := n.sample()
-	if !valid || now < start || now >= start+neutralReadinessLimit {
+	readinessTime := func() (uint64, bool) {
+		now, valid := n.sample()
+		return now, valid && now >= start && now < start+neutralReadinessLimit
+	}
+	now, valid := readinessTime()
+	if !valid {
 		return "neutral-readiness"
 	}
 	callback := time.NewTimer(time.Duration(start + neutralReadinessLimit - now))
@@ -344,8 +354,8 @@ func (n *neutralAuthority) emit(o *preparedNativeConnection, calls sdkCalls) (re
 	case <-callback.C:
 		return "neutral-readiness"
 	}
-	now, valid = n.sample()
-	if !valid || now < start || now >= start+neutralReadinessLimit {
+	now, valid = readinessTime()
+	if !valid {
 		return "neutral-readiness"
 	}
 	n.mu.Lock()
@@ -355,8 +365,11 @@ func (n *neutralAuthority) emit(o *preparedNativeConnection, calls sdkCalls) (re
 	videoSlot := (now-start)*fps/uint64(time.Second) + 1
 	audioSlot := (now-start)/neutralPCMPeriod + 1
 	if n.raw != nil {
-		// A delayed last warmup block still needs its full 10 ms.
-		audioSlot = max(audioSlot, (due-start+neutralPCMPeriod-1)/neutralPCMPeriod)
+		// Leave a full period after each actual warmup send. A retry can
+		// land less than a millisecond before the next video grid slot.
+		second := uint64(time.Second)
+		videoSlot = max(videoSlot, ((nextVideoDue-start)*fps+second-1)/second)
+		audioSlot = max(audioSlot, (nextAudioDue-start+neutralPCMPeriod-1)/neutralPCMPeriod)
 	}
 	for index := 0; ; {
 		videoDue := start + videoSlot*uint64(time.Second)/fps
