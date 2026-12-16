@@ -34,7 +34,7 @@ async function requestHeaders(path, body, headers) {
       credentials: 'omit',
       headers,
       // A sent Pause must survive full-document Room navigation.
-      keepalive: body?.action === 'pause',
+      keepalive: ['pause', 'hidden'].includes(body?.action),
       ...(body !== undefined && {
         method: 'POST', body: JSON.stringify(body),
       }),
@@ -98,6 +98,9 @@ function startRoom(roomPresentation) {
   let rtcSelection;
   let rtcNeedsGesture = false;
   let rtcReport;
+  let visibilityReport;
+  let lastHidden = false;
+  let sequence = 0;
   let pairedRoom;
   let terminalRoom;
   let roomViewError;
@@ -108,7 +111,8 @@ function startRoom(roomPresentation) {
   const request = async (path, body) => readResponse(await requestHeaders(path, body, headers));
 
   function pairedTerminal(state, room) {
-    rtcState = undefined;
+    rtcState = visibilityReport = undefined;
+    lastHidden = false;
     rtcNeedsGesture = false;
     detachRtc();
     const role = room?.role ?? pairedRoom?.role ?? terminalRoom?.role;
@@ -139,9 +143,10 @@ function startRoom(roomPresentation) {
   }
 
   function queueRtcReport(selected, action) {
-    if (rtcSelection !== selected || (rtcActive(rtcState) && ['ready', 'permission-pending'].includes(action))) return;
+    if (rtcSelection !== selected || (rtcActive(rtcState) && ['ready', 'media-pending', 'permission-pending'].includes(action))) return;
     const { scope, proof } = selected.receiver;
-    rtcReport = { action, revision: rtcState.revision, publication: scope.generation, proof };
+    rtcReport = { action, revision: rtcState.revision, publication: scope.generation, proof,
+      ...(!rtcActive(rtcState) && { sequence: ++sequence }) };
     if (!pendingRoomAction) scheduleRoomPoll();
   }
 
@@ -150,28 +155,33 @@ function startRoom(roomPresentation) {
     selected.lost = true;
     selected.connection?.detach();
     publishPairedRoom();
-    queueRtcReport(selected, reason === 'rtc-credentials-expired' ? 'audience-expired' : 'lost');
+    queueRtcReport(selected, rtcActive(rtcState) && reason === 'rtc-credentials-expired' ? 'audience-expired' : 'lost');
+  }
+
+  function invalidateAuthorization(selected) {
+    selected.authorized = false;
+    selected.authorizing = undefined;
   }
 
   async function authorizeRtc(selected, gesture) {
-    if (!selected?.connection || selected.authorizing || selected.lost) return;
-    selected.authorizing = true;
+    if (!selected?.connection || selected.authorizing || selected.lost || (!rtcActive(rtcState) && document.hidden)) return;
+    const attempt = selected.authorizing = {};
     publishPairedRoom();
     try {
-      await selected.connection.authorize({ gesture });
-      if (rtcSelection !== selected || selected.lost) return;
+      await selected.connection.authorize({ gesture, current: () => selected.authorizing === attempt });
+      if (rtcSelection !== selected || selected.authorizing !== attempt || selected.lost) return;
       rtcNeedsGesture = false;
       selected.authorized = true;
       queueRtcReport(selected, rtcActive(rtcState) && rtcState.audienceFailures?.includes(pairedRoom?.role) ?
         'audience-renewed' : 'ready');
     } catch (error) {
-      if (rtcSelection !== selected || selected.lost) return;
+      if (rtcSelection !== selected || selected.authorizing !== attempt || selected.lost) return;
       if (error.name === 'NotAllowedError' && selected.connection.tracksPresent()) {
         rtcNeedsGesture = true;
         queueRtcReport(selected, 'permission-pending');
       } else rtcLost(selected);
     } finally {
-      selected.authorizing = false;
+      if (selected.authorizing === attempt) selected.authorizing = undefined;
       if (rtcSelection === selected) publishPairedRoom();
     }
   }
@@ -179,6 +189,10 @@ function startRoom(roomPresentation) {
   function renderRtc(room) {
     const state = room.playback;
     const live = rtcActive(state);
+    if (live || state?.revision !== rtcState?.revision) {
+      visibilityReport = undefined;
+      lastHidden = false;
+    }
     if (!state || state.seats[room.role] === 'idle' || state.unsupportedSource) rtcNeedsGesture = false;
     if (!state || state.revision !== rtcState?.revision || state.publication !== rtcState?.publication ||
         live && (!state.receiving || state.receiver && rtcSelection?.receiver.proof !== state.receiver.proof)) detachRtc();
@@ -194,6 +208,9 @@ function startRoom(roomPresentation) {
       if (rtcReceiver.canAttach()) attachRtc(receiver);
     }
 
+    updateVisibility();
+    recoverRtc();
+
     function attachRtc(receiver) {
       const selected = rtcSelection = { receiver };
       try {
@@ -208,20 +225,48 @@ function startRoom(roomPresentation) {
             return token;
           },
           onRenewal: ok => queueRtcReport(selected, ok ? 'audience-renewed' : 'audience-renewal-failed'),
+          onInterruption() {
+            if (rtcSelection !== selected || selected.lost) return;
+            invalidateAuthorization(selected);
+            if (!rtcActive(rtcState)) {
+              queueRtcReport(selected, 'media-pending');
+              if (!pendingRoomAction) void refreshRoom();
+            }
+            publishPairedRoom();
+          },
           onLoss: reason => rtcLost(selected, reason), opening: () => !rtcActive(rtcState), loadSdk: roomPresentation.loadSdk,
         });
+        queueRtcReport(selected, 'media-pending');
         void selected.connection.tracksReady.then(() => {
           if (rtcSelection !== selected || selected.lost) return;
           selected.tracksReady = true;
           publishPairedRoom();
-          if (!selected.connection.tracksPresent()) rtcLost(selected);
-          else if (rtcNeedsGesture) queueRtcReport(selected, 'permission-pending');
-          else void authorizeRtc(selected, false);
+          if (rtcNeedsGesture && selected.connection.tracksPresent()) queueRtcReport(selected, 'permission-pending');
+          else recoverRtc();
         }, () => rtcLost(selected));
       } catch {
         rtcLost(selected);
       }
     }
+  }
+
+  function recoverRtc() {
+    const selected = rtcSelection;
+    if (selected?.tracksReady && !selected.lost && !selected.authorized && !rtcNeedsGesture &&
+        !visibilityReport && selected.connection.tracksPresent()) void authorizeRtc(selected, false);
+  }
+
+  function updateVisibility() {
+    if (!rtcState || rtcActive(rtcState) || rtcState.seats[pairedRoom.role] === 'idle') return;
+    const hidden = Boolean(document.hidden);
+    if (hidden === lastHidden) return;
+    lastHidden = hidden;
+    if (rtcSelection) {
+      invalidateAuthorization(rtcSelection);
+      rtcSelection.connection?.setOpeningHidden?.(hidden);
+    }
+    if (!rtcSelection?.lost) rtcReport = undefined;
+    visibilityReport = { action: hidden ? 'hidden' : 'visible', revision: rtcState.revision, sequence: ++sequence };
   }
 
   function roomFeedback(room) {
@@ -248,7 +293,7 @@ function startRoom(roomPresentation) {
     }
     const local = seats[room.role];
     const peer = seats[otherRole];
-    const reconnecting = !rtcSelection?.tracksReady || rtcSelection.lost;
+    const reconnecting = !rtcSelection?.tracksReady || rtcSelection.lost || !rtcSelection.connection.tracksPresent();
     const needsGesture = rtcNeedsGesture && !reconnecting;
     return rtcActive(state) ? (needsGesture ? '浏览器需要你允许播放。'
       : reconnecting ? '正在重新连接…'
@@ -263,8 +308,10 @@ function startRoom(roomPresentation) {
       : failure === 'seat-changed' && local === 'idle' ? '席位已更换，请确认本端已准备好。'
       : failure === 'unavailable' ? '播放器暂时无法准备，请重试。'
       : room.status === 'failed' ? (room.error?.retryable ? host ? '可以重新导入这部视频。' : '等待房主重试导入。' : '请房主另选视频。')
+      : state.hiddenSeats?.includes(otherRole) ? '等待' + other + '返回观影页面。'
+      : lastHidden ? '返回此页面后将继续准备开播。'
       : phase === 'releasing' ? '两端已就绪，正在开播…'
-      : rtcNeedsGesture ? '浏览器需要你允许播放。'
+      : needsGesture ? '浏览器需要你允许播放。'
       : local === 'idle' && peer !== 'idle' ? other + '已准备。' + (host ? '点开始一起看' : '点加入观看') +
         (Number.isFinite(state.savedPosition) ? '，从 ' + formatRoomTime(state.savedPosition) + ' 继续。' : '，两端就绪后一起开播。')
       : local === 'idle' ? (host ? '两端都准备好后，从片头一起播放。' : '点加入观看，等房主准备好后一起开播。')
@@ -282,7 +329,8 @@ function startRoom(roomPresentation) {
     if (canConfirm(room)) actions.confirm = availability();
     if (canResume(room)) actions.resume = availability();
     if (rtcNeedsGesture && state) {
-      actions.allow = rtcSelection?.tracksReady && !rtcSelection.lost && !rtcSelection.authorizing
+      actions.allow = rtcSelection?.tracksReady && !rtcSelection.lost && !rtcSelection.authorizing &&
+        !lastHidden && !visibilityReport && rtcSelection.connection.tracksPresent()
         ? 'enabled' : 'disabled';
     }
     if (room.role === 'host') {
@@ -334,7 +382,7 @@ function startRoom(roomPresentation) {
   function scheduleRoomPoll() {
     if (suspended) return;
     const opening = ['preparing', 'receiving', 'releasing'].includes(rtcState?.phase);
-    schedulePoll(rtcReport && !rtcActive(rtcState) ? 0 : opening ? 200 : 1000);
+    schedulePoll((visibilityReport || rtcReport) && !rtcActive(rtcState) ? 0 : opening ? 200 : 1000);
   }
 
   async function refreshRoom(open = false, takeover = false) {
@@ -342,10 +390,11 @@ function startRoom(roomPresentation) {
     clearTimeout(pollTimer);
     const version = ++pollVersion;
     try {
-      const report = open ? undefined : rtcReport;
+      const report = open ? undefined : visibilityReport ?? rtcReport;
       const action = open ? '/open' : report ? '/playback' : '/presence';
       const room = await request(roomPath + action, open ? { ...claim, takeover } : { ...report, binding });
       if (version !== pollVersion) return;
+      if (visibilityReport === report) visibilityReport = undefined;
       if (rtcReport === report) rtcReport = undefined;
       if (room.binding) binding = room.binding;
       renderPairedRoom(room);
@@ -436,7 +485,10 @@ function startRoom(roomPresentation) {
   }
 
   function onRoomVisibility() {
-    if (document.hidden && rtcSelection?.authorized && !rtcActive(rtcState)) rtcLost(rtcSelection);
+    if (suspended || !pairedRoom || rtcActive(rtcState)) return;
+    updateVisibility();
+    if (visibilityReport && !pendingRoomAction) void refreshRoom();
+    publishPairedRoom();
   }
 
   function performRoomAction(action, position) {

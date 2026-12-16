@@ -1790,3 +1790,36 @@ test('an oversized public track fails both Room views and cleans the private imp
   });
   assert.deepEqual(await readdir(join(app.dataDir, 'paired/media')), []);
 });
+
+test('a new host page can qualify on explicit Resume after the previous page switched tabs', async t => {
+  const r = await setupOpening(t, { retireExactly: (park, pub) =>
+    park ? { publication: pub.id, position: 7, stoppedAt: r.now() } : true });
+  await r.command('host', 'confirm');
+  await r.command('guest', 'confirm');
+  await r.importSource();
+  const [first, host, guest] = await r.prepare();
+  assert.equal((await r.command('host', 'hidden', { sequence: 3 })).status, 200);
+  assert.equal((await r.command('host', 'visible', { sequence: 4 })).status, 200);
+  await r.command('host', 'ready', { ...r.report(host, 'ready'), sequence: 5 });
+  await r.command('guest', 'ready', r.report(guest, 'ready'));
+  await first.releaseEntered.promise;
+  first.dispatchAllowed.resolve();
+  first.receipt.resolve(true);
+  assert.equal((await r.observe('host')).playback.phase, 'playing');
+  r.advance(68_000);
+  await setImmediate();
+  assert.equal((await r.open('host')).playback.phase, 'parked');
+  assert.equal((await r.command('host', 'resume')).status, 200);
+  await r.open('guest');
+  await r.command('guest', 'confirm');
+  const [replacement, fresh] = await r.prepare();
+  const revision = (await r.observe('host')).playback.revision;
+  assert.equal(replacement.request.startPosition, 7);
+  assert.equal((await r.command('host', 'media-pending', {
+    ...r.report(fresh, 'media-pending'), sequence: 1, revision,
+  })).status, 200);
+  assert.equal((await r.command('host', 'ready', {
+    ...r.report(fresh, 'ready'), sequence: 2, revision,
+  })).status, 200);
+  assert.equal(replacement.releases, 0);
+});

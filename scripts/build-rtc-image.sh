@@ -154,8 +154,10 @@ if [[ $qualification == --check-decoded-rates ]]; then
         source /recipe/build-source-only.sh >&2
         [[ $(cat /output/runtime.sha256) == "$1" ]]
         cp /neutral_test.go /audio_continuity_test.go .
-        go_command test -trimpath -buildvcs=false -mod=mod -tags agora_native,raw_opening_trial,bili_decoded_production \
-          -exec "env LD_LIBRARY_PATH=/input/sdk/agora_sdk" -run "^Test(NeutralOpening$|AudioContinuity)" -count=1 -v . >&2
+        ln -s /output/bundle/reader /build/reader
+        go_command test -c -o /build/audio-tests -trimpath -buildvcs=false -mod=mod -tags agora_native,raw_opening_trial,bili_decoded_production \
+          .
+        LD_LIBRARY_PATH=/input/sdk/agora_sdk /build/audio-tests -test.run "^Test(NeutralOpening$|AudioContinuity)" -test.count=1 -test.v >&2
         cp /witness.go zz_amd64_witness.go
         go_command build -trimpath -buildvcs=false -mod=mod -tags agora_native,raw_opening_trial,bili_decoded_production,bili_amd64_witness -o /build/witness .
         cat /build/witness
@@ -163,7 +165,8 @@ if [[ $qualification == --check-decoded-rates ]]; then
     phase=offline-witness-mode
     chmod 0555 "$work/publisher-witness"
     checks+=(--require-playback-receipts)
-    mounts+=(--mount "type=bind,src=$work/publisher-witness,dst=/proof/publisher-witness,readonly")
+    mounts+=(--mount "type=bind,src=$work/publisher-witness,dst=/proof/publisher-witness,readonly"
+      --mount "type=bind,src=$work/app/bundle/reader,dst=/proof/reader,readonly")
   fi
   phase=offline-source-and-controls
   "${docker[@]}" run --init "${isolation[@]}" --tmpfs /tmp:rw,exec,nosuid,nodev,size=192m,mode=1777 \

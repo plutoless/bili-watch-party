@@ -1,7 +1,9 @@
+// A neutral grant lasts five seconds. The Room owns rollover to fresh grants.
+const recoveryTimeoutMs = 8_000;
 const publicationFlags = { audio: 'hasAudio', video: 'hasVideo' };
 
 // Attach only the two tracks of this room's publisher to the selected elements.
-async function joinAudience({ sdk, binding, video, audio, mediaStream, signal, closed, lost, opening, renew, onRenewal }) {
+async function joinAudience({ sdk, binding, video, audio, mediaStream, signal, closed, lost, opening, onInterruption, renew, onRenewal }) {
   let client;
   try {
     signal.throwIfAborted();
@@ -16,7 +18,7 @@ async function joinAudience({ sdk, binding, video, audio, mediaStream, signal, c
   const earlyPublications = new Map();
   const listeners = [];
   let selectionPublished = false;
-  let closing, joining, joined = false, connected = false, tracksObserved = false, qualified = false;
+  let closing, joining, reconnectTimer, joined = false, connected = false, qualified = false;
 
   function cease(reason) {
     if (closing) return;
@@ -25,8 +27,16 @@ async function joinAudience({ sdk, binding, video, audio, mediaStream, signal, c
   }
 
   function state(value) {
-    if (value === 'CONNECTED') connected = true;
-    else if (connected && value !== 'CONNECTING') cease();
+    if (closing || signal.aborted) return;
+    if (value === 'CONNECTED') {
+      connected = true;
+      clearTimeout(reconnectTimer);
+      reconnectTimer = undefined;
+    } else if (connected && value === 'RECONNECTING' && !reconnectTimer) {
+      qualified = false;
+      reconnectTimer = setTimeout(cease, recoveryTimeoutMs);
+      onInterruption?.();
+    } else if (connected && value === 'DISCONNECTED') cease();
   }
 
   async function published(user, type) {
@@ -48,9 +58,10 @@ async function joinAudience({ sdk, binding, video, audio, mediaStream, signal, c
       const stream = mediaStream(native);
       // A running room can intentionally stop source frames on Pause or Seek
       // while leaving both tracks published. Use the SDK loss events there.
-      const muted = () => { if (tracksObserved && opening() && native.muted) cease(); };
+      const interrupted = () => { qualified = false; onInterruption?.(); };
+      const muted = () => { if (opening() && native.muted) interrupted(); };
       // Browser policy can leave the element paused while both tracks are live.
-      const paused = () => { if (qualified && opening() && element.paused) cease(); };
+      const paused = () => { if (qualified && opening() && element.paused) interrupted(); };
       tracks.set(type, { track, native, element, stream, muted, paused });
       native.addEventListener('ended', cease, { once: true });
       native.addEventListener('mute', muted);
@@ -91,6 +102,7 @@ async function joinAudience({ sdk, binding, video, audio, mediaStream, signal, c
   function close() {
     closing ??= Promise.resolve().then(async () => {
       clearTimeout(retryTimer);
+      clearTimeout(reconnectTimer);
       signal.removeEventListener('abort', abort);
       if (selectionPublished) {
         try { sdk.onClient(client, false); } catch { /* Provider feedback never owns Leave. */ }
@@ -130,9 +142,9 @@ async function joinAudience({ sdk, binding, video, audio, mediaStream, signal, c
   function live() {
     if (!connected || closing || client.connectionState !== 'CONNECTED' || tracks.size !== 2) return false;
     const selected = [...tracks.values()].every(({ native, element, stream }) =>
-      native.readyState === 'live' && (!opening() || !native.muted) && element.srcObject === stream);
-    if (!selected && (qualified || tracksObserved && opening())) cease();
-    return selected;
+      native.readyState === 'live' && element.srcObject === stream);
+    if (!selected) cease();
+    return selected && (!opening() || [...tracks.values()].every(({ native }) => !native.muted));
   }
 
   try {
@@ -159,7 +171,6 @@ async function joinAudience({ sdk, binding, video, audio, mediaStream, signal, c
     earlyPublications.clear();
     return {
       live, reconcile, close, renewAccess,
-      observeTracks() { return tracksObserved = live(); },
       qualify() { return qualified = live(); },
     };
   } catch (error) {
@@ -187,7 +198,7 @@ export function createRtcReceiver({
     prime(video) {
       return Promise.all([video.play(), audio.play()]);
     },
-    attach({ binding, scope, video, onLoss, renew, onRenewal, opening = () => true, loadSdk: loadSelectedSdk = loadSdk }) {
+    attach({ binding, scope, video, onLoss, onInterruption, renew, onRenewal, opening = () => true, loadSdk: loadSelectedSdk = loadSdk }) {
       if (!canAttach() || !['roomId', 'attempt', 'epoch', 'version', 'generation'].every(
         key => scope[key] === binding.scope?.[key])) throw new Error('Invalid selected audience');
       const controller = owned = new AbortController();
@@ -199,32 +210,34 @@ export function createRtcReceiver({
       video.muted = true;
       let remote;
       const joined = Promise.resolve().then(() => loadSelectedSdk()).then(sdk =>
-        joinAudience({ sdk, binding: binding.rtc, video, audio, mediaStream, signal: controller.signal, closed, lost, opening, renew, onRenewal }), error => {
+        joinAudience({ sdk, binding: binding.rtc, video, audio, mediaStream, signal: controller.signal, closed, lost, opening, onInterruption, renew, onRenewal }), error => {
         closed();
         throw error;
       });
       const tracks = joined.then(async selection => {
-        const until = performance.now() + 4500;
+        const until = performance.now() + recoveryTimeoutMs;
         while (same() && !selection.live() && performance.now() < until) {
           selection.reconcile();
           await delay();
         }
-        if (!same() || !selection.observeTracks()) throw new Error('No current selected tracks');
+        if (!same() || !selection.live()) throw new Error('No current selected tracks');
         remote = selection;
       });
       void tracks.catch(lost);
 
-      async function authorize() {
+      async function authorize(current) {
+        if (!current() || (opening() && globalThis.document?.hidden)) throw new Error('Opening interrupted');
         if (!same() || !remote.live()) throw new Error('Selected tracks no longer available');
         const before = opening() ? frameCount(video) : undefined;
+        audio.muted = false;
         await Promise.all([video.play(), audio.play()]);
         controller.signal.throwIfAborted();
         if (!opening()) {
           if (!remote.qualify()) throw new Error('Selected tracks no longer available');
           return;
         }
-        const until = performance.now() + 1600;
-        while (same() && performance.now() < until) {
+        const until = performance.now() + recoveryTimeoutMs;
+        while (same() && current() && performance.now() < until) {
           // Selected local neutral frame activity is readiness only. It has no source PTS.
           if (!document.hidden && !video.paused && !audio.paused && video.readyState >= 2 &&
               Number.isFinite(before) && frameCount(video) > before && remote.qualify()) return binding.proof;
@@ -237,9 +250,10 @@ export function createRtcReceiver({
         tracksReady: tracks,
         retryRenewal() { if (same()) remote?.renewAccess(); },
         tracksPresent: () => same() && remote?.live() === true,
-        authorize({ gesture }) {
+        setOpeningHidden(hidden) { if (same() && hidden) audio.muted = true; },
+        authorize({ gesture, current = () => true }) {
           // A retry calls both native play methods within the actual user action.
-          return gesture && remote ? authorize() : tracks.then(authorize);
+          return gesture && remote ? authorize(current) : tracks.then(() => authorize(current));
         },
         detach() {
           if (!same()) return;

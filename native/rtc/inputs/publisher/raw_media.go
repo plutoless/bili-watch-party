@@ -368,15 +368,14 @@ func parseRawColor(fields []string) (rawColor, bool) {
 
 var audioInfo = regexp.MustCompile(`n:\s*(\d+)\s+pts:\s*(-?\d+).*\bfmt:s16\s+channels:1\s+chlayout:mono\s+rate:48000\s+nb_samples:(\d+)`)
 
-// One tick of a 44.1 kHz source can round to one or two 48 kHz samples.
-// The observed 630 s source accumulated 59 samples. Allow two at a time,
-// keep net offset within one sample per five elapsed seconds plus rounding
-// slack (the measured average was one per 10.7 s), and never more than
-// 64 samples (1.33 ms) from the admitted PCM timeline.
-const rawAudioStep = 2
+// Keep source time within a quarter of a 10 ms SDK block of the decoded
+// sample count. Even the two extremes cannot conceal a missing or repeated
+// block. The budget does not grow with playback duration.
+const rawAudioTolerance = nativeSamples / 4
 
-type rawAudioClock struct {
-	start, offset int64
+func rawAudioAligned(pts, sample int64) bool {
+	offset := pts - sample
+	return offset >= -rawAudioTolerance && offset <= rawAudioTolerance
 }
 
 func rawAudioPTS(timestamp string) (int64, bool) {
@@ -384,70 +383,8 @@ func rawAudioPTS(timestamp string) (int64, bool) {
 	return pts, err == nil && pts >= 0 && timestamp == strconv.FormatInt(pts, 10)
 }
 
-func (c *rawAudioClock) accepts(pts, sample int64) bool {
-	offset := pts - sample
-	limit := min(int64(64), rawAudioStep+(sample-c.start)/240000)
-	if sample == c.start && offset != c.offset || offset < -limit || offset > limit ||
-		offset < c.offset-rawAudioStep || offset > c.offset+rawAudioStep {
-		return false
-	}
-	c.offset = offset
-	return true
-}
-
 func readRawAudio(ctx context.Context, source *os.File, output chan<- frame) (*rawPartial, error) {
-	cmd := rawDecoder(ctx, source, 0, "-vn", "-sn", "-dn", "-map", "0:a:0", "-af",
-		"aresample=48000:osf=s16:ochl=mono,asetnsamples=n=480:p=0,asettb=1/48000,ashowinfo",
-		"-c:a", "pcm_s16le", "-f", "s16le", "pipe:1")
-	var partial *rawPartial
-	err := runRawDecoder(ctx, cmd, func(data, log io.Reader) error {
-		var err error
-		partial, err = decodeRawAudio(ctx, data, log, output)
-		return err
-	})
-	return partial, err
-}
-
-func decodeRawAudio(ctx context.Context, data, log io.Reader, output chan<- frame) (*rawPartial, error) {
-	lines := bufio.NewScanner(log)
-	var sample int64
-	var clock rawAudioClock
-	var partial *rawPartial
-	for lines.Scan() {
-		line := lines.Text()
-		if !strings.Contains(line, "Parsed_ashowinfo_3") {
-			continue
-		}
-		fields := audioInfo.FindStringSubmatch(line)
-		if partial != nil || len(fields) != 4 || fields[1] != strconv.FormatInt(sample/480, 10) {
-			return nil, invalidRaw
-		}
-		pts, valid := rawAudioPTS(fields[2])
-		if !valid || !clock.accepts(pts, sample) {
-			return nil, invalidRaw
-		}
-		size, err := strconv.Atoi(fields[3])
-		if err != nil || size <= 0 || size > nativeSamples || fields[3] != strconv.Itoa(size) {
-			return nil, invalidRaw
-		}
-		if size < nativeSamples {
-			var tail [nativePCMBytes]byte
-			if _, err := io.ReadFull(data, tail[:size*2]); err != nil {
-				return nil, err
-			}
-			partial = &rawPartial{sample, size, digest(tail[:size*2])}
-			continue
-		}
-		pcm := make([]byte, nativePCMBytes)
-		if _, err := io.ReadFull(data, pcm); err != nil {
-			return nil, err
-		}
-		if !putRaw(ctx, output, frame{kind: 'A', pts: sample * 1_000_000 / 48_000, aux: sample, payload: pcm}) {
-			return nil, ctx.Err()
-		}
-		sample += nativeSamples
-	}
-	return partial, lines.Err()
+	return readRecoveryAudio(ctx, source, output, 0)
 }
 
 // Only exact, bound intermediates cross the existing encoded transport. The

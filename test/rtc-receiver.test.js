@@ -70,7 +70,7 @@ async function attachPublishedPair(r) {
   return publisher;
 }
 
-test('permission-pending receiver reports selected track mute before Ready', async t => {
+test('opening mute preserves the receiver for unmute and a fresh authorized frame', async t => {
   const r = await selectedReceiver(t);
   await attachPublishedPair(r);
   r.audio.play = async () => { throw new DOMException('Gesture required', 'NotAllowedError'); };
@@ -83,8 +83,14 @@ test('permission-pending receiver reports selected track mute before Ready', asy
   const track = r.audio.srcObject.track;
   track.muted = true;
   track.dispatchEvent(new Event('mute'));
-  assert.equal(r.losses(), 1);
   assert.equal(r.attachment.tracksPresent(), false);
+  track.muted = false;
+  track.dispatchEvent(new Event('unmute'));
+  r.audio.play = async () => { r.audio.paused = false; };
+  assert.equal(await r.attachment.authorize({ gesture: true }), binding.proof);
+  assert.equal(r.losses(), 0);
+  assert.equal(r.closes(), 0);
+  track.dispatchEvent(new Event('ended'));
   await setImmediate();
   assert.equal(r.closes(), 1);
 });
@@ -340,3 +346,72 @@ test('an audience renewal refusal keeps healthy tracks and retries the selected 
   assert.deepEqual(outcomes, [false, true]);
   assert.equal(r.closes(), 0);
 });
+
+for (const opening of [true, false]) {
+  for (const delay of [0, 100]) {
+    test('selected receiver survives a ' + delay + 'ms reconnect during ' + (opening ? 'opening' : 'playback'), async t => {
+      const r = await selectedReceiver(t, () => opening);
+      await attachPublishedPair(r);
+      await r.attachment.authorize({ gesture: false });
+      r.sdk.connectionState = 'RECONNECTING';
+      r.emit('connection-state-change', 'RECONNECTING');
+      assert.equal(r.attachment.tracksPresent(), false);
+      if (delay) await setTimeout(delay);
+      r.sdk.connectionState = 'CONNECTED';
+      r.emit('connection-state-change', 'CONNECTED');
+      await setImmediate();
+      assert.equal(r.closes(), 0);
+      assert.equal(r.losses(), 0);
+      assert.equal(r.attachment.tracksPresent(), true);
+    });
+  }
+}
+
+for (const ms of [1200, 1700]) {
+  test('visible opening qualifies on a fresh frame at ' + ms + 'ms', async t => {
+    const r = await selectedReceiver(t);
+    await attachPublishedPair(r);
+    r.video.play = async () => {
+      r.video.paused = false;
+      globalThis.setTimeout(() => r.video.frames++, ms);
+    };
+    assert.equal(await r.attachment.authorize({ gesture: false }), binding.proof);
+    assert.equal(r.closes(), 0);
+  });
+}
+
+test('opening can receive the second track at 4.6 seconds', async t => {
+  const r = await selectedReceiver(t);
+  const ready = r.attachment.authorize({ gesture: false });
+  void ready.catch(() => {});
+  r.sdk.remoteUsers = [{ uid: 20, hasAudio: true, hasVideo: true }];
+  r.finishJoin();
+  await setImmediate();
+  r.pending.get('audio')();
+  await setTimeout(4600);
+  r.pending.get('video')();
+  assert.equal(await ready, binding.proof);
+  assert.equal(r.losses(), 0);
+});
+
+for (const loss of ['reconnect timeout', 'disconnected', 'expired']) {
+  test('released receiver leaves once on ' + loss, async t => {
+    const r = await selectedReceiver(t, () => false);
+    await attachPublishedPair(r);
+    if (loss === 'reconnect timeout') {
+      t.mock.timers.enable({ apis: ['setTimeout'] });
+      r.sdk.connectionState = 'RECONNECTING';
+      r.emit('connection-state-change', 'RECONNECTING');
+      t.mock.timers.tick(7999);
+      assert.equal(r.losses(), 0);
+      t.mock.timers.tick(1);
+    } else if (loss === 'disconnected') {
+      r.sdk.connectionState = 'DISCONNECTED';
+      r.emit('connection-state-change', 'DISCONNECTED');
+    } else r.emit('token-privilege-did-expire');
+    await setImmediate();
+    assert.equal(r.attachment.tracksPresent(), false);
+    assert.equal(r.losses(), 1);
+    assert.equal(r.closes(), 1);
+  });
+}

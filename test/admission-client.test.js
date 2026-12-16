@@ -44,6 +44,10 @@ function roomPage({ path = '/rooms/synthetic', createRtcReceiver, presentation }
   }
   const first = mount(path, presentation);
   return {
+    visibility(hidden) {
+      document.hidden = hidden;
+      document.dispatchEvent(new Event('visibilitychange'));
+    },
     requests, act: first.act, dispose: first.dispose, mount,
     get view() { return first.view; },
     pageEvent(type) { window.dispatchEvent(Object.assign(new Event(type), { persisted: true })); },
@@ -207,7 +211,7 @@ test('the candidate Room projects role actions and fences stale Ready after host
   await guest.client.tick();
   assert.deepEqual(JSON.parse(guest.client.requests[1].options.body), {
     action: 'permission-pending', revision: scope.epoch, publication: scope.generation,
-    proof: guest.proof, binding: guest.binding,
+    proof: guest.proof, binding: guest.binding, sequence: 2,
   });
 
   host.client.act('cancel');
@@ -530,7 +534,7 @@ test('candidate Room Resume uses the current parked revision and authorizes only
   attachments[0].options.onLoss();
   await host.tick();
   assert.deepEqual(JSON.parse(host.requests[6].options.body), {
-    action: 'ready', revision: fresh.scope.epoch, publication: fresh.scope.generation, proof: fresh.proof, binding,
+    action: 'ready', revision: fresh.scope.epoch, publication: fresh.scope.generation, proof: fresh.proof, binding, sequence: 2,
   });
   host.dispose();
 });
@@ -668,7 +672,7 @@ test('a retired Room poll and media authorization cannot reach the next mounted 
   await a.playing;
   assert.equal(a.video.srcObject.track, a.videoTrack);
   assert.equal(audios[0].srcObject.track, a.audioTrack);
-  await page.tick(); // Hold A's presence reply while its media authorization is pending.
+  await page.tick(); // Hold A’s media-pending reply while its authorization is pending.
   page.dispose();
   assert.deepEqual(page.listeners, []);
   assert.deepEqual(page.delays, []);
@@ -696,7 +700,7 @@ test('a retired Room poll and media authorization cannot reach the next mounted 
   assert.deepEqual(page.delays, [900]);
   await page.tick();
   assert.deepEqual(page.requests.map(r => r.path), [
-    '/api/rooms/A/open', '/api/rooms/A/presence', '/api/rooms/A/playback', '/api/rooms/B/open', '/api/rooms/B/presence',
+    '/api/rooms/A/open', '/api/rooms/A/playback', '/api/rooms/A/playback', '/api/rooms/B/open', '/api/rooms/B/presence',
   ]);
   assert.deepEqual(JSON.parse(page.requests[4].options.body), { binding: b.room.binding });
   next.dispose();
@@ -726,4 +730,90 @@ test('a returning Room page renders the current cause, measurements and role-spe
       page.dispose();
     }
   }
+});
+
+test('a tab switch while authorizing withdraws readiness and requires a new visible frame on return', async t => {
+  const attempts = [];
+  let onLoss;
+  let detaches = 0;
+  const page = roomPage({ createRtcReceiver: () => ({
+    canAttach: () => true,
+    attach(options) {
+      onLoss = options.onLoss;
+      return { tracksReady: Promise.resolve(), tracksPresent: () => true,
+        authorize() { const p = Promise.withResolvers(); attempts.push(p); return p.promise; },
+        detach() { detaches++; },
+      };
+    },
+  }) });
+  t.after(page.dispose);
+  const scope = { roomId: 'synthetic', attempt: 1, epoch: randomUUID(), version: 0, generation: randomUUID() };
+  const room = { id: scope.roomId, role: 'host', status: 'ready', attempt: 1, binding: randomUUID(),
+    presence: { host: true, guest: true }, playback: { phase: 'receiving', revision: scope.epoch,
+      publication: scope.generation, seats: { host: 'confirmed', guest: 'ready' },
+      receiver: { scope, proof: randomUUID() } } };
+  const action = i => JSON.parse(page.requests[i].options.body).action;
+  await page.reply(0, room);
+  page.visibility(true);
+  assert.equal(action(1), 'hidden');
+  attempts[0].resolve();
+  await page.reply(1, { ...room, playback: { ...room.playback, hiddenSeats: ['host'] } });
+  assert.equal(attempts.length, 1);
+  assert.equal(detaches, 0);
+  page.visibility(false);
+  assert.equal(action(2), 'visible');
+  await page.reply(2, room);
+  assert.equal(attempts.length, 2);
+  attempts[1].resolve();
+  await turn();
+  await page.tick();
+  assert.equal(action(3), 'ready');
+  assert.equal(detaches, 0);
+  await page.reply(3, room);
+  onLoss();
+  page.visibility(true);
+  assert.equal(action(4), 'hidden');
+  await page.reply(4, room);
+  await page.tick();
+  assert.equal(action(5), 'lost');
+  assert.equal(detaches, 1);
+});
+
+test('a playback permission prompt waits for a reconnecting receiver before allowing retry', async t => {
+  let live = true;
+  let interrupt;
+  let detaches = 0;
+  const page = roomPage({ createRtcReceiver: () => ({
+    canAttach: () => true,
+    attach({ onInterruption }) {
+      interrupt = onInterruption;
+      return { tracksReady: Promise.resolve(), tracksPresent: () => live,
+        async authorize({ gesture }) {
+          if (!live) throw new Error('Tracks unavailable');
+          if (!gesture) throw new DOMException('Allow playback', 'NotAllowedError');
+        },
+        detach() { detaches++; },
+      };
+    },
+  }) });
+  t.after(page.dispose);
+  const scope = { roomId: 'synthetic', attempt: 1, epoch: randomUUID(), version: 0, generation: randomUUID() };
+  const room = { id: scope.roomId, role: 'host', status: 'ready', attempt: 1, binding: randomUUID(),
+    presence: { host: true, guest: true }, playback: { phase: 'receiving', revision: scope.epoch,
+      publication: scope.generation, seats: { host: 'confirmed', guest: 'ready' },
+      receiver: { scope, proof: randomUUID() } } };
+  await page.reply(0, room);
+  assert.equal(page.view.actions.allow, 'enabled');
+  live = false;
+  interrupt();
+  assert.equal(page.view.actions.allow, 'disabled');
+  page.act('allow');
+  assert.equal(detaches, 0);
+  live = true;
+  await page.reply(1, room);
+  assert.equal(page.view.actions.allow, 'enabled');
+  page.act('allow');
+  await turn();
+  await page.tick();
+  assert.equal(JSON.parse(page.requests[2].options.body).action, 'ready');
 });
