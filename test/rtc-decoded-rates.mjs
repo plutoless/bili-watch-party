@@ -257,6 +257,14 @@ try {
     await preparePlayback(stepped, 278623 / 48000, undefined, 29.4);
     await checkControls(stepped, 29.4, { beforePauseUs: 17_500_000, afterSeekUs: 29_150_000 });
     console.log('Stepped 44.1 kHz: SDK audio/video past 17.5 s, pause, seek to 28.9 s, continue past 29.15 s, Finish and Retire');
+    stage = '48 kHz packet timestamp step';
+    const stepped48 = join(directory, 'stepped-48k.mp4');
+    execFileSync('ffmpeg', ['-v', 'error', '-stream_loop', '-1', '-i', join(directory, '30-1.mp4'),
+      '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000', '-t', '4.002', '-map', '0:v', '-map', '1:a',
+      '-c:v', 'copy', '-c:a', 'aac', '-bsf:a', 'setts=ts=PTS+48*gte(N\\,100)', stepped48]);
+    await preparePlayback(stepped48, 99 * 1024 / 48000, undefined, 4.002);
+    await checkControls(stepped48, 4.002, { beforePauseUs: 2_500_000, afterSeekUs: 3_750_000 });
+    console.log('Stepped 48 kHz: positioned opening at sample 101376, SDK A/V past 2.5 s, pause, seek to 3.502 s, continue past 3.75 s, Finish and Retire');
     for (const duration of [1002, 2004]) {
       stage = 'long source ' + duration;
       const path = join(directory, 'long.mp4');
