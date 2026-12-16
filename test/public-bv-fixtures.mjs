@@ -82,7 +82,8 @@ export async function syntheticImport(directory, row, supports25Fps = true) {
   }
   if (name === 'p3') assert.equal(picture.color_primaries, 'bt709');
   assert.deepEqual([picture.width, picture.height], [852, 480], name);
-  assert.ok((name === 'broadcast' ? ['25/1'] : ['30/1', '30000/1001']).includes(picture.r_frame_rate), name + ' rate ' + picture.r_frame_rate);
+  const direct25 = supports25Fps && name === 'broadcast';
+  assert.ok((direct25 ? ['25/1'] : ['30/1', '30000/1001']).includes(picture.r_frame_rate), name + ' rate ' + picture.r_frame_rate);
   assert.ok(!picture.side_data_list?.some(side => side.rotation), name);
   assert.ok(duration >= 0.95 && Number(picture.duration) >= 0.95 && Number(streams.find(s => s.codec_type === 'audio').duration) >= 0.95);
   const [width, height] = size.split('x').map(Number);
@@ -100,7 +101,7 @@ export async function syntheticImport(directory, row, supports25Fps = true) {
   assert.deepEqual(colors, portrait ? ['010', '110', '100', '001'] : ['100', '010', '001', '110'], name + ' corners');
   if (852 - w > 8) assert.equal(pixel((852 - w) / 2 - 3, 40 + (480 - h) / 2), '000');
   if (480 - h > 8) assert.equal(pixel(80 + (852 - w) / 2, (480 - h) / 2 - 3), '000');
-  if (name.startsWith('native') || name === 'broadcast') {
+  if (name.startsWith('native') || direct25) {
     const packets = (path, stream) => JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-select_streams', stream,
       '-show_packets', '-show_data_hash', 'sha256', '-show_entries', 'packet=pts_time,dts_time,duration_time,data_hash',
       '-of', 'json', path])).packets;

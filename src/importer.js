@@ -104,18 +104,15 @@ async function probePreparedSource(path, duration, signal, { ffprobe = 'ffprobe'
 export const probeLegacySource = (path, duration, signal, options) =>
   probePreparedSource(path, duration, signal, { ...options, legacy: true });
 
+function videoPriority(track, rates) {
+  const avc = track.codecs?.startsWith('avc1.');
+  const rate = String(track.frameRate ?? track.frame_rate).replace(/^(\d+)$/, '$1/1').replace(/^29\.970?$/, '30000/1001');
+  if (avc && track.width === 852 && track.height === 480 && rates.includes(rate)) return 0;
+  if (track.id <= 32) return avc ? 1 : 2;
+  return 3;
+}
+
 export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffprobe = 'ffprobe', env, supports25Fps = false } = {}) {
-  const rates = supports25Fps ? ['25/1', '30/1', '30000/1001'] : ['30/1', '30000/1001'];
-  const importProfile = { width: 852, height: 480, videoCodec: 'h264', rates, sampleAspects: ['1:1', '640:639'] };
-
-  function videoPriority(track) {
-    const avc = track.codecs?.startsWith('avc1.');
-    const rate = String(track.frameRate ?? track.frame_rate).replace(/^(\d+)$/, '$1/1').replace(/^29\.970?$/, '30000/1001');
-    if (avc && track.width === 852 && track.height === 480 && rates.includes(rate)) return 0;
-    if (track.id <= 32) return avc ? 1 : 2;
-    return 3;
-  }
-
   async function upstream(url, options, signal, timeout) {
     try {
       return await request(url, {
@@ -205,6 +202,9 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     const allDenied = failedCandidates.size === 1 && failedCandidates.has('access');
     throw new ImportError(allDenied ? 'access' : 'network');
   }
+
+  const rates = supports25Fps ? ['25/1', '30/1', '30000/1001'] : ['30/1', '30000/1001'];
+  const importProfile = { width: 852, height: 480, videoCodec: 'h264', rates, sampleAspects: ['1:1', '640:639'] };
 
   const input = path => ['-protocol_whitelist', 'file', '-f', 'mov', '-enable_drefs', '0', '-i', path];
   const outputLimit = trackLimit * 2;
@@ -296,8 +296,8 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     if (playback.is_preview || playback.dash?.duration < duration - 2 ||
         playback.timelength / 1000 < duration - 2) throw new ImportError('access');
     const videos = (playback.dash?.video ?? []).filter(track => /^(avc1|hev1|hvc1|av01)\./.test(track.codecs))
-      .sort((a, b) => videoPriority(a) - videoPriority(b) ||
-        (videoPriority(a) === 3 ? a.id - b.id : b.id - a.id));
+      .sort((a, b) => videoPriority(a, rates) - videoPriority(b, rates) ||
+        (videoPriority(a, rates) === 3 ? a.id - b.id : b.id - a.id));
     const audios = (playback.dash?.audio ?? []).filter(track => /^(mp4a\.|opus$)/i.test(track.codecs))
       .sort((a, b) => Number(b.codecs === 'mp4a.40.2') - Number(a.codecs === 'mp4a.40.2') || b.bandwidth - a.bandwidth);
     if (!playback.dash?.video?.length || !playback.dash?.audio?.length || !(duration > 0)) {
