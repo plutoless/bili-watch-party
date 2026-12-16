@@ -200,6 +200,7 @@ async function check(rate, secondPTS) {
   assert.equal(openingSourceIdentity(mediaPath), input.sourceIdentity);
 }
 try {
+  await check('25/1', 40000);
   await check('30/1', 33333);
   await check('30000/1001', 33367);
   await check('24/1');
@@ -208,7 +209,7 @@ try {
     const dir = await mkdtemp(join(directory, 'part-'));
     try {
       const began = performance.now();
-      const { output } = await syntheticImport(dir, row);
+      const { output } = await syntheticImport(dir, row, runtime.supports25Fps);
       const imported = performance.now();
       await preparePlayback(output, 0);
       const primed = performance.now();

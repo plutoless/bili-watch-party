@@ -47,7 +47,7 @@ function openImportQueue(db, dataDir) {
     workRoot,
     mediaPath,
     find: db.prepare(`SELECT ${roomColumns}, firstPlaybackUntil FROM paired_rooms WHERE id = ?`),
-    next: db.prepare(`SELECT ${roomColumns} FROM paired_rooms WHERE status = 'queued' ORDER BY rowid LIMIT 1`),
+    queued: db.prepare(`SELECT ${roomColumns} FROM paired_rooms WHERE status = 'queued' ORDER BY rowid`),
     requeue: db.prepare(`
       UPDATE paired_rooms SET status = 'queued', error = NULL, duration = NULL, attempt = attempt + 1
       WHERE id = ? AND status = 'failed' AND attempt = ?
@@ -113,7 +113,7 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
     transaction(db, () => {
       migrateFirstPlayback(db);
       paired = openImportQueue(db, dataDir);
-      cache = openSourceCache(db, paired, now, privateStore, probeLegacy, importVideo.prepareCached);
+      cache = openSourceCache(db, paired, now, privateStore, probeLegacy, importVideo.prepareCached, importVideo.supports25Fps);
       if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'room_links'").get()) {
         // Old rows remain solely as source-retention and publisher-closure evidence.
         // Only Rooms with a new link row can be visited. Never restart a legacy import.
@@ -171,10 +171,9 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
     expireDue.run(now());
     return cache.clean();
   }
-  let job;
-  let active;
-  let scheduled;
-  let closing = false;
+  const stop = new AbortController();
+  let localLookups = Promise.resolve();
+  let imports = Promise.resolve();
 
   function getPaired(id) {
     const stored = paired.find.get(id);
@@ -194,6 +193,16 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
     };
   }
 
+  function markReady(id, entry) {
+    transaction(db, () => {
+      cache.attach(id, entry);
+      paired.setMetadata.run(entry.title, entry.partTitle, id);
+      paired.setStatus.run('ready', null, entry.duration, id);
+      setFirstDeadline.run(now() + firstPlaybackWindowMs, id);
+    });
+    void cleanSources();
+  }
+
   async function process(room, signal) {
     let workDir;
     const { id } = room;
@@ -203,7 +212,7 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
       workDir = await mkdtemp(join(workRoot, 'import-'));
       const output = join(workDir, 'ready.mp4');
       let entry = await cache.find(room, signal);
-      if (!entry) {
+      if (!entry || !cache.verifiedPath(entry)) {
         const duration = await importVideo({
           source: { bvid: room.bvid, part: room.part },
           workDir,
@@ -218,13 +227,7 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
         entry = await cache.install(paired.find.get(id), output, duration, signal);
       }
       signal.throwIfAborted();
-      transaction(db, () => {
-        cache.attach(id, entry);
-        setMetadata.run(entry.title, entry.partTitle, id);
-        setStatus.run('ready', null, entry.duration, id);
-        setFirstDeadline.run(now() + firstPlaybackWindowMs, id);
-      });
-      void cleanSources();
+      markReady(id, entry);
     } catch (error) {
       const failure = signal.aborted ? 'interrupted' : error instanceof ImportError ? error.code : 'processing';
       setStatus.run('failed', failure, null, id);
@@ -233,24 +236,32 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
     }
   }
 
-  function schedule() {
-    if (active || scheduled || closing) return;
-    scheduled = setImmediate(() => {
-      scheduled = null;
-      const room = paired.next.get();
-      if (!room) return;
-      job = new AbortController();
-      active = process(room, job.signal)
-        .catch(() => console.error('无法保存导入状态或清理临时文件。请检查数据目录。'))
-        .finally(() => {
-          job = null;
-          active = null;
-          schedule();
-        });
-    });
+  function reportJobError() {
+    console.error('无法保存导入状态或清理临时文件。请检查数据目录。');
   }
 
-  schedule();
+  function schedule(room) {
+    const { signal } = stop;
+    // Keep local verification bounded independently of restore, conversion and import.
+    localLookups = localLookups.then(async () => {
+      if (signal.aborted) return;
+      const entry = await cache.findPreparedLocal(room, signal);
+      if (signal.aborted) return;
+      if (entry && cache.verifiedPath(entry)) {
+        markReady(room.id, entry);
+        return;
+      }
+      // Recheck all candidates at the head of this queue: an earlier Room may
+      // have installed the same part since the local lookup missed.
+      imports = imports.then(() => {
+        if (!signal.aborted) return process(room, signal);
+      }).catch(reportJobError);
+    }).catch(() => {
+      if (!signal.aborted) paired.setStatus.run('failed', 'processing', null, room.id);
+    }).catch(reportJobError);
+  }
+
+  for (const room of paired.queued.all()) schedule(room);
   void cleanSources();
   const sweep = setInterval(cleanSources, 60_000).unref();
   return {
@@ -303,20 +314,19 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
         insertLinks.run(id, randomBytes(32).toString('base64url'), randomBytes(32).toString('base64url'));
         insertCreation.run(requestId, id, bvid, part);
       });
-      schedule();
-      return creation(getPaired(id), true);
+      const room = getPaired(id);
+      schedule(room);
+      return creation(room, true);
     },
     retryPaired(id, attempt) {
       const room = getPaired(id);
-      if (room?.error?.retryable && paired.requeue.run(id, attempt).changes) schedule();
+      if (room?.error?.retryable && paired.requeue.run(id, attempt).changes) schedule(getPaired(id));
       return getPaired(id);
     },
     async close() {
-      closing = true;
-      job?.abort();
-      clearImmediate(scheduled);
+      stop.abort();
       clearInterval(sweep);
-      await Promise.all([cache.close(), active]);
+      await Promise.all([cache.close(), localLookups, imports]);
       db.close();
       lock.close();
     },
