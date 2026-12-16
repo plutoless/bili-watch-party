@@ -113,7 +113,7 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
     transaction(db, () => {
       migrateFirstPlayback(db);
       paired = openImportQueue(db, dataDir);
-      cache = openSourceCache(db, paired, now, privateStore, probeLegacy, importVideo.prepareCached, importVideo.supports25Fps, importVideo.nativeVideo);
+      cache = openSourceCache(db, paired, now, privateStore, probeLegacy, importVideo.prepareCached, importVideo.supports25Fps, importVideo.nativeVideo, importVideo.supportsAudioTail);
       if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'room_links'").get()) {
         // Old rows remain solely as source-retention and publisher-closure evidence.
         // Only Rooms with a new link row can be visited. Never restart a legacy import.
@@ -213,7 +213,9 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
       const output = join(workDir, 'ready.mp4');
       let entry = await cache.find(room, signal);
       if (!entry || !cache.verifiedPath(entry)) {
+        let verifiedAudioTail = false;
         const duration = await importVideo({
+          onVerifiedAudioTail() { verifiedAudioTail = true; },
           source: { bvid: room.bvid, part: room.part },
           workDir,
           output,
@@ -224,7 +226,7 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
           signal,
         });
         signal.throwIfAborted();
-        entry = await cache.install(paired.find.get(id), output, duration, signal);
+        entry = await cache.install(paired.find.get(id), output, duration, signal, verifiedAudioTail);
       }
       signal.throwIfAborted();
       markReady(id, entry);
@@ -297,10 +299,9 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
       const eligible = room => room?.status === 'ready' && room.attempt === attempt && !room.playbackTerminal;
       const room = getPaired(id);
       if (!eligible(room)) return;
-      const describe = path => path && { path, duration: room.duration };
-      const path = cache.pathForRoom(id);
-      if (!path?.then) return describe(path);
-      return path.then(resolved => eligible(getPaired(id)) ? describe(resolved) : undefined);
+      const source = cache.sourceForRoom(id);
+      if (!source?.then) return source;
+      return source.then(resolved => eligible(getPaired(id)) ? resolved : undefined);
     },
     submit({ bvid, part }, requestId) {
       const existing = findCreation.get(requestId);

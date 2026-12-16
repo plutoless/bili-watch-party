@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "scripts": {
     "pretest": "npm run build:web:local",
-    "test": "node --test test/host.test.js test/public-bv.test.js test/track-download.test.js test/source-cache.test.js test/admission-client.test.js test/rtc-receiver.test.js test/rtc-timing.test.js",
+    "test": "node --test test/host.test.js test/public-bv.test.js test/progressive-tail.test.js test/track-download.test.js test/source-cache.test.js test/admission-client.test.js test/rtc-receiver.test.js test/rtc-timing.test.js",
     "start": "node src/server.js",
     "build:web": "node scripts/build-web.js",
     "lint:web": "eslint web/src --max-warnings=0",

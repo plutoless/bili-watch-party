@@ -58,7 +58,7 @@ export function createRtcPublisher({ root, acquire, cleanupWaitMs = 15_000 }) {
               profileId = await Promise.race([Promise.resolve().then(() => {
                 profileSignal.throwIfAborted();
                 return transport.prepareProfile({
-                  roomId, attempt, mediaPath, sourceIdentity, inputDir, signal: profileSignal, target,
+                  roomId, attempt, mediaPath, sourceIdentity, inputDir, signal: profileSignal, target, verifiedAudioTail: authority.verifiedAudioTail,
                 }, records);
               }), interrupted.promise]);
               profileSignal.throwIfAborted();

@@ -24,7 +24,7 @@ export function createRtcMedia(agora, {
       const generation = randomUUID();
       const scope = Object.freeze({ roomId, attempt, generation, epoch: revision, version: 0 });
       const identity = openingSourceIdentity(source.path);
-      if (!identity) throw new Error('The private RTC source is unavailable');
+      if (!identity || source.verifiedTailIdentity && source.verifiedTailIdentity !== identity) throw new Error('The private RTC source is unavailable');
 
       const stop = new AbortController();
       let expiresAt = clock() + openingWindowMs;
@@ -57,7 +57,7 @@ export function createRtcMedia(agora, {
         }, Math.max(0, expiresAt - clock()));
       };
       const native = publisher.prepare(scope, stop.signal, {
-        source: source.path, identity, duration: source.duration, startPosition, isCurrent: current, onLoss: lost,
+        source: source.path, identity, verifiedAudioTail: Boolean(source.verifiedTailIdentity), duration: source.duration, startPosition, isCurrent: current, onLoss: lost,
         audienceReason(seatCurrent, sample) {
           if (typeof seatCurrent !== 'function') return 'rtc-stale-authority';
           return authorityReason(seatCurrent, sample);
