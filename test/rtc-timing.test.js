@@ -1385,3 +1385,14 @@ test('losing tracks withdraws the permission wait before the original deadline',
   assert.equal(r.observe('host').error.code, 'opening-timeout');
   assert.equal(r.publications.length, 1);
 });
+
+test('both seats see an in-place receiver reconnection until fresh track readiness', async t => {
+  const r = await receivingRoom(t);
+  const guest = r.observe('guest');
+  assert.ok(r.report('guest', guest, 'connection-pending'));
+  for (const role of ['host', 'guest']) assert.ok(r.observe(role).reconnecting);
+  assert.ok(r.report('guest', guest, 'ready'));
+  for (const role of ['host', 'guest']) assert.equal(r.observe(role).reconnecting, false);
+  assert.equal(r.publications.length, 1);
+  assert.equal(r.publications[0].writes, 0);
+});

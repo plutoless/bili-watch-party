@@ -33,7 +33,7 @@ async function selectedReceiver(t, opening, renew, onRenewal) {
     async leave() { closes++; },
   };
   let closes = 0, losses = 0;
-  const reasons = [];
+  const reasons = [], interruptions = [];
   const makeElement = () => Object.assign(new EventTarget(), {
     srcObject: null, paused: true, readyState: 2, frames: 0,
     getVideoPlaybackQuality() { return { totalVideoFrames: this.frames, droppedVideoFrames: 0 }; },
@@ -45,7 +45,7 @@ async function selectedReceiver(t, opening, renew, onRenewal) {
     mediaStream: track => ({ track }), audio });
   const oldDocument = globalThis.document;
   globalThis.document = { hidden: false };
-  const attachment = receiver.attach({ binding, scope, video, opening, renew, onRenewal, onLoss(reason) { losses++; reasons.push(reason); } });
+  const attachment = receiver.attach({ binding, scope, video, opening, renew, onRenewal, onInterruption: reason => interruptions.push(reason), onLoss(reason) { losses++; reasons.push(reason); } });
   t.after(async () => {
     attachment.detach();
     join.resolve(binding.rtc.uid);
@@ -55,7 +55,7 @@ async function selectedReceiver(t, opening, renew, onRenewal) {
   });
   await start.promise;
   return {
-    sdk, calls, audio, video, pending, attachment, reasons, losses: () => losses, closes: () => closes,
+    sdk, calls, audio, video, pending, attachment, reasons, interruptions, losses: () => losses, closes: () => closes,
     finishJoin(uid = binding.rtc.uid) { sdk.connectionState = 'CONNECTED'; join.resolve(uid); },
     emit(event, ...args) { void handler.get(event)?.(...args); },
   };
@@ -356,6 +356,7 @@ for (const opening of [true, false]) {
       await r.attachment.authorize({ gesture: false });
       r.sdk.connectionState = 'RECONNECTING';
       r.emit('connection-state-change', 'RECONNECTING');
+      assert.deepEqual(r.interruptions, ['reconnecting']);
       assert.equal(r.attachment.tracksPresent(), false);
       if (delay) await setTimeout(delay);
       r.sdk.connectionState = 'CONNECTED';

@@ -396,7 +396,8 @@ export function createRoomOpening(id, {
         audienceFailures: [...active.audienceFailures], canRetryAudience: Boolean(owns && active.audienceFailures.has(role)) }),
       ...(active?.publication?.renewalFailed && { error: playbackError({ code: 'rtc-service' }),
         canRetryRenewal: role === 'host' && Boolean(owns) }),
-      permissionSeats: Object.keys(permission), reconnecting: preparation?.retried === true,
+      permissionSeats: Object.keys(permission),
+      reconnecting: preparation?.retried === true || roles.some(seat => active?.receivers[seat]?.reconnecting),
       revision, phase: terminal ?? (retiring?.parking ? 'parking' : parkedPhase ?? phase), failure,
       ...(parked && parkedPhase !== 'expired' && !terminal && {
         savedPosition: parked.position,
@@ -594,8 +595,9 @@ export function createRoomOpening(id, {
       }
       if (!Number.isSafeInteger(sequence) || sequence < (receiver.sequence ?? 0) ||
           sequence < (visibility[role]?.sequence ?? 0)) return false;
-      if (action === 'permission-pending' || action === 'media-pending') {
+      if (['permission-pending', 'media-pending', 'connection-pending'].includes(action)) {
         if (active.dispatched) return false;
+        receiver.reconnecting = action === 'connection-pending';
         if (action === 'permission-pending') {
           permission[role] = publication;
           receiver.permissionSequence = sequence;
@@ -615,6 +617,7 @@ export function createRoomOpening(id, {
       if (phase === 'releasing') return receiver.ready;
       delete permission[role];
       receiver.sequence = sequence;
+      receiver.reconnecting = false;
       receiver.ready = true;
       if (bothCurrent() && roles.every(role => active.receivers[role]?.ready)) release(active);
       return true;

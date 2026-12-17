@@ -39,7 +39,7 @@ async function joinAudience({ sdk, binding, video, audio, mediaStream, signal, c
     } else if (connected && value === 'RECONNECTING' && !reconnectTimer) {
       qualified = false;
       if (!opening()) reconnectTimer = setTimeout(cease, recoveryTimeoutMs);
-      onInterruption?.();
+      onInterruption?.('reconnecting');
     } else if (connected && value === 'DISCONNECTED') cease();
   }
 

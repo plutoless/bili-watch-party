@@ -144,7 +144,7 @@ function startRoom(roomPresentation) {
   }
 
   function queueRtcReport(selected, action) {
-    if (rtcSelection !== selected || (rtcActive(rtcState) && ['ready', 'gesture-ready', 'media-pending', 'permission-pending'].includes(action))) return;
+    if (rtcSelection !== selected || (rtcActive(rtcState) && ['ready', 'gesture-ready', 'connection-pending', 'media-pending', 'permission-pending'].includes(action))) return;
     const { scope, proof } = selected.receiver;
     rtcReport = { action, revision: rtcState.revision, publication: scope.generation, proof,
       ...(!rtcActive(rtcState) && { sequence: ++sequence }) };
@@ -239,13 +239,13 @@ function startRoom(roomPresentation) {
             return token;
           },
           onRenewal: ok => queueRtcReport(selected, ok ? 'audience-renewed' : 'audience-renewal-failed'),
-          onInterruption() {
+          onInterruption(reason) {
             if (rtcSelection !== selected || selected.lost) return;
             invalidateAuthorization(selected);
             if (!rtcActive(rtcState)) {
               clickedPermission = undefined;
               rtcNeedsGesture = false;
-              queueRtcReport(selected, 'media-pending');
+              queueRtcReport(selected, reason === 'reconnecting' ? 'connection-pending' : 'media-pending');
               if (!pendingRoomAction) void refreshRoom();
             }
             publishPairedRoom();

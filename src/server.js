@@ -165,7 +165,7 @@ export async function startServer({
         if (!token) return send(res, 409, { playbackConflict: true });
         return send(res, 200, { token });
       }
-      const receiverActions = ['ready', 'gesture-ready', 'lost', 'connection-interrupted', 'media-pending', 'permission-pending', 'audience-expired', 'audience-renewal-failed', 'audience-renewed'];
+      const receiverActions = ['ready', 'gesture-ready', 'lost', 'connection-interrupted', 'connection-pending', 'media-pending', 'permission-pending', 'audience-expired', 'audience-renewal-failed', 'audience-renewed'];
       if (!isUuid(body.revision) || !['allow', 'confirm', 'cancel', 'resume', 'repair', 'hidden', 'visible', 'retry-renewal', ...receiverActions].includes(body.action) ||
           (receiverActions.includes(body.action) && (!isUuid(body.publication) || !isUuid(body.proof)))) {
         throw new HttpError(400, '观影操作无效。');
