@@ -150,6 +150,13 @@ test('mounted React Room presents changing video frames and plays the selected a
       source.audio?.paused === false && !source.audio.muted && source.audio.volume > 0,
   }), [source, player]);
   assert.deepEqual(playback, { displayedTrack: true, selectedAudio: true, playingAudio: true });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByRole('button', { name: '隐藏播放控件' }).click();
+  await page.setViewportSize({ width: 844, height: 390 });
+  await page.getByRole('button', { name: '显示播放控件' }).click();
+  assert.equal(await player.evaluate(video => video === document.querySelector('video')), true);
+  assert.equal(await source.evaluate(({ audio }) => !audio.paused), true);
+  await page.setViewportSize({ width: 1280, height: 800 });
   await page.getByRole('button', { name: '暂停', exact: true }).click();
   await page.locator('#status[data-status="paused"]').waitFor();
   await page.getByRole('button', { name: '跳转播放进度' }).click();

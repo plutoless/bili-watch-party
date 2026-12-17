@@ -33,7 +33,7 @@ async function fixture(t, { localOnly = false, prepareCached, repairTiming, veri
   function start() {
     const importVideo = async ({ source, output, update, onVerifiedAudioTail }) => {
       imports++;
-      update({ title: 'Part ' + source.part });
+      update({ title: 'Part ' + source.part, coverUrl: 'https://i0.hdslb.com/bfs/archive/' + source.part + '.jpg' });
       await writeFile(output, await media(source.part));
       if (verifyTail(imports)) onVerifiedAudioTail();
       return 30;
@@ -114,6 +114,7 @@ test('prepared P1 Rooms become ready while an unrelated P2 import is blocked', a
   try {
     const a = f.submit(), b = f.submit();
     assert.deepEqual(await Promise.all([f.ready(a), f.ready(b)]), [path, path]);
+    assert.equal(f.rooms.getPaired(a).coverUrl, 'https://i0.hdslb.com/bfs/archive/1.jpg');
     assert.equal(f.rooms.getPaired(p2).status, 'downloading');
     assert.equal(f.imports, 2);
     f.rooms.savePairedTerminal(a, 'ended');
@@ -122,6 +123,7 @@ test('prepared P1 Rooms become ready while an unrelated P2 import is blocked', a
   } finally { p2Import.release(); }
   assert.notEqual(await f.ready(p2), path);
   assert.equal(f.rooms.getPaired(p2).title, 'Part 2');
+  assert.equal(f.rooms.getPaired(p2).coverUrl, 'https://i0.hdslb.com/bfs/archive/2.jpg');
   assert.equal(f.imports, 2);
 });
 

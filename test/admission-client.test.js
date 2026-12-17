@@ -757,6 +757,8 @@ test('a returning Room page renders the current cause, measurements and role-spe
         binding: randomUUID(), presence: { host: true, guest: true }, error: imported ? null : error,
         playback: { phase: 'waiting', seats: { host: 'idle', guest: 'idle' }, error: imported ? error : undefined,
           unsupportedSource: imported && !retryable } });
+      assert.equal(page.view.mood, 'puzzled');
+      if (code === 'missing-tracks' && role === 'guest') assert.equal(page.view.heading, '等房主换部片。');
       assert.ok(page.view.feedback.includes(message));
       if (observed) assert.ok(page.view.feedback.includes(observed.frameRate ?? '640×480'));
       assert.ok(page.view.feedback.includes(retryable ? '重试' : '视频'));

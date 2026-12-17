@@ -7,6 +7,8 @@ import { createRoom, messageOf, statusOf, uuidPattern } from './host-api';
 import type { ViewingRequest } from './host-api';
 import { WatchHeader } from './watch-header';
 
+import { Companions } from './companions';
+
 const draftKey = 'watch-party-create';
 
 function readDraft(): ViewingRequest | null {
@@ -24,6 +26,7 @@ function readDraft(): ViewingRequest | null {
 export function HostHome() {
   const [draft, setDraft] = useState(readDraft);
   const [source, setSource] = useState(draft?.url ?? '');
+  const [invalid, setInvalid] = useState(false);
   const [error, setError] = useState('');
   const creation = useMutation({ mutationFn: createRoom, networkMode: 'always' });
   const handingOffRoom = useRef(false);
@@ -41,6 +44,7 @@ export function HostHome() {
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (handingOffRoom.current) return;
+    setInvalid(false);
     setError('');
     const url = source.trim();
     const next = draft?.url === url && uuidPattern.test(draft.requestId)
@@ -54,6 +58,7 @@ export function HostHome() {
     } catch (error) {
       handingOffRoom.current = false;
       const status = statusOf(error);
+      setInvalid(status === 400);
       if (status === 400 || status === 409) saveDraft(null);
       if (status === 404 || status === 405) {
         setError('当前服务器版本不支持搭档观影。链接已保留，请在服务恢复后重试。');
@@ -72,22 +77,26 @@ export function HostHome() {
     location.assign(managementLink);
   }
 
-  return <section id="home">
-    <section className="panel form-panel viewing-home">
-      <WatchHeader />
-      <h1 className="home-question">今天<br />看什么<span>？</span></h1>
-      <form id="source-form" onSubmit={submit}>
-        <label htmlFor="source">粘贴 B 站视频链接</label>
-        <div className="source-row"><Input id="source" aria-describedby="source-error" aria-invalid={Boolean(error)} type="url" inputMode="url" autoCapitalize="off" spellCheck={false}
-          required maxLength={2048} placeholder="粘贴视频链接" readOnly={creationLocked}
-          value={source} onChange={event => {
-            setSource(event.target.value);
-            if (draft && event.target.value.trim() !== draft.url) saveDraft(null);
-          }} />
-        <Button type="submit" aria-label="新建观影" disabled={creationLocked}>{creationLocked ? '···' : '↗'}</Button></div>
+  return <section id="home" className="lobby home">
+    <WatchHeader />
+    <div className="composition">
+      <div className="intro"><h1>{creationLocked ? '正在开房间…' : error ? invalid ? '再看下链接？' : '没连上服务。' : <>坐一起，<br />看个片<em>！</em></>}</h1></div>
+      <Companions hero mood={error ? 'puzzled' : 'awake'} />
+      <form id="source-form" className="panel" onSubmit={submit}>
+        <label className="sr-only" htmlFor="source">粘贴 B 站视频链接</label>
+        <div className="source-row"><span aria-hidden="true">↗</span>
+          <Input id="source" aria-describedby="source-error" aria-invalid={Boolean(error)} type="url" inputMode="url" autoCapitalize="off" spellCheck={false}
+            required maxLength={2048} placeholder="粘贴 B 站视频链接" readOnly={creationLocked}
+            onInvalid={() => { setInvalid(true); setError('请粘贴完整的 B 站视频链接。'); }}
+            value={source} onChange={event => {
+              setSource(event.target.value);
+              setError('');
+              if (draft && event.target.value.trim() !== draft.url) saveDraft(null);
+            }} />
+          <Button type="submit" aria-label="新建观影" disabled={creationLocked}>{creationLocked ? '建房中…' : '开个房间 →'}</Button></div>
         <p id="source-error" className="error" role="alert">{error}</p>
-        <p role="status" className="hint">{creationLocked ? '正在创建房间…' : ''}</p>
+        <p role="status" className="hint">{creationLocked ? '链接已收到，正在给你们留座。' : '粘贴一条 B 站视频链接，邀请搭档一起看。'}</p>
       </form>
-    </section>
+    </div>
   </section>;
 }

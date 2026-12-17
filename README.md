@@ -2,7 +2,7 @@
 
 Paste a supported Bilibili BV link on the homepage to create a Room. Its management page shows import progress and offers an in-place retry for recoverable failures.
 
-Choose **邀请搭档** to copy the viewing link for your partner. Choose **保存管理链接** to copy your management link and keep it privately. Each link opens the same Room on a fresh browser or device. Opening an occupied link prompts **在这台设备继续** to transfer that seat. Both seats confirm readiness and can pause, continue or seek. The manager can also initiate Resume for a Parked Room and end playback.
+Choose **邀请搭档**, then **复制观看链接** on the lilac ticket to invite your partner. Choose **保存管理链接**, then **复制管理链接** on the locked peach ticket to keep your own seat. If the browser blocks copying, select the link on that ticket and copy it manually. Each link opens the same Room on a fresh browser or device. Opening an occupied link prompts **在这台设备继续** to transfer that seat. Both seats confirm readiness and can pause, continue or seek. The manager can also initiate Resume for a Parked Room and end playback.
 
 See [first playback](docs/rtc-first-playback.md) and the [Room lifecycle](docs/adr/0001-room-and-rtc-publication-lifecycle.md).
 

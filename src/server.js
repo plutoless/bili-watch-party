@@ -1,3 +1,4 @@
+import { coverSources } from './cover.js';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { homedir } from 'node:os';
@@ -134,7 +135,7 @@ export async function startServer({
       openings.get(id)?.refresh();
       const claim = presence.open(id, role, body);
       if (!claim) return send(res, 409, view());
-      if (claim.occupied) return send(res, 409, { occupied: true });
+      if (claim.occupied) return send(res, 409, { occupied: true, role });
       const { binding } = claim;
       opening();
       return send(res, 200, { ...view(binding), binding });
@@ -228,14 +229,14 @@ export async function startServer({
     }
 
     const asset = path === '/' || path === '/pair' || pageRoute.test(path) ? '/index.html' : path;
-    const isAsset = /^\/assets\/[\w-]+\.(?:js|css)$/.test(asset);
+    const isAsset = /^\/assets\/[\w-]+\.(?:js|css|webp)$/.test(asset);
     if (method === 'GET' && (asset === '/index.html' || asset === '/style.css' || isAsset)) {
       const file = await readFile(new URL('../dist-local' + asset, import.meta.url)).catch(error => {
         if (error.code === 'ENOENT') throw new HttpError(404, '找不到这个页面。');
         throw error;
       });
       const type = asset.endsWith('.js') ? 'text/javascript' : asset.endsWith('.css') ? 'text/css' : 'text/html';
-      res.writeHead(200, { 'Content-Type': type + '; charset=utf-8' }).end(file);
+      res.writeHead(200, { 'Content-Type': asset.endsWith('.webp') ? 'image/webp' : type + '; charset=utf-8' }).end(file);
       return;
     }
     throw new HttpError(404, '找不到这个页面。');
@@ -249,7 +250,7 @@ export async function startServer({
     res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
     res.setHeader('Content-Security-Policy',
       "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" +
-      "; connect-src 'self' " + rtcConnect + "; worker-src 'self' blob:; media-src 'self' blob:");
+      "; img-src 'self' " + coverSources + "; connect-src 'self' " + rtcConnect + "; worker-src 'self' blob:; media-src 'self' blob:");
     route(req, res).catch(error => {
       if (res.destroyed) return;
       if (res.headersSent) return res.destroy();

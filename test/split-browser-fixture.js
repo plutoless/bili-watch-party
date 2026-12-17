@@ -23,6 +23,7 @@ export async function startSplitFixture(directory, releaseSha) {
   await cp(join(checkout, 'public'), join(webOutput, 'public'), { recursive: true });
   await cp(join(checkout, 'scripts/build-web.js'), join(webOutput, 'scripts/build-web.js'), { recursive: true });
   await cp(join(checkout, 'src/rtc-web.js'), join(webOutput, 'src/rtc-web.js'), { recursive: true });
+  await cp(join(checkout, 'src/cover.js'), join(webOutput, 'src/cover.js'));
   await cp(join(checkout, 'web'), join(webOutput, 'web'), { recursive: true });
   await cp(join(checkout, 'package.json'), join(webOutput, 'package.json'));
   await symlink(join(checkout, 'node_modules'), join(webOutput, 'node_modules'));
@@ -36,8 +37,8 @@ export async function startSplitFixture(directory, releaseSha) {
     const asset = path === '/' || path === '/pair' || /^\/rooms\/[a-f0-9-]+$/.test(path)
       ? '/index.html' : path;
     let type = Object.hasOwn(assets, asset) ? assets[asset] : undefined;
-    if (/^\/assets\/[\w-]+\.(js|css)$/.test(asset)) {
-      type = asset.endsWith('.js') ? 'text/javascript' : 'text/css';
+    if (/^\/assets\/[\w-]+\.(js|css|webp)$/.test(asset)) {
+      type = asset.endsWith('.webp') ? 'image/webp' : asset.endsWith('.js') ? 'text/javascript' : 'text/css';
     }
     if (!type) return res.writeHead(404).end();
     const data = await readFile(join(webOutput, 'dist', asset)).catch(error => {

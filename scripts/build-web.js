@@ -1,3 +1,4 @@
+import { coverSources } from '../src/cover.js';
 import { copyFile, readFile, rm, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { build } from 'vite';
@@ -24,7 +25,7 @@ const output = new URL(local ? '../dist-local/' : '../dist/', import.meta.url);
 const source = new URL('../public/', import.meta.url);
 const apiSource = local ? "'self'" : origin.origin;
 const policy = "default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; " +
-  'connect-src ' + apiSource + ' ' + rtcConnect + '; media-src ' + apiSource +
+  "img-src 'self' " + coverSources + '; connect-src ' + apiSource + ' ' + rtcConnect + '; media-src ' + apiSource +
   (mediaOrigin ? ' ' + mediaOrigin : '') + " blob:; worker-src 'self' blob:";
 
 await build({

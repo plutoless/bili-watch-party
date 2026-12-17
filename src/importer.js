@@ -1,3 +1,4 @@
+import { coverUrl } from './cover.js';
 import { execFile, spawn } from 'node:child_process';
 import { createWriteStream } from 'node:fs';
 import { rename, rm, stat } from 'node:fs/promises';
@@ -482,7 +483,8 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     const page = info.pages?.find(item => item.page === source.part);
     if (info.bvid && info.bvid !== source.bvid || !page?.cid) throw new ImportError('part');
     const duration = Number(page.duration);
-    update({ title: info.title, partTitle: info.pages.length > 1 ? page.part : null });
+    update({ title: info.title, partTitle: info.pages.length > 1 ? page.part : null,
+      coverUrl: coverUrl(page.first_frame) ?? coverUrl(info.pic) });
     if (info.rights?.pay || info.rights?.arc_pay || info.rights?.is_stein_gate) {
       throw new ImportError(info.rights.is_stein_gate ? 'format' : 'access');
     }

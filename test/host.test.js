@@ -103,6 +103,29 @@ test('both Room links report only the current processing measurement across retr
   calls[1].gate.resolve();
 });
 
+test('both Room links see publishing while the validated import is being installed', async t => {
+  const installing = Promise.withResolvers();
+  const finish = Promise.withResolvers();
+  const importer = Object.assign(async ({ output }) => {
+    await writeFile(output, 'synthetic source');
+    return 3;
+  }, { async inspectDimensions() {
+    installing.resolve();
+    await finish.promise;
+    return { width: 1280, height: 720 };
+  } });
+  const app = await setup(t, importer);
+  const [, room] = await app.create();
+  await installing.promise;
+  try {
+    for (const token of [room.managementLink, room.viewingLink].map(roleToken)) {
+      const current = await app.status(token, room.id, 'publishing');
+      assert.equal(current.processingPercent, undefined);
+    }
+  } finally { finish.resolve(); }
+  await app.status(roleToken(room.viewingLink), room.id, 'ready');
+});
+
 function openingMedia(retireExactly, controls) {
   const publications = [];
   return {
@@ -635,7 +658,7 @@ for (const role of ['host', 'guest']) {
     const page = { tabId: randomUUID(), pageId: randomUUID(), generation: 1 };
     const preview = await post(r.app, r.url + '/open', r[role], page);
     assert.equal(preview.status, 409);
-    assert.deepEqual(await preview.json(), { occupied: true });
+    assert.deepEqual(await preview.json(), { occupied: true, role });
     assert.equal((await r.command(role, 'pause', r.fields(r.playing))).status, 200);
     const pause = r.operations[0];
     pause.reply.resolve({ operation: pause.operation, outcome: 'applied', position: 7, playing: false });
