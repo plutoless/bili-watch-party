@@ -22,8 +22,15 @@ export function Companions({ presence, mood = 'awake', hero = false, playful = f
   }, []);
   const interactive = playful || hero;
   const pose = mood === 'awake' && interactive && gaze ? gaze : mood;
-  const paired = !presence || Boolean(presence.host && presence.guest);
-  return <div className={'companions' + (paired ? ' paired' : '') + (complete ? ' complete' : '')} data-mood={mood} data-hidden={!visible}>
+  const occupancy = !presence || presence.host && presence.guest ? 'both' : presence.host ? 'host' : presence.guest ? 'guest' : 'empty';
+  const [previous, setPrevious] = useState(occupancy);
+  const [arrival, setArrival] = useState<Seat>();
+  if (previous !== occupancy) {
+    setPrevious(occupancy);
+    setArrival(occupancy === 'both' && previous === 'host' ? 'guest' :
+      occupancy === 'both' && previous === 'guest' ? 'host' : undefined);
+  }
+  return <div className={'companions' + (occupancy === 'both' ? ' paired' : '') + (complete ? ' complete' : '')} data-arrival={arrival} data-mood={mood} data-hidden={!visible}>
     <div className="cast" aria-hidden="true"
       onPointerMove={interactive ? event => {
         const box = event.currentTarget.getBoundingClientRect();

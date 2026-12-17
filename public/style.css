@@ -71,14 +71,15 @@ button:disabled, button[aria-disabled=true] { opacity: .6; cursor: default; }
 @media (prefers-reduced-motion: no-preference) {
   .blink { animation: blink 5.6s step-end infinite; }
   .guest .blink { animation-delay: -.7s; }
-  .paired .guest { animation: arrive .58s ease-out both; }
-  .paired .host { animation: bump .68s ease-in-out both; }
+  .companions[data-arrival=guest] .guest, .companions[data-arrival=host] .host { animation: arrive .58s ease-out both; }
+  .companions[data-arrival=host] .host { --entry-x: -18%; --lean: 4deg; }
+  .companions[data-arrival=guest] .host, .companions[data-arrival=host] .guest { animation: bump .68s ease-in-out both; }
   .companions:active .cast { transform: rotate(-1.6deg); }
   .cast { transition: transform .18s; }
   .kernel { animation: popcorn .78s ease-out both; }
 }
 @keyframes blink { 0%,95%,99%,100% { opacity: 0; } 96%,98% { opacity: 1; } }
-@keyframes arrive { from { transform: translate(18%,-7%) rotate(7deg); opacity: .2; } 55% { transform: translate(-3%,-4%) rotate(-5deg); } }
+@keyframes arrive { from { transform: translate(var(--entry-x,18%),-7%) rotate(7deg); opacity: .2; } 55% { transform: translate(-3%,-4%) rotate(var(--lean,-5deg)); } }
 @keyframes bump { 55% { transform: translateX(2%) rotate(3deg); } }
 @keyframes popcorn { 0% { transform: translate(-70%,110%) scale(.4); } 50% { transform: translate(30%,-175%) rotate(70deg); } 100% { transform: translate(270%,40%) rotate(110deg); opacity: 0; } }
 @media (max-width: 760px) and (orientation:portrait) {
