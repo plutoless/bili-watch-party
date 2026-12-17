@@ -110,6 +110,7 @@ export async function startServer({
       if (rtcMedia && !openings.has(id)) {
         openings.set(id, createRoomOpening(id, {
           media: rtcMedia, room: () => rooms.getPaired(id), source: attempt => rooms.pairedSource(id, attempt),
+          offerRepair: path => rooms.offerRepair(id, path), startRepair: () => rooms.startRepair(id),
           seatCurrent: (role, binding) => presence.current(id, role, binding),
           now, monotonic: playbackNow, schedule: scheduleRoomDeadline,
           emptySince: () => presence.lastLeaseExpiry(id),
@@ -165,11 +166,11 @@ export async function startServer({
         return send(res, 200, { token });
       }
       const receiverActions = ['ready', 'lost', 'media-pending', 'permission-pending', 'audience-expired', 'audience-renewal-failed', 'audience-renewed'];
-      if (!isUuid(body.revision) || !['confirm', 'cancel', 'resume', 'hidden', 'visible', 'retry-renewal', ...receiverActions].includes(body.action) ||
+      if (!isUuid(body.revision) || !['confirm', 'cancel', 'resume', 'repair', 'hidden', 'visible', 'retry-renewal', ...receiverActions].includes(body.action) ||
           (receiverActions.includes(body.action) && (!isUuid(body.publication) || !isUuid(body.proof)))) {
         throw new HttpError(400, '观影操作无效。');
       }
-      if (role !== 'host' && ['cancel', 'resume', 'retry-renewal'].includes(body.action)) {
+      if (role !== 'host' && ['cancel', 'resume', 'repair', 'retry-renewal'].includes(body.action)) {
         throw new HttpError(403, '只有房主可以操作观影。');
       }
       if (!opening().command(role, body.binding, body)) {

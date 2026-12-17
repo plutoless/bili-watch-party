@@ -5,7 +5,7 @@ const apiOrigin = document.querySelector('meta[name="watch-api-origin"]')?.conte
 const statusLabels = {
   queued: '等待导入',
   downloading: '正在下载',
-  preparing: '正在准备视频',
+  preparing: '正在处理视频',
   ready: '视频已就绪',
   playing: '正在播放',
   paused: '已暂停',
@@ -77,7 +77,7 @@ function canResume(room) {
 function canConfirm(room) {
   const state = room.playback;
   return state && !rtcActive(state) && state.phase !== 'parking' && state.phase !== 'parked' &&
-    !state.retiring && !state.unsupportedSource && (!state.error || state.error.retryable && room.role === 'host') &&
+    room.repair !== 'offered' && !state.retiring && !state.unsupportedSource && (!state.error || state.error.retryable && room.role === 'host') &&
     (state.error?.retryable || state.failure === 'unavailable' || state.seats[room.role] === 'idle') && room.status !== 'failed';
 }
 
@@ -191,7 +191,7 @@ function startRoom(roomPresentation) {
     const live = rtcActive(state);
     if (live || state?.revision !== rtcState?.revision) {
       visibilityReport = undefined;
-      lastHidden = false;
+      lastHidden = !live && Boolean(state?.hiddenSeats?.includes(room.role));
     }
     if (!state || state.seats[room.role] === 'idle' || state.unsupportedSource) rtcNeedsGesture = false;
     if (!state || state.revision !== rtcState?.revision || state.publication !== rtcState?.publication ||
@@ -277,6 +277,10 @@ function startRoom(roomPresentation) {
     if (state?.audienceFailures?.length) {
       return state.audienceFailures.includes(room.role) ? '本端播放授权更新失败，正在重试。' : other + '的播放授权更新失败，正在重试。';
     }
+    if (room.repair === 'checking') return '正在检查保留的视频能否修复。';
+    if (room.repair === 'offered') return host
+      ? '已确认音轨起点偏移。处理保留的视频后，两端就绪即可从片头开播。' : '等待房主处理视频。';
+    if (room.repair === 'processing') return room.status === 'queued' ? '等待处理此房间保留的视频。' : '正在处理此房间保留的视频。';
     const error = state?.error ?? room.error;
     if (error) {
       const detail = error.observed?.frameRate ? '（' + error.observed.frameRate + ' fps）' :
@@ -334,6 +338,7 @@ function startRoom(roomPresentation) {
         ? 'enabled' : 'disabled';
     }
     if (room.role === 'host') {
+      if (state?.canRepair && room.repair === 'offered') actions.repair = availability();
       if (state?.canRetryRenewal) actions.renew = availability();
       if (failedAttempt) actions.retry = availability();
       if (state?.canCancel) actions.cancel = availability();
@@ -359,10 +364,16 @@ function startRoom(roomPresentation) {
     const uncertain = state?.control?.failure === 'unconfirmed';
     const applying = state?.control?.pending || pendingRoomAction?.sharedControl;
     const commandLabel = uncertain ? '操作结果未确认' : applying ? '操作待确认' : undefined;
+    const percent = room.processingPercent;
+    const preparationLabel = status === 'preparing' && Number.isInteger(percent) && percent > 0 && percent < 100
+      ? statusLabels.preparing + ' · ' + percent + '%'
+      : room.status === 'queued' && room.repair === 'processing' ? '等待处理视频'
+      : room.repair === 'offered' ? '视频需要处理' : room.repair === 'failed' ? '视频处理失败' : statusLabels[status];
     roomPresentation.show({
       phase: viewing ? 'viewing' : parkingPhase ?? 'opening',
       role: room.role, viewingLink: room.viewingLink, title: room.title || room.bvid + ' · P' + room.part,
-      detail: room.partTitle, status, label: commandLabel ?? statusLabels[status],
+      detail: room.partTitle, status, label: commandLabel ?? preparationLabel,
+      sourceQuality: room.sourceQuality ? room.sourceQuality.width + ' × ' + room.sourceQuality.height : undefined,
       feedback: !viewing && rtcSelection?.lost ? '本端播放器连接已中断。' : roomFeedback(room),
       error: roomViewError || room.error?.message || '',
       duration: Number.isFinite(room.duration) ? room.duration : undefined,
@@ -502,6 +513,7 @@ function startRoom(roomPresentation) {
       case 'allow':
         void authorizeRtc(rtcSelection, true);
         break;
+      case 'repair':
       case 'confirm':
       case 'resume':
       case 'cancel':

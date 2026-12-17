@@ -38,7 +38,7 @@ export function largeOpeningMovie(directory) {
   return movie;
 }
 
-export function publicTracks(directory, [name, size, rate], duration = name === 'native-rounded' ? 1.034 : 1, supports25Fps = true, nativeVideo = false) {
+export function publicTracks(directory, [name, size, rate], duration = name === 'native-rounded' ? 1.034 : 1, supports25Fps = true, nativeVideo = false, options = {}) {
   const file = part => join(directory, part);
   const ffmpeg = args => execFileSync('ffmpeg', ['-nostdin', '-v', 'error', '-y', ...args]);
   const corners = ['red', 'lime', 'blue', 'yellow'].map((color, index) =>
@@ -65,7 +65,7 @@ export function publicTracks(directory, [name, size, rate], duration = name === 
     height: Number(size.split('x')[1]), baseUrl: base + 'selected-video' };
   const audio = { id: 30280, codecs: 'mp4a.40.2', bandwidth: 128000, baseUrl: base + 'selected-audio' };
   const downloads = [];
-  const importer = createImporter({ supports25Fps, nativeVideo, fetch: async url => {
+  const importer = createImporter({ ...options, supports25Fps, nativeVideo, fetch: async url => {
     if (url.pathname === '/x/web-interface/view') return Response.json({ code: 0, data: { title: name,
       pages: [{ page: 1, cid: 10, duration: 5 }, { page: 2, cid: 20, duration }] } });
     if (url.pathname === '/x/player/playurl') {

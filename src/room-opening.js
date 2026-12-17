@@ -21,7 +21,7 @@ export const playbackActions = ['pause', 'play', 'seek', 'end'];
 // Mutate room authority synchronously. Native outcomes return against the exact
 // publication reserved before calling the adapter.
 export function createRoomOpening(id, {
-  media, room, source, seatCurrent, saveTerminal, claimPlaybackDispatch,
+  media, room, source, offerRepair, startRepair, seatCurrent, saveTerminal, claimPlaybackDispatch,
   now = Date.now, monotonic = () => performance.now(), schedule = scheduleDeadline,
   emptySince = () => Infinity, parkedRoom, saveParked, clearParked, holdSource, releaseSource,
 }) {
@@ -41,12 +41,13 @@ export function createRoomOpening(id, {
   let resuming = false;
   let emptyTimer;
   let acceptedEnd;
+  let acceptedRepair;
   let closed = false;
   const released = () => phase === 'playing' || phase === 'paused';
 
-  function nextRevision() {
+  function nextRevision(currentVisibility = {}) {
     revision = randomUUID();
-    visibility = {};
+    visibility = currentVisibility;
     rolledOver = false;
   }
 
@@ -181,6 +182,8 @@ export function createRoomOpening(id, {
     if (active !== opening) return;
     if (reason !== 'window' && reason?.code !== 'rtc-neutral-window-expired') error ??= playbackError(reason);
     if (opening.resume && opening.dispatched || released() && controls(opening)) return terminate('failed');
+    if (phase === 'preparing' && !opening.resume && !opening.dispatched && reason?.code === 'unsupported-source' &&
+        reason.reason === 'delayed-aac') offerRepair?.(opening.sourcePath);
     if (error?.retryable === false) {
       unsupportedAttempt = attempt;
       retireOpening();
@@ -217,8 +220,11 @@ export function createRoomOpening(id, {
     const obsolete = roles.filter(role => seats[role] && !seatCurrent(role, seats[role]));
     if (current?.attempt !== attempt || obsolete.length) {
       if (active?.resume && active.dispatched) return terminate('failed');
-      for (const role of obsolete) delete seats[role];
-      nextRevision();
+      for (const role of obsolete) {
+        delete seats[role];
+        delete visibility[role];
+      }
+      nextRevision(current?.attempt === attempt ? visibility : undefined);
       attempt = current?.attempt;
       retireOpening(obsolete.length ? 'seat-changed' : undefined);
     } else if (phase !== 'waiting' && current?.status !== 'ready') {
@@ -227,7 +233,7 @@ export function createRoomOpening(id, {
   }
 
   function prepare() {
-    if (terminal || room()?.status !== 'ready' || parked && (!resuming || expired()) || phase !== 'waiting' || retiring || unsupportedAttempt === attempt || error || failure === 'unavailable' ||
+    if (terminal || room()?.repair === 'offered' || room()?.status !== 'ready' || parked && (!resuming || expired()) || phase !== 'waiting' || retiring || unsupportedAttempt === attempt || error || failure === 'unavailable' ||
         !bothCurrent() || roles.some(role => visibility[role]?.hidden)) return;
     phase = 'preparing';
     failure = undefined;
@@ -252,6 +258,7 @@ export function createRoomOpening(id, {
         return;
       }
       if (!admitted) return lost();
+      opening.sourcePath = admitted.path;
       opening.sourceHold = holdSource?.();
       opening.publication = media.prepare({ roomId: id, attempt, revision, source: admitted, startPosition, isCurrent: current,
         onLoss: reason => queueMicrotask(() => lost(reason)) });
@@ -351,6 +358,7 @@ export function createRoomOpening(id, {
         resumeUntil: resumeDeadline(parked.stoppedAt),
         canResume: canResume(role, owns, parkedPhase),
       }),
+      canRepair: Boolean(role === 'host' && owns && !terminal && !parkedPhase && !retiring && room()?.repair === 'offered'),
       unsupportedSource: unsupportedSource(),
       retiring: Boolean(retiring),
       publication: active?.publication?.id,
@@ -468,6 +476,15 @@ export function createRoomOpening(id, {
         return true;
       }
       if (terminal || room()?.status === 'expired' || parkedPhase || !ownsSeat) return false;
+      if (action === 'repair') {
+        if (role !== 'host') return false;
+        if (acceptedRepair?.revision === revision && acceptedRepair.binding === binding) return true;
+        if (retiring || released() || active) return false;
+        if (!startRepair?.()) return false;
+        acceptedRepair = { revision, binding };
+        unsupportedAttempt = error = failure = undefined;
+        return true;
+      }
       if (released()) {
         if (action === 'retry-renewal') return role === 'host' && publication === active.publication.id &&
           active.publication.retryRenewal?.() === true;
@@ -501,7 +518,7 @@ export function createRoomOpening(id, {
       }
       if (retiring) return false;
       if (action === 'confirm') {
-        if (room()?.status === 'failed' || unsupportedAttempt === attempt || (error && role !== 'host')) return false;
+        if (room()?.status === 'failed' || room()?.repair === 'offered' || unsupportedAttempt === attempt || (error && role !== 'host')) return false;
         error = undefined;
         if (failure === 'unavailable') rolledOver = false;
         seats[role] ??= binding;

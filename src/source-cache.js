@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream, existsSync, renameSync, rmSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { ImportError } from './importer.js';
 import { openingSourceIdentity } from './opening-native.js';
 import { Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -29,7 +30,7 @@ const sourceIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const objectKey = entry => `bwp/private-sources/v1/${entry.bvid}/${entry.part}/${entry.id}.mp4`;
 const matches = (actual, entry) => actual.size === entry.size && actual.digest === entry.digest;
 
-export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLegacy, { prepareCached, supports25Fps, nativeVideo, inspectShortEdge, largeOpening, supportsAudioTail }) {
+export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLegacy, { prepareCached, supports25Fps, nativeVideo, inspectShortEdge, inspectDimensions, largeOpening, supportsAudioTail }) {
   const localIdentities = new Map();
   const localReads = new Map();
   const restorations = new Map();
@@ -50,6 +51,11 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
       roomId TEXT PRIMARY KEY REFERENCES paired_rooms(id),
       sourceId TEXT NOT NULL REFERENCES private_sources(id) ON DELETE CASCADE
     );
+    CREATE TABLE IF NOT EXISTS room_source_repairs (
+      roomId TEXT PRIMARY KEY REFERENCES paired_rooms(id), sourceId TEXT NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('offered','processing','complete','failed'))
+    );
+    UPDATE room_source_repairs SET state='failed' WHERE state='processing';
     CREATE INDEX IF NOT EXISTS room_source_refs ON room_sources(sourceId);
     CREATE TABLE IF NOT EXISTS source_readers (
       token TEXT PRIMARY KEY, roomId TEXT NOT NULL REFERENCES paired_rooms(id)
@@ -63,6 +69,12 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     if (!columns.includes(column)) db.exec(`ALTER TABLE private_sources ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`);
   }
   if (!columns.includes('shortEdge')) db.exec('ALTER TABLE private_sources ADD COLUMN shortEdge INTEGER');
+  for (const column of ['width', 'height']) {
+    if (!columns.includes(column)) db.exec(`ALTER TABLE private_sources ADD COLUMN ${column} INTEGER`);
+  }
+  if (!columns.includes('repairRoomId')) db.exec('ALTER TABLE private_sources ADD COLUMN repairRoomId TEXT');
+  const dimensions = db.prepare('UPDATE private_sources SET width=?, height=?, shortEdge=? WHERE id=?');
+  const qualityReads = new Map();
   const setShortEdge = db.prepare('UPDATE private_sources SET shortEdge = ? WHERE id = ?');
   const profiles = ['prepared'];
   if (supports25Fps || nativeVideo) profiles.push('prepared_25');
@@ -70,16 +82,23 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
   if (largeOpening) profiles.push('prepared_large_opening');
   const preparedColumn = profiles.at(-1);
   const preparedValue = profiles.length > 1 ? `max(${profiles.join(',')})` : preparedColumn;
-  const sourceFields = `id,bvid,part,title,partTitle,duration,size,digest,latestEnd,destination,backup,deleting,shortEdge,
+  const sourceFields = `id,bvid,part,title,partTitle,duration,size,digest,latestEnd,destination,backup,deleting,shortEdge,width,height,repairRoomId,
     verified_audio_tail AS verifiedAudioTail,
     CASE WHEN verified_audio_tail = 1 THEN ${supportsAudioTail ? 1 : 0} ELSE ${preparedValue} END AS prepared`;
   const markPrepared = db.prepare(`UPDATE private_sources SET ${preparedColumn} = 1 WHERE id = ?`);
   const upgradeRefs = db.prepare(`UPDATE room_sources SET sourceId = ? WHERE sourceId = ?
-    AND NOT EXISTS (SELECT 1 FROM source_readers WHERE roomId = room_sources.roomId)`);
+    AND NOT EXISTS (SELECT 1 FROM source_readers WHERE roomId = room_sources.roomId)
+    AND NOT EXISTS (SELECT 1 FROM room_source_repairs WHERE roomId = room_sources.roomId)`);
   const upgrades = new Map();
-  const insert = db.prepare(`INSERT INTO private_sources (id,bvid,part,title,partTitle,duration,size,digest,latestEnd,${preparedColumn},verified_audio_tail) VALUES (?,?,?,?,?,?,?,?,?,?,?)`);
+  const insert = db.prepare(`INSERT INTO private_sources (id,bvid,part,title,partTitle,duration,size,digest,latestEnd,${preparedColumn},verified_audio_tail,repairRoomId) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`);
   const attach = db.prepare('INSERT INTO room_sources VALUES (?,?)');
   const forRoom = db.prepare('SELECT sourceId FROM room_sources WHERE roomId = ?');
+  const repair = db.prepare('SELECT state,sourceId FROM room_source_repairs WHERE roomId=?');
+  const offer = db.prepare("INSERT OR IGNORE INTO room_source_repairs(roomId,sourceId,state) VALUES (?,?,'offered')");
+  const startRepair = db.prepare("UPDATE room_source_repairs SET state='processing' WHERE roomId=? AND state='offered'");
+  const failRepair = db.prepare("UPDATE room_source_repairs SET state='failed' WHERE roomId=? AND state='processing'");
+  const finishRepair = db.prepare("UPDATE room_source_repairs SET state='complete' WHERE roomId=? AND state='processing'");
+  const switchSource = db.prepare('UPDATE room_sources SET sourceId=? WHERE roomId=? AND sourceId=?');
   const lastCheck = db.prepare('SELECT checkedAt FROM anonymous_sd_checks WHERE bvid = ? AND part = ?');
   const saveCheck = db.prepare('INSERT OR REPLACE INTO anonymous_sd_checks VALUES (?,?,?)');
   const forgetOldChecks = db.prepare('DELETE FROM anonymous_sd_checks WHERE checkedAt <= ?');
@@ -127,7 +146,7 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
       LEFT JOIN parked_rooms p ON p.roomId = r.id LEFT JOIN paired_room_terminals t ON t.roomId = r.id
       WHERE r.status IN ('ready', 'expired')`).all()) {
       if (!sourceIdPattern.test(r.id) || !existsSync(mediaPath(r.id))) continue;
-      insert.run(r.id, r.bvid, r.part, r.title, r.partTitle, r.duration, null, null, r.stoppedAt ?? (r.outcome ? now() : null), 0, 0);
+      insert.run(r.id, r.bvid, r.part, r.title, r.partTitle, r.duration, null, null, r.stoppedAt ?? (r.outcome ? now() : null), 0, 0, null);
       attach.run(r.id, r.id);
       if (r.outcome === 'failed' || r.outcome === 'finished' || (r.status === 'ready' && !r.outcome && r.stoppedAt == null)) {
         hold.run(randomUUID(), r.id);
@@ -282,24 +301,28 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     return running;
   }
 
-  async function install(room, output, duration, signal, verifiedAudioTail = false) {
+  async function install(room, output, duration, signal, verifiedAudioTail = false, repairRoomId = null) {
     const id = randomUUID();
     const { size, digest } = await fingerprint(createReadStream(output), { signal });
-    insert.run(id, room.bvid, room.part, room.title, room.partTitle, duration, size, digest, room.latestEnd ?? null, verifiedAudioTail ? 0 : 1, verifiedAudioTail ? 1 : 0);
+    const quality = await inspectDimensions?.(output, signal).catch(() => undefined);
+    signal.throwIfAborted();
+    insert.run(id, room.bvid, room.part, room.title, room.partTitle, duration, size, digest, room.latestEnd ?? null, verifiedAudioTail ? 0 : 1, verifiedAudioTail ? 1 : 0, repairRoomId);
     try { renameSync(output, mediaPath(id)); }
     catch (error) { forget.run(id); throw error; }
+    if (quality) dimensions.run(quality.width, quality.height, Math.min(quality.width, quality.height), id);
     localIdentities.set(id, openingSourceIdentity(mediaPath(id)));
     return { id, prepared: 1, verifiedAudioTail, duration, title: room.title, partTitle: room.partTitle };
   }
 
-  function preparedEntry(entry, signal) {
+  function preparedEntry(entry, signal, update) {
     if (entry.prepared || !prepareCached) return entry;
+    update?.({ status: 'preparing' });
     if (upgrades.has(entry.id)) return upgrades.get(entry.id);
     async function upgrade() {
       const directory = await mkdtemp(join(workRoot, 'prepare-'));
       try {
         const output = join(directory, 'prepared.mp4');
-        const result = await prepareCached(mediaPath(entry.id), output, entry.duration, signal, { bvid: entry.bvid, part: entry.part }, { verifiedAudioTail: Boolean(entry.verifiedAudioTail) });
+        const result = await prepareCached(mediaPath(entry.id), output, entry.duration, signal, { bvid: entry.bvid, part: entry.part }, { verifiedAudioTail: Boolean(entry.verifiedAudioTail), ...(update && { update }) });
         signal.throwIfAborted();
         if (result.reuse) {
           markPrepared.run(entry.id);
@@ -318,7 +341,7 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
   }
   function reusableSources(room) {
     const reuseAt = now();
-    return candidates.all(room.bvid, room.part).filter(entry => withinRetention(entry) || needsFile(entry, reuseAt));
+    return candidates.all(room.bvid, room.part).filter(entry => !entry.repairRoomId && (withinRetention(entry) || needsFile(entry, reuseAt)));
   }
 
   function verifiedPath(entry) {
@@ -359,19 +382,22 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     }
   }
 
-  async function find(room, signal, { skipped, recordFailure } = {}) {
+  async function find(room, signal, { skipped, recordFailure, update } = {}) {
     const reusable = reusableSources(room).filter(entry =>
       entry.id !== skipped && (skipped === undefined || entry.duration === room.duration));
     let fallback;
     const tried = new Set();
-    for (const acquire of [entry => localMatch(entry, signal), restore]) {
+    for (const acquire of [entry => localMatch(entry, signal), entry => {
+      if (store && entry.destination === store.identity) update?.({ status: 'downloading' });
+      return restore(entry);
+    }]) {
       for (const entry of reusable) {
         if (tried.has(entry.id) || fallback && entry.shortEdge > 0 && entry.shortEdge < 720) continue;
         signal.throwIfAborted();
         if (!await Promise.resolve(acquire(entry)).catch(() => false)) continue;
         tried.add(entry.id);
         try {
-          const prepared = await preparedEntry(entry, signal);
+          const prepared = await preparedEntry(entry, signal, update);
           if (skipped !== undefined || await preferred(prepared, signal).catch(() => false)) return prepared;
           fallback ??= prepared;
         } catch (error) {
@@ -386,8 +412,42 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     clean,
     async close() {
       stop.abort();
-      await Promise.allSettled([running, ...acquisitions.keys(), ...restorations.values(), ...upgrades.values()]);
+      await Promise.allSettled([running, ...acquisitions.keys(), ...restorations.values(), ...upgrades.values(), ...qualityReads.values()]);
       store?.close?.();
+    },
+    repairState: id => repair.get(id)?.state,
+    offerRepair(id, path) {
+      const ref = forRoom.get(id);
+      if (ref && path && verifiedPath(get.get(ref.sourceId)) === path) offer.run(id, ref.sourceId);
+    },
+    claimRepair: id => Boolean(startRepair.run(id).changes),
+    failRepair: id => failRepair.run(id),
+    async repairInput(id, signal) {
+      const sourceId = repair.get(id)?.sourceId;
+      if (!sourceId || forRoom.get(id)?.sourceId !== sourceId) return;
+      const entry = get.get(sourceId);
+      if (await localMatch(entry, signal)) return verifiedPath(entry);
+    },
+    completeRepair(id, entry) {
+      // Caller owns the transaction. Switch only this Room, after validation.
+      const { sourceId } = repair.get(id);
+      if (!switchSource.run(entry.id, id, sourceId).changes || !finishRepair.run(id).changes) {
+        throw new Error('Superseded Room repair');
+      }
+    },
+    qualityForRoom(id) {
+      const ref = forRoom.get(id);
+      if (!ref) return;
+      const entry = get.get(ref.sourceId);
+      if (entry.width && entry.height) return { width: entry.width, height: entry.height };
+      // Older generations have no stored dimensions. Inspect only retained, verified local bytes.
+      if (!inspectDimensions || qualityReads.has(entry.id) || stop.signal.aborted) return;
+      const read = async () => {
+        if (!await localMatch(entry, stop.signal)) return;
+        const { width, height } = await inspectDimensions(mediaPath(entry.id), stop.signal);
+        if (verifiedPath(entry)) dimensions.run(width, height, Math.min(width, height), entry.id);
+      };
+      qualityReads.set(entry.id, read().catch(() => {}).finally(() => qualityReads.delete(entry.id)));
     },
     sourceForRoom(id) {
       const ref = forRoom.get(id);
@@ -403,7 +463,13 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
         function recordFailure(error) {
           if (!failure || failure.retryable === undefined && error.retryable !== undefined) failure = error;
         }
-        if (await localMatch(entry, stop.signal).catch(() => false) || await restore(entry)) {
+        const available = await localMatch(entry, stop.signal).catch(() => false) || await restore(entry);
+        if (entry.repairRoomId) {
+          if (!available) throw new ImportError('repair-unavailable');
+          if (!entry.prepared) throw new ImportError('format');
+          return verifiedSource(entry);
+        }
+        if (available) {
           try {
             await preparedEntry(entry, stop.signal);
             return verifiedSource(get.get(forRoom.get(id).sourceId));

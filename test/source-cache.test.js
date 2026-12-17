@@ -15,7 +15,7 @@ import { openRooms } from '../src/rooms.js';
 const monday = Date.parse('2026-12-14T20:00:00Z');
 const day = 86_400_000;
 const video = { bvid: 'BV1TDyazeEuY', part: 1 };
-async function fixture(t, { localOnly = false, prepareCached, verifyTail = () => false, supportsAudioTail = false, media = part => 'prepared part ' + part } = {}) {
+async function fixture(t, { localOnly = false, prepareCached, repairTiming, verifyTail = () => false, supportsAudioTail = false, media = part => 'prepared part ' + part } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'private-sources-'));
   const objects = new Map();
   const gets = [];
@@ -38,6 +38,8 @@ async function fixture(t, { localOnly = false, prepareCached, verifyTail = () =>
       if (verifyTail(imports)) onVerifiedAudioTail();
       return 30;
     };
+    importVideo.repairTiming = repairTiming;
+    importVideo.canRepairTiming = async () => true;
     importVideo.prepareCached = prepareCached;
     importVideo.supportsAudioTail = supportsAudioTail;
     rooms = openRooms(root, importVideo, { now: () => time, privateStore: localOnly ? undefined : store });
@@ -78,6 +80,28 @@ function holdPartTwo() {
     },
   };
 }
+
+test('a local cached conversion reports processing until the worker validates its output', async t => {
+  const entered = Promise.withResolvers(), finish = Promise.withResolvers();
+  const f = await fixture(t, { localOnly: true, async prepareCached(path, output, duration) {
+    entered.resolve();
+    await finish.promise;
+    await writeFile(output, await readFile(path));
+    return { duration };
+  } });
+  await f.ready(f.submit());
+  await f.restart(() => {
+    const db = new DatabaseSync(join(f.root, 'rooms.sqlite'));
+    db.exec('UPDATE private_sources SET prepared=0');
+    db.close();
+  });
+  const id = f.submit();
+  await entered.promise;
+  try { assert.equal(f.rooms.getPaired(id).status, 'preparing'); }
+  finally { finish.resolve(); }
+  await f.ready(id);
+  assert.equal(f.imports, 1);
+});
 
 test('prepared P1 Rooms become ready while an unrelated P2 import is blocked', async t => {
   const p2Import = holdPartTwo();
@@ -270,6 +294,74 @@ test('different prepared generations of the same BV and part can finish independ
   assert.equal((await f.rooms.pairedSource(first, 1)).path, next);
   assert.equal(f.imports, 2);
 });
+
+test('a repair waiting for the import worker stays queued on the same Room', async t => {
+  const blocker = holdPartTwo();
+  const f = await fixture(t, { localOnly: true, media: blocker.media, async repairTiming(_path, output) {
+    await writeFile(output, 'corrected');
+    return 30;
+  } });
+  const id = f.submit();
+  const retained = await f.ready(id);
+  f.submit({ ...video, part: 2 });
+  await blocker.entered;
+  try {
+    await f.rooms.offerRepair(id, retained);
+    assert.equal(f.rooms.startRepair(id), true);
+    assert.equal(f.rooms.getPaired(id).status, 'queued');
+    assert.equal(f.rooms.getPaired(id).processingPercent, undefined);
+  } finally { blocker.release(); }
+  await f.ready(id);
+});
+
+test('repair changes only the requesting Room attachment while a sibling holds the shared file', async t => {
+  const f = await fixture(t, { localOnly: true, async repairTiming(_path, out) {
+    await writeFile(out, 'corrected file');
+    return 30;
+  } });
+  const first = f.submit(), other = f.submit();
+  const original = await f.ready(other);
+  assert.equal(await f.ready(first), original);
+  const reader = f.rooms.holdSource(other);
+  try {
+    await f.rooms.offerRepair(first, original);
+    assert.equal(f.rooms.startRepair(first), true);
+    const corrected = await f.ready(first);
+    assert.notEqual(corrected, original);
+    assert.equal(await readFile(corrected, 'utf8'), 'corrected file');
+    assert.equal((await f.rooms.pairedSource(other, 1)).path, original);
+    assert.equal(await readFile(original, 'utf8'), 'prepared part 1');
+    assert.equal(await f.ready(f.submit()), original);
+    assert.equal(f.imports, 1);
+  } finally { f.rooms.releaseSource(other, reader); }
+});
+
+for (const backup of [true, false]) {
+  test('a missing correction ' + (backup ? 'restores its exact private backup' : 'never falls back to refused sibling bytes'), async t => {
+    const f = await fixture(t, { localOnly: !backup, async repairTiming(_path, output) {
+      await writeFile(output, 'corrected file');
+      return 30;
+    } });
+    const id = f.submit(), sibling = f.submit();
+    const original = await f.ready(id);
+    assert.equal(await f.ready(sibling), original);
+    await f.rooms.offerRepair(id, original);
+    assert.equal(f.rooms.startRepair(id), true);
+    const corrected = await f.ready(id);
+    await f.rooms.cleanSources();
+    await rm(corrected);
+    await f.restart();
+    if (backup) {
+      const result = await f.rooms.pairedSource(id, 1);
+      assert.equal(result.path, corrected);
+      assert.equal(await readFile(result.path, 'utf8'), 'corrected file');
+    } else {
+      await assert.rejects(f.rooms.pairedSource(id, 1), { code: 'repair-unavailable' });
+    }
+    assert.equal((await f.rooms.pairedSource(sibling, 1)).path, original);
+    assert.equal(f.imports, 1);
+  });
+}
 
 test('a missing attached generation preserves the last available sibling’s verified refusal', async t => {
   const f = await fixture(t, { localOnly: true, prepareCached() { throw new ImportError('codec'); } });
