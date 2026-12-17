@@ -460,3 +460,64 @@ func TestAudioContinuitySeekBudget(t *testing.T) {
 		})
 	}
 }
+
+// Each child inherits the production read-only FD 9 and delays only FFmpeg
+// startup. Picture PTS bracket the requested cursor and PCM begins there.
+func TestAudioContinuityOpeningDeadline(t *testing.T) {
+	if mode := os.Getenv("BWP_TEST_OPENING"); mode != "" {
+		rawDecoderPath = os.Getenv("BWP_TEST_DECODER")
+		var position *rawRecovery
+		var pts, sample int64
+		if mode == "resume" {
+			pts, sample = 3025000, 145200
+			position = &rawRecovery{pts, sample}
+		}
+		startup, stop := context.WithTimeout(context.Background(), 10*time.Second)
+		defer stop()
+		plan := rawVideoPlan{aspect: "1:1", endPTS: 6000000, rawSize: rawSize{640, 480}}
+		m, err := openRawMedia(context.Background(), startup, plan, position)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer m.source.Close()
+		if m.staged[0].pts > pts || m.staged[3].pts <= pts ||
+			m.staged[1].aux != sample || m.staged[2].aux != sample+480 {
+			t.Errorf("unexpected picture interval or PCM at %d us", pts)
+		}
+		closeCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if !m.close(closeCtx) {
+			t.Fatal("decoder closure unconfirmed")
+		}
+		return
+	}
+	dir := t.TempDir()
+	source := filepath.Join(dir, "opening.mp4")
+	ffmpegFixture(t, "-f", "lavfi", "-i", "testsrc2=s=640x480:r=25:d=6", "-f", "lavfi", "-i", "sine=r=48000:d=6",
+		"-c:v", "libx264", "-threads:v", "1", "-preset", "ultrafast", "-g", "25", "-bf", "2",
+		"-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-c:a", "aac", source)
+	decoder := filepath.Join(dir, "ffmpeg")
+	if err := os.WriteFile(decoder, []byte("#!/bin/sh\nsleep 2.25\nexec /usr/bin/ffmpeg \"$@\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []string{"first", "resume"} {
+		t.Run(mode, func(t *testing.T) {
+			f, err := os.Open(source)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			cmd := exec.Command(exe, "-test.run", "^TestAudioContinuityOpeningDeadline$")
+			cmd.ExtraFiles = make([]*os.File, rawSourceFD-2)
+			cmd.ExtraFiles[rawSourceFD-3] = f
+			cmd.Env = append(os.Environ(), "BWP_TEST_OPENING="+mode, "BWP_TEST_DECODER="+decoder)
+			if output, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("%v: %s", err, output)
+			}
+		})
+	}
+}

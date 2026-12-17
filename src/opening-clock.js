@@ -1,4 +1,4 @@
-export const openingWindowMs = 5_000;
+export const openingWindowMs = 10_000;
 
 export function verifiedOpeningClock(read) {
   let domain;

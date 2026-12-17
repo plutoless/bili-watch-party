@@ -184,6 +184,8 @@ type rawMedia struct {
 	source               *os.File
 }
 
+var rawDecoderPath = "/usr/bin/ffmpeg"
+
 func rawDecoder(ctx context.Context, source *os.File, seekPTS int64, args ...string) *exec.Cmd {
 	input := []string{"-nostdin", "-hide_banner", "-nostats", "-xerror", "-threads", "1",
 		"-filter_threads", "1", "-copyts", "-protocol_whitelist", "file", "-noautorotate",
@@ -195,7 +197,7 @@ func rawDecoder(ctx context.Context, source *os.File, seekPTS int64, args ...str
 		input = append(input, "-seek_timestamp", "1", "-ss", seconds, "-noaccurate_seek")
 	}
 	input = append(input, "-i", "/proc/self/fd/3")
-	cmd := exec.CommandContext(ctx, "/usr/bin/ffmpeg", append(input, args...)...)
+	cmd := exec.CommandContext(ctx, rawDecoderPath, append(input, args...)...)
 	cmd.Env = []string{"PATH=/usr/bin:/bin", "LC_ALL=C"}
 	cmd.ExtraFiles = []*os.File{source}
 	rawDecoderLifetime(cmd)
@@ -447,8 +449,8 @@ func openRawMedia(parent, startup context.Context, plan rawVideoPlan, position *
 	}
 	syscall.CloseOnExec(rawSourceFD)
 	source := os.NewFile(rawSourceFD, "admitted raw source")
-	// Initial opening and Parked Room Resume keep their original limit.
-	preparation, stop := context.WithTimeout(startup, 2*time.Second)
+	// The startup context carries the remaining Room grant. Bound standalone callers too.
+	preparation, stop := context.WithTimeout(startup, openingPreparationLimit)
 	defer stop()
 	media, err := prepareRawMedia(parent, preparation, source, plan, position)
 	if err != nil {
@@ -462,8 +464,8 @@ func openRawMedia(parent, startup context.Context, plan rawVideoPlan, position *
 // The peer owns the admitted descriptor. Replacing a decoder never replaces
 // the file or closes the descriptor used by the next decoder.
 func prepareRawMedia(parent, preparation context.Context, source *os.File, plan rawVideoPlan, position *rawRecovery) (*rawMedia, error) {
-	if preparation.Err() != nil {
-		return nil, invalidRaw
+	if err := preparation.Err(); err != nil {
+		return nil, err
 	}
 	ctx, cancel := context.WithCancel(parent)
 	video, audio := make(chan frame, 1), make(chan frame, 1)
@@ -524,6 +526,9 @@ func prepareRawMedia(parent, preparation context.Context, source *os.File, plan 
 		defer cancel()
 		if !media.close(ctx) {
 			return nil, rawCloseUnconfirmed
+		}
+		if err := preparation.Err(); err != nil {
+			return nil, err
 		}
 		return nil, invalidRaw
 	}

@@ -181,12 +181,12 @@ test('RTC publisher and both audience roles receive separate 24-hour credentials
   const join = [ServiceRtc.kPrivilegeJoinChannel];
   const publisherExpiry = signedExpiry(publisherInput, [...join, ServiceRtc.kPrivilegePublishAudioStream,
     ServiceRtc.kPrivilegePublishVideoStream, ServiceRtc.kPrivilegePublishDataStream]);
-  assert.equal(publisherExpiry, 1_800_086_405_000);
+  assert.equal(publisherExpiry, 1_800_086_410_000);
   advance(openingWindowMs - 1);
   const host = owner.audience('host');
   assert.equal(host.channel, publisherInput.channel);
   assert.equal(host.publisher, Number(publisherInput.uid));
-  assert.equal(signedExpiry(host, join), publisherExpiry + 5000);
+  assert.equal(signedExpiry(host, join), publisherExpiry + 10_000);
   assert.ok(publisherExpiry >= wall + maximumDurationMs);
   advance(10_000);
   wall -= 2000;
@@ -196,8 +196,8 @@ test('RTC publisher and both audience roles receive separate 24-hour credentials
   assert.notEqual(guest.uid, host.uid);
   assert.notEqual(guest.uid, host.publisher);
   assert.notEqual(host.uid, host.publisher);
-  assert.equal(signedExpiry(guest, join), publisherExpiry + 13_000);
-  advance(86_380_000);
+  assert.equal(signedExpiry(guest, join), publisherExpiry + 18_000);
+  advance(86_375_000);
   const lateHost = owner.audience('host');
   assert.equal(signedExpiry(lateHost, join), publisherExpiry + 86_393_000);
   assert.notEqual(lateHost.uid, host.uid);
@@ -288,6 +288,7 @@ async function mediaFixture(t, renewable = false) {
   });
   return {
     media, publications, renewals, replies, deadlines, source: { path, duration: renewable ? 100000 : 30 },
+    now: () => now,
     advanceTo(value) { now = value; },
     shiftWall(value) { wallShift = value; },
     whenSigning(callback) { atSigning = callback; },
@@ -300,18 +301,21 @@ async function mediaFixture(t, renewable = false) {
   };
 }
 
-async function receivingRoom(t) {
+async function receivingRoom(t, resume = false, seats = { host: 'host-seat', guest: 'guest-seat' }) {
   const fixture = await mediaFixture(t);
+  fixture.source.duration = 686;
   const room = createRoomOpening('synthetic-room', {
-    media: fixture.media, room: () => ({ attempt: 1, status: 'ready', duration: 30 }),
+    media: fixture.media, room: () => ({ attempt: 1, status: 'ready', duration: 686 }),
+    monotonic: fixture.now, now: fixture.now, saveTerminal() {}, clearParked() {},
+    parkedRoom: resume ? { position: 254.016688, stoppedAt: 1000 } : undefined,
     source: () => fixture.source,
-    seatCurrent: (role, seat) => seat === role + '-seat',
+    seatCurrent: (role, seat) => seat === seats[role],
   });
   t.after(() => room.close());
   const observe = role => room.observe(role, role + '-seat');
-  const first = observe('host');
+  observe('host');
   for (const role of ['host', 'guest']) {
-    assert.equal(room.command(role, role + '-seat', { action: 'confirm', revision: first.revision }), true);
+    assert.equal(room.command(role, role + '-seat', { action: resume && role === 'host' ? 'resume' : 'confirm', revision: room.observe(role, role + '-seat').revision }), true);
   }
   await turn();
   return { ...fixture, room, observe,
@@ -918,7 +922,7 @@ test('RTC signer cutoff stays typed when a permission wait has no peer track evi
   assert.equal(initial.bindStarted, initial.cutoff - 1);
   assert.equal(initial.lastRefusal.code, 'rtc-neutral-window-expired');
   assert.equal(expired.receiver, undefined);
-  assert.equal(expired.failure, 'unavailable');
+  assert.deepEqual(expired.permissionSeats, ['host']);
   assert.equal(expired.retiring, true);
   assert.equal(expired.revision, host.revision);
   assert.deepEqual(expired.seats, { host: 'confirmed', guest: 'confirmed' });
@@ -931,9 +935,9 @@ test('RTC signer cutoff stays typed when a permission wait has no peer track evi
   initial.exact = true;
   r.observe('guest');
   await turn();
-  assert.equal(r.observe('guest').failure, 'unavailable');
+  assert.deepEqual(r.observe('guest').permissionSeats, ['host']);
   assert.equal(r.publications.length, 1);
-  assert.equal(r.room.command('guest', 'guest-seat', { action: 'confirm', revision: host.revision }), true);
+  assert.equal(r.room.command('host', 'host-seat', { action: 'allow', publication: host.publication, revision: host.revision }), true);
   await turn();
   const replacement = r.observe('guest');
   assert.equal(initial.retired, 1);
@@ -958,7 +962,7 @@ for (const cause of ['credentials', 'source', 'provider']) {
         r.advanceTo(first.cutoff);
         throw new Error('Synthetic provider token failure');
       });
-    } else r.advanceTo(first.cutoff);
+    } else r.advanceTo(first.cutoff - 1);
     const expectedCode = { credentials: 'rtc-credentials-expired', source: 'rtc-source-changed' }[cause];
     assert.equal(r.observe('guest').failure, 'unavailable');
     assert.equal(first.lastRefusal.code, expectedCode);
@@ -975,11 +979,11 @@ for (const cause of ['missing peer tracks', 'pre-cutoff track loss', 'late track
     const guest = r.observe('guest');
     assert.ok(guest.receiver);
     const [first] = r.publications;
-    assert.equal(r.report('guest', guest, 'permission-pending'), true);
+    assert.equal(r.report('guest', guest, 'media-pending'), true);
     const host = r.observe('host');
     assert.ok(host.receiver);
     if (cause !== 'missing peer tracks') assert.equal(r.report('host', host, 'ready'), true);
-    r.advanceTo(cause === 'pre-cutoff track loss' ? first.cutoff - 1 : first.cutoff);
+    r.advanceTo(cause.includes('track loss') ? first.cutoff - 1 : first.cutoff);
     if (cause === 'late track loss') {
       const wrongProof = { ...guest, receiver: { ...guest.receiver, proof: 'other-proof' } };
       assert.equal(r.report('guest', wrongProof, 'lost'), false);
@@ -1008,7 +1012,7 @@ for (const dispatched of [false, true]) {
     first[gate] = Promise.withResolvers();
     assert.equal(r.report('guest', guest, 'permission-pending'), true);
     assert.equal(r.report('host', host, 'ready'), true);
-    assert.equal(r.report('guest', guest, 'ready'), true);
+    assert.equal(r.report('guest', guest, 'gesture-ready'), true);
     await turn();
     r.advanceTo(first.cutoff);
     r.fireDeadline();
@@ -1016,7 +1020,7 @@ for (const dispatched of [false, true]) {
     await turn();
     assert.equal(first.writes, Number(dispatched));
     assert.equal(first.retired, 1);
-    assert.equal(r.observe('guest').failure, 'unavailable');
+    assert.equal(r.observe('guest').error.code, dispatched ? 'dispatch-uncertain' : 'opening-timeout');
     assert.equal(r.publications.length, 1);
   });
 }
@@ -1052,25 +1056,55 @@ test('RTC signer distinguishes a stale seat, an expired dispatched opening, and 
   assert.equal(healthy.bind('guest', () => true).scope.generation, healthy.id);
 });
 
-test('RTC timer rollover requires track evidence from both current receivers', async t => {
-  const r = await receivingRoom(t);
-  const guest = r.observe('guest');
-  assert.equal(r.report('guest', guest, 'permission-pending'), true);
-  assert.equal(r.report('host', r.observe('host'), 'ready'), true);
-  r.advanceTo(r.publications[0].cutoff);
-  r.fireDeadline();
-  await turn();
-  assert.equal(r.observe('guest').phase, 'preparing');
-  await turn();
-  const replacement = r.observe('guest');
-  assert.equal(replacement.phase, 'receiving');
-  assert.equal(r.report('guest', replacement, 'permission-pending'), true);
-  r.advanceTo(r.publications[1].cutoff);
-  r.fireDeadline();
-  await turn();
-  assert.equal(r.observe('guest').failure, 'unavailable');
-  assert.equal(r.publications.length, 2);
-});
+for (const resume of [false, true]) {
+  const operation = resume ? 'Resume' : 'First playback';
+  for (const live of [true, false]) {
+    test(operation + ' waits for a gesture with a ' + (live ? 'live' : 'retired') + ' receiver', async t => {
+      const r = await receivingRoom(t, resume);
+      const guest = r.observe('guest');
+      r.advanceTo(18_000);
+      assert.ok(r.report('host', r.observe('host'), 'ready'));
+      assert.ok(r.report('guest', guest, 'permission-pending'));
+      assert.deepEqual(r.observe('host').permissionSeats, ['guest']);
+      assert.equal(r.report('guest', guest, 'ready'), false);
+      if (live) {
+        assert.ok(r.report('guest', guest, 'gesture-ready'));
+      } else {
+        r.advanceTo(23_000);
+        r.fireDeadline();
+        await turn();
+        assert.deepEqual(r.observe('guest').permissionSeats, ['guest']);
+        assert.equal(r.publications.length, 1);
+        assert.equal(r.publications[0].retired, 1);
+        assert.ok(r.room.command('guest', 'guest-seat', { action: 'allow', publication: guest.publication, revision: guest.revision }));
+        await turn();
+        assert.equal(r.publications[1].cutoff, 33_000);
+        assert.ok(r.report('host', r.observe('host'), 'ready'));
+        assert.equal(r.publications[1].writes, 0);
+        assert.ok(r.report('guest', r.observe('guest'), 'ready'));
+      }
+      await turn();
+      assert.equal(r.publications.reduce((starts, p) => starts + p.writes, 0), 1);
+    });
+  }
+  test(operation + ' retries one transient failure inside the original grant', async t => {
+    const r = await receivingRoom(t, resume);
+    const first = r.observe('guest');
+    r.advanceTo(13_000);
+    assert.ok(r.report('guest', first, 'connection-interrupted'));
+    assert.ok(r.observe('host').reconnecting);
+    await turn();
+    assert.equal(r.publications.length, 2);
+    assert.equal(r.publications[0].retired, 1);
+    assert.equal(r.publications[1].cutoff, 20_000);
+    assert.equal(r.report('guest', first, 'ready'), false);
+    assert.ok(r.report('guest', r.observe('guest'), 'connection-interrupted'));
+    await turn();
+    assert.ok(r.observe('host').error);
+    assert.equal(r.publications.length, 2);
+    if (resume) assert.equal(r.observe('host').savedPosition, 254.016688);
+  });
+}
 
 for (const phase of ['playing', 'paused']) {
   test('released ' + phase + ' Room renews authorized UIDs across grant expiry', async t => {
@@ -1196,35 +1230,20 @@ for (const returnsBeforeCutoff of [true, false]) {
   test('a hidden Ready seat returns ' + (returnsBeforeCutoff ? 'before' : 'after') + ' the cutoff', async t => {
     const r = await receivingRoom(t);
     const host = r.observe('host'), guest = r.observe('guest');
-    const visibility = (action, sequence) => r.room.command('host', 'host-seat', {
-      action, revision: host.revision, sequence,
-    });
-    assert.equal(r.report('host', host, 'ready'), true);
-    assert.equal(visibility('hidden', 1), true);
-    assert.equal(r.report('host', host, 'ready'), false);
-    assert.equal(r.report('guest', guest, 'ready'), true);
+    const visibility = (action, sequence) => r.room.command('host', 'host-seat', { action, revision: host.revision, sequence });
+    r.advanceTo(18_000);
+    assert.ok(r.report('host', host, 'ready'));
+    assert.ok(visibility('hidden', 1));
+    assert.equal(r.report('guest', guest, 'ready'), false);
     assert.deepEqual(r.observe('guest').hiddenSeats, ['host']);
-    const [first] = r.publications;
-    if (returnsBeforeCutoff) {
-      r.advanceTo(first.cutoff - 1);
-      assert.equal(visibility('visible', 2), true);
-      assert.equal(r.report('host', host, 'ready'), false);
-    }
-    r.advanceTo(first.cutoff);
-    r.fireDeadline();
     await turn();
-    if (!returnsBeforeCutoff) {
-      assert.equal(r.observe('guest').phase, 'waiting');
-      assert.equal(r.publications.length, 1);
-    }
-    assert.deepEqual(r.observe('host').seats, { host: 'confirmed', guest: 'confirmed' });
-    assert.equal(first.retired, 1);
-    assert.equal(first.writes, 0);
-    assert.equal(visibility('visible', 2), true);
+    assert.equal(r.publications[0].retired, 1);
+    r.advanceTo(returnsBeforeCutoff ? 19_000 : 24_000);
+    assert.ok(visibility('visible', 2));
     assert.equal(visibility('hidden', 1), false);
-    r.observe('host');
     await turn();
     const fresh = r.observe('host');
+    assert.equal(r.publications[1].cutoff, returnsBeforeCutoff ? 29_000 : 34_000);
     assert.notEqual(fresh.publication, host.publication);
     assert.equal(r.report('host', host, 'ready'), false);
     assert.equal(r.report('guest', r.observe('guest'), 'ready'), true);
@@ -1236,39 +1255,46 @@ for (const returnsBeforeCutoff of [true, false]) {
   });
 }
 
-test('two current receivers waiting on media can roll over once without extending a grant', async t => {
+test('two current receivers waiting on media time out without starting a second grant', async t => {
   const r = await receivingRoom(t);
-  for (let index = 0; index < 2; index++) {
-    for (const role of ['host', 'guest']) assert.equal(r.report(role, r.observe(role), 'media-pending'), true);
-    const pub = r.publications[index];
-    r.advanceTo(pub.cutoff);
-    r.fireDeadline();
-    await turn();
-    assert.equal(pub.writes, 0);
-    assert.equal(pub.retired, 1);
-    assert.equal(r.observe('host').failure, index ? 'unavailable' : undefined);
-    await turn();
-  }
-  assert.equal(r.publications.length, 2);
+  for (const role of ['host', 'guest']) assert.ok(r.report(role, r.observe(role), 'media-pending'));
+  r.advanceTo(20_000);
+  r.fireDeadline();
+  await turn();
+  assert.equal(r.publications[0].writes, 0);
+  assert.equal(r.publications[0].retired, 1);
+  assert.equal(r.observe('host').error.code, 'opening-timeout');
+  assert.equal(r.publications.length, 1);
 });
 
 test('a visible report arriving ahead of its hidden report still withdraws the old Ready', async t => {
   const r = await receivingRoom(t);
-  const host = r.observe('host'), guest = r.observe('guest');
-  assert.equal(r.report('host', host, 'ready'), true);
+  const first = r.observe('host');
   const visibility = (action, sequence) => r.room.command('host', 'host-seat', {
-    action, sequence, revision: host.revision,
+    action, sequence, revision: first.revision,
   });
-  assert.equal(visibility('visible', 2), true);
-  assert.equal(visibility('hidden', 1), false);
-  assert.equal(r.report('guest', guest, 'ready'), true);
+  assert.ok(visibility('hidden', 1));
+  r.advanceTo(11_500);
+  assert.ok(visibility('visible', 2));
   await turn();
-  assert.equal(r.publications[0].writes, 0);
-  assert.equal(r.observe('host').seats.host, 'confirmed');
-  assert.equal(r.room.command('host', 'host-seat', { action: 'ready', revision: host.revision,
-    publication: host.publication, proof: host.receiver.proof, sequence: 3 }), true);
+  const host = r.observe('host'), guest = r.observe('guest');
+  assert.ok(r.room.command('host', 'host-seat', { action: 'ready', revision: host.revision,
+    publication: host.publication, proof: host.receiver.proof, sequence: 3 }));
+  r.advanceTo(17_500);
+  assert.ok(visibility('visible', 5));
+  assert.equal(visibility('hidden', 4), false);
+  assert.equal(r.report('guest', guest, 'ready'), false);
   await turn();
-  assert.equal(r.publications[0].writes, 1);
+  const fresh = r.observe('host');
+  assert.equal(r.publications.at(-1).cutoff, 27_500);
+  assert.equal(r.publications[1].writes, 0);
+  assert.ok(visibility('visible', 5));
+  assert.equal(fresh.seats.host, 'confirmed');
+  assert.ok(r.report('guest', r.observe('guest'), 'ready'));
+  assert.ok(r.room.command('host', 'host-seat', { action: 'ready', revision: fresh.revision,
+    publication: fresh.publication, proof: fresh.receiver.proof, sequence: 6 }));
+  await turn();
+  assert.equal(r.publications[2].writes, 1);
 });
 
 for (const action of ['hidden', 'media-pending']) {
@@ -1287,5 +1313,111 @@ for (const action of ['hidden', 'media-pending']) {
     assert.equal(first.writes, 0);
     assert.equal(r.report('guest', guest, 'ready'), false);
     assert.equal(first.retired, 1);
+    if (action === 'media-pending') {
+      for (const role of ['host', 'guest']) assert.ok(r.observe(role).error);
+      assert.equal(r.publications.length, 1);
+    }
   });
 }
+
+for (const resume of [false, true]) {
+  test((resume ? 'Resume' : 'First playback') + ' can dispatch at 9999 ms after source preparation', async t => {
+    const f = await mediaFixture(t);
+    f.source.duration = 686;
+    let time = 10_000;
+    const admitted = Promise.withResolvers();
+    const room = createRoomOpening('synthetic', {
+      room: () => ({ attempt: 1, status: 'ready', duration: 686 }), source: () => admitted.promise,
+      monotonic: () => time, now: () => time, seatCurrent: (role, seat) => role === seat,
+      parkedRoom: resume ? { position: 254.016688, stoppedAt: 0 } : undefined, clearParked() {},
+      media: f.media,
+    });
+    t.after(() => room.close());
+    const command = (role, action) => {
+      const view = room.observe(role, role);
+      return room.command(role, role, { action, revision: view.revision, publication: view.publication, proof: view.receiver?.proof });
+    };
+    command('host', resume ? 'resume' : 'confirm');
+    command('guest', 'confirm');
+    f.advanceTo(time += 3000);
+    admitted.resolve(f.source);
+    await turn();
+    assert.equal(f.publications[0].cutoff, 20_000);
+    f.advanceTo(time = 19_999);
+    assert.ok(command('host', 'ready'));
+    assert.ok(command('guest', 'ready'));
+    await turn();
+    assert.equal(f.publications[0].writes, 1);
+  });
+}
+
+for (const resume of [false, true]) {
+  test((resume ? 'Resume' : 'First playback') + ' takeover after dispatch cannot rearm', async t => {
+    const seats = { host: 'host-seat', guest: 'guest-seat' };
+    const r = await receivingRoom(t, resume, seats);
+    const [pub] = r.publications;
+    pub.afterWrite = Promise.withResolvers();
+    for (const role of ['host', 'guest']) assert.ok(r.report(role, r.observe(role), 'ready'));
+    await turn();
+    assert.equal(pub.writes, 1);
+    seats.guest = 'replacement';
+    const view = r.room.observe('guest', seats.guest);
+    pub.afterWrite.resolve();
+    await turn();
+    assert.equal(view.error.code, 'dispatch-uncertain');
+    assert.equal(view.phase, 'failed');
+    assert.equal(r.room.command('guest', seats.guest, { action: 'confirm', revision: view.revision }), false);
+    assert.equal(r.publications.length, 1);
+  });
+}
+
+test('losing tracks withdraws the permission wait before the original deadline', async t => {
+  const r = await receivingRoom(t);
+  const guest = r.observe('guest');
+  r.advanceTo(18_000);
+  assert.ok(r.report('guest', guest, 'permission-pending'));
+  r.advanceTo(18_200);
+  assert.ok(r.report('guest', guest, 'media-pending'));
+  assert.deepEqual(r.observe('host').permissionSeats, []);
+  r.advanceTo(20_000);
+  r.fireDeadline();
+  await turn();
+  assert.equal(r.observe('host').error.code, 'opening-timeout');
+  assert.equal(r.publications.length, 1);
+});
+
+test('both seats see an in-place receiver reconnection until fresh track readiness', async t => {
+  const r = await receivingRoom(t);
+  const guest = r.observe('guest');
+  assert.ok(r.report('guest', guest, 'connection-pending'));
+  assert.ok(r.report('guest', guest, 'media-pending'));
+  for (const role of ['host', 'guest']) assert.ok(r.observe(role).reconnecting);
+  assert.ok(r.report('guest', guest, 'ready'));
+  for (const role of ['host', 'guest']) assert.equal(r.observe(role).reconnecting, false);
+  assert.equal(r.publications.length, 1);
+  assert.equal(r.publications[0].writes, 0);
+});
+
+test('RTC reconnection before the Release write uses the one remaining retry', async t => {
+  const r = await receivingRoom(t);
+  const host = r.observe('host'), guest = r.observe('guest');
+  const first = r.publications[0];
+  first.beforeWrite = Promise.withResolvers();
+  assert.ok(r.report('host', host, 'ready'));
+  assert.ok(r.report('guest', guest, 'ready'));
+  await turn();
+  r.advanceTo(13_000);
+  assert.ok(r.report('guest', guest, 'connection-pending'));
+  first.beforeWrite.resolve();
+  await turn();
+  const replacement = r.observe('host');
+  assert.equal(first.writes, 0);
+  assert.equal(first.retired, 1);
+  assert.ok(replacement.reconnecting);
+  assert.equal(r.publications.length, 2);
+  assert.equal(r.publications[1].cutoff, first.cutoff);
+  assert.ok(r.report('host', replacement, 'connection-interrupted'));
+  await turn();
+  assert.ok(r.observe('host').error);
+  assert.equal(r.publications.length, 2);
+});

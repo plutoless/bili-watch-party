@@ -22,7 +22,8 @@ func TestNeutralOpening(t *testing.T) {
 		{"second picture needed", 0, 0, false, "neutral-pacing", true},
 		{"delayed retry near grid boundary", 26, 0, false, "neutral-pacing", true},
 		{"refused picture", 0, -1, false, "neutral-send", false},
-		{"send after deadline", 501, 1, false, "neutral-pacing", false},
+		{"slow SDK accepts the first picture", 650, 1, false, "neutral-pacing", true},
+		{"send after deadline", 10001, 1, false, "neutral-pacing", false},
 		{"ready at cutoff", 0, 1, true, "neutral-readiness", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -42,7 +43,7 @@ func TestNeutralOpening(t *testing.T) {
 			n.waitUntil = func(due uint64) bool {
 				now = max(now, due)
 				if tc.lateReady && due >= start+60*ms {
-					now = start + 500*ms
+					now = start + 10000*ms
 				}
 				if !stalled && due >= start+100*ms {
 					now += 28 * ms

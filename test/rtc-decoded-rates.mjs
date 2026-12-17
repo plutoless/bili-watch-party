@@ -461,20 +461,23 @@ try {
       await rm(path);
     }
   }
+  stage = 'classify delayed AAC';
   const lateAudio = join(directory, 'late-audio.mp4');
   const original = join(directory, '30-1.mp4');
   execFileSync('/usr/bin/ffmpeg', ['-nostdin', '-v', 'error', '-i', original, '-itsoffset', '0.5',
     '-i', original, '-map', '0:v', '-map', '1:a', '-c', 'copy', lateAudio]);
-  await preparePlayback(lateAudio, 0, { code: 'unsupported-source', reason: 'timing' });
+  await preparePlayback(lateAudio, 0, { code: 'unsupported-source', reason: 'delayed-aac' });
+  stage = 'classify unsupported geometry';
   const wrongGeometry = join(directory, 'source-geometry.mp4');
   execFileSync('ffmpeg', ['-v', 'error', '-i', original, '-vf', 'scale=1440:810,setsar=1',
     '-c:v', 'libx264', '-threads:v', '1', '-bf', '0', '-c:a', 'copy', wrongGeometry]);
   await preparePlayback(wrongGeometry, 0, { code: 'unsupported-source', reason: 'resolution',
     observed: { width: 1440, height: 810 } });
+  stage = 'classify unreadable input';
   const unreadable = join(directory, 'invalid.mp4');
   await writeFile(unreadable, 'synthetic unreadable input');
   await preparePlayback(unreadable, 0, error => !error.code);
-  console.log('Reader failures: verified delayed audio is permanent, failed probe remains retryable.');
+  console.log('Reader classified the AAC offset and unsupported geometry. Failed probe remains retryable.');
 } finally {
   await runtime.close();
   await rm(directory, { recursive: true, force: true });

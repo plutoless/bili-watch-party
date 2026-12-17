@@ -131,7 +131,7 @@ func runLocalNative(generation int, clock openingClock, timer func(*peer) (func(
 	}
 	defer stopTimer()
 	note("local-native-pacing")
-	const prepareBound = 4 * time.Second
+	const prepareBound = openingPreparationLimit
 	leaveBound := time.Second
 	closeBound := 2 * time.Second
 	scope := nativeConnectionScope{p.generation, p.incarnation}
@@ -175,6 +175,10 @@ func runLocalNative(generation int, clock openingClock, timer func(*peer) (func(
 			}
 			p.p1Trial = approvedP1VendorProfile
 		}
+		gate.report = func(stage string) {
+			_ = json.NewEncoder(replies).Encode(message{"event": "opening-status", "startupId": gate.input.ID,
+				"generation": generation, "domain": sample.domain, "stage": stage})
+		}
 		startup, parent = gate, gate.ctx
 		firstStop = gate.firstStop
 	}
@@ -183,6 +187,7 @@ func runLocalNative(generation int, clock openingClock, timer func(*peer) (func(
 			return 2
 		}
 		p.neutral = newNeutralAuthority(clock, sample.domain, int(localStartupStopFD))
+		p.neutral.cutoff = startup.cutoff
 		p.neutral.p1Trial = p.p1Trial
 		if rawOpeningTrial {
 			if p.openingRecords != p1OpeningRecords {
@@ -199,6 +204,9 @@ func runLocalNative(generation int, clock openingClock, timer func(*peer) (func(
 			}
 			p.raw, err = openRawMedia(sourceLife, parent, plan, target)
 			if err != nil {
+				if parent.Err() == nil && !errors.Is(err, rawCloseUnconfirmed) && !errors.Is(err, context.DeadlineExceeded) {
+					startup.report("decoder-refused")
+				}
 				if !errors.Is(err, rawCloseUnconfirmed) {
 					startup.closeReceipt(replies, "not-acquired")
 				}
@@ -226,6 +234,9 @@ func runLocalNative(generation int, clock openingClock, timer func(*peer) (func(
 		}
 		p.continuationClock = continuationClock
 		leaveBound, closeBound = 3*time.Second, 6*time.Second
+	}
+	if startup != nil {
+		startup.report("rtc-warmup")
 	}
 	note("local-native-authorized")
 	owner, err := startNativeConnection(parent, scope, prepareBound, leaveBound, func() (nativeConnectionOps, error) {

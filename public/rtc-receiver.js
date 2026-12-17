@@ -1,4 +1,5 @@
-// A neutral grant lasts five seconds. The Room owns rollover to fresh grants.
+// The Room retires an opening receiver at its shared cutoff.
+const openingTimeoutMs = 10_000;
 const recoveryTimeoutMs = 8_000;
 const publicationFlags = { audio: 'hasAudio', video: 'hasVideo' };
 
@@ -26,16 +27,20 @@ async function joinAudience({ sdk, binding, video, audio, mediaStream, signal, c
     lost(reason);
   }
 
-  function state(value) {
+  function state(value, _previous, reason) {
     if (closing || signal.aborted) return;
     if (value === 'CONNECTED') {
       connected = true;
       clearTimeout(reconnectTimer);
       reconnectTimer = undefined;
+    } else if (opening() && (value === 'DISCONNECTED' ||
+        value === 'RECONNECTING' && reason && reason !== 'NETWORK_ERROR')) {
+      cease(reason === 'NETWORK_ERROR' ? 'rtc-connection-interrupted' :
+        reason === 'TOKEN_EXPIRE' ? 'rtc-credentials-expired' : undefined);
     } else if (connected && value === 'RECONNECTING' && !reconnectTimer) {
       qualified = false;
-      reconnectTimer = setTimeout(cease, recoveryTimeoutMs);
-      onInterruption?.();
+      if (!opening()) reconnectTimer = setTimeout(cease, recoveryTimeoutMs);
+      onInterruption?.('reconnecting');
     } else if (connected && value === 'DISCONNECTED') cease();
   }
 
@@ -67,8 +72,8 @@ async function joinAudience({ sdk, binding, video, audio, mediaStream, signal, c
       native.addEventListener('mute', muted);
       element.addEventListener?.('pause', paused);
       element.srcObject = stream;
-    } catch {
-      cease();
+    } catch (error) {
+      cease(error);
     } finally {
       pending.delete(type);
     }
@@ -205,7 +210,9 @@ export function createRtcReceiver({
       outstanding.add(controller);
       const closed = () => outstanding.delete(controller);
       const same = () => owned === controller && !controller.signal.aborted;
-      const lost = reason => { if (same()) onLoss(reason); };
+      const lost = reason => {
+        if (same()) onLoss(reason?.code === 'NETWORK_ERROR' ? 'rtc-connection-interrupted' : reason);
+      };
 
       video.muted = true;
       let remote;
@@ -215,7 +222,7 @@ export function createRtcReceiver({
         throw error;
       });
       const tracks = joined.then(async selection => {
-        const until = performance.now() + recoveryTimeoutMs;
+        const until = performance.now() + (opening() ? openingTimeoutMs : recoveryTimeoutMs);
         while (same() && !selection.live() && performance.now() < until) {
           selection.reconcile();
           await delay();
@@ -236,7 +243,7 @@ export function createRtcReceiver({
           if (!remote.qualify()) throw new Error('Selected tracks no longer available');
           return;
         }
-        const until = performance.now() + recoveryTimeoutMs;
+        const until = performance.now() + openingTimeoutMs;
         while (same() && current() && performance.now() < until) {
           // Selected local neutral frame activity is readiness only. It has no source PTS.
           if (!document.hidden && !video.paused && !audio.paused && video.readyState >= 2 &&

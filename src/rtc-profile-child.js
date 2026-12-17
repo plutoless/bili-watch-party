@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
+import { openingWindowMs } from './opening-clock.js';
 import { openingDescriptorIdentity, openingSourceIdentity } from './opening-native.js';
 import { inspectOpeningAudio } from './rtc-opening-audio.js';
 
@@ -33,7 +34,7 @@ function incompatibleDecodedSource(artifacts, profile, source) {
     const linux = process.platform === 'linux';
     const probe = spawnSync(linux ? '/usr/bin/ffprobe' : 'ffprobe', ['-v', 'error', '-protocol_whitelist', 'file',
       '-f', 'mov', '-enable_drefs', '0', '-show_streams', '-of', 'json', linux ? '/proc/self/fd/3' : '/dev/fd/3'], {
-      stdio: ['ignore', 'pipe', 'pipe', source.sourceFd], timeout: 1000, killSignal: 'SIGKILL', encoding: 'utf8', maxBuffer: 65_536,
+      stdio: ['ignore', 'pipe', 'pipe', source.sourceFd], timeout: openingWindowMs, killSignal: 'SIGKILL', encoding: 'utf8', maxBuffer: 65_536,
     });
     if (probe.error || probe.status !== 0 || probe.stderr || !sameSource()) return false;
     const { streams } = JSON.parse(probe.stdout);

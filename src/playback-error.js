@@ -21,7 +21,9 @@ export function playbackError(error) {
       code === 'resolution' && dimension(width) && dimension(height) ? { width, height } : undefined;
     return { code, message: causes[code], retryable: false, ...(observed && { observed }) };
   }
-  return error?.code === 'rtc-service' || error?.code === 'rtc-credentials-expired' ?
+  if (error?.code === 'decoder-refused') return { code: 'decoder-refused', message: '播放器未能解码指定位置的画面和音频。', retryable: true };
+  if (error?.code === 'rtc-credentials-expired') return { code: 'rtc-credentials-expired', message: '播放授权已过期。', retryable: true };
+  return error?.code === 'rtc-connection-interrupted' || error?.code === 'rtc-service' ?
     { code: 'rtc-service', message: '播放服务连接暂时中断。', retryable: true } :
     { code: 'unknown', message: '播放器未能完成准备，原因尚未确定。', retryable: true };
 }

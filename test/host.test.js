@@ -316,7 +316,8 @@ test('host repairs one Room in place and opens the corrected source once both re
   await r.command('host', 'ready', r.report(host, 'ready'));
   await r.command('guest', 'permission-pending', r.report(guest, 'permission-pending'));
   assert.equal(pub.releases, 0);
-  await r.command('guest', 'ready', r.report(guest, 'ready'));
+  assert.equal((await r.command('guest', 'ready', r.report(guest, 'ready'))).status, 409);
+  await r.command('guest', 'gesture-ready', r.report(guest, 'gesture-ready'));
   await pub.releaseEntered.promise;
   pub.dispatchAllowed.resolve();
   pub.receipt.resolve(true);
@@ -1295,6 +1296,8 @@ test('RTC neutral window expires without discarding either current seat’s inte
   assert.equal((await r.command('guest', 'permission-pending', r.report(oldGuest, 'permission-pending'))).status, 200);
   expired.request.onLoss('window');
   await setImmediate();
+  assert.deepEqual((await r.observe('host')).playback.permissionSeats, ['guest']);
+  await r.command('guest', 'allow', { publication: expired.id });
   const [, hostReceiver, guestReceiver] = await r.prepare();
   assert.equal(expired.retirements, 1);
   assert.deepEqual((await r.observe('host')).playback.seats, { host: 'confirmed', guest: 'confirmed' });
@@ -1496,6 +1499,17 @@ test('RTC decoded AAC overlap reaches both Room seats through profile custody', 
         }
         assert.fail('Room did not settle for ' + mode);
       };
+      async function expirePreparation() {
+        // Keep both seats occupied and drive the Room's clock through the
+        // grant even though the real decoder subprocess is still blocked.
+        r.advance(5000);
+        for (const role of ['host', 'guest']) await r.observe(role);
+        r.advance(5000);
+      }
+      if (mode === 'timeout') {
+        await settle('host', state => state.phase === 'preparing' && job !== undefined);
+        await expirePreparation();
+      }
       if (mode === 'continuous') {
         const hostView = await settle('host', state => state.phase === 'receiving');
         const guestView = await r.observe('guest');
@@ -1529,6 +1543,7 @@ test('RTC decoded AAC overlap reaches both Room seats through profile custody', 
         await settle('host', state => !state.retiring && state.failure === 'unavailable');
         assert.equal((await r.command('host', 'confirm')).status, 200);
         assert.equal(preparations, 2);
+        if (mode === 'timeout') await expirePreparation();
         await job.result.catch(() => {});
       }
     });
@@ -2002,9 +2017,13 @@ test('a new host page can qualify on explicit Resume after the previous page swi
   await r.command('host', 'confirm');
   await r.command('guest', 'confirm');
   await r.importSource();
-  const [first, host, guest] = await r.prepare();
+  const [old, oldHost, oldGuest] = await r.prepare();
   assert.equal((await r.command('host', 'hidden', { sequence: 3 })).status, 200);
   assert.equal((await r.command('host', 'visible', { sequence: 4 })).status, 200);
+  assert.equal((await r.command('host', 'ready', r.report(oldHost, 'ready'))).status, 409);
+  assert.equal((await r.command('guest', 'ready', r.report(oldGuest, 'ready'))).status, 409);
+  assert.equal(old.releases, 0);
+  const [first, host, guest] = await r.prepare();
   await r.command('host', 'ready', { ...r.report(host, 'ready'), sequence: 5 });
   await r.command('guest', 'ready', r.report(guest, 'ready'));
   await first.releaseEntered.promise;
