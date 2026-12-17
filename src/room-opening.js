@@ -415,6 +415,11 @@ export function createRoomOpening(id, {
       state.pending = undefined;
       if (result.outcome === 'refused') {
         state.failure = 'refused';
+        if (action === 'seek' && playing && Number.isFinite(result.retained) &&
+            result.retained >= 0 && result.retained < room()?.duration) {
+          state.position = result.retained;
+          state.measuredAt = monotonic();
+        }
       } else if (result.outcome === 'failed') {
         publicationFailed(opening);
       } else if (result.outcome === 'applied' && result.playing === playing &&

@@ -3,12 +3,15 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 func ffmpegFixture(t *testing.T, args ...string) []byte {
@@ -373,5 +376,87 @@ func TestAudioContinuitySeekHeldPicture(t *testing.T) {
 				t.Fatalf("seek to %d lost held picture %d", target, index)
 			}
 		}
+	}
+}
+
+// Exercise the paused control loop with a virtual clock and a delayed decoder.
+// A refused replacement must leave the old cursor and its decoder usable.
+func TestAudioContinuitySeekBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		delay, wantElapsed time.Duration
+		returnAtCutoff     bool
+		wantEvent          string
+		wantPTS            int64
+	}{
+		{"slow", 5600 * time.Millisecond, 5600 * time.Millisecond, false, "controlled", 12_000_000},
+		{"ready at cutoff", 6 * time.Second, 6 * time.Second, true, "control-refused", 500_000},
+		{"timeout", 7 * time.Second, 6 * time.Second, false, "control-refused", 500_000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				media := func(pts int64) *rawMedia {
+					ctx, cancel := context.WithCancel(context.Background())
+					m := &rawMedia{ctx: ctx, cancel: cancel, done: make(chan struct{})}
+					m.staged[0] = frame{kind: 'V', pts: pts}
+					close(m.done)
+					return m
+				}
+				original := media(500_000)
+				r := newRawRoomPlayback(context.Background(), original, rawVideoPlan{})
+				defer r.cancel()
+				r.prepare = func(_ context.Context, ctx context.Context, _ *os.File, _ rawVideoPlan, target *rawRecovery) (*rawMedia, error) {
+					if tc.returnAtCutoff {
+						time.Sleep(tc.delay)
+						return media(target.PTS), nil
+					}
+					select {
+					case <-ctx.Done():
+						return nil, invalidRaw
+					case <-time.After(tc.delay):
+						return media(target.PTS), nil
+					}
+				}
+				reader, writer := io.Pipe()
+				defer reader.Close()
+				defer writer.Close()
+				p := &peer{roomPlayback: r, control: writer, native: &nativePublisher{owner: &preparedNativeConnection{}},
+					clock: func() (clockSample, error) { return clockSample{ns: uint64(time.Since(start))}, nil }}
+				replies := json.NewDecoder(reader)
+				send := func(c command) {
+					c.ExpiryNS = fmt.Sprint(time.Since(start).Nanoseconds() + 8_000_000_000)
+					r.commands <- c
+				}
+				receive := func(want string, pts int64) {
+					t.Helper()
+					var reply struct {
+						Event string
+						PTS   int64
+					}
+					if err := replies.Decode(&reply); err != nil || reply.Event != want || reply.PTS != pts {
+						t.Fatalf("want %s at %d, got %+v, error %v", want, pts, reply, err)
+					}
+				}
+				send(command{Op: "pause"})
+				go p.playRawRoom(0, 0)
+				receive("controlled", 500_000)
+				pts, sample := int64(12_000_000), int64(576_000)
+				send(command{Op: "seek", PTS: &pts, Sample: &sample})
+				if tc.wantEvent == "controlled" {
+					receive("controlled", pts)
+				} else {
+					receive("control-refused", 500_000)
+				}
+				if elapsed := time.Since(start); elapsed != tc.wantElapsed {
+					t.Fatalf("seek settled after %s, want %s", elapsed, tc.wantElapsed)
+				}
+				if (original.ctx.Err() == nil) != (tc.wantEvent == "control-refused") {
+					t.Fatal("wrong predecessor lifetime")
+				}
+				send(command{Op: "pause"})
+				receive("controlled", tc.wantPTS)
+			})
+		})
 	}
 }

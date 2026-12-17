@@ -74,9 +74,12 @@ func (p *peer) queueRoomControl(cmd command) {
 	}
 }
 
-func controlCurrent(cmd command, now uint64) bool {
+func expiryRemaining(cmd command, now uint64) uint64 {
 	expiry, err := strconv.ParseUint(cmd.ExpiryNS, 10, 64)
-	return err == nil && now < expiry
+	if err != nil || now >= expiry {
+		return 0
+	}
+	return expiry - now
 }
 
 // The caller holds p.mu and must recheck after any decoder wait.
@@ -127,7 +130,7 @@ func (p *peer) playRawRoom(at uint64, origin int64) {
 	var prepared *rawMedia
 	preparationClosed := true
 	defer func() {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), decoderCloseLimit)
 		defer cancel()
 		if prepared != nil {
 			prepared.cancel()
@@ -199,7 +202,8 @@ func (p *peer) playRawRoom(at uint64, origin int64) {
 			p.finishRoomPlayback(r, &cursor, false, "pacer-or-sender")
 			return
 		}
-		applied := controlCurrent(cmd, now)
+		remaining := expiryRemaining(cmd, now)
+		applied := remaining > 0
 		if applied && cmd.Op == "seek" {
 			applied = false
 			if cmd.PTS != nil && cmd.Sample != nil {
@@ -209,9 +213,9 @@ func (p *peer) playRawRoom(at uint64, origin int64) {
 					if requested > 0 {
 						target = &rawRecovery{PTS: requested, Sample: *cmd.Sample}
 					}
-					expiry, _ := strconv.ParseUint(cmd.ExpiryNS, 10, 64)
-					ctx, cancel := context.WithTimeout(r.ctx, time.Duration(min(expiry-now, uint64(3*time.Second))))
+					ctx, cancel := context.WithTimeout(r.ctx, seekPreparationBudget(remaining))
 					replacement, err := r.prepare(r.ctx, ctx, r.source.source, r.plan, target)
+					applied = err == nil && preparationCurrent(ctx)
 					cancel()
 					if err != nil && err != invalidRaw {
 						preparationClosed = false
@@ -224,24 +228,24 @@ func (p *peer) playRawRoom(at uint64, origin int64) {
 						return
 					}
 					prepared = replacement
-					applied = err == nil
 				}
 			}
 		}
 
 		p.mu.Lock()
 		now, valid = p.roomControlNow(r)
-		applied = applied && valid && controlCurrent(cmd, now)
+		applied = applied && valid && expiryRemaining(cmd, now) > 0
 		if prepared != nil {
 			// An expired request can still discard the candidate and keep the
 			// predecessor. Once predecessor cleanup starts, a timeout is a
 			// terminal failure: neither decoder may send until it is resolved.
 			cleanup := prepared
+			applied = applied && expiryRemaining(cmd, now) > uint64(decoderCloseLimit)
 			if applied {
 				cleanup = cursor.media
 			}
 			p.mu.Unlock()
-			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), decoderCloseLimit)
 			decoderClosed := cleanup.close(ctx)
 			cancel()
 			p.mu.Lock()
@@ -258,7 +262,7 @@ func (p *peer) playRawRoom(at uint64, origin int64) {
 			prepared = nil
 			if applied {
 				position = *cmd.PTS
-				if !valid || !controlCurrent(cmd, now) {
+				if !valid || expiryRemaining(cmd, now) == 0 {
 					// Keep the old cursor ID for failure and retain both handles.
 					prepared = replacement
 					if valid {
@@ -299,7 +303,14 @@ func (p *peer) playRawRoom(at uint64, origin int64) {
 				cursor.pts = max(cursor.pts, position)
 			}
 		} else {
-			p.reply(cmd, "control-refused", message{"op": cmd.Op})
+			fields := message{"op": cmd.Op}
+			if cmd.Op == "seek" {
+				// Sending stopped during preparation. Resume display time on the
+				// retained cursor rather than counting the wait as playback.
+				fields["cursorId"], fields["pts"] = cursor.id, position
+				fields["playing"], fields["atNs"] = playing, strconv.FormatUint(now, 10)
+			}
+			p.reply(cmd, "control-refused", fields)
 		}
 		p.mu.Unlock()
 
@@ -380,4 +391,17 @@ func (p *peer) closeRoomReplies() {
 	if pipe, ok := p.control.(io.Closer); ok {
 		_ = pipe.Close()
 	}
+}
+
+// A busy runtime can deliver a decoder result before the timer callback.
+func preparationCurrent(ctx context.Context) bool {
+	deadline, ok := ctx.Deadline()
+	return ok && ctx.Err() == nil && time.Now().Before(deadline)
+}
+
+// Keep a second for closing a decoder even if the command waited in the queue.
+// The owner also leaves a second for delivery of a normal eight-second Seek.
+func seekPreparationBudget(remainingNS uint64) time.Duration {
+	const limit = 6 * time.Second
+	return time.Duration(min(remainingNS, uint64(limit+decoderCloseLimit))) - decoderCloseLimit
 }

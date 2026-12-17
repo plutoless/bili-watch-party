@@ -340,31 +340,42 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
     const current = () => !revoked && !terminal && acceptedRelease !== undefined && transportLive() && canControl?.() === true;
     if (!current() || !permit) return unknown('inactive-publisher');
     const started = sample().ns;
-    const cutoff = started + 3_000_000_000n;
+    // Seek needs up to six seconds to stage media before decoder cutover and acknowledgement.
+    const timeoutMs = op === 'seek' ? 8_000 : 3_000;
+    const cutoff = started + BigInt(timeoutMs) * 1_000_000n;
     const accepts = response => {
       if (response.permitId !== permit.permitId || response.op !== op) return false;
-      if (response.event === 'control-refused') return true;
+      const refused = response.event === 'control-refused';
+      // Older publishers and refusals before the worker starts have no cursor.
+      if (refused && response.pts === undefined) return true;
+      if (refused && (op !== 'seek' || !playbackReceipts)) return false;
       if (response.event === 'control-failed') return playbackReceipts;
-      if (response.event !== 'controlled' || !Number.isSafeInteger(response.pts) ||
+      if ((!refused && response.event !== 'controlled') || !Number.isSafeInteger(response.pts) ||
           response.pts < 0 || typeof response.playing !== 'boolean') return false;
       if (!playbackReceipts) return true;
       const at = clockReceipt(response.atNs);
       if (!current() || response.playing !== expectedPlaying || at === undefined ||
           at < started || at < cursor.at || at >= cutoff || !receiptTimeIsCurrent(at)) return false;
+      if (refused) return response.cursorId === cursor.id;
       if (op === 'seek') {
         return response.cursorId === response.id && response.pts === target?.pts && response.sample === target.sample;
       }
       return response.cursorId === cursor.id;
     };
     const commit = response => {
-      if (!playbackReceipts || response.event !== 'controlled') return;
+      if (!playbackReceipts) return;
+      if (response.event === 'control-refused' && response.pts !== undefined) {
+        cursor.at = clockReceipt(response.atNs);
+        return;
+      }
+      if (response.event !== 'controlled') return;
       const at = clockReceipt(response.atNs);
       if (op === 'seek') cursor = { id: response.id, at, committed: false };
       else cursor.at = at;
     };
     return exchange({
       op, generation, permitId: permit.permitId, expiryNs: String(cutoff), ...target,
-    }, accepts, () => current() && sample().ns < cutoff, 3_000, undefined, commit);
+    }, accepts, () => current() && sample().ns < cutoff, timeoutMs, undefined, commit);
   }
 
   return {

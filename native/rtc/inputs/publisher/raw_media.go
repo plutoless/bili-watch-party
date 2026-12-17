@@ -142,6 +142,8 @@ const (
 	rawWindow = 8 * time.Second
 )
 
+const decoderCloseLimit = time.Second
+
 var invalidRaw = errors.New("raw opening media refused")
 var rawCloseUnconfirmed = errors.New("raw decoder closure unconfirmed")
 
@@ -445,7 +447,10 @@ func openRawMedia(parent, startup context.Context, plan rawVideoPlan, position *
 	}
 	syscall.CloseOnExec(rawSourceFD)
 	source := os.NewFile(rawSourceFD, "admitted raw source")
-	media, err := prepareRawMedia(parent, startup, source, plan, position)
+	// Initial opening and Parked Room Resume keep their original limit.
+	preparation, stop := context.WithTimeout(startup, 2*time.Second)
+	defer stop()
+	media, err := prepareRawMedia(parent, preparation, source, plan, position)
 	if err != nil {
 		_ = source.Close()
 	} else {
@@ -456,7 +461,10 @@ func openRawMedia(parent, startup context.Context, plan rawVideoPlan, position *
 
 // The peer owns the admitted descriptor. Replacing a decoder never replaces
 // the file or closes the descriptor used by the next decoder.
-func prepareRawMedia(parent, startup context.Context, source *os.File, plan rawVideoPlan, position *rawRecovery) (*rawMedia, error) {
+func prepareRawMedia(parent, preparation context.Context, source *os.File, plan rawVideoPlan, position *rawRecovery) (*rawMedia, error) {
+	if preparation.Err() != nil {
+		return nil, invalidRaw
+	}
 	ctx, cancel := context.WithCancel(parent)
 	video, audio := make(chan frame, 1), make(chan frame, 1)
 	media := &rawMedia{cancel: cancel, done: make(chan struct{}), ctx: ctx, video: rawLane{frames: video}, audio: rawLane{frames: audio},
@@ -499,8 +507,6 @@ func prepareRawMedia(parent, startup context.Context, source *os.File, plan rawV
 		}
 	}()
 	go func() { wg.Wait(); close(media.done) }()
-	preparation, stop := context.WithTimeout(startup, 2*time.Second)
-	defer stop()
 	for i, lane := range []<-chan frame{video, audio, audio, video} {
 		select {
 		case f, ok := <-lane:
@@ -514,7 +520,7 @@ func prepareRawMedia(parent, startup context.Context, source *os.File, plan rawV
 			}
 		case <-preparation.Done():
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), decoderCloseLimit)
 		defer cancel()
 		if !media.close(ctx) {
 			return nil, rawCloseUnconfirmed
@@ -525,7 +531,7 @@ func prepareRawMedia(parent, startup context.Context, source *os.File, plan rawV
 	if first.color == nil || !media.video.eof && (next.color == nil || *first.color != *next.color || targetPTS >= next.pts) ||
 		first.pts > targetPTS ||
 		media.staged[1].aux != audioStart || media.staged[2].aux != audioStart+nativeSamples {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), decoderCloseLimit)
 		defer cancel()
 		if !media.close(ctx) {
 			return nil, rawCloseUnconfirmed
@@ -664,7 +670,7 @@ func rawProbe(sampleAspect string) int {
 		digest(media.staged[0].payload), digest(media.staged[3].payload),
 		media.staged[1].aux, media.staged[2].aux, digest(media.staged[1].payload),
 		digest(media.staged[2].payload), media.color)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), decoderCloseLimit)
 	defer cancel()
 	if !media.close(ctx) {
 		return 1
