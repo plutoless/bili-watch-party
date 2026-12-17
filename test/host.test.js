@@ -156,7 +156,7 @@ function openingMedia(retireExactly, controls) {
 }
 
 async function setupOpening(t, {
-  retireExactly, supportsDuration, controls, privateStore, repairTiming, media = openingMedia(retireExactly, controls),
+  retireExactly, supportsDuration, controls, privateStore, repairTiming, canRepairTiming = async () => true, media = openingMedia(retireExactly, controls),
 } = {}) {
   let time = 1000;
   const deadlines = new Map();
@@ -183,7 +183,7 @@ async function setupOpening(t, {
     await Promise.race([finishImport.promise, setTimeout(30_000, undefined, { signal, ref: false })]);
     await writeFile(output, 'private synthetic source');
     return 30;
-  }, { repairTiming }), { rtcMedia, privateStore, now: () => time, scheduleRoomDeadline });
+  }, { repairTiming, canRepairTiming }), { rtcMedia, privateStore, now: () => time, scheduleRoomDeadline });
   const [, room] = await app.create();
   const host = roleToken(room.managementLink);
   const guest = roleToken(room.viewingLink);
@@ -268,6 +268,39 @@ async function rejectedTiming(t, mode) {
   assert.equal(jobs, 1);
   return { r, first, finish: finish.resolve, jobs: () => jobs };
 }
+
+test('replacement during repair cannot forget the other current seat is hidden', async t => {
+  const { r, finish } = await rejectedTiming(t);
+  await r.command('host', 'hidden', { sequence: 1 });
+  await r.open('guest');
+  const replacement = await r.observe('guest');
+  assert.deepEqual(replacement.playback.hiddenSeats, ['host']);
+  await r.command('guest', 'confirm', { revision: replacement.playback.revision });
+  finish();
+  await r.app.status(r.host, r.room.id, 'ready');
+  await r.observe('guest');
+  assert.equal(r.rtcMedia.publications.length, 1);
+  const host = await r.observe('host');
+  await r.command('host', 'visible', { sequence: 2, revision: host.playback.revision });
+  await r.prepare();
+  assert.equal(r.rtcMedia.publications.length, 2);
+});
+
+test('a confirmed AAC offset with an uncorrectable picture never offers a repair', async t => {
+  const r = await setupOpening(t, { canRepairTiming: async () => false, repairTiming() { assert.fail('unexpected encode'); } });
+  await r.command('host', 'confirm');
+  await r.command('guest', 'confirm');
+  await r.importSource();
+  await r.observe('host');
+  r.rtcMedia.publications[0].prepared.reject(Object.assign(Error(), { code: 'unsupported-source', reason: 'delayed-aac' }));
+  await setImmediate();
+  for (const role of ['host', 'guest']) {
+    const view = await r.observe(role);
+    assert.equal(view.repair, undefined);
+    assert.equal(view.playback.canRepair, false);
+  }
+  assert.equal((await r.command('host', 'repair')).status, 409);
+});
 
 test('host repairs one Room in place and opens the corrected source once both receivers are ready', async t => {
   const { r, first, finish, jobs } = await rejectedTiming(t);

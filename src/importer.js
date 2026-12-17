@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createWriteStream } from 'node:fs';
 import { rename, rm, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
@@ -30,6 +30,7 @@ const failures = {
   processing: ['视频准备未完成，暂时无法确认原因。请稍后重试。', true],
   publication: ['暂时无法发布视频。请检查 R2 写入和公开媒体域设置，然后重试。', true],
   'media-expired': ['公开视频已过期。房主可以重新导入。', true],
+  'repair-unavailable': ['暂时无法读取此房间已处理的视频。请稍后重试播放器。', true],
   'repair-failed': ['视频处理未能完成，原文件已保留。请房主返回首页选择其他视频。', false],
   interrupted: ['导入因服务重启而中断。请在此房间重试。', true],
 };
@@ -381,7 +382,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     return !decoded.stderr;
   }
 
-  async function prepare(copyVideo, video, audio, videoFile, audioFile, output, duration, signal, update) {
+  async function prepare({ copyVideo, video, audio, videoFile, audioFile = videoFile, output, duration, signal, update }) {
     // DAR includes non-square samples and FFmpeg's automatic display rotation.
     // Fit the entire image inside a square-pixel canvas, rounding chroma to even sizes.
     const fit = "scale=w='max(2,trunc(min(852,480*dar)/2)*2)':h='max(2,trunc(min(480,852/dar)/2)*2)'";
@@ -394,43 +395,59 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
       ...(convertColor ? ['-x264-params', 'colorprim=bt709:transfer=bt709:colormatrix=bt709'] : [])];
     const audioArgs = audio.codec_name === 'aac' && audio.start_pts === 0 ? ['-c:a', 'copy'] :
       ['-af', 'aresample=48000:async=1:first_pts=0', '-c:a', 'aac'];
-    const encoding = run(ffmpeg, ['-nostdin', '-v', 'error', '-xerror', '-copyts',
+    const encoding = spawn(ffmpeg, ['-nostdin', '-v', 'error', '-xerror', '-copyts',
       ...(update ? ['-progress', 'pipe:1', '-nostats'] : []), '-filter_threads', '1',
       ...input(videoFile), ...(audioFile === videoFile ? [] : input(audioFile)),
       '-map', '0:v:0', '-map', audioFile === videoFile ? '0:a:0' : '1:a:0',
       ...(copyVideo ? ['-c:v', 'copy'] : encode), ...audioArgs, '-movflags', '+faststart',
-      '-fs', String(outputLimit), output], { env, signal, timeout: 30 * 60_000, killSignal: 'SIGKILL', maxBuffer: 8 * 1024 * 1024 });
+      '-fs', String(outputLimit), output], { env, signal, killSignal: 'SIGKILL', stdio: ['ignore', update ? 'pipe' : 'ignore', 'ignore'] });
     if (update) {
       const ends = [video, audio].map(track => Number(track.start_time) + Number(track.duration));
       const seconds = Math.max(...ends);
       const reliable = duration > 0 && ends.every(end => end > 0 && Math.abs(end - duration) <= 1) &&
         Math.abs(ends[0] - ends[1]) <= 1;
       let last;
-      createInterface({ input: encoding.child.stdout }).on('line', line => {
+      createInterface({ input: encoding.stdout }).on('line', line => {
         if (!line.startsWith('out_time_us=')) return;
         const micros = Number(line.slice(12));
-        const percent = reliable && Number.isSafeInteger(micros) && micros > 0 && micros <= seconds * 1e6
+        const measured = reliable && Number.isSafeInteger(micros) && micros > 0 && micros <= seconds * 1e6
           ? Math.min(99, Math.floor(micros / (seconds * 1e4))) : undefined;
+        const percent = measured > 0 ? measured : undefined;
         if (percent !== last) update({ status: 'preparing', processingPercent: percent });
         last = percent;
       });
     }
-    await encoding;
+    await new Promise((resolve, reject) => {
+      encoding.on('error', reject);
+      encoding.on('close', code => code === 0 ? resolve() : reject(new ImportError('processing')));
+    });
     if ((await stat(output)).size >= outputLimit) throw new ImportError('limit');
     return await probePreparedSource(output, duration, signal, { ffprobe, env });
   }
 
-  async function repairTiming(path, output, duration, signal, update) {
+  async function repairTracks(path, signal) {
     const input = await streams(path, signal);
     const video = input.find(track => track.codec_type === 'video');
     const audio = input.find(track => track.codec_type === 'audio');
-    if (input.length !== 2 || !delayedAacStart(video, audio) || !await directVideo(video, path, signal)) {
-      throw new ImportError('format');
-    }
-    const seconds = await prepare(true, video, audio, path, path, output, duration, signal, update);
+    if (input.length === 2 && delayedAacStart(video, audio) && await directVideo(video, path, signal)) return { video, audio };
+  }
+
+  async function canRepairTiming(path, signal) {
+    return Boolean(await repairTracks(path, signal));
+  }
+
+  async function repairTiming(path, output, duration, signal, update) {
+    const tracks = await repairTracks(path, signal);
+    if (!tracks) throw new ImportError('format');
+    const seconds = await prepare({ copyVideo: true, ...tracks, videoFile: path, output, duration, signal, update });
     const corrected = await streams(output, signal);
+    const picture = corrected.find(track => track.codec_type === 'video');
+    const sound = corrected.find(track => track.codec_type === 'audio');
+    // Audio padding may differ by one AAC frame at each end after resampling.
+    const expectedEnd = Number(tracks.audio.start_time) + Number(tracks.audio.duration);
     if (corrected.length !== 2 || corrected.some(track => track.start_pts !== 0) ||
-        Math.abs(seconds - duration) > 1) throw new ImportError('format');
+        picture?.nb_frames !== tracks.video.nb_frames || !(Math.abs(Number(picture?.duration) - Number(tracks.video.duration)) <= 0.001) ||
+        !(Math.abs(Number(sound?.duration) - expectedEnd) <= 2 * 1024 / 48000) || Math.abs(seconds - duration) > 1) throw new ImportError('format');
     return seconds;
   }
 
@@ -443,7 +460,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
       if (!video || !audio) throw new ImportError('missing-tracks');
       const copyVideo = await directVideo(video, path, signal);
       if (copyVideo && audio.codec_name === 'aac' && audio.start_pts === 0) return { reuse: true };
-      return { duration: await prepare(copyVideo, video, audio, path, path, output, duration, signal, update) };
+      return { duration: await prepare({ copyVideo, video, audio, videoFile: path, output, duration, signal, update }) };
     } catch (error) {
       signal.throwIfAborted();
       if (['ENOSPC', 'EACCES', 'EROFS', 'ENOENT'].includes(error.code)) throw error;
@@ -548,7 +565,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
         // The movie header can round up to whole milliseconds.
         return Number(single.audio.duration);
       }
-      return prepare(single.copy, single.video, single.audio, movie, movie, output, duration, signal, update);
+      return prepare({ copyVideo: single.copy, video: single.video, audio: single.audio, videoFile: movie, output, duration, signal, update });
     }
     if (nativeVideo && duration > 0) {
       try {
@@ -672,7 +689,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
       for await (const { stream: audio } of candidates(audios, audioFile, 'audio')) {
         update({ status: 'preparing' });
         try {
-          return await prepare(copyVideo, video, audio, path, audioFile, output, duration, signal, update);
+          return await prepare({ copyVideo, video, audio, videoFile: path, audioFile, output, duration, signal, update });
         } catch (error) {
           record(error);
           await rm(output, { force: true });
@@ -730,7 +747,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     const { width, height } = await inspectDimensions(path, signal);
     return Math.min(width, height);
   }
-  return Object.assign(importVideo, { prepareCached, repairTiming, inspectDimensions, supportsAudioTail, supports25Fps, nativeVideo,
+  return Object.assign(importVideo, { prepareCached, canRepairTiming, repairTiming, inspectDimensions, supportsAudioTail, supports25Fps, nativeVideo,
     largeOpening: nativeVideo && openingVideoLimit > legacyOpeningVideoBytes,
     inspectShortEdge: nativeVideo ? inspectShortEdge : undefined });
 }

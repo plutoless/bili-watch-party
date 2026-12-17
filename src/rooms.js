@@ -176,11 +176,14 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
   let imports = Promise.resolve();
 
   const progress = new Map();
-  function stage(id, status, processingPercent, duration = null) {
-    paired.setStatus.run(status, null, duration, id);
-    if (status === 'preparing' && Number.isInteger(processingPercent) && processingPercent >= 0 && processingPercent < 100) {
-      progress.set(id, processingPercent);
-    } else progress.delete(id);
+  const checkingRepair = new Map();
+  function reportProcessing(id, percent) {
+    progress.set(id, Number.isInteger(percent) && percent > 0 && percent < 100 ? percent : undefined);
+  }
+  function stage(id, status, processingPercent) {
+    paired.setStatus.run(status, null, null, id);
+    if (status === 'preparing') reportProcessing(id, processingPercent);
+    else progress.delete(id);
   }
 
   function getPaired(id) {
@@ -192,8 +195,8 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
       expireDue.run(time);
       room.status = 'expired';
     }
-    const repair = cache.repairState(id);
-    if (room.status === 'ready' && repair === 'processing') room.status = 'preparing';
+    const repair = cache.repairState(id) ?? (checkingRepair.has(id) ? 'checking' : undefined);
+    if (room.status === 'ready' && repair === 'processing') room.status = progress.has(id) ? 'preparing' : 'queued';
     if (room.status === 'ready' && repair === 'failed') {
       room.status = 'failed';
       room.error = 'repair-failed';
@@ -201,7 +204,9 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
     const terminal = pairedTerminal.get(id);
     const playbackTerminal = terminal?.outcome;
     return {
-      ...room, ...(repair && { repair }), sourceQuality: cache.qualityForRoom(id), ...(room.status === 'preparing' && progress.has(id) && { processingPercent: progress.get(id) }),
+      ...room, ...(repair && { repair }),
+      sourceQuality: room.status !== 'expired' ? cache.qualityForRoom(id) : undefined,
+      ...(room.status === 'preparing' && progress.has(id) && { processingPercent: progress.get(id) }),
       error: room.error ? new ImportError(room.error).toJSON() : null, mediaUrl: null,
       ...(playbackTerminal && { playbackTerminal }),
       ...(terminal?.error && { playbackError: JSON.parse(terminal.error) }),
@@ -270,6 +275,7 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
 
   async function processRepair(id, signal) {
     let workDir;
+    reportProcessing(id);
     try {
       if (!repairable(id)) throw new Error('Expired Room repair');
       const path = await cache.repairInput(id, signal);
@@ -278,10 +284,10 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
       workDir = await mkdtemp(join(paired.workRoot, 'repair-'));
       const output = join(workDir, 'candidate.mp4');
       const duration = await importVideo.repairTiming(path, output, room.duration, signal, ({ processingPercent }) => {
-        if (!signal.aborted && cache.repairState(id) === 'processing') progress.set(id, processingPercent);
+        if (!signal.aborted && cache.repairState(id) === 'processing') reportProcessing(id, processingPercent);
       });
       if (!repairable(id)) throw new Error('Expired Room repair');
-      const entry = await cache.install(room, output, duration, signal);
+      const entry = await cache.install(room, output, duration, signal, false, id);
       transaction(db, () => {
         if (!repairable(id)) throw new Error('Expired Room repair');
         cache.completeRepair(id, entry);
@@ -328,11 +334,20 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
     cleanSources,
     claimPlaybackDispatch: id => Boolean(claimPlaybackDispatch.run(id, now()).changes),
     offerRepair(id, path) {
-      if (importVideo.repairTiming && repairable(id)) cache.offerRepair(id, path);
+      if (!importVideo.canRepairTiming || !importVideo.repairTiming || !repairable(id) || cache.repairState(id)) return;
+      if (checkingRepair.has(id)) return checkingRepair.get(id);
+      const checking = async () => {
+        if (await importVideo.canRepairTiming(path, stop.signal) && !stop.signal.aborted && repairable(id)) {
+          cache.offerRepair(id, path);
+        }
+      };
+      const job = checking().catch(() => {}).finally(() => checkingRepair.delete(id));
+      checkingRepair.set(id, job);
+      return job;
     },
     startRepair(id) {
       if (!repairable(id) || !cache.claimRepair(id)) return false;
-      imports = imports.then(() => processRepair(id, stop.signal)).catch(reportJobError);
+      imports = imports.then(() => processRepair(id, AbortSignal.any([stop.signal, AbortSignal.timeout(30 * 60_000)]))).catch(reportJobError);
       return true;
     },
     holdSource: cache.hold,
@@ -393,7 +408,7 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
     async close() {
       stop.abort();
       clearInterval(sweep);
-      await Promise.all([cache.close(), localLookups, imports]);
+      await Promise.all([cache.close(), localLookups, imports, ...checkingRepair.values()]);
       db.close();
       lock.close();
     },

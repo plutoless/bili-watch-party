@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream, existsSync, renameSync, rmSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { ImportError } from './importer.js';
 import { openingSourceIdentity } from './opening-native.js';
 import { Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -52,7 +53,7 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     );
     CREATE TABLE IF NOT EXISTS room_source_repairs (
       roomId TEXT PRIMARY KEY REFERENCES paired_rooms(id), sourceId TEXT NOT NULL,
-      state TEXT NOT NULL CHECK(state IN ('offered','processing','complete','failed')), candidate TEXT
+      state TEXT NOT NULL CHECK(state IN ('offered','processing','complete','failed'))
     );
     UPDATE room_source_repairs SET state='failed' WHERE state='processing';
     CREATE INDEX IF NOT EXISTS room_source_refs ON room_sources(sourceId);
@@ -71,6 +72,7 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
   for (const column of ['width', 'height']) {
     if (!columns.includes(column)) db.exec(`ALTER TABLE private_sources ADD COLUMN ${column} INTEGER`);
   }
+  if (!columns.includes('repairRoomId')) db.exec('ALTER TABLE private_sources ADD COLUMN repairRoomId TEXT');
   const dimensions = db.prepare('UPDATE private_sources SET width=?, height=?, shortEdge=? WHERE id=?');
   const qualityReads = new Map();
   const setShortEdge = db.prepare('UPDATE private_sources SET shortEdge = ? WHERE id = ?');
@@ -80,21 +82,22 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
   if (largeOpening) profiles.push('prepared_large_opening');
   const preparedColumn = profiles.at(-1);
   const preparedValue = profiles.length > 1 ? `max(${profiles.join(',')})` : preparedColumn;
-  const sourceFields = `id,bvid,part,title,partTitle,duration,size,digest,latestEnd,destination,backup,deleting,shortEdge,width,height,
+  const sourceFields = `id,bvid,part,title,partTitle,duration,size,digest,latestEnd,destination,backup,deleting,shortEdge,width,height,repairRoomId,
     verified_audio_tail AS verifiedAudioTail,
     CASE WHEN verified_audio_tail = 1 THEN ${supportsAudioTail ? 1 : 0} ELSE ${preparedValue} END AS prepared`;
   const markPrepared = db.prepare(`UPDATE private_sources SET ${preparedColumn} = 1 WHERE id = ?`);
   const upgradeRefs = db.prepare(`UPDATE room_sources SET sourceId = ? WHERE sourceId = ?
-    AND NOT EXISTS (SELECT 1 FROM source_readers WHERE roomId = room_sources.roomId)`);
+    AND NOT EXISTS (SELECT 1 FROM source_readers WHERE roomId = room_sources.roomId)
+    AND NOT EXISTS (SELECT 1 FROM room_source_repairs WHERE roomId = room_sources.roomId)`);
   const upgrades = new Map();
-  const insert = db.prepare(`INSERT INTO private_sources (id,bvid,part,title,partTitle,duration,size,digest,latestEnd,${preparedColumn},verified_audio_tail) VALUES (?,?,?,?,?,?,?,?,?,?,?)`);
+  const insert = db.prepare(`INSERT INTO private_sources (id,bvid,part,title,partTitle,duration,size,digest,latestEnd,${preparedColumn},verified_audio_tail,repairRoomId) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`);
   const attach = db.prepare('INSERT INTO room_sources VALUES (?,?)');
   const forRoom = db.prepare('SELECT sourceId FROM room_sources WHERE roomId = ?');
   const repair = db.prepare('SELECT state,sourceId FROM room_source_repairs WHERE roomId=?');
   const offer = db.prepare("INSERT OR IGNORE INTO room_source_repairs(roomId,sourceId,state) VALUES (?,?,'offered')");
   const startRepair = db.prepare("UPDATE room_source_repairs SET state='processing' WHERE roomId=? AND state='offered'");
   const failRepair = db.prepare("UPDATE room_source_repairs SET state='failed' WHERE roomId=? AND state='processing'");
-  const finishRepair = db.prepare("UPDATE room_source_repairs SET state='complete', candidate=? WHERE roomId=? AND state='processing'");
+  const finishRepair = db.prepare("UPDATE room_source_repairs SET state='complete' WHERE roomId=? AND state='processing'");
   const switchSource = db.prepare('UPDATE room_sources SET sourceId=? WHERE roomId=? AND sourceId=?');
   const lastCheck = db.prepare('SELECT checkedAt FROM anonymous_sd_checks WHERE bvid = ? AND part = ?');
   const saveCheck = db.prepare('INSERT OR REPLACE INTO anonymous_sd_checks VALUES (?,?,?)');
@@ -143,7 +146,7 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
       LEFT JOIN parked_rooms p ON p.roomId = r.id LEFT JOIN paired_room_terminals t ON t.roomId = r.id
       WHERE r.status IN ('ready', 'expired')`).all()) {
       if (!sourceIdPattern.test(r.id) || !existsSync(mediaPath(r.id))) continue;
-      insert.run(r.id, r.bvid, r.part, r.title, r.partTitle, r.duration, null, null, r.stoppedAt ?? (r.outcome ? now() : null), 0, 0);
+      insert.run(r.id, r.bvid, r.part, r.title, r.partTitle, r.duration, null, null, r.stoppedAt ?? (r.outcome ? now() : null), 0, 0, null);
       attach.run(r.id, r.id);
       if (r.outcome === 'failed' || r.outcome === 'finished' || (r.status === 'ready' && !r.outcome && r.stoppedAt == null)) {
         hold.run(randomUUID(), r.id);
@@ -298,12 +301,12 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     return running;
   }
 
-  async function install(room, output, duration, signal, verifiedAudioTail = false) {
+  async function install(room, output, duration, signal, verifiedAudioTail = false, repairRoomId = null) {
     const id = randomUUID();
     const { size, digest } = await fingerprint(createReadStream(output), { signal });
     const quality = await inspectDimensions?.(output, signal).catch(() => undefined);
     signal.throwIfAborted();
-    insert.run(id, room.bvid, room.part, room.title, room.partTitle, duration, size, digest, room.latestEnd ?? null, verifiedAudioTail ? 0 : 1, verifiedAudioTail ? 1 : 0);
+    insert.run(id, room.bvid, room.part, room.title, room.partTitle, duration, size, digest, room.latestEnd ?? null, verifiedAudioTail ? 0 : 1, verifiedAudioTail ? 1 : 0, repairRoomId);
     try { renameSync(output, mediaPath(id)); }
     catch (error) { forget.run(id); throw error; }
     if (quality) dimensions.run(quality.width, quality.height, Math.min(quality.width, quality.height), id);
@@ -336,10 +339,9 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     upgrades.set(entry.id, job);
     return job;
   }
-  const privateCandidate = db.prepare('SELECT 1 FROM room_source_repairs WHERE candidate=?');
   function reusableSources(room) {
     const reuseAt = now();
-    return candidates.all(room.bvid, room.part).filter(entry => !privateCandidate.get(entry.id) && (withinRetention(entry) || needsFile(entry, reuseAt)));
+    return candidates.all(room.bvid, room.part).filter(entry => !entry.repairRoomId && (withinRetention(entry) || needsFile(entry, reuseAt)));
   }
 
   function verifiedPath(entry) {
@@ -429,7 +431,7 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     completeRepair(id, entry) {
       // Caller owns the transaction. Switch only this Room, after validation.
       const { sourceId } = repair.get(id);
-      if (!switchSource.run(entry.id, id, sourceId).changes || !finishRepair.run(entry.id, id).changes) {
+      if (!switchSource.run(entry.id, id, sourceId).changes || !finishRepair.run(id).changes) {
         throw new Error('Superseded Room repair');
       }
     },
@@ -461,7 +463,13 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
         function recordFailure(error) {
           if (!failure || failure.retryable === undefined && error.retryable !== undefined) failure = error;
         }
-        if (await localMatch(entry, stop.signal).catch(() => false) || await restore(entry)) {
+        const available = await localMatch(entry, stop.signal).catch(() => false) || await restore(entry);
+        if (entry.repairRoomId) {
+          if (!available) throw new ImportError('repair-unavailable');
+          if (!entry.prepared) throw new ImportError('format');
+          return verifiedSource(entry);
+        }
+        if (available) {
           try {
             await preparedEntry(entry, stop.signal);
             return verifiedSource(get.get(forRoom.get(id).sourceId));

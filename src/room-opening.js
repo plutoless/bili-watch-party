@@ -45,9 +45,9 @@ export function createRoomOpening(id, {
   let closed = false;
   const released = () => phase === 'playing' || phase === 'paused';
 
-  function nextRevision() {
+  function nextRevision(currentVisibility = {}) {
     revision = randomUUID();
-    visibility = {};
+    visibility = currentVisibility;
     rolledOver = false;
   }
 
@@ -220,8 +220,11 @@ export function createRoomOpening(id, {
     const obsolete = roles.filter(role => seats[role] && !seatCurrent(role, seats[role]));
     if (current?.attempt !== attempt || obsolete.length) {
       if (active?.resume && active.dispatched) return terminate('failed');
-      for (const role of obsolete) delete seats[role];
-      nextRevision();
+      for (const role of obsolete) {
+        delete seats[role];
+        delete visibility[role];
+      }
+      nextRevision(current?.attempt === attempt ? visibility : undefined);
       attempt = current?.attempt;
       retireOpening(obsolete.length ? 'seat-changed' : undefined);
     } else if (phase !== 'waiting' && current?.status !== 'ready') {

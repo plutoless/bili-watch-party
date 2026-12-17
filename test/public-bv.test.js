@@ -38,13 +38,34 @@ test('conversion reports measured media time and waits for validated output', as
   const dir = await mkdtemp(join(tmpdir(), 'bv-progress-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const ffmpeg = join(dir, 'encode');
-  await writeFile(ffmpeg, '#!/bin/sh\nprintf "out_time_us=420000\\nprogress=continue\\nout_time_us=N/A\\nprogress=end\\n"\nexec ffmpeg "$@"\n', { mode: 0o700 });
+  await writeFile(ffmpeg, '#!/bin/sh\nprintf "out_time_us=0\\nout_time_us=6\\nout_time_us=420000\\nprogress=continue\\nout_time_us=N/A\\nprogress=end\\n"\nexec ffmpeg "$@"\n', { mode: 0o700 });
   const { importer } = publicTracks(dir, ['portrait', '480x852', '30'], 1, false, false, { ffmpeg });
   const events = [];
   await importer({ source: { bvid: 'BV1TDyazeEuY', part: 2 }, workDir: dir, output: join(dir, 'ready.mp4'),
     update(event) { events.push(event); }, signal: new AbortController().signal });
   assert.ok(events.some(event => event.status === 'preparing' && event.processingPercent === 42));
-  assert.ok(events.every(event => event.processingPercent !== 100));
+  assert.ok(events.every(event => event.processingPercent !== 0 && event.processingPercent !== 100));
+  const measured = events.findIndex(event => event.processingPercent === 42);
+  assert.equal(events[measured + 1].processingPercent, undefined);
+  const ffprobe = join(dir, 'probe-unknown-clock');
+  await writeFile(ffprobe, `#!${process.execPath}
+const { execFileSync } = require('node:child_process');
+const argv = process.argv.slice(2);
+const result = execFileSync('ffprobe', argv, { encoding: 'utf8' });
+if (argv.includes('-show_streams')) {
+  const data = JSON.parse(result);
+  for (const stream of data.streams) delete stream.duration;
+  process.stdout.write(JSON.stringify(data));
+} else process.stdout.write(result);
+`, { mode: 0o700 });
+  const unknown = createImporter({ ffmpeg, ffprobe, fetch() { assert.fail('expected a cached conversion'); } });
+  const cached = join(dir, 'retained.mp4');
+  execFileSync('ffmpeg', ['-v', 'error', '-i', join(dir, 'sample.mp4'), '-i', join(dir, 'sound.m4a'), '-c', 'copy', cached]);
+  const stages = [];
+  const prepared = await unknown.prepareCached(cached, join(dir, 'unknown.mp4'), 1, new AbortController().signal,
+    { bvid: 'BV1TDyazeEuY', part: 2 }, { update(event) { stages.push(event); } });
+  assert.ok(prepared.duration > 0);
+  assert.ok(stages.every(event => event.processingPercent === undefined));
 });
 
 test('preparing a delayed audio track keeps the tone at its source position', async t => {
@@ -63,6 +84,16 @@ test('preparing a delayed audio track keeps the tone at its source position', as
   let sample = 0;
   while (sample < pcm.length / 2 && Math.abs(pcm.readInt16LE(sample * 2)) < 500) sample++;
   assert.ok(Math.abs(sample / 48000 - 0.25) < 0.002, 'first audible tone at 250 ms');
+});
+
+test('a delayed AAC stream with sustained 60 fps picture is ineligible for local correction', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'bv-mixed-timing-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  publicTracks(dir, ['mixed', '852x480', '60'], 3);
+  const path = join(dir, 'mixed.mp4');
+  execFileSync('ffmpeg', ['-v', 'error', '-i', join(dir, 'sample.mp4'), '-itsoffset', '0.12',
+    '-i', join(dir, 'sound.m4a'), '-c', 'copy', path]);
+  assert.equal(await createImporter({ nativeVideo: true }).canRepairTiming(path, new AbortController().signal), false);
 });
 
 test('local timing repair keeps original pictures and validates the corrected candidate without a fetch', async t => {
@@ -86,6 +117,10 @@ test('local timing repair keeps original pictures and validates the corrected ca
   await writeFile(badEncoder, '#!/bin/sh\nfor last do :; done\n[ "$last" != "-" ] || exec ffmpeg "$@"\ncp "$BAD_OUTPUT" "$last"\n', { mode: 0o700 });
   await assert.rejects(createImporter({ ...options, env: { ...process.env, BAD_OUTPUT: path }, ffmpeg: badEncoder })
     .repairTiming(path, join(dir, 'invalid.mp4'), 3, signal, () => {}));
+  const truncated = join(dir, 'short-audio.mp4');
+  execFileSync('ffmpeg', ['-v', 'error', '-i', output, '-t', '1.5', '-i', output, '-map', '0:v', '-map', '1:a', '-c', 'copy', truncated]);
+  await assert.rejects(createImporter({ ...options, env: { ...process.env, BAD_OUTPUT: truncated }, ffmpeg: badEncoder })
+    .repairTiming(path, join(dir, 'incomplete.mp4'), 3, signal, () => {}));
   assert.equal(downloads, 0);
   assert.deepEqual(await readFile(path), before);
 });

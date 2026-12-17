@@ -191,7 +191,7 @@ function startRoom(roomPresentation) {
     const live = rtcActive(state);
     if (live || state?.revision !== rtcState?.revision) {
       visibilityReport = undefined;
-      lastHidden = false;
+      lastHidden = !live && Boolean(state?.hiddenSeats?.includes(room.role));
     }
     if (!state || state.seats[room.role] === 'idle' || state.unsupportedSource) rtcNeedsGesture = false;
     if (!state || state.revision !== rtcState?.revision || state.publication !== rtcState?.publication ||
@@ -277,9 +277,10 @@ function startRoom(roomPresentation) {
     if (state?.audienceFailures?.length) {
       return state.audienceFailures.includes(room.role) ? '本端播放授权更新失败，正在重试。' : other + '的播放授权更新失败，正在重试。';
     }
+    if (room.repair === 'checking') return '正在检查保留的视频能否修复。';
     if (room.repair === 'offered') return host
       ? '已确认音轨起点偏移。处理保留的视频后，两端就绪即可从片头开播。' : '等待房主处理视频。';
-    if (room.repair === 'processing') return '正在处理此房间保留的视频。';
+    if (room.repair === 'processing') return room.status === 'queued' ? '等待处理此房间保留的视频。' : '正在处理此房间保留的视频。';
     const error = state?.error ?? room.error;
     if (error) {
       const detail = error.observed?.frameRate ? '（' + error.observed.frameRate + ' fps）' :
@@ -364,8 +365,9 @@ function startRoom(roomPresentation) {
     const applying = state?.control?.pending || pendingRoomAction?.sharedControl;
     const commandLabel = uncertain ? '操作结果未确认' : applying ? '操作待确认' : undefined;
     const percent = room.processingPercent;
-    const preparationLabel = status === 'preparing' && Number.isInteger(percent) && percent >= 0 && percent < 100
+    const preparationLabel = status === 'preparing' && Number.isInteger(percent) && percent > 0 && percent < 100
       ? statusLabels.preparing + ' · ' + percent + '%'
+      : room.status === 'queued' && room.repair === 'processing' ? '等待处理视频'
       : room.repair === 'offered' ? '视频需要处理' : room.repair === 'failed' ? '视频处理失败' : statusLabels[status];
     roomPresentation.show({
       phase: viewing ? 'viewing' : parkingPhase ?? 'opening',
