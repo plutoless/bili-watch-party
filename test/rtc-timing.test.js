@@ -1268,23 +1268,32 @@ test('two current receivers waiting on media time out without starting a second 
 
 test('a visible report arriving ahead of its hidden report still withdraws the old Ready', async t => {
   const r = await receivingRoom(t);
-  const host = r.observe('host'), guest = r.observe('guest');
-  assert.equal(r.report('host', host, 'ready'), true);
+  const first = r.observe('host');
   const visibility = (action, sequence) => r.room.command('host', 'host-seat', {
-    action, sequence, revision: host.revision,
+    action, sequence, revision: first.revision,
   });
-  assert.equal(visibility('visible', 2), true);
-  assert.equal(visibility('hidden', 1), false);
+  assert.ok(visibility('hidden', 1));
+  r.advanceTo(11_500);
+  assert.ok(visibility('visible', 2));
+  await turn();
+  const host = r.observe('host'), guest = r.observe('guest');
+  assert.ok(r.room.command('host', 'host-seat', { action: 'ready', revision: host.revision,
+    publication: host.publication, proof: host.receiver.proof, sequence: 3 }));
+  r.advanceTo(17_500);
+  assert.ok(visibility('visible', 5));
+  assert.equal(visibility('hidden', 4), false);
   assert.equal(r.report('guest', guest, 'ready'), false);
   await turn();
   const fresh = r.observe('host');
-  assert.equal(r.publications[0].writes, 0);
+  assert.equal(r.publications.at(-1).cutoff, 27_500);
+  assert.equal(r.publications[1].writes, 0);
+  assert.ok(visibility('visible', 5));
   assert.equal(fresh.seats.host, 'confirmed');
   assert.ok(r.report('guest', r.observe('guest'), 'ready'));
   assert.ok(r.room.command('host', 'host-seat', { action: 'ready', revision: fresh.revision,
-    publication: fresh.publication, proof: fresh.receiver.proof, sequence: 3 }));
+    publication: fresh.publication, proof: fresh.receiver.proof, sequence: 6 }));
   await turn();
-  assert.equal(r.publications[1].writes, 1);
+  assert.equal(r.publications[2].writes, 1);
 });
 
 for (const action of ['hidden', 'media-pending']) {

@@ -553,7 +553,7 @@ export function createRoomOpening(id, {
         if (sequence === visibility[role]?.sequence) return hidden === visibility[role].hidden;
         // A newer Visible can overtake Hidden on the network. Retire the
         // old generation so both receivers must prove readiness again.
-        if (visibility[role]?.hidden !== hidden && preparation) {
+        if (preparation) {
           endPreparation();
           retireOpening();
         }

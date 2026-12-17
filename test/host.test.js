@@ -2005,9 +2005,13 @@ test('a new host page can qualify on explicit Resume after the previous page swi
   await r.command('host', 'confirm');
   await r.command('guest', 'confirm');
   await r.importSource();
-  const [first, host, guest] = await r.prepare();
+  const [old, oldHost, oldGuest] = await r.prepare();
   assert.equal((await r.command('host', 'hidden', { sequence: 3 })).status, 200);
   assert.equal((await r.command('host', 'visible', { sequence: 4 })).status, 200);
+  assert.equal((await r.command('host', 'ready', r.report(oldHost, 'ready'))).status, 409);
+  assert.equal((await r.command('guest', 'ready', r.report(oldGuest, 'ready'))).status, 409);
+  assert.equal(old.releases, 0);
+  const [first, host, guest] = await r.prepare();
   await r.command('host', 'ready', { ...r.report(host, 'ready'), sequence: 5 });
   await r.command('guest', 'ready', r.report(guest, 'ready'));
   await first.releaseEntered.promise;
