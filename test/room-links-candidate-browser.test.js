@@ -18,8 +18,10 @@ test('the split HTTPS frontend shares and transfers Room roles in independent de
     const directory = await mkdtemp(join(tmpdir(), 'watch-party-pairing-candidate-'));
     let fixture;
     let app;
-    let browser;
+    let browser, reportStage;
+    const finish = Promise.withResolvers();
     t.after(async () => {
+      finish.resolve();
       try {
         await browser?.close();
         await fixture?.close();
@@ -33,11 +35,13 @@ test('the split HTTPS frontend shares and transfers Room roles in independent de
     const { apiOrigin, webOrigin } = fixture;
     app = await startServer({
       dataDir: join(directory, 'data'), port: 0, webOrigin, publicOrigin: apiOrigin,
-      async importVideo({ output, update }) {
+      importVideo: Object.assign(async ({ output, update }) => {
+        reportStage = update;
         update({ title: 'Synthetic film' });
+        await finish.promise;
         await writeFile(output, 'Synthetic protected media');
         return 24;
-      },
+      }, { inspectDimensions: async () => ({ width: 1280, height: 720 }) }),
     });
     fixture.bind(app);
     browser = await webkit.launch();
@@ -61,6 +65,15 @@ test('the split HTTPS frontend shares and transfers Room roles in independent de
     await guest.goto(viewer);
     await guest.locator('#room-role').filter({ hasText: '搭档' }).waitFor();
     assert.equal(await guest.getByRole('button', { name: '保存管理链接' }).count(), 0);
+    const bothSee = text => Promise.all([host, guest].map(page => page.getByText(text, { exact: true }).waitFor()));
+    await bothSee('正在下载');
+    reportStage({ status: 'preparing' });
+    await bothSee('正在处理视频');
+    reportStage({ status: 'preparing', processingPercent: 42 });
+    await bothSee('正在处理视频 · 42%');
+    finish.resolve();
+    await bothSee('视频已就绪');
+    await bothSee('1280 × 720');
     for (const [owner, link, role] of [[host, manager, '房主'], [guest, viewer, '搭档']]) {
       const second = await owner.context().newPage();
       await second.goto(link);
@@ -69,6 +82,7 @@ test('the split HTTPS frontend shares and transfers Room roles in independent de
       assert.equal(await owner.locator('#room-role').innerText(), role);
       await transfer.click();
       await second.locator('#room-role').filter({ hasText: role }).waitFor();
+      await second.getByText('1280 × 720', { exact: true }).waitFor();
       await owner.locator('#status[data-status="superseded"]').waitFor();
     }
     t.diagnostic('Desktop WebKit ' + browser.version() + ', copied links and confirmed both same-browser transfers');

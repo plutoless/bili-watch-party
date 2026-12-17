@@ -68,6 +68,41 @@ async function setup(t, importVideo, { prepareData, ...options } = {}) {
   };
 }
 
+test('both Room links report only the current processing measurement across retries and refresh', async t => {
+  const calls = [];
+  const app = await setup(t, async ({ update, signal }) => {
+    const gate = Promise.withResolvers();
+    calls.push({ update, gate });
+    await Promise.race([gate.promise, setTimeout(10_000, undefined, { signal, ref: false })]);
+    throw new ImportError('network');
+  });
+  const [, room] = await app.create();
+  const tokens = [room.managementLink, room.viewingLink].map(roleToken);
+  const host = tokens[0];
+  await app.status(host, room.id, 'downloading');
+  const snapshot = async (stage, percent) => {
+    for (const token of tokens) {
+      const view = await app.status(token, room.id, stage);
+      assert.equal(view.processingPercent, percent);
+    }
+  };
+  calls[0].update({ status: 'preparing', processingPercent: 42 });
+  await snapshot('preparing', 42);
+  calls[0].update({ status: 'downloading' });
+  await snapshot('downloading', undefined);
+  calls[0].gate.resolve();
+  await app.status(host, room.id, 'failed');
+  const url = '/api/rooms/' + room.id;
+  const opened = await post(app, url + '/open', host, { tabId: randomUUID(), pageId: randomUUID(), generation: 1 });
+  const { binding } = await opened.json();
+  await post(app, url + '/retry', host, { binding, attempt: 1 });
+  await app.status(host, room.id, 'downloading');
+  calls[1].update({ status: 'preparing' });
+  calls[0].update({ status: 'preparing', processingPercent: 87 });
+  await snapshot('preparing', undefined);
+  calls[1].gate.resolve();
+});
+
 function openingMedia(retireExactly, controls) {
   const publications = [];
   return {
@@ -121,7 +156,7 @@ function openingMedia(retireExactly, controls) {
 }
 
 async function setupOpening(t, {
-  retireExactly, supportsDuration, controls, privateStore, media = openingMedia(retireExactly, controls),
+  retireExactly, supportsDuration, controls, privateStore, repairTiming, media = openingMedia(retireExactly, controls),
 } = {}) {
   let time = 1000;
   const deadlines = new Map();
@@ -140,13 +175,15 @@ async function setupOpening(t, {
   const importing = Promise.withResolvers();
   const finishImport = Promise.withResolvers();
   const rtcMedia = { ...media, supportsDuration };
-  const app = await setup(t, async ({ output, update, signal }) => {
+  let imports = 0;
+  const app = await setup(t, Object.assign(async ({ output, update, signal }) => {
+    imports++;
     update({ title: 'Synthetic opening' });
     importing.resolve();
     await Promise.race([finishImport.promise, setTimeout(30_000, undefined, { signal, ref: false })]);
     await writeFile(output, 'private synthetic source');
     return 30;
-  }, { rtcMedia, privateStore, now: () => time, scheduleRoomDeadline });
+  }, { repairTiming }), { rtcMedia, privateStore, now: () => time, scheduleRoomDeadline });
   const [, room] = await app.create();
   const host = roleToken(room.managementLink);
   const guest = roleToken(room.viewingLink);
@@ -187,8 +224,121 @@ async function setupOpening(t, {
   await open('guest');
   return {
     app, host, guest, room, url, rtcMedia, open, observe, command, report, importSource, prepare,
-    advance, current, now: () => time,
+    advance, current, get imports() { return imports; }, now: () => time,
   };
+}
+
+async function rejectedTiming(t, mode) {
+  const converting = Promise.withResolvers(), finish = Promise.withResolvers();
+  let jobs = 0;
+  const r = await setupOpening(t, { async repairTiming(path, output, duration, signal, update) {
+    jobs++;
+    assert.equal(await readFile(path, 'utf8'), 'private synthetic source');
+    update({ status: 'preparing', processingPercent: 42 });
+    converting.resolve();
+    await Promise.race([finish.promise, setTimeout(10_000, undefined, { signal, ref: false })]);
+    if (mode === 'failure') throw new ImportError('format');
+    await writeFile(output, 'corrected synthetic source');
+    return duration;
+  } });
+  await r.command('host', 'confirm');
+  await r.command('guest', 'confirm');
+  await r.importSource();
+  await r.observe('host');
+  const [first] = r.rtcMedia.publications;
+  first.prepared.reject(Object.assign(Error('Synthetic offset'), { code: 'unsupported-source', reason: 'delayed-aac' }));
+  await setImmediate();
+  const guest = await r.observe('guest');
+  assert.equal(guest.repair, 'offered');
+  assert.equal(guest.playback.canRepair, false);
+  assert.equal((await r.observe('host')).playback.canRepair, true);
+  assert.equal((await r.command('guest', 'repair')).status, 403);
+  assert.equal(jobs, 0);
+  for (const reply of await Promise.all([r.command('host', 'repair'), r.command('host', 'repair')])) {
+    assert.equal(reply.status, 200);
+  }
+  await converting.promise;
+  for (const role of ['host', 'guest']) {
+    const current = await r.observe(role);
+    assert.equal(current.status, 'preparing');
+    assert.equal(current.processingPercent, 42);
+    assert.deepEqual(current.playback.seats, { host: 'confirmed', guest: 'confirmed' });
+  }
+  assert.equal(r.imports, 1);
+  assert.equal(jobs, 1);
+  return { r, first, finish: finish.resolve, jobs: () => jobs };
+}
+
+test('host repairs one Room in place and opens the corrected source once both receivers are ready', async t => {
+  const { r, first, finish, jobs } = await rejectedTiming(t);
+  finish();
+  await r.app.status(r.host, r.room.id, 'ready');
+  const [pub, host, guest] = await r.prepare();
+  assert.equal(pub.request.startPosition, 0);
+  assert.equal((await r.command('host', 'repair')).status, 200, 'lost response replay after completion');
+  assert.notEqual(pub.request.source.path, first.request.source.path);
+  assert.equal(await readFile(first.request.source.path, 'utf8'), 'private synthetic source');
+  assert.equal(await readFile(pub.request.source.path, 'utf8'), 'corrected synthetic source');
+  assert.equal((await r.observe('host')).viewingLink, r.room.viewingLink);
+  await r.command('host', 'ready', r.report(host, 'ready'));
+  await r.command('guest', 'permission-pending', r.report(guest, 'permission-pending'));
+  assert.equal(pub.releases, 0);
+  await r.command('guest', 'ready', r.report(guest, 'ready'));
+  await pub.releaseEntered.promise;
+  pub.dispatchAllowed.resolve();
+  pub.receipt.resolve(true);
+  assert.equal((await r.observe('guest')).playback.phase, 'playing');
+  assert.equal(pub.releases, 1);
+  assert.equal(first.releases, 0);
+  assert.equal(r.imports, 1);
+  assert.equal(jobs(), 1);
+});
+
+for (const mode of ['hidden', 'cancel', 'takeover', 'failure', 'expired', 'refused-again']) {
+  test('in-place repair respects ' + mode + ' before a new shared opening', async t => {
+    const { r, finish, jobs } = await rejectedTiming(t, mode);
+    const oldGuest = r.current.guest;
+    if (mode === 'hidden') assert.equal((await r.command('guest', 'hidden', { sequence: 1 })).status, 200);
+    if (mode === 'cancel') assert.equal((await r.command('host', 'cancel')).status, 200);
+    if (mode === 'takeover') await r.open('guest');
+    if (mode === 'expired') r.advance(24 * 60 * 60_000);
+    finish();
+    const status = mode === 'failure' ? 'failed' : mode === 'expired' ? 'expired' : 'ready';
+    await r.app.status(r.host, r.room.id, status);
+    const current = await r.observe('guest');
+    if (mode === 'failure') {
+      assert.equal(current.error.code, 'repair-failed');
+      assert.equal(current.error.retryable, false);
+      await r.app.restart();
+      assert.equal((await r.open('host')).error.code, 'repair-failed');
+    }
+    if (mode === 'takeover') {
+      assert.deepEqual(current.playback.seats, { host: 'confirmed', guest: 'idle' });
+      assert.equal((await r.command('guest', 'confirm', { revision: oldGuest.playback.revision, binding: oldGuest.binding })).status, 409);
+    }
+    if (mode === 'cancel') assert.deepEqual(current.playback.seats, { host: 'idle', guest: 'idle' });
+    if (mode === 'refused-again') {
+      const second = r.rtcMedia.publications[1];
+      second.prepared.reject(Object.assign(Error(), { code: 'unsupported-source', reason: 'delayed-aac' }));
+      await setImmediate();
+      assert.equal((await r.observe('host')).playback.canRepair, false);
+    } else assert.equal(r.rtcMedia.publications.length, 1);
+    if (mode === 'hidden') {
+      assert.deepEqual(current.playback.hiddenSeats, ['guest']);
+      assert.equal((await r.command('guest', 'visible', { sequence: 2 })).status, 200);
+      const [pub, host, guest] = await r.prepare();
+      await r.command('host', 'ready', r.report(host, 'ready'));
+      assert.equal(pub.releases, 0);
+      await r.command('guest', 'ready', { ...r.report(guest, 'ready'), sequence: 3 });
+      await pub.releaseEntered.promise;
+      pub.dispatchAllowed.resolve();
+      pub.receipt.resolve(true);
+      assert.equal((await r.observe('host')).playback.phase, 'playing');
+      assert.equal(pub.releases, 1);
+    }
+    assert.equal(r.imports, 1);
+    assert.equal(jobs(), 1);
+  });
 }
 
 test('first playback expires at the ready deadline on the original URL before a sweep', async t => {
@@ -1135,7 +1285,7 @@ test('RTC duration incompatibility is visible as soon as the private import is r
 for (const [code, permanent, observed, cachedImport] of [
   ['frame-rate', true, { frameRate: '24/1' }], ['resolution', true, { width: 640, height: 480 }],
   ['missing-tracks', true, undefined, true], ['access', false, undefined, true],
-  ['aspect-orientation', true], ['codec', true], ['missing-tracks', true], ['rtc-service', false], ['unknown', false],
+  ['timing', true], ['aspect-orientation', true], ['codec', true], ['missing-tracks', true], ['rtc-service', false], ['unknown', false],
 ]) {
   test('RTC source rejection preserves import and distinguishes ' + code + (cachedImport ? ' from cached import' : ''), async t => {
     const r = await setupOpening(t);
@@ -1154,6 +1304,8 @@ for (const [code, permanent, observed, cachedImport] of [
     const guest = await r.observe('guest');
     assert.equal(guest.status, 'ready');
     assert.equal(guest.playback.unsupportedSource, permanent);
+    assert.equal(view.playback.canRepair, false);
+    assert.equal((await r.command('host', 'repair')).status, 409);
     assert.equal(view.playback.error.code, code);
     assert.equal(view.playback.error.retryable, !permanent);
     assert.deepEqual(view.playback.error.observed, observed);
@@ -1163,6 +1315,26 @@ for (const [code, permanent, observed, cachedImport] of [
     assert.equal((await r.command('host', 'confirm')).status, permanent ? 409 : 200);
   });
 }
+
+test('the opening profile distinguishes a correctable delayed AAC start from other timing refusals', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'rtc-offset-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  publicTracks(dir, ['native', '852x480', '30'], 3);
+  const profile = { name: 'decoded-source-x64', publisherInput: 'decoded-fd', width: 852, height: 480, videoCodec: 'h264' };
+  const contract = join(dir, 'raw-profile.json');
+  await writeFile(contract, JSON.stringify({ version: 1, name: profile.name, sourceFrameRates: ['30/1'], sampleAspects: ['1:1'] }));
+  for (const [track, offset, expected] of [['audio', '0.12', 'delayed-aac'], ['video', '0.12', 'timing'], ['audio', '5', 'timing']]) {
+    const path = join(dir, track + offset + '.mp4');
+    const shifted = which => track === which ? ['-itsoffset', offset] : [];
+    const mux = spawnSync('ffmpeg', ['-v', 'error', ...shifted('video'), '-i', join(dir, 'sample.mp4'),
+      ...shifted('audio'), '-i', join(dir, 'sound.m4a'), '-map', '0:v', '-map', '1:a', '-c', 'copy', path]);
+    assert.equal(mux.status, 0);
+    const job = startRtcProfile({ profile, artifacts: { 'raw-profile.json': contract }, classifyOnly: true,
+      input: { mediaPath: path, sourceIdentity: openingSourceIdentity(path), signal: new AbortController().signal } });
+    await assert.rejects(job.result, { code: 'unsupported-source', reason: expected });
+    assert.equal(await job.close(), true);
+  }
+});
 
 test('RTC decoded AAC overlap reaches both Room seats through profile custody', async t => {
   const directory = await mkdtemp(join(tmpdir(), 'rtc-opening-audio-test-'));

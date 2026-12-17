@@ -14,7 +14,7 @@ const causes = {
 export function playbackError(error) {
   if (error instanceof ImportError) return new ImportError(error.code).toJSON();
   if (error?.code === 'unsupported-source') {
-    const code = Object.hasOwn(causes, error.reason) ? error.reason : 'format';
+    const code = error.reason === 'delayed-aac' ? 'timing' : Object.hasOwn(causes, error.reason) ? error.reason : 'format';
     const { frameRate, width, height } = error.observed ?? {};
     const dimension = value => Number.isSafeInteger(value) && value > 0 && value <= 65535;
     const observed = code === 'frame-rate' && /^[1-9]\d{0,8}\/[1-9]\d{0,8}$/.test(frameRate) ? { frameRate } :

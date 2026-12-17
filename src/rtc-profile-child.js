@@ -5,7 +5,7 @@ import { isMainThread, parentPort, Worker, workerData } from 'node:worker_thread
 import { openingDescriptorIdentity, openingSourceIdentity } from './opening-native.js';
 import { inspectOpeningAudio } from './rtc-opening-audio.js';
 
-import { knownProperty, videoMismatch } from './decoded-video.js';
+import { delayedAacStart, knownProperty, videoMismatch } from './decoded-video.js';
 
 function decodedSourceContract(artifacts, profile) {
   if (!['decoded-source-arm64', 'decoded-source-x64'].includes(profile.name) || profile.publisherInput !== 'decoded-fd' ||
@@ -30,8 +30,9 @@ function incompatibleDecodedSource(artifacts, profile, source) {
     const sameSource = () => source.sourceIdentity && openingDescriptorIdentity(source.sourceFd) === source.sourceIdentity &&
       openingSourceIdentity(source.mediaPath) === source.sourceIdentity;
     if (!sameSource()) return false;
-    const probe = spawnSync('/usr/bin/ffprobe', ['-v', 'error', '-protocol_whitelist', 'file',
-      '-f', 'mov', '-enable_drefs', '0', '-show_streams', '-of', 'json', '/proc/self/fd/3'], {
+    const linux = process.platform === 'linux';
+    const probe = spawnSync(linux ? '/usr/bin/ffprobe' : 'ffprobe', ['-v', 'error', '-protocol_whitelist', 'file',
+      '-f', 'mov', '-enable_drefs', '0', '-show_streams', '-of', 'json', linux ? '/proc/self/fd/3' : '/dev/fd/3'], {
       stdio: ['ignore', 'pipe', 'pipe', source.sourceFd], timeout: 1000, killSignal: 'SIGKILL', encoding: 'utf8', maxBuffer: 65_536,
     });
     if (probe.error || probe.status !== 0 || probe.stderr || !sameSource()) return false;
@@ -44,6 +45,7 @@ function incompatibleDecodedSource(artifacts, profile, source) {
     if (knownProperty(audio[0].codec_name) && audio[0].codec_name !== 'aac') return mismatch('codec');
     const videoFailure = videoMismatch(video, { ...profile, ...contract });
     if (videoFailure) return videoFailure;
+    if (streams.length === 2 && delayedAacStart(video, audio[0])) return mismatch('delayed-aac');
     if ([video, ...audio].some(stream => Number.isSafeInteger(stream.start_pts) && stream.start_pts !== 0)) {
       return mismatch('timing');
     }

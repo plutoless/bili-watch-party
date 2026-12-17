@@ -71,6 +71,31 @@ function roomPage({ path = '/rooms/synthetic', createRtcReceiver, presentation }
   };
 }
 
+for (const role of ['host', 'guest']) {
+  test(role + ' sees the current Room preparation and only the host can choose repair', async () => {
+    const page = roomPage();
+    const room = { id: 'synthetic', role, status: 'ready', attempt: 1, binding: randomUUID(),
+      sourceQuality: { width: 1280, height: 720 }, repair: 'offered', presence: { host: true, guest: true },
+      playback: { phase: 'waiting', revision: randomUUID(), seats: { host: 'confirmed', guest: 'confirmed' },
+        unsupportedSource: true, canRepair: role === 'host', error: { code: 'timing', message: '音画时间戳不兼容。' } } };
+    await page.reply(0, room);
+    assert.equal(page.view.sourceQuality, '1280 × 720');
+    assert.equal(page.view.actions.repair, role === 'host' ? 'enabled' : undefined);
+    if (role === 'guest') assert.match(page.view.feedback, /等待房主处理视频/);
+    page.act('repair');
+    if (role === 'host') assert.equal(JSON.parse(page.requests[1].options.body).action, 'repair');
+    else { assert.equal(page.requests.length, 1); await page.tick(); }
+    await page.reply(1, { ...room, status: 'preparing', repair: 'processing', processingPercent: 42,
+      playback: { ...room.playback, error: undefined, canRepair: false } });
+    assert.equal(page.view.label, '正在处理视频 · 42%');
+    assert.equal(page.view.actions.repair, undefined);
+    await page.tick();
+    await page.reply(2, { ...room, repair: 'processing', status: 'preparing' });
+    assert.equal(page.view.label, '正在处理视频');
+    page.dispose();
+  });
+}
+
 test('a restored candidate publishes reconnecting before presence returns and remounts with its own loader', async () => {
   const views = [];
   const attachments = [];

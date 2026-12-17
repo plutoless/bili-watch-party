@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
-import { chmod, mkdtemp, readFile, readdir, rename, rm } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -34,6 +34,19 @@ test('a large opening keyframe retains native picture and sound packets', async 
   await syntheticImport(dir, ['oversized-opening', '1280x720', '24'], true, true);
 });
 
+test('conversion reports measured media time and waits for validated output', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'bv-progress-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const ffmpeg = join(dir, 'encode');
+  await writeFile(ffmpeg, '#!/bin/sh\nprintf "out_time_us=420000\\nprogress=continue\\nout_time_us=N/A\\nprogress=end\\n"\nexec ffmpeg "$@"\n', { mode: 0o700 });
+  const { importer } = publicTracks(dir, ['portrait', '480x852', '30'], 1, false, false, { ffmpeg });
+  const events = [];
+  await importer({ source: { bvid: 'BV1TDyazeEuY', part: 2 }, workDir: dir, output: join(dir, 'ready.mp4'),
+    update(event) { events.push(event); }, signal: new AbortController().signal });
+  assert.ok(events.some(event => event.status === 'preparing' && event.processingPercent === 42));
+  assert.ok(events.every(event => event.processingPercent !== 100));
+});
+
 test('preparing a delayed audio track keeps the tone at its source position', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'bv-audio-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -50,6 +63,53 @@ test('preparing a delayed audio track keeps the tone at its source position', as
   let sample = 0;
   while (sample < pcm.length / 2 && Math.abs(pcm.readInt16LE(sample * 2)) < 500) sample++;
   assert.ok(Math.abs(sample / 48000 - 0.25) < 0.002, 'first audible tone at 250 ms');
+});
+
+test('local timing repair keeps original pictures and validates the corrected candidate without a fetch', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'bv-local-repair-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  publicTracks(dir, ['native', '852x480', '30'], 3);
+  const path = join(dir, 'retained.mp4'), output = join(dir, 'corrected.mp4');
+  execFileSync('ffmpeg', ['-v', 'error', '-i', join(dir, 'sample.mp4'), '-itsoffset', '0.12',
+    '-i', join(dir, 'sound.m4a'), '-c', 'copy', path]);
+  const before = await readFile(path);
+  let downloads = 0;
+  const fetch = () => { downloads++; throw Error('unexpected download'); };
+  const options = { nativeVideo: true, fetch };
+  const signal = new AbortController().signal;
+  await createImporter(options).repairTiming(path, output, 3, signal, () => {});
+  const starts = JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-show_streams', '-of', 'json', output])).streams;
+  assert.deepEqual(starts.map(s => s.start_pts), [0, 0]);
+  const pictureHash = file => execFileSync('ffmpeg', ['-v', 'error', '-i', file, '-map', '0:v', '-c', 'copy', '-f', 'hash', '-'], { encoding: 'utf8' });
+  assert.equal(pictureHash(path), pictureHash(output));
+  const badEncoder = join(dir, 'bad-encoder');
+  await writeFile(badEncoder, '#!/bin/sh\nfor last do :; done\n[ "$last" != "-" ] || exec ffmpeg "$@"\ncp "$BAD_OUTPUT" "$last"\n', { mode: 0o700 });
+  await assert.rejects(createImporter({ ...options, env: { ...process.env, BAD_OUTPUT: path }, ffmpeg: badEncoder })
+    .repairTiming(path, join(dir, 'invalid.mp4'), 3, signal, () => {}));
+  assert.equal(downloads, 0);
+  assert.deepEqual(await readFile(path), before);
+});
+
+test('a converted Room and a cache hit show the dimensions of the selected file after refresh', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'bv-source-quality-'));
+  const { importer, downloads } = publicTracks(dir, ['portrait', '480x852', '30']);
+  const source = { bvid: 'BV1TDyazeEuY', part: 2 };
+  let rooms = openRooms(dir, importer, { now: Date.now });
+  t.after(async () => { await rooms.close(); await rm(dir, { recursive: true, force: true }); });
+  const ids = [];
+  for (let index = 0; index < 2; index++) {
+    const { room } = rooms.submit(source, randomUUID());
+    ids.push(room.id);
+    for (let tries = 0; rooms.getPaired(room.id).status !== 'ready'; tries++) {
+      assert.ok(tries < 250);
+      await delay(20);
+    }
+    assert.deepEqual(rooms.getPaired(room.id).sourceQuality, { width: 852, height: 480 });
+  }
+  assert.equal(downloads.length, 2);
+  await rooms.close();
+  rooms = openRooms(dir, importer, { now: Date.now });
+  for (const id of ids) assert.deepEqual(rooms.getPaired(id).sourceQuality, { width: 852, height: 480 });
 });
 
 test('two pre-upgrade Rooms prepare one cached portrait rendition, including across restart', async t => {

@@ -175,6 +175,14 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
   let localLookups = Promise.resolve();
   let imports = Promise.resolve();
 
+  const progress = new Map();
+  function stage(id, status, processingPercent, duration = null) {
+    paired.setStatus.run(status, null, duration, id);
+    if (status === 'preparing' && Number.isInteger(processingPercent) && processingPercent >= 0 && processingPercent < 100) {
+      progress.set(id, processingPercent);
+    } else progress.delete(id);
+  }
+
   function getPaired(id) {
     const stored = paired.find.get(id);
     if (!stored) return null;
@@ -184,10 +192,17 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
       expireDue.run(time);
       room.status = 'expired';
     }
+    const repair = cache.repairState(id);
+    if (room.status === 'ready' && repair === 'processing') room.status = 'preparing';
+    if (room.status === 'ready' && repair === 'failed') {
+      room.status = 'failed';
+      room.error = 'repair-failed';
+    }
     const terminal = pairedTerminal.get(id);
     const playbackTerminal = terminal?.outcome;
     return {
-      ...room, error: room.error ? new ImportError(room.error).toJSON() : null, mediaUrl: null,
+      ...room, ...(repair && { repair }), sourceQuality: cache.qualityForRoom(id), ...(room.status === 'preparing' && progress.has(id) && { processingPercent: progress.get(id) }),
+      error: room.error ? new ImportError(room.error).toJSON() : null, mediaUrl: null,
       ...(playbackTerminal && { playbackTerminal }),
       ...(terminal?.error && { playbackError: JSON.parse(terminal.error) }),
     };
@@ -204,27 +219,29 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
   }
 
   async function process(room, signal) {
-    let workDir;
+    let workDir, current = true;
     const { id } = room;
     const { setStatus, setMetadata, workRoot } = paired;
+    function update(metadata) {
+      if (!current || signal.aborted) return;
+      if (['downloading', 'preparing'].includes(metadata.status)) stage(id, metadata.status, metadata.processingPercent);
+      else setMetadata.run(metadata.title ?? null, metadata.partTitle ?? null, id);
+    }
     try {
-      setStatus.run('downloading', null, null, id);
       workDir = await mkdtemp(join(workRoot, 'import-'));
       const output = join(workDir, 'ready.mp4');
-      let entry = await cache.find(room, signal);
+      let entry = await cache.find(room, signal, { update });
       if (entry && !cache.verifiedPath(entry)) entry = undefined;
       const cachedSD = Boolean(entry && importVideo.inspectShortEdge && !(entry.shortEdge >= 720));
       if (!entry || cachedSD && !cache.checkedSD(room)) {
         let checkedAt, verifiedAudioTail = false;
         try {
+          update({ status: 'downloading' });
           const duration = await importVideo({
             source: { bvid: room.bvid, part: room.part }, workDir, output, signal, cachedSD, now,
             onVerifiedAudioTail() { verifiedAudioTail = true; },
             onSDOnly(at) { checkedAt = at; },
-            update(metadata) {
-              if (metadata.status === 'preparing') setStatus.run('preparing', null, null, id);
-              else setMetadata.run(metadata.title ?? null, metadata.partTitle ?? null, id);
-            },
+            update,
           });
           signal.throwIfAborted();
           if (duration != null) entry = await cache.install(paired.find.get(id), output, duration, signal, verifiedAudioTail);
@@ -240,7 +257,42 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
       const failure = signal.aborted ? 'interrupted' : error instanceof ImportError ? error.code : 'processing';
       setStatus.run('failed', failure, null, id);
     } finally {
+      current = false;
+      progress.delete(id);
       if (workDir) await rm(workDir, { force: true, recursive: true });
+    }
+  }
+
+  function repairable(id) {
+    const room = paired.find.get(id);
+    return room?.status === 'ready' && room.firstPlaybackUntil > now() && !pairedTerminal.get(id) && !parkedRoom.get(id);
+  }
+
+  async function processRepair(id, signal) {
+    let workDir;
+    try {
+      if (!repairable(id)) throw new Error('Expired Room repair');
+      const path = await cache.repairInput(id, signal);
+      if (!path) throw new Error('Retained repair input unavailable');
+      const room = paired.find.get(id);
+      workDir = await mkdtemp(join(paired.workRoot, 'repair-'));
+      const output = join(workDir, 'candidate.mp4');
+      const duration = await importVideo.repairTiming(path, output, room.duration, signal, ({ processingPercent }) => {
+        if (!signal.aborted && cache.repairState(id) === 'processing') progress.set(id, processingPercent);
+      });
+      if (!repairable(id)) throw new Error('Expired Room repair');
+      const entry = await cache.install(room, output, duration, signal);
+      transaction(db, () => {
+        if (!repairable(id)) throw new Error('Expired Room repair');
+        cache.completeRepair(id, entry);
+        paired.setStatus.run('ready', null, duration, id);
+      });
+    } catch {
+      cache.failRepair(id);
+    } finally {
+      progress.delete(id);
+      if (workDir) await rm(workDir, { recursive: true, force: true });
+      void cleanSources();
     }
   }
 
@@ -275,6 +327,14 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
   return {
     cleanSources,
     claimPlaybackDispatch: id => Boolean(claimPlaybackDispatch.run(id, now()).changes),
+    offerRepair(id, path) {
+      if (importVideo.repairTiming && repairable(id)) cache.offerRepair(id, path);
+    },
+    startRepair(id) {
+      if (!repairable(id) || !cache.claimRepair(id)) return false;
+      imports = imports.then(() => processRepair(id, stop.signal)).catch(reportJobError);
+      return true;
+    },
     holdSource: cache.hold,
     releaseSource: cache.release,
     presence,

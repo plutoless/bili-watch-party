@@ -16,6 +16,16 @@ export function nativeGeometry(width, height) {
     Math.max(width, height) <= 1280 && Math.min(width, height) <= 720;
 }
 
+// The local audio correction can preserve a zero-based picture track and insert
+// leading silence for a measured positive AAC offset within its timeline.
+export function delayedAacStart(video, audio) {
+  const offset = Number(audio?.start_time);
+  return video?.codec_name === 'h264' && video.pix_fmt === 'yuv420p' && video.width > 0 && video.height > 0 &&
+    video.start_pts === 0 && audio?.codec_name === 'aac' && Number.isSafeInteger(audio.start_pts) && audio.start_pts > 0 &&
+    Number.isFinite(offset) && offset > 0 && Number.isFinite(Number(video.duration)) && offset < Number(video.duration) &&
+    Number(audio.duration) > 0 && Math.abs(offset + Number(audio.duration) - Number(video.duration)) <= 1;
+}
+
 export function videoMismatch(video, { width, height, videoCodec, rates, sampleAspects, nativeVideo }) {
   const mismatch = (reason, observed) => ({ code: 'unsupported-source', reason, observed });
   if (knownProperty(video.codec_name) && video.codec_name !== videoCodec ||

@@ -8,7 +8,7 @@ import './room-presentation.css';
 type Control = 'enabled' | 'disabled';
 type OpeningActions = { confirm?: Control; allow?: Control };
 type PlaybackActions = { renewAudience?: Control; play?: Control; pause?: Control; seek?: Control };
-type HostActions = { renew?: Control; resume?: Control; cancel?: Control; retry?: Control; end?: Control };
+type HostActions = { repair?: Control; renew?: Control; resume?: Control; cancel?: Control; retry?: Control; end?: Control };
 export type RoomAction = keyof (OpeningActions & PlaybackActions & HostActions) | 'takeover';
 
 type RoomStatus = 'queued' | 'downloading' | 'preparing' | 'publishing' | 'ready' | 'failed' | 'media-expired';
@@ -19,6 +19,7 @@ type RoomCopy = {
   title: string;
   viewingLink?: string;
   detail?: string;
+  sourceQuality?: string;
   label: string;
   feedback: string;
   error: string;
@@ -111,6 +112,7 @@ export function RoomPresentation({ view, videoRef, onAction, receiverFeedback }:
       <div className="room-data">
         <div className="status-row"><span>{active.phase === 'viewing' ? '播放状态' : '房间状态'}</span>
           <b id="status" role="status" data-status={active.status}>{active.label}</b></div>
+        <div className="status-row"><span>片源分辨率</span><span>{active.sourceQuality ?? '暂未确认'}</span></div>
         {view.phase === 'opening' && active.seats && <SeatRows seats={active.seats} role={active.role} />}
         {active.savedPosition !== undefined && <dl className="rows">
           <div><dt>保存进度</dt><dd>{clockTime(active.savedPosition)}</dd></div>
@@ -135,6 +137,7 @@ export function RoomPresentation({ view, videoRef, onAction, receiverFeedback }:
           {active.viewingLink && <RoomLinks viewingLink={active.viewingLink} />}
           {action('resume', active.openingLabel ?? '继续播放', actions?.resume)}
           {action('cancel', '取消开播', actions?.cancel, true)}
+          {action('repair', '处理后再试', actions?.repair)}
           {action('retry', '重试导入', actions?.retry)}
           {action('renew', '重试播放授权', actions?.renew)}
           {action('end', '结束房间', actions?.end, true)}
