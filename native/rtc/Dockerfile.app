@@ -6,7 +6,7 @@ RUN npm ci --include=dev --no-audit --no-fund
 COPY web ./web
 COPY public ./public
 COPY scripts/build-web.js ./scripts/build-web.js
-COPY src/rtc-web.js ./src/rtc-web.js
+COPY src/rtc-web.js src/cover.js ./src/
 RUN npm run build:web:local
 
 FROM runtime AS app
