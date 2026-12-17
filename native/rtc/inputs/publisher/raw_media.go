@@ -447,8 +447,8 @@ func openRawMedia(parent, startup context.Context, plan rawVideoPlan, position *
 	}
 	syscall.CloseOnExec(rawSourceFD)
 	source := os.NewFile(rawSourceFD, "admitted raw source")
-	// Initial opening and Parked Room Resume keep their original limit.
-	preparation, stop := context.WithTimeout(startup, 2*time.Second)
+	// The startup context carries the remaining Room grant. Bound standalone callers too.
+	preparation, stop := context.WithTimeout(startup, openingPreparationLimit)
 	defer stop()
 	media, err := prepareRawMedia(parent, preparation, source, plan, position)
 	if err != nil {
@@ -462,8 +462,8 @@ func openRawMedia(parent, startup context.Context, plan rawVideoPlan, position *
 // The peer owns the admitted descriptor. Replacing a decoder never replaces
 // the file or closes the descriptor used by the next decoder.
 func prepareRawMedia(parent, preparation context.Context, source *os.File, plan rawVideoPlan, position *rawRecovery) (*rawMedia, error) {
-	if preparation.Err() != nil {
-		return nil, invalidRaw
+	if err := preparation.Err(); err != nil {
+		return nil, err
 	}
 	ctx, cancel := context.WithCancel(parent)
 	video, audio := make(chan frame, 1), make(chan frame, 1)
@@ -524,6 +524,9 @@ func prepareRawMedia(parent, preparation context.Context, source *os.File, plan 
 		defer cancel()
 		if !media.close(ctx) {
 			return nil, rawCloseUnconfirmed
+		}
+		if err := preparation.Err(); err != nil {
+			return nil, err
 		}
 		return nil, invalidRaw
 	}

@@ -8,10 +8,10 @@ import (
 	"time"
 )
 
-const neutralLimit = uint64(5 * time.Second)
+const openingPreparationLimit = 10 * time.Second
+const neutralLimit = uint64(openingPreparationLimit)
 const neutralPCMPeriod = uint64(10 * time.Millisecond)
 const neutralDelayLimit = uint64(5 * time.Millisecond)
-const neutralReadinessLimit = uint64(500 * time.Millisecond)
 
 type neutralStop string
 
@@ -77,7 +77,7 @@ type neutralAuthority struct {
 	domain                   string
 	stopFD                   int
 	mu                       sync.Mutex
-	startNS, lastNS          uint64
+	cutoff, startNS, lastNS  uint64
 	video, audio, videoBytes int
 	handedOff, stopped       bool
 	qualified, failed        bool
@@ -171,7 +171,7 @@ func (n *neutralAuthority) send(o *preparedNativeConnection, f frame, call func(
 		}
 		if n.handedOff || n.stopped || n.failed || now < n.lastNS || o.stopErr != nil || o.sendDone != nil ||
 			(video && !n.validVideo(f)) ||
-			(!video && (n.audio >= 500 || len(f.payload) != 960)) {
+			(!video && (n.audio >= int(neutralLimit/neutralPCMPeriod) || len(f.payload) != 960)) {
 			n.observeExitLocked(o, "neutral-admission", neutralPacingFact{})
 			o.mu.Unlock()
 			n.mu.Unlock()
@@ -266,9 +266,16 @@ func (n *neutralAuthority) wait(o *preparedNativeConnection, due uint64) string 
 
 func (n *neutralAuthority) validVideo(f frame) bool {
 	if n.raw != nil {
-		return n.video < rawFPS*5 && f.color == n.raw && len(f.payload) == n.raw.bytes()
+		return n.video < rawFPS*int(openingPreparationLimit/time.Second) && f.color == n.raw && len(f.payload) == n.raw.bytes()
 	}
 	return n.video < 120 && len(f.payload) <= 1024 && n.videoBytes+len(f.payload) <= 8192
+}
+
+func (n *neutralAuthority) end(start uint64) uint64 {
+	if n.cutoff != 0 {
+		return n.cutoff
+	}
+	return start + neutralLimit
 }
 
 func (n *neutralAuthority) emit(o *preparedNativeConnection, calls sdkCalls) (reason neutralStop) {
@@ -285,7 +292,8 @@ func (n *neutralAuthority) emit(o *preparedNativeConnection, calls sdkCalls) (re
 	}
 	silence := frame{kind: 'A', payload: pcm}
 	black := frame{kind: 'N', key: true, payload: warm, color: n.raw}
-	code, reason := n.send(o, black, calls.video, start, start+60_000_000, "warmup", "video")
+	end := n.end(start)
+	code, reason := n.send(o, black, calls.video, start, end, "warmup", "video")
 	if reason != "" {
 		return reason
 	}
@@ -297,7 +305,7 @@ func (n *neutralAuthority) emit(o *preparedNativeConnection, calls sdkCalls) (re
 	// burst. Keep the same absolute readiness deadline for the whole warmup.
 	warmupEnd := start + 60_000_000
 	if n.raw != nil {
-		warmupEnd = start + neutralReadinessLimit
+		warmupEnd = end
 	}
 	nextAudioDue := start
 	for i := uint64(0); i < 5; i++ {
@@ -337,13 +345,13 @@ func (n *neutralAuthority) emit(o *preparedNativeConnection, calls sdkCalls) (re
 	}
 	readinessTime := func() (uint64, bool) {
 		now, valid := n.sample()
-		return now, valid && now >= start && now < start+neutralReadinessLimit
+		return now, valid && now >= start && now < end
 	}
 	now, valid := readinessTime()
 	if !valid {
 		return "neutral-readiness"
 	}
-	callback := time.NewTimer(time.Duration(start + neutralReadinessLimit - now))
+	callback := time.NewTimer(time.Duration(end - now))
 	defer callback.Stop()
 	select {
 	case <-o.ready:
@@ -379,7 +387,7 @@ func (n *neutralAuthority) emit(o *preparedNativeConnection, calls sdkCalls) (re
 		if videoDue <= audioDue {
 			lane = "video"
 		}
-		if due >= start+neutralLimit {
+		if due >= end {
 			return n.pacingExit(o, "steady", lane, "grid-end")
 		}
 		if failure := n.wait(o, due); failure != "" {
@@ -387,7 +395,7 @@ func (n *neutralAuthority) emit(o *preparedNativeConnection, calls sdkCalls) (re
 		}
 		if lane == "video" {
 			frame := frame{kind: 'N', key: index == 0, payload: steady[offsets[index]:offsets[index+1]], color: n.raw}
-			code, reason := n.send(o, frame, calls.video, due, start+neutralLimit, "steady", lane)
+			code, reason := n.send(o, frame, calls.video, due, end, "steady", lane)
 			videoSlot++
 			if reason == skippedNeutralSlot {
 				continue
@@ -400,7 +408,7 @@ func (n *neutralAuthority) emit(o *preparedNativeConnection, calls sdkCalls) (re
 			}
 			index = (index + 1) % (len(offsets) - 1)
 		} else {
-			if _, reason := n.send(o, silence, calls.audio, due, start+neutralLimit, "steady", lane); reason != "" && reason != skippedNeutralSlot {
+			if _, reason := n.send(o, silence, calls.audio, due, end, "steady", lane); reason != "" && reason != skippedNeutralSlot {
 				return reason
 			}
 			audioSlot++
@@ -423,12 +431,12 @@ func (n *neutralAuthority) handoff(expiry string) bool {
 		n.mu.Unlock()
 	}
 	if err != nil || !valid || cutoff <= now || n.startNS == 0 || now < n.lastNS ||
-		now >= n.startNS+neutralLimit || n.stopped || n.handedOff || n.failed || !n.qualified || !n.pipeLive() {
+		now >= n.end(n.startNS) || n.stopped || n.handedOff || n.failed || !n.qualified || !n.pipeLive() {
 		n.mu.Unlock()
 		return false
 	}
 	n.handedOff = true
-	neutralEnd := n.startNS + neutralLimit
+	neutralEnd := n.end(n.startNS)
 	close(n.stop)
 	n.mu.Unlock()
 	timer := time.NewTimer(time.Duration(min(cutoff, neutralEnd) - now))

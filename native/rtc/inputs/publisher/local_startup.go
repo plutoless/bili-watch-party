@@ -42,6 +42,8 @@ type localStartupGate struct {
 	last, cutoff uint64
 	stopFD       int
 	firstStop    *startupStopTrace
+	report       func(string)
+	lossOnce     sync.Once
 }
 
 func readLocalStartup(raw string, scope nativeConnectionScope, sample clockSample, clock openingClock, bound time.Duration,
@@ -125,6 +127,11 @@ func (g *localStartupGate) guard(ops nativeConnectionOps, scope nativeConnection
 			}
 			return register(func(actual nativeConnectionScope, event nativeConnectionEvent) {
 				if reason := event.lossKind(); actual == scope && reason != "" {
+					g.lossOnce.Do(func() {
+						if g.report != nil && g.ctx.Err() == nil && (event == nativeConnectionLost || event == nativeReconnecting) {
+							g.report("connection-interrupted")
+						}
+					})
 					g.firstStop.finish("sdk", reason)
 					g.cancel()
 				}

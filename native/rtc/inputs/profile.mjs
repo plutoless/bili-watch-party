@@ -89,7 +89,7 @@ export function prepareProfile({ input, records, artifacts, profile, duration })
       target.pts >= duration * 1_000_000)) refuse();
   const { streams } = JSON.parse(run('/usr/bin/ffprobe', ['-v', 'error', '-protocol_whitelist', 'file',
     '-f', 'mov', '-enable_drefs', '0', '-show_streams', '-of', 'json', '/proc/self/fd/3'],
-  { stdio: ['ignore', 'pipe', 'pipe', input.sourceFd] }));
+  { stdio: ['ignore', 'pipe', 'pipe', input.sourceFd], timeout: 10_000 }));
   const video = streams.filter(stream => stream.codec_type === 'video');
   const audio = streams.filter(stream => stream.codec_type === 'audio');
   const { width, height } = video[0] ?? {};
