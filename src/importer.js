@@ -384,7 +384,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     }
   }
 
-  async function directVideo(video, path, signal, fast = false, opening) {
+  async function directVideo(video, path, signal, { fast = false, opening, strict = false } = {}) {
     if (video.codec_name !== importProfile.videoCodec || video.pix_fmt !== 'yuv420p' ||
         !(video.width > 0 && video.height > 0) || video.start_pts !== 0 ||
         videoMismatch(video, importProfile)) return false;
@@ -398,12 +398,14 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
       try {
         const bounded = fast && (opening || packetTimeline(video, await packetTracks(path, signal, video.index)));
         let frames = bounded && opening?.filter(f => f.stream_index === video.index);
+        // A valid MP4 can interleave the first tracks unevenly.
+        if (frames && frames.length < 2) frames = undefined;
         if (!frames) {
           const { stdout, stderr } = await run(ffprobe, ['-v', 'error', '-threads', '1', ...input(path),
             ...(bounded ? ['-read_intervals', '%+#12'] : []), '-select_streams', 'v:0', '-show_frames', '-show_entries',
             'frame=pts,' + pictureFields.join(',') + ':frame_side_data=', '-of', 'compact=p=0:nk=0'],
           { env, signal, timeout: 300_000, maxBuffer: 48 * 1024 * 1024 });
-          if (stderr) return false;
+          if (stderr) throw new ImportError('processing');
           frames = stdout.split('\n').filter(row => row.startsWith('pts=')).map(row =>
             Object.fromEntries(row.split('|').map(field => field.split('='))));
         }
@@ -428,10 +430,11 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
           '-frames:v', '6', '-c:v', 'copy', '-bsf:v', 'h264_mp4toannexb', '-f', 'framecrc', '-'],
         { env, signal, timeout: 30_000 });
         const sizes = annexB.stdout.split('\n').filter(row => row.startsWith('0,')).map(row => Number(row.split(',')[4]));
-        return !annexB.stderr && sizes.length >= 2 && sizes.every(size => size > 0 && size <= openingVideoLimit);
+        if (annexB.stderr) throw new ImportError('processing');
+        return sizes.length >= 2 && sizes.every(size => size > 0 && size <= openingVideoLimit);
       } catch (error) {
         signal.throwIfAborted();
-        if (error.code === 'ENOENT') throw error;
+        if (strict || error.code === 'ENOENT') throw error;
         return false;
       }
     }
@@ -452,7 +455,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
       return !stderr && onGrid(video.duration_ts, packets.length) && packets.every(onGrid);
     } catch (error) {
       signal.throwIfAborted();
-      if (error.code === 'ENOENT') throw error;
+      if (strict || error.code === 'ENOENT') throw error;
       return false;
     }
   }
@@ -500,17 +503,24 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     return !decoded.stderr;
   }
 
-  async function prepare({ copyVideo, preserveGeometry = false, correctAudio = false, video, audio, videoFile, audioFile = videoFile, output, duration, signal, update }) {
+  async function prepare({ copyVideo, preserveGeometry = false, correctColor = false, correctAudio = false, video, audio, videoFile, audioFile = videoFile, output, duration, signal, update }) {
     // DAR includes non-square samples and FFmpeg's automatic display rotation.
     // Fit the entire image inside a square-pixel canvas, rounding chroma to even sizes.
     const fit = "scale=w='max(2,trunc(min(852,480*dar)/2)*2)':h='max(2,trunc(min(480,852/dar)/2)*2)'";
-    const convertColor = needsColorConversion(video);
-    const color = ['colorspace=all=bt709', ...(!knownProperty(video.color_space) ? ['ispace=bt709'] : []),
+    const convertColor = correctColor || needsColorConversion(video);
+    let color = ['colorspace=all=bt709', ...(!knownProperty(video.color_space) ? ['ispace=bt709'] : []),
       ...(!knownProperty(video.color_transfer) ? ['itrc=bt709'] : []),
       ...(!knownProperty(video.color_primaries) ? ['iprimaries=bt709'] : [])].join(':');
+    if (correctColor) {
+      // The newer scaler converts each frame using its own color properties.
+      // Older packaged FFmpeg versions provide that conversion in colorspace.
+      const help = await run(ffmpeg, ['-hide_banner', '-h', 'filter=scale'], { env, signal, timeout: 30_000 });
+      if (help.stdout.includes('out_primaries')) color = 'scale=out_color_matrix=bt709:out_primaries=bt709:out_transfer=bt709';
+    }
     const nativeFit = `scale=${video.width}:${video.height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=${video.width}:${video.height}:(ow-iw)/2:(oh-ih)/2,setsar=1`;
-    const encode = preserveGeometry ? ['-vf', nativeFit, '-fps_mode', 'passthrough', '-enc_time_base:v', video.time_base,
-      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-threads:v', '2', '-preset', 'veryfast', '-crf', '18', '-bf', '0'] : ['-vf', (convertColor ? color + ',' : '') + fit + ',setsar=1,pad=852:480:(ow-iw)/2:(oh-ih)/2,fps=30:start_time=0',
+    const encode = preserveGeometry ? ['-vf', (convertColor ? color + ',' : '') + nativeFit, '-fps_mode', 'passthrough', '-enc_time_base:v', video.time_base,
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-threads:v', '2', '-preset', 'veryfast', '-crf', '18', '-bf', '0',
+      ...(convertColor ? ['-x264-params', 'colorprim=bt709:transfer=bt709:colormatrix=bt709'] : [])] : ['-vf', (convertColor ? color + ',' : '') + fit + ',setsar=1,pad=852:480:(ow-iw)/2:(oh-ih)/2,fps=30:start_time=0',
       '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-threads:v', '2', '-preset', 'veryfast', '-crf', '23', '-bf', '0',
       ...(convertColor ? ['-x264-params', 'colorprim=bt709:transfer=bt709:colormatrix=bt709'] : [])];
     const audioArgs = !correctAudio && audio.codec_name === 'aac' && audio.start_pts === 0 ? ['-c:a', 'copy'] :
@@ -561,6 +571,16 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
       Object.fromEntries(row.split('|').filter(field => field.includes('=')).map(field => field.split('='))));
   }
 
+  async function validateAudioClock(path, sound, signal) {
+    const frames = await decodedFrames(path, 'a:0', 'pts_time,nb_samples', signal);
+    let samples = 0;
+    for (const frame of frames) {
+      if (Math.abs(Number(frame.pts_time) - samples / Number(sound.sample_rate)) > 0.0025) throw new ImportError('format');
+      samples += Number(frame.nb_samples);
+    }
+    if (Math.abs(samples / Number(sound.sample_rate) - Number(sound.duration)) > 0.05) throw new ImportError('format');
+  }
+
   async function diagnoseInterruption(path, signal, position) {
     const tracks = await streams(path, signal);
     const video = tracks.find(track => track.codec_type === 'video');
@@ -570,9 +590,10 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     // may observe the next picture or PCM block just before it would play.
     const atStop = time => time >= position - 0.1 && time <= position + 0.5;
     try {
-      const pictures = await decodedFrames(path, 'v:0', 'pts_time,width,height,pix_fmt,sample_aspect_ratio', signal);
+      const pictures = await decodedFrames(path, 'v:0', 'pts_time,' + pictureFields.join(','), signal);
       if (!pictures.length || video.nb_frames && pictures.length !== Number(video.nb_frames)) return 'irreparable';
       const first = pictures[0];
+      if (pictures.some(frame => atStop(Number(frame.pts_time)) && needsColorConversion(frame))) return 'color';
       if (pictures.some(frame => atStop(Number(frame.pts_time)) && (frame.width !== first.width ||
           frame.height !== first.height || frame.pix_fmt !== first.pix_fmt || frame.sample_aspect_ratio !== first.sample_aspect_ratio))) {
         return nativeGeometry(video.width, video.height) ? 'picture' : '480p';
@@ -596,9 +617,9 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     const tracks = await streams(path, signal);
     const video = tracks.find(track => track.codec_type === 'video');
     const audio = tracks.find(track => track.codec_type === 'audio');
-    if (!video || !audio || !['audio','picture','480p'].includes(plan)) throw new ImportError('format');
+    if (!video || !audio || !['audio', 'picture', 'color', '480p'].includes(plan)) throw new ImportError('format');
     const seconds = await prepare({ copyVideo: plan === 'audio', correctAudio: plan === 'audio',
-      preserveGeometry: plan === 'picture', video, audio, videoFile: path, output, duration, signal, update });
+      preserveGeometry: plan === 'picture' || plan === 'color', correctColor: plan === 'color' || plan === '480p' && needsColorConversion(video), video, audio, videoFile: path, output, duration, signal, update });
     const corrected = await streams(output, signal);
     const picture = corrected.find(track => track.codec_type === 'video');
     const sound = corrected.find(track => track.codec_type === 'audio');
@@ -606,19 +627,13 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
         Math.abs(Number(sound.duration) - Number(audio.duration)) > 0.1 ||
         Math.abs(Number(picture.duration) - Number(video.duration)) > 0.1 ||
         Math.abs(seconds - duration) > 0.1) throw new ImportError('format');
-    if (!await directVideo(picture, output, signal)) {
-      if (plan === 'picture' && Math.min(video.width, video.height) > 480) {
+    if (!await directVideo(picture, output, signal, { strict: true })) {
+      if ((plan === 'picture' || plan === 'color') && Math.min(video.width, video.height) > 480) {
         throw Object.assign(new Error('Native quality candidate exceeds the publisher profile'), { code: 'needs-480p' });
       }
       throw new ImportError('format');
     }
-    const frames = await decodedFrames(output, 'a:0', 'pts_time,nb_samples', signal);
-    let samples = 0;
-    for (const frame of frames) {
-      if (Math.abs(Number(frame.pts_time) - samples / Number(sound.sample_rate)) > 0.0025) throw new ImportError('format');
-      samples += Number(frame.nb_samples);
-    }
-    if (Math.abs(samples / Number(sound.sample_rate) - Number(sound.duration)) > 0.05) throw new ImportError('format');
+    await validateAudioClock(output, sound, signal);
     return seconds;
   }
 
@@ -798,7 +813,8 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
           if (!['h264', 'hevc', 'av1'].includes(video[0].codec_name) || !['aac', 'opus'].includes(audio[0].codec_name)) {
             throw new ImportError('codec');
           }
-          if (!complete(video[0], seconds)) {
+          if (!complete(video[0], seconds) || Math.abs(Number(video[0].duration) - Number(audio[0].duration)) > 0.1 &&
+              video[0].start_pts === 0 && audio[0].start_pts === 0) {
             const picture = Number(video[0].duration), sound = Number(audio[0].duration);
             if (supportsAudioTail && tracks.length === 2 && Number(part.size) > 0 && video[0].codec_name === 'h264' && audio[0].codec_name === 'aac' &&
                 video[0].start_pts === 0 && audio[0].start_pts === 0 && picture >= duration - 2 &&
@@ -811,7 +827,10 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
           const shortEdge = Math.min(video[0].width, video[0].height);
           const packets = tracks.length === 2 ? await packetTracks(movie, signal) : new Map();
           const ordinary = packetTimeline(video[0], packets) && await ordinaryAudio(movie, audio[0], video[0], signal, packets, media.frames);
-          const copy = (!cachedSD || shortEdge >= 720) && await directVideo(video[0], movie, signal, ordinary, media.frames);
+          if (!ordinary && audio[0].codec_name === 'aac' && audio[0].start_pts === 0) {
+            await validateAudioClock(movie, audio[0], signal);
+          }
+          const copy = (!cachedSD || shortEdge >= 720) && await directVideo(video[0], movie, signal, { fast: ordinary, opening: media.frames });
           single = { video: video[0], audio: audio[0], copy, ordinary, media };
           progressiveSDOnly = shortEdge > 0 && shortEdge <= 480 &&
             Number.isInteger(data.quality) && data.quality > 0 && data.quality <= 32 &&
@@ -901,8 +920,13 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
       for await (const { stream: audio } of candidates(audios, audioFile, 'audio')) {
         update({ status: 'preparing' });
         try {
-          const copy = nativeVideo && copyVideo && !await ordinaryAudio(audioFile, audio, video, signal)
-            ? await directVideo(video, path, signal) : copyVideo;
+          let copy = copyVideo;
+          if (nativeVideo && audio.start_pts === 0 && video.start_pts === 0 &&
+              Math.abs(Number(audio.duration) - Number(video.duration)) > 0.1) throw new ImportError('missing-tracks');
+          if (nativeVideo && !await ordinaryAudio(audioFile, audio, video, signal)) {
+            if (audio.codec_name === 'aac' && audio.start_pts === 0) await validateAudioClock(audioFile, audio, signal);
+            if (copy) copy = await directVideo(video, path, signal);
+          }
           return await prepare({ copyVideo: copy, video, audio, videoFile: path, audioFile, output, duration, signal, update });
         } catch (error) {
           record(error);
@@ -915,7 +939,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
         const shortEdge = Math.min(video.width, video.height);
         if (shortEdge > 0 && shortEdge <= 480 && sdTracks?.has(track) && await sdPicture(videoFile, track)) observedSD(track);
         if (cachedSD && !hd(video)) continue;
-        const copyVideo = !fallback && await directVideo(video, videoFile, signal, true);
+        const copyVideo = !fallback && await directVideo(video, videoFile, signal, { fast: true });
         if (cachedSD && !copyVideo) continue;
         if (nativeVideo && copyVideo && !hd(video)) {
           // A later listing may understate its true dimensions. Keep the best

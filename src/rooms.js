@@ -330,7 +330,7 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
     } catch (error) {
       const recovery = interruption.get(id);
       if (recovery && repairable(id)) {
-        if (error.code === 'needs-480p' && recovery.plan === 'picture') {
+        if (error.code === 'needs-480p' && ['picture', 'color'].includes(recovery.plan)) {
           changePlan.run('480p', id, recovery.generation);
           cache.reofferRepair(id);
         } else if (error instanceof ImportError && !error.retryable) {
@@ -429,7 +429,7 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
           checkInterruption(id, recovery.generation);
           return true;
         }
-        if (!['audio','picture','480p'].includes(recovery.plan) || downgrade !== (recovery.plan === '480p')) return false;
+        if (!['audio', 'picture', 'color', '480p'].includes(recovery.plan) || downgrade !== (recovery.plan === '480p')) return false;
       } else if (downgrade) return false;
       if (!cache.claimRepair(id, Boolean(recovery))) return false;
       imports = imports.then(() => processRepair(id)).catch(reportJobError);

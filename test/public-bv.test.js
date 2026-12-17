@@ -597,13 +597,14 @@ test('ordinary separate tracks admit the source after bounded opening decode', a
   assert.ok(commands.some(line => line.includes('packet=') && !line.includes('-read_intervals')), 'inspect the full packet timeline');
 });
 
-test('late picture size change is independently diagnosed and repaired at opening quality', async t => {
+for (const defect of ['picture', 'color']) test('late ' + defect + ' change is independently diagnosed and repaired at opening quality', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'rtc-late-picture-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const ffmpeg = args => execFileSync('ffmpeg', ['-v', 'error', '-y', ...args], { cwd: dir });
-  for (const [name, size] of [['opening', '1280x720'], ['later', '640x360']]) {
+  for (const [name, size] of [['opening', '1280x720'], ['later', defect === 'picture' ? '640x360' : '1280x720']]) {
     ffmpeg(['-f', 'lavfi', '-i', 'testsrc2=s=' + size + ':r=24:d=1', '-c:v', 'libx264',
-      '-threads:v', '1', '-bf', '0', name + '.mp4']);
+      '-threads:v', '1', '-bf', '0', ...(defect === 'color' ? ['-x264-params',
+        'colorprim=' + (name === 'later' ? 'smpte432' : 'bt709') + ':transfer=bt709:colormatrix=bt709'] : []), name + '.mp4']);
   }
   await writeFile(join(dir, 'list'), "file 'opening.mp4'\nfile 'later.mp4'\n");
   ffmpeg(['-f', 'concat', '-safe', '1', '-i', 'list', '-f', 'lavfi', '-i', 'sine=r=48000:d=2',
@@ -613,10 +614,35 @@ test('late picture size change is independently diagnosed and repaired at openin
   assert.ok((await readFile(original)).equals(await readFile(path)), 'late defect passes ordinary admission');
   const importer = createImporter({ nativeVideo: true, fetch: () => assert.fail('no redownload') });
   const signal = new AbortController().signal;
-  assert.equal(await importer.diagnoseInterruption(path, signal, 0.96), 'picture');
-  await importer.repairPlayback(path, output, 2, signal, () => {}, 'picture');
+  assert.equal(await importer.diagnoseInterruption(path, signal, 0.96), defect);
+  await importer.repairPlayback(path, output, 2, signal, () => {}, defect);
   assert.equal(await importer.diagnoseInterruption(output, signal, 0.96), 'original');
   assert.deepEqual(await importer.inspectDimensions(output, signal), { width: 1280, height: 720 });
+  const probe = join(dir, 'busy-probe');
+  await writeFile(probe, '#!/bin/sh\ncase " $* " in *" -show_frames "*) exit 75;; esac\nexec ffprobe "$@"\n', { mode: 0o700 });
+  const busy = createImporter({ nativeVideo: true, ffprobe: probe });
+  await assert.rejects(busy.repairPlayback(path, join(dir, 'busy.mp4'), 2, signal, () => {}, defect), { code: 75 });
   const pcm = file => execFileSync('ffmpeg', ['-v', 'error', '-i', file, '-map', '0:a', '-f', 'hash', '-']);
   assert.ok(pcm(output).equals(pcm(path)));
+});
+
+test('equal-length tracks with a missing middle AAC unit require deep inspection', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'rtc-audio-gap-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const { importer } = publicTracks(dir, ['hd', '1280x720', '25'], 4, true, true);
+  const ffmpeg = args => execFileSync('ffmpeg', ['-v', 'error', '-y', ...args], { cwd: dir });
+  ffmpeg(['-i', 'sound.m4a', '-c:a', 'copy', '-bsf:a', 'noise=drop=eq(n\\,80)', 'gap.m4a']);
+  await rename(join(dir, 'gap.m4a'), join(dir, 'sound.m4a'));
+  ffmpeg(['-i', 'sample.mp4', '-i', 'sound.m4a', '-c', 'copy', 'movie.mp4']);
+  const path = join(dir, 'movie.mp4'), signal = new AbortController().signal;
+  await assert.rejects(importTailMovie(dir, { movie: path, sound: 4, listedMs: 4000 },
+    { runtime: { nativeVideo: true } }));
+  await assert.rejects(importer({ source: { bvid: 'BV1TDyazeEuY', part: 2 }, workDir: dir,
+    output: join(dir, 'dash.mp4'), update() {}, signal }));
+  assert.equal(await importer.diagnoseInterruption(path, signal, 1.68), 'audio');
+  const fixed = join(dir, 'corrected.mp4');
+  await importer.repairPlayback(path, fixed, 4, signal, () => {}, 'audio');
+  assert.equal(await importer.diagnoseInterruption(fixed, signal, 1.68), 'original');
+  const picture = file => execFileSync('ffmpeg', ['-v', 'error', '-i', file, '-map', '0:v', '-c:v', 'copy', '-f', 'hash', '-']);
+  assert.ok(picture(path).equals(picture(fixed)));
 });
