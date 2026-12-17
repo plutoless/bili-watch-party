@@ -48,6 +48,7 @@ export function publicTracks(directory, [name, size, rate], duration = name === 
     ...(name === 'oversized-opening' ? ['-crf', '8'] : []),
     ...(name === 'fragmented' ? ['-movflags', '+frag_keyframe+empty_moov'] : []),
     ...(name === 'native-rounded' ? ['-video_track_timescale', '1000'] : []),
+    ...(name === 'reordered-rounded' ? ['-bf', '4', '-b_strategy', '0', '-video_track_timescale', '16000'] : []),
     ...(name === 'variable' ? ['-fps_mode', 'vfr'] : []),
     ...(name === 'native-film-primaries' ? ['-x264-params', 'colorprim=film:transfer=bt709:colormatrix=bt709'] : []),
     ...(name === 'p3' ? ['-x264-params', 'colorprim=smpte432:transfer=bt709:colormatrix=bt709'] : []),

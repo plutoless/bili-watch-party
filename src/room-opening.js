@@ -26,7 +26,7 @@ export const playbackActions = ['pause', 'play', 'seek', 'end'];
 // Mutate room authority synchronously. Native outcomes return against the exact
 // publication reserved before calling the adapter.
 export function createRoomOpening(id, {
-  media, room, source, offerRepair, startRepair, seatCurrent, saveTerminal, claimPlaybackDispatch,
+  media, room, source, offerRepair, startRepair, interruptPlayback, seatCurrent, saveTerminal, claimPlaybackDispatch,
   now = Date.now, monotonic = () => performance.now(), schedule = scheduleDeadline,
   emptySince = () => Infinity, parkedRoom, saveParked, clearParked, holdSource, releaseSource,
 }) {
@@ -79,7 +79,8 @@ export function createRoomOpening(id, {
 
   function canResume(role, ownsSeat, parkedPhase) {
     return role === 'host' && ownsSeat === true && parkedPhase === 'parked' &&
-      !terminal && !retiring && !unsupportedSource();
+      !terminal && !retiring && !unsupportedSource() && (!room()?.recoveryPlan ||
+        room().recoveryPlan === 'original' || room().repair === 'complete');
   }
 
   function watchAbsence() {
@@ -190,6 +191,21 @@ export function createRoomOpening(id, {
     return roles.every(role => seats[role] && seatCurrent(role, seats[role]));
   }
 
+  function interrupt(opening, result) {
+    if (!interruptPlayback) return terminate('failed');
+    const state = opening.control;
+    const knownTimeline = !state.unconfirmedSeek && state.pending?.action !== 'seek';
+    const currentReceipt = knownTimeline && result?.publication === opening.publication.id &&
+      result.seek === state.lastSeek && Number.isFinite(result.position) &&
+      result.position >= state.position && result.position < room().duration;
+    const position = currentReceipt ? result.position : knownTimeline ? state.position : 0;
+    const stoppedAt = now();
+    interruptPlayback(opening.sourcePath, position, stoppedAt, currentReceipt && result.reason === 'decoder');
+    reset();
+    parked = { position, stoppedAt };
+    error = undefined;
+  }
+
   function publicationFailed(opening, reason) {
     if (active !== opening) return;
     const timeout = reason === 'window' || reason?.code === 'rtc-neutral-window-expired';
@@ -200,7 +216,7 @@ export function createRoomOpening(id, {
     }
     if (released() && controls(opening)) {
       error = playbackError(reason);
-      return terminate('failed');
+      return interrupt(opening);
     }
     if (timeout && Object.keys(permission).length) {
       endPreparation();
@@ -350,6 +366,8 @@ export function createRoomOpening(id, {
           if (result?.outcome === 'finished' && result.publication === opening.publication.id &&
               result.seek === control.lastSeek && !control.unconfirmedSeek &&
               Number.isFinite(result.position) && result.position >= control.position) terminate('finished');
+          else if (result?.outcome === 'failed' && active === opening && result.publication === opening.publication.id &&
+              result.seek === control.lastSeek) interrupt(opening, result);
           else publicationFailed(opening);
         }, () => publicationFailed(opening));
       } else publicationFailed(opening);
@@ -404,7 +422,8 @@ export function createRoomOpening(id, {
         resumeUntil: resumeDeadline(parked.stoppedAt),
         canResume: canResume(role, owns, parkedPhase),
       }),
-      canRepair: Boolean(role === 'host' && owns && !terminal && !parkedPhase && !retiring && room()?.repair === 'offered'),
+      canRepair: Boolean(role === 'host' && owns && !terminal && parkedPhase !== 'expired' && !retiring && ['offered', 'retry'].includes(room()?.repair) && !['checking','original'].includes(room()?.recoveryPlan)),
+      canEndInterruption: Boolean(role === 'host' && owns && !terminal && !expired() && parked && room()?.recoveryPlan),
       unsupportedSource: unsupportedSource(),
       retiring: Boolean(retiring),
       publication: active?.publication?.id,
@@ -476,6 +495,7 @@ export function createRoomOpening(id, {
           state.measuredAt = monotonic();
         }
       } else if (result.outcome === 'failed') {
+        state.unconfirmedSeek = action === 'seek';
         publicationFailed(opening);
       } else if (result.outcome === 'applied' && result.playing === playing &&
           Number.isFinite(result.position) && result.position >= 0 && result.position < room()?.duration) {
@@ -510,6 +530,8 @@ export function createRoomOpening(id, {
     },
     command(role, binding, { action, revision: expected, publication, proof, sequence = 0, hidden = false }) {
       refresh();
+      if (role === 'host' && seatCurrent(role, binding) && parked && !expired() && !terminal &&
+          acceptedRepair?.revision === expected && acceptedRepair.binding === binding && acceptedRepair.action === action) return true;
       if (expected !== revision || hidden && (hidden !== true || !Number.isSafeInteger(sequence) || sequence < 1)) return false;
       const ownsSeat = seatCurrent(role, binding);
       const parkedPhase = parkedRoomPhase();
@@ -523,16 +545,23 @@ export function createRoomOpening(id, {
         prepare();
         return true;
       }
-      if (terminal || room()?.status === 'expired' || parkedPhase || !ownsSeat) return false;
-      if (action === 'repair') {
+      if (terminal || room()?.status === 'expired' || parkedPhase === 'expired' || !ownsSeat) return false;
+      if (action === 'end-interruption' && role === 'host' && parked && room()?.recoveryPlan) {
+        terminate(retiring || active ? 'ending' : 'ended');
+        return true;
+      }
+      if (action === 'repair' || action === 'repair-480p') {
         if (role !== 'host') return false;
-        if (acceptedRepair?.revision === revision && acceptedRepair.binding === binding) return true;
+        if (acceptedRepair?.revision === revision && acceptedRepair.binding === binding &&
+            acceptedRepair.action === action && room()?.repair !== 'retry') return true;
         if (retiring || released() || active) return false;
-        if (!startRepair?.()) return false;
-        acceptedRepair = { revision, binding };
+        if (!startRepair?.(action === 'repair-480p')) return false;
+        acceptedRepair = { revision, binding, action };
+        if (parked) nextRevision();
         unsupportedAttempt = error = failure = undefined;
         return true;
       }
+      if (parkedPhase) return false;
       if (released()) {
         if (action === 'retry-renewal') return role === 'host' && publication === active.publication.id &&
           active.publication.retryRenewal?.() === true;

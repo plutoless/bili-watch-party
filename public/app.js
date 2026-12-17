@@ -67,7 +67,7 @@ function formatRoomTime(seconds) {
 }
 
 function openingLabel(room) {
-  if (room.playback.phase === 'parked') return '从 ' + formatRoomTime(room.playback.savedPosition) + ' 继续';
+  if (Number.isFinite(room.playback.savedPosition)) return room.recoveryPlan && room.playback.savedPosition === 0 ? '从 00:00 开始' : '从 ' + formatRoomTime(room.playback.savedPosition) + ' 继续';
   return (room.playback.error?.retryable || room.playback.failure === 'unavailable') ? '重试播放器' : room.role === 'host' ? '开始一起看' : '加入观看';
 }
 
@@ -77,6 +77,14 @@ function openingScene(room, actions, lost) {
   const other = host ? 'guest' : 'host';
   const state = room.playback;
   const cue = (heading, mood = 'awake', dim = false) => ({ heading, mood, dim });
+  if (room.recoveryPlan) {
+    if (room.repair === 'complete' && state?.phase === 'parked') return cue('片源修好了。', 'awake', true);
+    if (room.repair === 'checking') return cue('正在检查片源。');
+    if (room.repair === 'offered') return cue(host ? '片源可以修复。' : '等房主处理。', 'puzzled');
+    if (room.repair === 'processing') return cue(room.status === 'queued' ? '修复已排队。' : '正在修复片源。');
+    if (room.repair === 'retry') return cue(host ? '可以再试一次。' : '等房主重试。', 'puzzled');
+    if (room.repair === 'failed') return cue('需要换部片。', 'puzzled');
+  }
   if (room.repair === 'offered') return cue(host ? '声音来晚了。' : '等房主处理。', 'puzzled');
   if (room.repair === 'processing') return cue('正在对齐音画。');
   if (room.error?.code === 'media-expired') return cue('片源已过期。', 'puzzled');
@@ -331,6 +339,20 @@ function startRoom(roomPresentation) {
     if (state?.audienceFailures?.length) {
       return state.audienceFailures.includes(room.role) ? '本端播放授权更新失败，正在重试。' : other + '的播放授权更新失败，正在重试。';
     }
+    if (room.recoveryPlan) {
+      if (room.repair === 'complete' && state?.phase === 'parked') {
+        const start = state.savedPosition === 0 ? '从片头开始' : '从 ' + formatRoomTime(state.savedPosition) + ' 继续';
+        return (host ? '请发起续播' : '等待房主发起续播') + '，两人确认后' + start + '。';
+      }
+      if (room.repair === 'offered') {
+        if (!host) return '播放已中断。等待房主决定是否修复，原片和进度已保留。';
+        return room.recoveryPlan === '480p' ? '修复需要转为 480p。你可以保留原片和进度，稍后再决定。'
+          : '已确认片源问题，可以用保留的原片修复。';
+      }
+      if (room.repair === 'retry') return host ? '上次处理暂时未能完成。原片和进度已保留，可手动重试。' : '原片和进度已保留，等待房主重试。';
+      if (room.repair === 'failed') return '这份片源无法修复，请房主选择其他视频。';
+      if (room.recoveryPlan === 'original' && state?.phase === 'parked') return '播放已中断，原片已保留。等待房主发起续播。';
+    }
     if (room.repair === 'checking') return '正在检查保留的视频能否修复。';
     if (room.repair === 'offered') return host
       ? '已确认音轨起点偏移。处理保留的视频后，两端就绪即可从片头开播。' : '等待房主处理视频。';
@@ -397,7 +419,8 @@ function startRoom(roomPresentation) {
         ? 'enabled' : 'disabled';
     }
     if (room.role === 'host') {
-      if (state?.canRepair && room.repair === 'offered') actions.repair = availability();
+      if (state?.canRepair) actions[room.recoveryPlan === '480p' ? 'repair-480p' : 'repair'] = availability();
+      if (state?.canEndInterruption) actions['end-interruption'] = availability();
       if (state?.canRetryRenewal) actions.renew = availability();
       if (failedAttempt) actions.retry = availability();
       if (state?.canCancel) actions.cancel = availability();
@@ -417,7 +440,8 @@ function startRoom(roomPresentation) {
     const room = pairedRoom;
     const state = room.playback;
     const viewing = rtcActive(state);
-    const parkingPhase = state?.phase === 'parking' || state?.phase === 'parked' ? state.phase : undefined;
+    const repairing = room.recoveryPlan && ['checking', 'offered', 'processing', 'retry', 'failed'].includes(room.repair);
+    const parkingPhase = !repairing && ['parking', 'parked'].includes(state?.phase) ? state.phase : undefined;
     const status = viewing ? state.phase : parkingPhase ?? (room.error?.code === 'media-expired' ? 'media-expired' : room.status);
     const actions = roomActions(room);
     const uncertain = state?.control?.failure === 'unconfirmed';
@@ -427,6 +451,7 @@ function startRoom(roomPresentation) {
     const preparationLabel = status === 'preparing' && Number.isInteger(percent) && percent > 0 && percent < 100
       ? statusLabels.preparing + ' · ' + percent + '%'
       : room.status === 'queued' && room.repair === 'processing' ? '等待处理视频'
+      : room.repair === 'checking' ? '正在检查片源' : room.repair === 'retry' ? '等待房主重试修复'
       : room.repair === 'offered' ? '视频需要处理' : room.repair === 'failed' ? '视频处理失败' : statusLabels[status];
     roomPresentation.show({
       phase: viewing ? 'viewing' : parkingPhase ?? 'opening',
@@ -441,7 +466,8 @@ function startRoom(roomPresentation) {
       error: roomViewError || room.error?.message || '',
       duration: Number.isFinite(room.duration) ? room.duration : undefined,
       position: commandLabel ? undefined : state?.displayPosition ?? state?.control?.position,
-      savedPosition: state?.savedPosition, resumeUntil: state?.resumeUntil,
+      savedPosition: state?.savedPosition, resumeUntil: state?.resumeUntil, interrupted: Boolean(room.recoveryPlan),
+      repairLabel: room.repair === 'retry' ? '重新处理' : '处理后再试',
       seats: state?.seats, actions,
       openingLabel: actions.confirm || actions.resume ? openingLabel(room) : undefined,
       hasVideo: Boolean(rtcSelection?.connection && !rtcSelection.lost),
@@ -590,6 +616,8 @@ function startRoom(roomPresentation) {
           void roomAction('playback', { action: 'allow', revision: rtcState.revision, publication: rtcState.permissionPublication });
         }
         break;
+      case 'end-interruption':
+      case 'repair-480p':
       case 'repair':
       case 'confirm':
       case 'resume':

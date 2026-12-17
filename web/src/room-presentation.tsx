@@ -2,7 +2,7 @@ import { type ReactNode, type Ref } from 'react';
 import { Button } from './components/ui/button';
 import { WatchHeader } from './watch-header';
 import { formatRoomTime as clockTime } from '../../public/app.js';
-import { RoomPlayer } from './room-player';
+import { ExitRoom, RoomPlayer } from './room-player';
 import './room-presentation.css';
 import { Companions, type Mood } from './companions';
 import { RoomLinks, Ticket } from './room-ticket';
@@ -10,7 +10,7 @@ import { RoomLinks, Ticket } from './room-ticket';
 type Control = 'enabled' | 'disabled';
 type OpeningActions = { confirm?: Control; allow?: Control };
 type PlaybackActions = { renewAudience?: Control; play?: Control; pause?: Control; seek?: Control };
-type HostActions = { repair?: Control; renew?: Control; resume?: Control; cancel?: Control; retry?: Control; end?: Control };
+type HostActions = { 'repair-480p'?: Control; 'end-interruption'?: Control; repair?: Control; renew?: Control; resume?: Control; cancel?: Control; retry?: Control; end?: Control };
 export type RoomAction = keyof (OpeningActions & PlaybackActions & HostActions) | 'takeover';
 
 type RoomStatus = 'queued' | 'downloading' | 'preparing' | 'publishing' | 'ready' | 'failed' | 'media-expired';
@@ -38,6 +38,8 @@ type RoomCopy = {
   duration?: number;
   position?: number;
   savedPosition?: number;
+  interrupted?: boolean;
+  repairLabel?: string;
   resumeUntil?: number;
   seats?: Record<Role, 'idle' | 'confirmed' | 'ready'>;
   openingLabel?: string;
@@ -114,7 +116,7 @@ export function RoomPresentation({ view, videoRef, onAction, receiverFeedback }:
           <b id="status" role="status" data-status={active.status}>{active.label}</b>
           {view.phase === 'opening' && ['queued','downloading','preparing','publishing'].includes(view.status) &&
             <progress className="import-progress" aria-label="视频准备进度" max={100} value={active.processingPercent} />}
-          {active.savedPosition !== undefined && <div className="bookmark">上次看到 <b>{clockTime(active.savedPosition)}</b>
+          {active.savedPosition !== undefined && <div className="bookmark">{active.interrupted ? (active.savedPosition === 0 ? '从片头开始' : '续播起点') : '上次看到'} <b>{clockTime(active.savedPosition)}</b>
             {active.resumeUntil !== undefined && <time dateTime={new Date(active.resumeUntil).toISOString()}>{cutoffFormat.format(active.resumeUntil)} 前可续播</time>}</div>}
           <p id="presence-status" role="status">{receiverFeedback ?? active.feedback}</p>
         </> : <>
@@ -130,7 +132,9 @@ export function RoomPresentation({ view, videoRef, onAction, receiverFeedback }:
             {action('confirm', active.openingLabel ?? (host ? '开始一起看' : '加入观看'), actions?.confirm)}
             {host && <>
               {action('resume', active.openingLabel ?? '继续播放', actions?.resume)}
-              {action('repair', '处理后再试', actions?.repair)}
+              {action('repair', active.repairLabel ?? '处理后再试', actions?.repair)}
+              {action('repair-480p', '转为 480p 后重试', actions?.['repair-480p'])}
+              {actions?.['end-interruption'] && <ExitRoom view={active} onAction={onAction} />}
               {action('retry', '重试导入', actions?.retry)}
               {action('renew', '重试播放授权', actions?.renew)}
               {action('cancel', '取消开播', actions?.cancel, true)}

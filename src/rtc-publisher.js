@@ -223,7 +223,8 @@ export function createRtcPublisher({ root, acquire, cleanupWaitMs = 15_000 }) {
         let pendingSeek;
         return playback = {
           completion: owner.playback.completion.then(receipt => receipt && ({
-            publication: scope.generation, outcome: receipt.outcome, position: receipt.pts / 1_000_000,
+            publication: scope.generation, outcome: receipt.outcome, reason: receipt.reason,
+            position: receipt.pts === undefined ? undefined : receipt.pts / 1_000_000,
             seek: appliedSeek?.id === receipt.cursorId ? appliedSeek.operation : undefined,
           })),
           async execute(operation, current) {

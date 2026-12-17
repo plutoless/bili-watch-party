@@ -97,6 +97,9 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
   const repair = db.prepare('SELECT state,sourceId FROM room_source_repairs WHERE roomId=?');
   const offer = db.prepare("INSERT OR IGNORE INTO room_source_repairs(roomId,sourceId,state) VALUES (?,?,'offered')");
   const startRepair = db.prepare("UPDATE room_source_repairs SET state='processing' WHERE roomId=? AND state='offered'");
+  const retryRepair = db.prepare("UPDATE room_source_repairs SET state='processing' WHERE roomId=? AND state='failed'");
+  const resetRepair = db.prepare('DELETE FROM room_source_repairs WHERE roomId=?');
+  const reofferRepair = db.prepare("UPDATE room_source_repairs SET state='offered' WHERE roomId=? AND state='processing'");
   const failRepair = db.prepare("UPDATE room_source_repairs SET state='failed' WHERE roomId=? AND state='processing'");
   const finishRepair = db.prepare("UPDATE room_source_repairs SET state='complete' WHERE roomId=? AND state='processing'");
   const switchSource = db.prepare('UPDATE room_sources SET sourceId=? WHERE roomId=? AND sourceId=?');
@@ -302,10 +305,11 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     return running;
   }
 
-  async function install(room, output, duration, signal, verifiedAudioTail = false, repairRoomId = null) {
+  async function install(room, output, duration, signal, verifiedAudioTail = false, repairRoomId = null, verifiedOutput) {
     const id = randomUUID();
-    const { size, digest } = await fingerprint(createReadStream(output), { signal });
-    const quality = await inspectDimensions?.(output, signal).catch(() => undefined);
+    const proof = verifiedOutput?.identity && openingSourceIdentity(output) === verifiedOutput.identity ? verifiedOutput : undefined;
+    const { size, digest } = proof ?? await fingerprint(createReadStream(output), { signal });
+    const quality = proof?.quality ?? await inspectDimensions?.(output, signal).catch(() => undefined);
     signal.throwIfAborted();
     insert.run(id, room.bvid, room.part, room.title, room.partTitle, room.coverUrl ?? null, duration, size, digest, room.latestEnd ?? null, verifiedAudioTail ? 0 : 1, verifiedAudioTail ? 1 : 0, repairRoomId);
     try { renameSync(output, mediaPath(id)); }
@@ -421,7 +425,9 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
       const ref = forRoom.get(id);
       if (ref && path && verifiedPath(get.get(ref.sourceId)) === path) offer.run(id, ref.sourceId);
     },
-    claimRepair: id => Boolean(startRepair.run(id).changes),
+    resetRepair: id => resetRepair.run(id),
+    reofferRepair: id => reofferRepair.run(id),
+    claimRepair: (id, retry) => Boolean(startRepair.run(id).changes || retry && retryRepair.run(id).changes),
     failRepair: id => failRepair.run(id),
     async repairInput(id, signal) {
       const sourceId = repair.get(id)?.sourceId;

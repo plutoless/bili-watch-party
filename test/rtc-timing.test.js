@@ -384,7 +384,7 @@ function fd6Transport({ replyToRelease = true, onRetire, exitBeforeReceipts = fa
   };
 }
 
-async function fd6Room(t, { playbackReceipts = true, closeProfile = () => true, savedPosition, onReconcile,
+async function fd6Room(t, { playbackReceipts = true, closeProfile = () => true, savedPosition, onReconcile, interruptPlayback,
   onRetire, exitBeforeReceipts, exactRetire, deferReaderClose = false } = {}) {
   const root = await temporaryDirectory(t);
   const path = join(root, 'source');
@@ -455,7 +455,7 @@ async function fd6Room(t, { playbackReceipts = true, closeProfile = () => true, 
     room: () => ({ attempt: 1, status: 'ready', duration: 30 }),
     source: () => ({ path, duration: 30 }),
     seatCurrent: (role, binding) => seats[role] === binding,
-    saveTerminal: outcome => terminalStates.push(outcome),
+    interruptPlayback, saveTerminal: outcome => terminalStates.push(outcome),
     saveParked(position, stoppedAt) {
       parkedWrites.push({ position, stoppedAt });
       parkedSaved.resolve();
@@ -635,6 +635,28 @@ test('FD6 local receive deadline wins for applied, refused and failed replies', 
     await turn();
     assert.deepEqual(r.terminalStates, ['failed']);
   }
+});
+
+test('FD6 interruption uses only the committed cursor and an in-order failure receipt', async t => {
+  const saved = [];
+  const r = await fd6Room(t, { interruptPlayback: (_path, position, _stoppedAt, decoder) => saved.push({ position, decoder }) });
+  r.advance(100);
+  assert.ok(r.control('seek', 5));
+  await turn();
+  const seek = r.wire.at(-1);
+  const atNs = String(r.ns + 100_000_000n);
+  r.send(r.controlled(seek, { playing: true, pts: seek.pts, sample: seek.sample, cursorId: seek.id, atNs }));
+  await turn();
+  assert.equal(r.observe().control.position, 5);
+  const failure = { outcome: 'failed', reason: 'decoder', pts: 7_250_000 };
+  r.send(r.finish(r.release.id, failure), r.finish(seek.id, { ...failure, atNs: String(r.ns) }));
+  await turn();
+  assert.deepEqual(saved, []);
+  r.advance(2500);
+  r.send(r.finish(seek.id, { ...failure, atNs: String(r.ns + 2_600_000_000n) }));
+  await turn();
+  assert.deepEqual(saved, [{ position: 7.25, decoder: true }]);
+  assert.equal(r.observe().savedPosition, 7.25);
 });
 
 test('FD6 clean Finish rejects either missing lane and incoherent PCM samples', { timeout: 5000 }, async t => {

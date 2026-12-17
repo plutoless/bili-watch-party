@@ -9,6 +9,7 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { openRooms } from '../src/rooms.js';
 import { createImporter } from '../src/importer.js';
+import { importTailMovie } from './progressive-tail-fixtures.mjs';
 import { publicTracks, mediaCases, syntheticImport, largeOpeningMovie } from './public-bv-fixtures.mjs';
 
 test('import metadata selects the requested part cover and drops untrusted artwork', async () => {
@@ -262,6 +263,7 @@ test('anonymous progressive MP4 and DASH refer to the requested part and contain
         const packets = path => execFileSync('ffprobe', ['-v', 'error', '-show_packets', '-show_data_hash', 'sha256',
           '-show_entries', 'packet=stream_index,pts_time,dts_time,data_hash', '-of', 'compact', path]).toString();
         assert.equal(packets(output), packets(file));
+        assert.deepEqual(await readFile(output), bytes);
       }
     });
   }
@@ -572,4 +574,89 @@ test('cold import checks later DASH files for HD before choosing the best SD alt
   const hashes = path => execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_packets',
     '-show_entries', 'packet=data_hash', '-show_data_hash', 'sha256', '-of', 'compact', path]);
   assert.ok(hashes(output).equals(hashes(join(dir, 'two.mp4'))), 'the later original 720p packets survive');
+});
+
+test('ordinary separate tracks admit the source after bounded opening decode', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'bounded-admission-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const log = join(dir, 'commands');
+  const wrappers = {};
+  for (const tool of ['ffmpeg', 'ffprobe']) {
+    wrappers[tool] = join(dir, tool);
+    await writeFile(wrappers[tool], '#!/bin/sh\necho "$@" >> "$COMMAND_LOG"\nexec ' + tool + ' "$@"\n', { mode: 0o700 });
+  }
+  const { importer } = publicTracks(dir, ['reordered-rounded', '1280x720', '30'], 3, true, true, {
+    ...wrappers, env: { ...process.env, COMMAND_LOG: log },
+  });
+  const output = join(dir, 'ready.mp4');
+  await importer({ source: { bvid: 'BV1TDyazeEuY', part: 2 }, workDir: dir, output,
+    update() {}, signal: new AbortController().signal });
+  const commands = (await readFile(log, 'utf8')).trim().split('\n');
+  assert.ok(!commands.some(line => line.includes('-show_frames') && !line.includes('-read_intervals')), 'no unbounded frame decode');
+  assert.ok(commands.some(line => line.includes('-show_frames') && line.includes('-read_intervals')), 'decode the opening');
+  assert.ok(commands.some(line => line.includes('packet=') && !line.includes('-read_intervals')), 'inspect the full packet timeline');
+});
+
+for (const defect of ['picture', 'color']) test('late ' + defect + ' change is independently diagnosed and repaired at opening quality', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'rtc-late-picture-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const ffmpeg = args => execFileSync('ffmpeg', ['-v', 'error', '-y', ...args], { cwd: dir });
+  for (const [name, size] of [['opening', '1280x720'], ['later', defect === 'picture' ? '640x360' : '1280x720']]) {
+    const pattern = defect === 'color' ? 'color=c=0xb46845:s=' : 'testsrc2=s=';
+    ffmpeg(['-f', 'lavfi', '-i', pattern + size + ':r=24:d=1', '-c:v', 'libx264',
+      '-threads:v', '1', '-bf', '0', ...(defect === 'color' ? ['-x264-params',
+        'colorprim=' + (name === 'later' ? 'smpte432' : 'bt709') + ':transfer=bt709:colormatrix=bt709'] : []), name + '.mp4']);
+  }
+  await writeFile(join(dir, 'list'), "file 'opening.mp4'\nfile 'later.mp4'\n");
+  ffmpeg(['-f', 'concat', '-safe', '1', '-i', 'list', '-f', 'lavfi', '-i', 'sine=r=48000:d=2',
+    '-c:v', 'copy', '-c:a', 'aac', 'retained.mp4']);
+  const original = join(dir, 'retained.mp4'), output = join(dir, 'fixed.mp4');
+  const { output: path } = await importTailMovie(dir, { movie: original, sound: 2, listedMs: 2000 }, { runtime: { nativeVideo: true } });
+  assert.ok((await readFile(original)).equals(await readFile(path)), 'late defect passes ordinary admission');
+  const importer = createImporter({ nativeVideo: true, fetch: () => assert.fail('no redownload') });
+  const signal = new AbortController().signal;
+  assert.equal(await importer.diagnoseInterruption(path, signal, 0.96), defect);
+  await importer.repairPlayback(path, output, 2, signal, () => {}, defect);
+  assert.equal(await importer.diagnoseInterruption(output, signal, 0.96), 'original');
+  assert.deepEqual(await importer.inspectDimensions(output, signal), { width: 1280, height: 720 });
+  if (defect === 'color') {
+    const sd = join(dir, 'authorized-480p.mp4');
+    await importer.repairPlayback(path, sd, 2, signal, () => {}, 'color-480p');
+    const frames = JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'v:0',
+      '-show_frames', '-show_entries', 'frame=width,height,color_primaries', '-of', 'json', sd])).frames;
+    assert.ok(frames.length >= 48 && frames.every(f => f.width === 852 && f.height === 480 && f.color_primaries === 'bt709'));
+    const rgb = (file, at) => ffmpeg(['-ss', at, '-i', file, '-frames:v', '1',
+      '-vf', 'crop=2:2:(iw-2)/2:(ih-2)/2', '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-']).subarray(0, 3);
+    const nativeLate = rgb(output, '1.5');
+    const sdLate = rgb(sd, '1.5');
+    assert.ok(nativeLate[0] - rgb(output, '0.5')[0] > 6, 'normalize the later primaries on the same color patch');
+    assert.ok(sdLate.every((channel, i) => Math.abs(channel - nativeLate[i]) <= 4), 'retain the late color transform at 480p');
+  }
+  const probe = join(dir, 'busy-probe');
+  await writeFile(probe, '#!/bin/sh\ncase " $* " in *" -show_frames "*) exit 75;; esac\nexec ffprobe "$@"\n', { mode: 0o700 });
+  const busy = createImporter({ nativeVideo: true, ffprobe: probe });
+  await assert.rejects(busy.repairPlayback(path, join(dir, 'busy.mp4'), 2, signal, () => {}, defect), { code: 75 });
+  const pcm = file => execFileSync('ffmpeg', ['-v', 'error', '-i', file, '-map', '0:a', '-f', 'hash', '-']);
+  assert.ok(pcm(output).equals(pcm(path)));
+});
+
+test('equal-length tracks with a missing middle AAC unit require deep inspection', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'rtc-audio-gap-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const { importer } = publicTracks(dir, ['hd', '1280x720', '25'], 4, true, true);
+  const ffmpeg = args => execFileSync('ffmpeg', ['-v', 'error', '-y', ...args], { cwd: dir });
+  ffmpeg(['-i', 'sound.m4a', '-c:a', 'copy', '-bsf:a', 'noise=drop=eq(n\\,80)', 'gap.m4a']);
+  await rename(join(dir, 'gap.m4a'), join(dir, 'sound.m4a'));
+  ffmpeg(['-i', 'sample.mp4', '-i', 'sound.m4a', '-c', 'copy', 'movie.mp4']);
+  const path = join(dir, 'movie.mp4'), signal = new AbortController().signal;
+  await assert.rejects(importTailMovie(dir, { movie: path, sound: 4, listedMs: 4000 },
+    { runtime: { nativeVideo: true } }));
+  await assert.rejects(importer({ source: { bvid: 'BV1TDyazeEuY', part: 2 }, workDir: dir,
+    output: join(dir, 'dash.mp4'), update() {}, signal }));
+  assert.equal(await importer.diagnoseInterruption(path, signal, 1.68), 'audio');
+  const fixed = join(dir, 'corrected.mp4');
+  await importer.repairPlayback(path, fixed, 4, signal, () => {}, 'audio');
+  assert.equal(await importer.diagnoseInterruption(fixed, signal, 1.68), 'original');
+  const picture = file => execFileSync('ffmpeg', ['-v', 'error', '-i', file, '-map', '0:v', '-c:v', 'copy', '-f', 'hash', '-']);
+  assert.ok(picture(path).equals(picture(fixed)));
 });
