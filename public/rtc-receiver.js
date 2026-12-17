@@ -1,4 +1,4 @@
-// A neutral grant lasts five seconds. The Room owns rollover to fresh grants.
+// The Room retires an opening receiver at its shared cutoff.
 const recoveryTimeoutMs = 8_000;
 const publicationFlags = { audio: 'hasAudio', video: 'hasVideo' };
 
@@ -26,15 +26,18 @@ async function joinAudience({ sdk, binding, video, audio, mediaStream, signal, c
     lost(reason);
   }
 
-  function state(value) {
+  function state(value, _previous, reason) {
     if (closing || signal.aborted) return;
     if (value === 'CONNECTED') {
       connected = true;
       clearTimeout(reconnectTimer);
       reconnectTimer = undefined;
+    } else if (opening() && value === 'DISCONNECTED') {
+      cease(reason === 'NETWORK_ERROR' ? 'rtc-connection-interrupted' :
+        reason === 'TOKEN_EXPIRE' ? 'rtc-credentials-expired' : undefined);
     } else if (connected && value === 'RECONNECTING' && !reconnectTimer) {
       qualified = false;
-      reconnectTimer = setTimeout(cease, recoveryTimeoutMs);
+      if (!opening()) reconnectTimer = setTimeout(cease, recoveryTimeoutMs);
       onInterruption?.();
     } else if (connected && value === 'DISCONNECTED') cease();
   }
@@ -215,7 +218,7 @@ export function createRtcReceiver({
         throw error;
       });
       const tracks = joined.then(async selection => {
-        const until = performance.now() + recoveryTimeoutMs;
+        const until = performance.now() + (opening() ? 10_000 : recoveryTimeoutMs);
         while (same() && !selection.live() && performance.now() < until) {
           selection.reconcile();
           await delay();
@@ -236,7 +239,7 @@ export function createRtcReceiver({
           if (!remote.qualify()) throw new Error('Selected tracks no longer available');
           return;
         }
-        const until = performance.now() + recoveryTimeoutMs;
+        const until = performance.now() + (opening() ? 10_000 : recoveryTimeoutMs);
         while (same() && current() && performance.now() < until) {
           // Selected local neutral frame activity is readiness only. It has no source PTS.
           if (!document.hidden && !video.paused && !audio.paused && video.readyState >= 2 &&

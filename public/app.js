@@ -143,7 +143,7 @@ function startRoom(roomPresentation) {
   }
 
   function queueRtcReport(selected, action) {
-    if (rtcSelection !== selected || (rtcActive(rtcState) && ['ready', 'media-pending', 'permission-pending'].includes(action))) return;
+    if (rtcSelection !== selected || (rtcActive(rtcState) && ['ready', 'gesture-ready', 'media-pending', 'permission-pending'].includes(action))) return;
     const { scope, proof } = selected.receiver;
     rtcReport = { action, revision: rtcState.revision, publication: scope.generation, proof,
       ...(!rtcActive(rtcState) && { sequence: ++sequence }) };
@@ -153,9 +153,11 @@ function startRoom(roomPresentation) {
   function rtcLost(selected, reason) {
     if (rtcSelection !== selected || selected.lost) return;
     selected.lost = true;
+    rtcNeedsGesture = false;
     selected.connection?.detach();
     publishPairedRoom();
-    queueRtcReport(selected, rtcActive(rtcState) && reason === 'rtc-credentials-expired' ? 'audience-expired' : 'lost');
+    queueRtcReport(selected, reason === 'rtc-credentials-expired' ? 'audience-expired' :
+      !rtcActive(rtcState) && reason === 'rtc-connection-interrupted' ? 'connection-interrupted' : 'lost');
   }
 
   function invalidateAuthorization(selected) {
@@ -173,7 +175,7 @@ function startRoom(roomPresentation) {
       rtcNeedsGesture = false;
       selected.authorized = true;
       queueRtcReport(selected, rtcActive(rtcState) && rtcState.audienceFailures?.includes(pairedRoom?.role) ?
-        'audience-renewed' : 'ready');
+        'audience-renewed' : gesture && !rtcActive(rtcState) ? 'gesture-ready' : 'ready');
     } catch (error) {
       if (rtcSelection !== selected || selected.authorizing !== attempt || selected.lost) return;
       if (error.name === 'NotAllowedError' && selected.connection.tracksPresent()) {
@@ -307,12 +309,15 @@ function startRoom(roomPresentation) {
       : control?.failure ? '播放操作未执行。'
       : room.presence[otherRole] ? '' : other + '连接中断。')
       : state.unsupportedSource ? '此视频不符合当前 RTC 播放配置。导入已保留，请用其他视频新建观影。'
+      : state.hiddenSeats?.includes(otherRole) ? '等待对方回到前台（' + other + '）。'
+      : state.permissionSeats?.includes(room.role) ? '浏览器需要你允许播放。'
+      : state.permissionSeats?.includes(otherRole) ? '等待' + other + '允许播放。'
+      : state.reconnecting ? '正在重新连接…'
       : retiring ? (failure === 'cleanup' ? '无法确认播放器已关闭。' : '正在关闭播放器…')
       : failure === 'cancelled' ? '已取消开播。'
       : failure === 'seat-changed' && local === 'idle' ? '席位已更换，请确认本端已准备好。'
       : failure === 'unavailable' ? '播放器暂时无法准备，请重试。'
       : room.status === 'failed' ? (room.error?.retryable ? host ? '可以重新导入这部视频。' : '等待房主重试导入。' : '请房主另选视频。')
-      : state.hiddenSeats?.includes(otherRole) ? '等待' + other + '返回观影页面。'
       : lastHidden ? '返回此页面后将继续准备开播。'
       : phase === 'releasing' ? '两端已就绪，正在开播…'
       : needsGesture ? '浏览器需要你允许播放。'
@@ -332,7 +337,9 @@ function startRoom(roomPresentation) {
     if (state?.canRetryAudience) actions.renewAudience = availability();
     if (canConfirm(room)) actions.confirm = availability();
     if (canResume(room)) actions.resume = availability();
-    if (rtcNeedsGesture && state) {
+    if (state?.permissionPublication && !state.publication) {
+      actions.allow = availability(lastHidden || Boolean(visibilityReport));
+    } else if (rtcNeedsGesture && state) {
       actions.allow = rtcSelection?.tracksReady && !rtcSelection.lost && !rtcSelection.authorizing &&
         !lastHidden && !visibilityReport && rtcSelection.connection.tracksPresent()
         ? 'enabled' : 'disabled';
@@ -461,7 +468,8 @@ function startRoom(roomPresentation) {
       rtcReceiver ??= createRtcReceiver();
       void rtcReceiver.prime(roomPresentation.video).catch(() => {});
     }
-    void roomAction('playback', { action, revision: rtcState.revision });
+    void roomAction('playback', { action, revision: rtcState.revision,
+      ...(document.hidden && ['confirm', 'resume'].includes(action) && { hidden: true, sequence: ++sequence }) });
   }
 
   function sendRtcControl(action, fields = {}) {
@@ -511,7 +519,13 @@ function startRoom(roomPresentation) {
     if (!pairedRoom || roomActions(pairedRoom)[action] !== 'enabled') return;
     switch (action) {
       case 'allow':
-        void authorizeRtc(rtcSelection, true);
+        if (rtcSelection) void authorizeRtc(rtcSelection, true);
+        else if (rtcState.permissionPublication) {
+          rtcReceiver ??= createRtcReceiver();
+          void rtcReceiver.prime(roomPresentation.video).catch(() => {});
+          rtcNeedsGesture = false;
+          void roomAction('playback', { action: 'allow', revision: rtcState.revision, publication: rtcState.permissionPublication });
+        }
         break;
       case 'repair':
       case 'confirm':

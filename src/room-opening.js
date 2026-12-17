@@ -15,6 +15,10 @@ function scheduleDeadline(callback, delay) {
   return () => clearTimeout(timer);
 }
 
+const preparationTimeouts = {
+  source: '视频解码准备超时。', 'rtc-warmup': '播放连接预热超时。', 'receiver-readiness': '等待双方播放器就绪超时。',
+  dispatch: '等待开播确认超时。',
+};
 const roles = ['host', 'guest'];
 const terminalReconciliationDelays = [100, 250, 500];
 export const playbackActions = ['pause', 'play', 'seek', 'end'];
@@ -155,7 +159,7 @@ export function createRoomOpening(id, {
     }
     retiring = undefined;
     failure = opening.reason;
-    if (!terminal && failure === 'reconnecting') prepare();
+    if (!terminal && preparation) prepare();
     if (terminal === 'ending' || terminal === 'end-unconfirmed') {
       terminal = 'ended';
       saveTerminal(terminal);
@@ -208,8 +212,7 @@ export function createRoomOpening(id, {
     }
     if (phase === 'preparing' && !opening.resume && reason?.code === 'unsupported-source' &&
         reason.reason === 'delayed-aac') offerRepair?.(opening.sourcePath);
-    error = timeout ? { code: 'opening-timeout', message: phase === 'receiving' ? '等待双方播放器就绪超时。' :
-      phase === 'releasing' ? '等待开播确认超时。' : '视频或播放连接准备超时。', retryable: true } : playbackError(reason);
+    error = timeout ? { code: 'opening-timeout', message: preparationTimeouts[opening.stage], stage: opening.stage, retryable: true } : playbackError(reason);
     if (!error.retryable) unsupportedAttempt = attempt;
     permission = {};
     endPreparation();
@@ -236,7 +239,7 @@ export function createRoomOpening(id, {
     }
     const obsolete = roles.filter(role => seats[role] && !seatCurrent(role, seats[role]));
     if (current?.attempt !== attempt || obsolete.length) {
-      if (active?.resume && active.dispatched) return terminate('failed');
+      if (active?.dispatched) return publicationFailed(active);
       for (const role of obsolete) {
         delete seats[role];
         delete visibility[role];
@@ -246,6 +249,8 @@ export function createRoomOpening(id, {
       attempt = current?.attempt;
       retireOpening(obsolete.length ? 'seat-changed' : undefined);
     } else if (phase !== 'waiting' && current?.status !== 'ready') {
+      if (active?.dispatched) return publicationFailed(active);
+      endPreparation();
       retireOpening();
     }
   }
@@ -260,17 +265,18 @@ export function createRoomOpening(id, {
   }
 
   function prepare() {
-    if (terminal || room()?.repair === 'offered' || room()?.status !== 'ready' || parked && (!resuming || expired()) || phase !== 'waiting' || retiring || unsupportedAttempt === attempt || error || failure === 'unavailable' ||
+    if (terminal || room()?.repair === 'offered' || room()?.status !== 'ready' || parked && (!resuming || expired()) || phase !== 'waiting' || unsupportedAttempt === attempt || error || failure === 'unavailable' ||
         !bothCurrent() || roles.some(role => permission[role] || visibility[role]?.hidden)) return;
     if (!preparation) {
       const budget = preparation = { until: monotonic() + openingWindowMs, retried: false };
       budget.cancel = schedule(() => expirePreparation(budget), openingWindowMs);
     } else if (monotonic() >= preparation.until) return expirePreparation(preparation);
+    if (retiring) return;
     phase = 'preparing';
     failure = undefined;
     const startPosition = resuming ? parked.position : 0;
     const opening = active = {
-      receivers: {}, audienceFailures: new Set(), resume: resuming,
+      stage: 'source', receivers: {}, audienceFailures: new Set(), resume: resuming,
       control: { revision: randomUUID(), position: startPosition, accepted: new Map() },
     };
     const current = () => {
@@ -293,6 +299,7 @@ export function createRoomOpening(id, {
       opening.sourcePath = admitted.path;
       opening.sourceHold = holdSource?.();
       opening.publication = media.prepare({ roomId: id, attempt, revision, source: admitted, startPosition, remainingMs: preparation.until - monotonic(), isCurrent: current,
+        onStage: stage => { if (active === opening && phase !== 'releasing' && !released()) opening.stage = stage; },
         onLoss: reason => queueMicrotask(() => lost(reason)) });
       void opening.publication.prepared.then(() => {
         if (active !== opening) return;
@@ -309,6 +316,7 @@ export function createRoomOpening(id, {
 
   function release(opening) {
     phase = 'releasing';
+    opening.stage = 'dispatch';
     const current = () => {
       if (active !== opening || phase !== 'releasing') return false;
       const currentRoom = room();
@@ -496,9 +504,9 @@ export function createRoomOpening(id, {
       if (!current() || !slot.binding || !active.publication.verify(role, slot.binding, proof)) return;
       return active.publication.renewAudience(role, slot.binding, current);
     },
-    command(role, binding, { action, revision: expected, publication, proof, sequence = 0 }) {
+    command(role, binding, { action, revision: expected, publication, proof, sequence = 0, hidden = false }) {
       refresh();
-      if (expected !== revision) return false;
+      if (expected !== revision || hidden && (hidden !== true || !Number.isSafeInteger(sequence) || sequence < 1)) return false;
       const ownsSeat = seatCurrent(role, binding);
       const parkedPhase = parkedRoomPhase();
       if (action === 'resume') {
@@ -507,6 +515,7 @@ export function createRoomOpening(id, {
         resuming = true;
         nextRevision();
         seats = { host: binding };
+        if (hidden) visibility.host = { sequence, hidden: true };
         prepare();
         return true;
       }
@@ -542,22 +551,18 @@ export function createRoomOpening(id, {
             sequence <= 0 || sequence < (visibility[role]?.sequence ?? 0)) return false;
         const hidden = action === 'hidden';
         if (sequence === visibility[role]?.sequence) return hidden === visibility[role].hidden;
-        visibility[role] = { sequence, hidden };
-        if (hidden && active && !active.dispatched || hidden && preparation?.retried) {
+        // A newer Visible can overtake Hidden on the network. Retire the
+        // old generation so both receivers must prove readiness again.
+        if (visibility[role]?.hidden !== hidden && preparation) {
           endPreparation();
           retireOpening();
         }
-        const slot = active?.receivers[role];
-        if (slot) {
-          slot.ready = false;
-          slot.pending = true;
-          if (phase === 'releasing') retireOpening('window');
-        }
+        visibility[role] = { sequence, hidden };
         if (!hidden) prepare();
         return true;
       }
       if (action === 'allow') {
-        if (seats[role] !== binding || !permission[role] || permission[role] !== publication || visibility[role]?.hidden) return false;
+        if (active || seats[role] !== binding || !permission[role] || permission[role] !== publication || visibility[role]?.hidden) return false;
         delete permission[role];
         prepare();
         return true;
@@ -567,34 +572,42 @@ export function createRoomOpening(id, {
         if (room()?.status === 'failed' || room()?.repair === 'offered' || unsupportedAttempt === attempt || (error && role !== 'host')) return false;
         error = undefined;
         if (failure === 'unavailable') endPreparation();
+        if (!seats[role] && hidden) visibility[role] = { sequence, hidden: true };
         seats[role] ??= binding;
         failure = undefined;
         prepare();
         return true;
       }
       const receiver = active?.receivers[role];
-      const withdrawal = action === 'lost' || action === 'connection-interrupted';
+      const expiredAudience = action === 'audience-expired';
+      const withdrawal = action === 'lost' || action === 'connection-interrupted' || expiredAudience;
       if (!['receiving', 'releasing'].includes(phase) || !receiver || seats[role] !== binding ||
           active.publication.id !== publication ||
-          !active.publication.verify(role, receiver.binding, proof, withdrawal)) return false;
+          !active.publication.verify(role, receiver.binding, proof, action === 'lost' || expiredAudience)) return false;
       if (withdrawal) {
-        publicationFailed(active, action === 'connection-interrupted' ? { code: 'rtc-connection-interrupted' } : undefined);
+        publicationFailed(active, expiredAudience ? { code: 'rtc-credentials-expired' } :
+          action === 'connection-interrupted' ? { code: 'rtc-connection-interrupted' } : undefined);
         return true;
       }
       if (!Number.isSafeInteger(sequence) || sequence < (receiver.sequence ?? 0) ||
           sequence < (visibility[role]?.sequence ?? 0)) return false;
       if (action === 'permission-pending' || action === 'media-pending') {
         if (active.dispatched) return false;
-        if (action === 'permission-pending') permission[role] = publication;
+        if (action === 'permission-pending') {
+          permission[role] = publication;
+          receiver.permissionSequence = sequence;
+        }
         receiver.sequence = sequence;
         receiver.ready = false;
         receiver.pending = true;
         if (phase === 'releasing') {
+          if (permission[role]) endPreparation();
           retireOpening();
         }
         return true;
       }
-      if (action !== 'ready' || visibility[role]?.hidden) return false;
+      if (!['ready', 'gesture-ready'].includes(action) || visibility[role]?.hidden ||
+          permission[role] && (action !== 'gesture-ready' || sequence < receiver.permissionSequence)) return false;
       if (phase === 'releasing') return receiver.ready;
       delete permission[role];
       receiver.sequence = sequence;
@@ -608,6 +621,7 @@ export function createRoomOpening(id, {
       return control(role, binding, command);
     },
     async close() {
+      endPreparation();
       if (active) reset();
       await retiring?.cleanup;
       const old = retiring;

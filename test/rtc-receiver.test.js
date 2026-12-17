@@ -33,6 +33,7 @@ async function selectedReceiver(t, opening, renew, onRenewal) {
     async leave() { closes++; },
   };
   let closes = 0, losses = 0;
+  const reasons = [];
   const makeElement = () => Object.assign(new EventTarget(), {
     srcObject: null, paused: true, readyState: 2, frames: 0,
     getVideoPlaybackQuality() { return { totalVideoFrames: this.frames, droppedVideoFrames: 0 }; },
@@ -44,7 +45,7 @@ async function selectedReceiver(t, opening, renew, onRenewal) {
     mediaStream: track => ({ track }), audio });
   const oldDocument = globalThis.document;
   globalThis.document = { hidden: false };
-  const attachment = receiver.attach({ binding, scope, video, opening, renew, onRenewal, onLoss() { losses++; } });
+  const attachment = receiver.attach({ binding, scope, video, opening, renew, onRenewal, onLoss(reason) { losses++; reasons.push(reason); } });
   t.after(async () => {
     attachment.detach();
     join.resolve(binding.rtc.uid);
@@ -54,9 +55,9 @@ async function selectedReceiver(t, opening, renew, onRenewal) {
   });
   await start.promise;
   return {
-    sdk, calls, audio, video, pending, attachment, losses: () => losses, closes: () => closes,
+    sdk, calls, audio, video, pending, attachment, reasons, losses: () => losses, closes: () => closes,
     finishJoin(uid = binding.rtc.uid) { sdk.connectionState = 'CONNECTED'; join.resolve(uid); },
-    emit(event, user, lane) { void handler.get(event)?.(user, lane); },
+    emit(event, ...args) { void handler.get(event)?.(...args); },
   };
 }
 
@@ -413,5 +414,15 @@ for (const loss of ['reconnect timeout', 'disconnected', 'expired']) {
     assert.equal(r.attachment.tracksPresent(), false);
     assert.equal(r.losses(), 1);
     assert.equal(r.closes(), 1);
+  });
+}
+
+for (const reason of ['TOKEN_EXPIRE', 'UID_BANNED', 'SERVER_ERROR', undefined, 'NETWORK_ERROR']) {
+  test('opening classifies the selected disconnect reason ' + reason, async t => {
+    const r = await selectedReceiver(t, () => true);
+    await attachPublishedPair(r);
+    r.emit('connection-state-change', 'DISCONNECTED', 'CONNECTED', reason);
+    assert.deepEqual(r.reasons, [reason === 'NETWORK_ERROR' ? 'rtc-connection-interrupted' :
+      reason === 'TOKEN_EXPIRE' ? 'rtc-credentials-expired' : undefined]);
   });
 }

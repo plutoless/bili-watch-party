@@ -20,7 +20,7 @@ export function createRtcMedia(agora, {
 
   return {
     supportsDuration: agora.supportsDuration,
-    prepare({ roomId, attempt, revision, source, startPosition = 0, remainingMs = openingWindowMs, isCurrent, onLoss }) {
+    prepare({ roomId, attempt, revision, source, startPosition = 0, remainingMs = openingWindowMs, isCurrent, onLoss, onStage }) {
       const generation = randomUUID();
       const scope = Object.freeze({ roomId, attempt, generation, epoch: revision, version: 0 });
       const identity = openingSourceIdentity(source.path);
@@ -57,7 +57,7 @@ export function createRtcMedia(agora, {
         }, Math.max(0, expiresAt - clock()));
       };
       const native = publisher.prepare(scope, stop.signal, {
-        source: source.path, identity, verifiedAudioTail: Boolean(source.verifiedTailIdentity), duration: source.duration, startPosition, isCurrent: current, onLoss: lost,
+        source: source.path, identity, verifiedAudioTail: Boolean(source.verifiedTailIdentity), duration: source.duration, startPosition, isCurrent: current, onLoss: lost, onStage,
         audienceReason(seatCurrent, sample) {
           if (typeof seatCurrent !== 'function') return 'rtc-stale-authority';
           return authorityReason(seatCurrent, sample);

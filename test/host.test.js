@@ -316,7 +316,8 @@ test('host repairs one Room in place and opens the corrected source once both re
   await r.command('host', 'ready', r.report(host, 'ready'));
   await r.command('guest', 'permission-pending', r.report(guest, 'permission-pending'));
   assert.equal(pub.releases, 0);
-  await r.command('guest', 'ready', r.report(guest, 'ready'));
+  assert.equal((await r.command('guest', 'ready', r.report(guest, 'ready'))).status, 409);
+  await r.command('guest', 'gesture-ready', r.report(guest, 'gesture-ready'));
   await pub.releaseEntered.promise;
   pub.dispatchAllowed.resolve();
   pub.receipt.resolve(true);
@@ -1295,6 +1296,8 @@ test('RTC neutral window expires without discarding either current seat’s inte
   assert.equal((await r.command('guest', 'permission-pending', r.report(oldGuest, 'permission-pending'))).status, 200);
   expired.request.onLoss('window');
   await setImmediate();
+  assert.deepEqual((await r.observe('host')).playback.permissionSeats, ['guest']);
+  await r.command('guest', 'allow', { publication: expired.id });
   const [, hostReceiver, guestReceiver] = await r.prepare();
   assert.equal(expired.retirements, 1);
   assert.deepEqual((await r.observe('host')).playback.seats, { host: 'confirmed', guest: 'confirmed' });

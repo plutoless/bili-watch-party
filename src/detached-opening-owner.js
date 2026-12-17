@@ -41,7 +41,7 @@ function cleanDrain(reply) {
 
 // The adapter supervises one opening generation on a caller-owned child.
 function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive, controlReplyFd, waitMs = 1_000,
-  startup, startupReady, preReadyNeutral, playbackReceipts }) {
+  startup, startupReady, onOpeningStatus, preReadyNeutral, playbackReceipts }) {
   const replies = controlReplyFd === 6 ? child.stdio?.[6] : child.stdout;
   if (!replies) throw new Error('Opening publisher reply stream unavailable');
   let incarnation;
@@ -153,6 +153,11 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
     } catch {
       return;
     }
+    if (startup && !revoked && reply?.event === 'opening-status' && reply.startupId === startup.id &&
+        reply.generation === generation && reply.domain === domain) {
+      onOpeningStatus?.(reply.stage);
+      return;
+    }
     if (startup && reply?.event === 'startup-close' && reply.startupId === startup.id &&
         reply.generation === generation && reply.domain === domain &&
         ['confirmed', 'not-acquired', 'unconfirmed'].includes(reply.nativeCleanup)) {
@@ -246,9 +251,15 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
     });
   }
 
+  function openingReplyTime(expiry, fallback) {
+    if (!preReadyNeutral) return fallback;
+    const remaining = BigInt(expiry) - sample().ns;
+    return remaining > 0n ? Number((remaining + 999_999n) / 1_000_000n) : 0;
+  }
+
   const handshake = exchange({ op: 'hello', generation: 0 }, reply =>
     reply.event === 'hello' && typeof reply.incarnation === 'string' && reply.incarnation.length > 0 &&
-    reply.permitId === '', undefined, 5_000).then(reply => {
+    reply.permitId === '', undefined, openingReplyTime(startup?.expiryNs, 5_000)).then(reply => {
     if (reply.event === 'hello' && reply.domain !== domain) return unknown('clock-domain');
     if (reply.event === 'hello') {
       incarnation = reply.incarnation;
@@ -263,7 +274,7 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
     if (hello.event !== 'hello') return hello;
     return exchange({ op: 'issue', generation, expiryNs }, response =>
       response.event === 'permit' && typeof response.permitId === 'string' && response.permitId.length > 0 &&
-      response.expiryNs === expiryNs, canRelease);
+      response.expiryNs === expiryNs, canRelease, openingReplyTime(expiryNs, waitMs));
   }
 
   async function release({ expiresAt, canRelease, dispatch }) {
@@ -297,7 +308,7 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
     // The same reply waiter stays pending during classification. Cap its
     // original wait by the remaining room cutoff, without extending either.
     const remainingMs = Number((cutoff - sample().ns + 999_999n) / 1_000_000n);
-    const releaseWait = Math.max(0, Math.min(waitMs, remainingMs));
+    const releaseWait = Math.max(0, preReadyNeutral ? remainingMs : Math.min(waitMs, remainingMs));
     releaseResult = await exchange({ op: 'release', generation, permitId: permit.permitId }, response =>
       response.permitId === permit.permitId && (
         accepted(response) ||
@@ -582,7 +593,8 @@ export function createDetachedOpeningOwner({ sample, spawnChild, sourceGuard, co
         }
         owner = createOpeningAdapter(child, { generation, sample: verifiedSample, domain, sourceIsLive,
           controlReplyFd, waitMs, startup, preReadyNeutral, playbackReceipts,
-          startupReady: () => { if (!preReadyNeutral) removeSourceWatch?.(); } });
+          onOpeningStatus: request.onOpeningStatus,
+          startupReady: () => { request.onOpeningStatus?.('receiver-readiness'); if (!preReadyNeutral) removeSourceWatch?.(); } });
       } catch (error) {
         // Terminate once under the existing bounds. Exact close can arrive
         // later, even though no generation handle was safe to return.

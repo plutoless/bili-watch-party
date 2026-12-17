@@ -100,6 +100,11 @@ export function createRtcPublisher({ root, acquire, cleanupWaitMs = 15_000 }) {
           generation: nativeGeneration, startup: {
             epoch: scope.epoch, version: scope.version, expiresAt: startupWindow(), ...(profileId && { profileId }),
           },
+          onOpeningStatus(stage) {
+            if (stage === 'connection-interrupted') onLoss({ code: 'rtc-connection-interrupted' });
+            else if (stage === 'decoder-refused') onLoss({ code: 'decoder-refused' });
+            else if (stage === 'rtc-warmup' || stage === 'receiver-readiness') authority.onStage?.(stage);
+          },
           sourceAuthorized: () => !signal.aborted && isCurrent() && owner?.transportLive() === true &&
             (accepted || permit?.isCurrent() === true),
         };
