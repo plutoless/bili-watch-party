@@ -1,6 +1,8 @@
 import { coverUrl } from './cover.js';
 import { execFile, spawn } from 'node:child_process';
-import { createWriteStream } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { createWriteStream, renameSync } from 'node:fs';
+import { openingSourceIdentity } from './opening-native.js';
 import { rename, rm, stat } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -182,7 +184,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     throw new ImportError('network');
   }
 
-  async function downloadCandidate(url, destination, referer, budget, transfer, prefixBytes) {
+  async function downloadCandidate(url, destination, referer, budget, transfer, prefixBytes, onComplete) {
     const timeout = new AbortController();
     const signal = AbortSignal.any([budget, timeout.signal]);
     const expire = () => timeout.abort();
@@ -215,6 +217,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
           await response.body.cancel();
           throw new ImportError('limit');
         }
+        const hash = onComplete && createHash('sha256');
         let size = 0;
         const limit = new Transform({
           transform(chunk, encoding, callback) {
@@ -222,6 +225,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
               clearTimeout(timer);
               timer = setTimeout(expire, 60_000);
               size += chunk.length;
+              hash?.update(chunk);
               if (transfer) transfer.remaining -= chunk.length;
             }
             if (size > remaining || range && size > range.bytes) callback(new ImportError('limit'));
@@ -231,7 +235,11 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
         await pipeline(Readable.fromWeb(response.body), limit, createWriteStream(destination, { mode: 0o600 }), { signal });
         // Fetch decodes compressed bodies. Content-Length then measures wire bytes.
         if (size > 0 && (!range || size === range.bytes) &&
-            (length === null || encoded || size === Number(length))) return !range || range.bytes === range.size;
+            (length === null || encoded || size === Number(length))) {
+          const complete = !range || range.bytes === range.size;
+          if (complete && hash) onComplete({ digest: hash.digest('hex'), size, identity: openingSourceIdentity(destination) });
+          return complete;
+        }
         break;
       }
       throw new ImportError('network');
@@ -240,7 +248,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     }
   }
 
-  async function download(track, destination, referer, budget, transfer, prefixBytes) {
+  async function download(track, destination, referer, budget, transfer, prefixBytes, onComplete) {
     const urls = new Set([track.baseUrl ?? track.base_url, ...(track.backupUrl ?? track.backup_url ?? [])]);
     const failedCandidates = new Set();
     for (const candidate of urls) {
@@ -248,7 +256,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
       const url = cdnUrl(candidate);
       if (!url) continue;
       try {
-        return await downloadCandidate(url, destination, referer, budget, transfer, prefixBytes);
+        return await downloadCandidate(url, destination, referer, budget, transfer, prefixBytes, onComplete);
       } catch (error) {
         await rm(destination, { force: true });
         if (['ENOSPC', 'EACCES', 'EROFS'].includes(error.code)) throw new ImportError('processing');
@@ -540,7 +548,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     }
   }
 
-  async function importVideo({ source, workDir, output, update, signal, onVerifiedAudioTail, cachedSD = false, onSDOnly, now = Date.now }) {
+  async function importVideo({ source, workDir, output, update, signal, onVerifiedAudioTail, onVerifiedOutput, cachedSD = false, onSDOnly, now = Date.now }) {
     const referer = videoUrl(source);
     const info = await api('/x/web-interface/view', { bvid: source.bvid }, referer, signal);
     const page = info.pages?.find(item => item.page === source.part);
@@ -560,9 +568,9 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     const audioFile = join(workDir, 'audio.m4s');
     const transfer = nativeVideo ? { remaining: trackLimit * 2 } : undefined;
     const downloadBudget = AbortSignal.any([signal, AbortSignal.timeout(30 * 60_000)]);
-    async function fetchTrack(track, path, prefixBytes) {
+    async function fetchTrack(track, path, prefixBytes, onComplete) {
       update({ status: 'downloading' });
-      const complete = await download(track, path, referer, downloadBudget, transfer, prefixBytes);
+      const complete = await download(track, path, referer, downloadBudget, transfer, prefixBytes, onComplete);
       update({ status: 'preparing' });
       return complete;
     }
@@ -614,7 +622,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
       const next = error instanceof ImportError ? error : new ImportError('processing');
       if (!failure || !failure.retryable && next.retryable) failure = next;
     }
-    let single, pendingTail, progressiveSDOnly = false;
+    let downloadedMovie, single, pendingTail, progressiveSDOnly = false;
     const movie = join(workDir, 'progressive.mp4.download');
     // The page reports whole seconds; playurl timelength measures the selected part in milliseconds.
     const pageMatches = seconds => Number.isFinite(seconds) && seconds > 0 &&
@@ -623,6 +631,15 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
       Math.abs(Number(stream.duration) - seconds) <= Math.min(2, Math.max(0.1, seconds * 0.02));
     async function prepareSingle() {
       update({ status: 'preparing' });
+      if (single.copy && single.ordinary && downloadedMovie?.identity &&
+          openingSourceIdentity(movie) === downloadedMovie.identity) {
+        const seconds = await probePreparedSource(movie, duration, signal, { ffprobe, env });
+        if (openingSourceIdentity(movie) !== downloadedMovie.identity) throw new ImportError('processing');
+        renameSync(movie, output);
+        onVerifiedOutput?.({ ...downloadedMovie, identity: openingSourceIdentity(output),
+          quality: { width: single.video.width, height: single.video.height } });
+        return seconds;
+      }
       if (single.verifiedAudioTail) {
         // The verified file is already the desired two-track MP4. Remuxing
         // with FFmpeg 5.1 can replace the true last sample duration by its mean.
@@ -644,7 +661,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
         }
         const part = data.durl?.length === 1 && data.durl[0];
         if (part && (!part.order || part.order === 1) && Number(data.timelength) > 0) {
-          await fetchTrack({ baseUrl: part.url, backupUrl: part.backup_url }, movie);
+          await fetchTrack({ baseUrl: part.url, backupUrl: part.backup_url }, movie, undefined, proof => { downloadedMovie = proof; });
           if (part.size > 0 && Number(part.size) !== (await stat(movie)).size) throw new ImportError('network');
           const tracks = await streams(movie, signal);
           const video = tracks.filter(stream => stream.codec_type === 'video');
@@ -668,7 +685,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
           const shortEdge = Math.min(video[0].width, video[0].height);
           const ordinary = tracks.length === 2 && await ordinaryAudio(movie, audio[0], video[0], signal);
           const copy = (!cachedSD || shortEdge >= 720) && await directVideo(video[0], movie, signal, ordinary);
-          single = { video: video[0], audio: audio[0], copy };
+          single = { video: video[0], audio: audio[0], copy, ordinary };
           progressiveSDOnly = shortEdge > 0 && shortEdge <= 480 &&
             Number.isInteger(data.quality) && data.quality > 0 && data.quality <= 32 &&
             (copy || await sdPicture(movie, video[0]));

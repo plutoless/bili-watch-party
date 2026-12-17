@@ -244,19 +244,20 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
       if (entry && !cache.verifiedPath(entry)) entry = undefined;
       const cachedSD = Boolean(entry && importVideo.inspectShortEdge && !(entry.shortEdge >= 720));
       if (!entry || cachedSD && !cache.checkedSD(room)) {
-        let checkedAt, verifiedAudioTail = false;
+        let checkedAt, verifiedOutput, verifiedAudioTail = false;
         try {
           update({ status: 'downloading' });
           const duration = await importVideo({
             source: { bvid: room.bvid, part: room.part }, workDir, output, signal, cachedSD, now,
             onVerifiedAudioTail() { verifiedAudioTail = true; },
+            onVerifiedOutput(proof) { verifiedOutput = proof; },
             onSDOnly(at) { checkedAt = at; },
             update,
           });
           signal.throwIfAborted();
           if (duration != null) {
             publishing.add(id);
-            try { entry = await cache.install(paired.find.get(id), output, duration, signal, verifiedAudioTail); }
+            try { entry = await cache.install(paired.find.get(id), output, duration, signal, verifiedAudioTail, null, verifiedOutput); }
             finally { publishing.delete(id); }
           }
           if (checkedAt !== undefined) cache.recordSD(room, checkedAt);

@@ -262,6 +262,7 @@ test('anonymous progressive MP4 and DASH refer to the requested part and contain
         const packets = path => execFileSync('ffprobe', ['-v', 'error', '-show_packets', '-show_data_hash', 'sha256',
           '-show_entries', 'packet=stream_index,pts_time,dts_time,data_hash', '-of', 'compact', path]).toString();
         assert.equal(packets(output), packets(file));
+        assert.deepEqual(await readFile(output), bytes);
       }
     });
   }

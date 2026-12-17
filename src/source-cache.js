@@ -302,10 +302,11 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     return running;
   }
 
-  async function install(room, output, duration, signal, verifiedAudioTail = false, repairRoomId = null) {
+  async function install(room, output, duration, signal, verifiedAudioTail = false, repairRoomId = null, verifiedOutput) {
     const id = randomUUID();
-    const { size, digest } = await fingerprint(createReadStream(output), { signal });
-    const quality = await inspectDimensions?.(output, signal).catch(() => undefined);
+    const proof = verifiedOutput?.identity && openingSourceIdentity(output) === verifiedOutput.identity ? verifiedOutput : undefined;
+    const { size, digest } = proof ?? await fingerprint(createReadStream(output), { signal });
+    const quality = proof?.quality ?? await inspectDimensions?.(output, signal).catch(() => undefined);
     signal.throwIfAborted();
     insert.run(id, room.bvid, room.part, room.title, room.partTitle, room.coverUrl ?? null, duration, size, digest, room.latestEnd ?? null, verifiedAudioTail ? 0 : 1, verifiedAudioTail ? 1 : 0, repairRoomId);
     try { renameSync(output, mediaPath(id)); }
