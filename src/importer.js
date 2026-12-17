@@ -272,7 +272,56 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     return JSON.parse(stdout).streams ?? [];
   }
 
-  async function directVideo(video, path, signal) {
+  // Read compressed packets across the entire selected track. A successful
+  // packet walk provides timeline/extent evidence, not a full decode.
+  async function packetTimeline(path, track, signal) {
+    const picture = track.codec_type === 'video';
+    const { stdout, stderr } = await run(ffprobe, ['-v', 'error', ...input(path), '-select_streams', String(track.index),
+      '-show_entries', 'packet=pts,dts,duration,size,flags', '-of', 'csv=p=0'],
+    { env, signal, timeout: 120_000, maxBuffer: 32 * 1024 * 1024 });
+    if (stderr || track.start_pts !== 0 || !(track.duration_ts > 0)) return false;
+    const pts = [], dts = [];
+    let end;
+    for (const row of stdout.trim().split('\n')) {
+      if (!row) continue; // Skip Samples side data may be followed by a blank line.
+      const [p, d, length, size, flags] = row.split(',');
+      const stamp = Number(p), clock = Number(d), ticks = Number(length);
+      if (!Number.isSafeInteger(stamp) || !Number.isSafeInteger(clock) || !(Number(size) > 0) ||
+          !flags || flags.includes('C')) return false;
+      if (!picture) {
+        if (clock !== stamp || !Number.isSafeInteger(ticks) || ticks <= 0 ||
+            (end === undefined ? stamp > 0 : stamp !== end)) return false;
+        end = stamp + ticks;
+      }
+      pts.push(stamp);
+      dts.push(clock);
+    }
+    if (pts.length < 2 || track.nb_frames && Number(track.nb_frames) !== pts.length) return false;
+    if (!picture) return end === track.duration_ts;
+    if (!pictureCoverage(dts, pts, track.duration_ts)) return false;
+    const [num, den] = track.time_base.split('/').map(Number);
+    pts.sort((a, b) => a - b);
+    return num > 0 && den > 0 && pts.every((stamp, i) => i < 31 || (stamp - pts[i - 31]) * num >= den);
+  }
+
+  async function ordinaryAudio(path, audio, video, signal) {
+    if (audio.codec_name !== 'aac' || audio.start_pts !== 0 ||
+        Math.abs(Number(audio.duration) - Number(video.duration)) > 0.1) return false;
+    try {
+      if (!await packetTimeline(path, audio, signal)) return false;
+      const { stdout, stderr } = await run(ffprobe, ['-v', 'error', '-threads', '1', ...input(path),
+        '-select_streams', 'a:0', '-read_intervals', '%+#8', '-show_frames',
+        '-show_entries', 'frame=pts,nb_samples,channels', '-of', 'json'], { env, signal, timeout: 30_000 });
+      const frames = JSON.parse(stdout).frames;
+      return !stderr && frames?.[0]?.pts === 0 && frames.every(f => f.nb_samples > 0 && f.channels === audio.channels);
+    } catch (error) {
+      signal.throwIfAborted();
+      if (error.code === 'ENOENT') throw error;
+      return false;
+    }
+  }
+
+  async function directVideo(video, path, signal, fast = false) {
     if (video.codec_name !== importProfile.videoCodec || video.pix_fmt !== 'yuv420p' ||
         !(video.width > 0 && video.height > 0) || video.start_pts !== 0 ||
         videoMismatch(video, importProfile)) return false;
@@ -284,12 +333,13 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
       const expected = Number(video.nb_frames);
       if (!(num > 0 && den > 0)) return false;
       try {
+        const bounded = fast && await packetTimeline(path, video, signal);
         const { stdout, stderr } = await run(ffprobe, ['-v', 'error', '-threads', '1', ...input(path),
-          '-select_streams', 'v:0', '-show_frames', '-show_entries',
+          ...(bounded ? ['-read_intervals', '%+#12'] : []), '-select_streams', 'v:0', '-show_frames', '-show_entries',
           'frame=pts,width,height,pix_fmt,sample_aspect_ratio,color_space,color_range,color_transfer,color_primaries:frame_side_data=',
           '-of', 'compact=p=0:nk=0'], { env, signal, timeout: 300_000, maxBuffer: 48 * 1024 * 1024 });
         const frames = stdout.split('\n').filter(line => line.startsWith('pts='));
-        if (stderr || frames.length < 2 || Number.isFinite(expected) && frames.length !== expected) return false;
+        if (stderr || frames.length < 2 || !bounded && Number.isFinite(expected) && frames.length !== expected) return false;
         let previous = -1;
         const window = [];
         let format;
@@ -603,7 +653,8 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
           }
           update({ status: 'preparing' });
           const shortEdge = Math.min(video[0].width, video[0].height);
-          const copy = (!cachedSD || shortEdge >= 720) && await directVideo(video[0], movie, signal);
+          const ordinary = tracks.length === 2 && await ordinaryAudio(movie, audio[0], video[0], signal);
+          const copy = (!cachedSD || shortEdge >= 720) && await directVideo(video[0], movie, signal, ordinary);
           single = { video: video[0], audio: audio[0], copy };
           progressiveSDOnly = shortEdge > 0 && shortEdge <= 480 &&
             Number.isInteger(data.quality) && data.quality > 0 && data.quality <= 32 &&
@@ -693,7 +744,9 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
       for await (const { stream: audio } of candidates(audios, audioFile, 'audio')) {
         update({ status: 'preparing' });
         try {
-          return await prepare({ copyVideo, video, audio, videoFile: path, audioFile, output, duration, signal, update });
+          const copy = nativeVideo && copyVideo && !await ordinaryAudio(audioFile, audio, video, signal)
+            ? await directVideo(video, path, signal) : copyVideo;
+          return await prepare({ copyVideo: copy, video, audio, videoFile: path, audioFile, output, duration, signal, update });
         } catch (error) {
           record(error);
           await rm(output, { force: true });
@@ -705,7 +758,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
         const shortEdge = Math.min(video.width, video.height);
         if (shortEdge > 0 && shortEdge <= 480 && sdTracks?.has(track) && await sdPicture(videoFile, track)) observedSD(track);
         if (cachedSD && !hd(video)) continue;
-        const copyVideo = !fallback && await directVideo(video, videoFile, signal);
+        const copyVideo = !fallback && await directVideo(video, videoFile, signal, true);
         if (cachedSD && !copyVideo) continue;
         if (nativeVideo && copyVideo && !hd(video)) {
           // A later listing may understate its true dimensions. Keep the best

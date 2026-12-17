@@ -573,3 +573,24 @@ test('cold import checks later DASH files for HD before choosing the best SD alt
     '-show_entries', 'packet=data_hash', '-show_data_hash', 'sha256', '-of', 'compact', path]);
   assert.ok(hashes(output).equals(hashes(join(dir, 'two.mp4'))), 'the later original 720p packets survive');
 });
+
+test('ordinary separate tracks admit the source after bounded opening decode', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'bounded-admission-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const log = join(dir, 'commands');
+  const wrappers = {};
+  for (const tool of ['ffmpeg', 'ffprobe']) {
+    wrappers[tool] = join(dir, tool);
+    await writeFile(wrappers[tool], '#!/bin/sh\necho "$@" >> "$COMMAND_LOG"\nexec ' + tool + ' "$@"\n', { mode: 0o700 });
+  }
+  const { importer } = publicTracks(dir, ['hd', '1280x720', '30'], 3, true, true, {
+    ...wrappers, env: { ...process.env, COMMAND_LOG: log },
+  });
+  const output = join(dir, 'ready.mp4');
+  await importer({ source: { bvid: 'BV1TDyazeEuY', part: 2 }, workDir: dir, output,
+    update() {}, signal: new AbortController().signal });
+  const commands = (await readFile(log, 'utf8')).trim().split('\n');
+  assert.ok(!commands.some(line => line.includes('-show_frames') && !line.includes('-read_intervals')), 'no unbounded frame decode');
+  assert.ok(commands.some(line => line.includes('-show_frames') && line.includes('-read_intervals')), 'decode the opening');
+  assert.ok(commands.some(line => line.includes('packet=') && !line.includes('-read_intervals')), 'inspect the full packet timeline');
+});
