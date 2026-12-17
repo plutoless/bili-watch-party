@@ -445,7 +445,10 @@ func openRawMedia(parent, startup context.Context, plan rawVideoPlan, position *
 	}
 	syscall.CloseOnExec(rawSourceFD)
 	source := os.NewFile(rawSourceFD, "admitted raw source")
-	media, err := prepareRawMedia(parent, startup, source, plan, position)
+	// Initial opening and Parked Room Resume keep their original limit.
+	preparation, stop := context.WithTimeout(startup, 2*time.Second)
+	defer stop()
+	media, err := prepareRawMedia(parent, preparation, source, plan, position)
 	if err != nil {
 		_ = source.Close()
 	} else {
@@ -456,7 +459,10 @@ func openRawMedia(parent, startup context.Context, plan rawVideoPlan, position *
 
 // The peer owns the admitted descriptor. Replacing a decoder never replaces
 // the file or closes the descriptor used by the next decoder.
-func prepareRawMedia(parent, startup context.Context, source *os.File, plan rawVideoPlan, position *rawRecovery) (*rawMedia, error) {
+func prepareRawMedia(parent, preparation context.Context, source *os.File, plan rawVideoPlan, position *rawRecovery) (*rawMedia, error) {
+	if preparation.Err() != nil {
+		return nil, invalidRaw
+	}
 	ctx, cancel := context.WithCancel(parent)
 	video, audio := make(chan frame, 1), make(chan frame, 1)
 	media := &rawMedia{cancel: cancel, done: make(chan struct{}), ctx: ctx, video: rawLane{frames: video}, audio: rawLane{frames: audio},
@@ -499,8 +505,6 @@ func prepareRawMedia(parent, startup context.Context, source *os.File, plan rawV
 		}
 	}()
 	go func() { wg.Wait(); close(media.done) }()
-	preparation, stop := context.WithTimeout(startup, 2*time.Second)
-	defer stop()
 	for i, lane := range []<-chan frame{video, audio, audio, video} {
 		select {
 		case f, ok := <-lane:

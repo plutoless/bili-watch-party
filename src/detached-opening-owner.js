@@ -340,7 +340,9 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
     const current = () => !revoked && !terminal && acceptedRelease !== undefined && transportLive() && canControl?.() === true;
     if (!current() || !permit) return unknown('inactive-publisher');
     const started = sample().ns;
-    const cutoff = started + 3_000_000_000n;
+    // Seek needs up to six seconds to stage media before decoder cutover and acknowledgement.
+    const timeoutMs = op === 'seek' ? 8_000 : 3_000;
+    const cutoff = started + BigInt(timeoutMs) * 1_000_000n;
     const accepts = response => {
       if (response.permitId !== permit.permitId || response.op !== op) return false;
       if (response.event === 'control-refused') return true;
@@ -364,7 +366,7 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
     };
     return exchange({
       op, generation, permitId: permit.permitId, expiryNs: String(cutoff), ...target,
-    }, accepts, () => current() && sample().ns < cutoff, 3_000, undefined, commit);
+    }, accepts, () => current() && sample().ns < cutoff, timeoutMs, undefined, commit);
   }
 
   return {

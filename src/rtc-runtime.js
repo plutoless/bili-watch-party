@@ -23,6 +23,7 @@ const verifiedTailManifests = new Set([
   'c6dd4e4d82a1a60157f8c7931c8d99612436fd4f49dbb2551541ae13ab7fadd3',
   '745e2d6483385a91a0341fcb5c70de8ce618ac3e445ddf50f7c6bc66fcd283d3',
   'a9d6b160a14dc8214d24782a9c2aa79a19174486d40713b0a041d145f415c38c',
+  '491a84af6ea66680030db3f12fadca36ba4b285f89c353dca673c1d5f60f21ca',
 ]);
 const largeOpeningManifest = '8caf10ff59d5653e18ac449add7973cca2317c23e188d08b9f54c85884004117';
 const direct25FpsManifests = new Set([

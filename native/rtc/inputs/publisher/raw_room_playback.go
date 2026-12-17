@@ -210,8 +210,9 @@ func (p *peer) playRawRoom(at uint64, origin int64) {
 						target = &rawRecovery{PTS: requested, Sample: *cmd.Sample}
 					}
 					expiry, _ := strconv.ParseUint(cmd.ExpiryNS, 10, 64)
-					ctx, cancel := context.WithTimeout(r.ctx, time.Duration(min(expiry-now, uint64(3*time.Second))))
+					ctx, cancel := context.WithTimeout(r.ctx, seekPreparationBudget(expiry-now))
 					replacement, err := r.prepare(r.ctx, ctx, r.source.source, r.plan, target)
+					applied = err == nil && preparationCurrent(ctx)
 					cancel()
 					if err != nil && err != invalidRaw {
 						preparationClosed = false
@@ -224,7 +225,6 @@ func (p *peer) playRawRoom(at uint64, origin int64) {
 						return
 					}
 					prepared = replacement
-					applied = err == nil
 				}
 			}
 		}
@@ -380,4 +380,18 @@ func (p *peer) closeRoomReplies() {
 	if pipe, ok := p.control.(io.Closer); ok {
 		_ = pipe.Close()
 	}
+}
+
+// A busy runtime can deliver a decoder result before the timer callback.
+func preparationCurrent(ctx context.Context) bool {
+	deadline, ok := ctx.Deadline()
+	return ok && ctx.Err() == nil && time.Now().Before(deadline)
+}
+
+// Keep a second for closing a decoder even if the command waited in the queue.
+// The owner also leaves a second for delivery of a normal eight-second Seek.
+func seekPreparationBudget(remainingNS uint64) time.Duration {
+	const limit = 6 * time.Second
+	const cleanup = time.Second
+	return time.Duration(min(remainingNS, uint64(limit+cleanup))) - cleanup
 }
