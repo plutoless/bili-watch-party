@@ -101,10 +101,13 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
         reply.permitId !== permit?.permitId || reply.cursorId !== cursor.id ||
         !Number.isSafeInteger(reply.pts) || reply.pts < 0) return;
     const at = clockReceipt(reply.atNs);
+    if (reply.atNs !== undefined && (at === undefined || at < cursor.at || !receiptTimeIsCurrent(at))) return;
     if (reply.outcome === 'finished') {
-      if (!cleanDrain(reply) || at === undefined || at < cursor.at || !receiptTimeIsCurrent(at)) return;
+      if (!cleanDrain(reply) || at === undefined) return;
     } else if (reply.outcome !== 'failed' || !['decoder', 'pacer-or-sender', 'seek'].includes(reply.reason)) return;
-    terminal = reply;
+    // A failed publisher may have lost its clock. It can report the stop,
+    // but that report cannot advance the last acknowledged source position.
+    terminal = at === undefined ? { ...reply, pts: undefined } : reply;
     bufferedFinish = exited;
     publishTerminal();
   }
