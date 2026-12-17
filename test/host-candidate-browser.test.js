@@ -69,12 +69,12 @@ test('host candidate keeps the public split HTTPS homepage and Room handoff in d
     await indexPage.goto(webOrigin + '/index.html');
     await indexPage.waitForFunction(() => document.querySelector('.companions img')?.naturalWidth > 0);
     assert.equal(await indexPage.evaluate(() => document.getAnimations().length), 0);
-    await indexPage.getByLabel('粘贴 B 站视频链接').focus();
     await indexPage.keyboard.press('Tab');
-    assert.ok(await indexPage.getByRole('button', { name: '新建观影' }).evaluate(el => el === document.activeElement));
+    assert.ok(await indexPage.getByLabel('粘贴 B 站视频链接').evaluate(el => el === document.activeElement && el.matches(':focus-visible')));
     for (const participant of [page, indexPage]) {
       await participant.getByLabel('粘贴 B 站视频链接').fill(source);
-      await participant.getByRole('button', { name: '新建观影' }).click();
+      if (participant === indexPage) await participant.keyboard.press('Enter');
+      else await participant.getByRole('button', { name: '新建观影' }).click();
       await participant.locator('#room-role').filter({ hasText: '房主' }).waitFor();
       await participant.locator('#status[data-status="failed"]').waitFor();
       assert.equal(await participant.evaluate(() => sessionStorage.getItem('watch-party-create')), null);
