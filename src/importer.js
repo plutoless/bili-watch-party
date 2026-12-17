@@ -513,11 +513,12 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
       ...(!knownProperty(video.color_primaries) ? ['iprimaries=bt709'] : [])].join(':');
     if (correctColor) {
       // The newer scaler converts each frame using its own color properties.
-      // The Debian 5.1 release provides per-frame conversion through zscale.
+      // FFmpeg 5.1 zscale can pass through later frames after an already-BT.709
+      // opening. A different output depth forces it to inspect every frame.
       const help = await run(ffmpeg, ['-hide_banner', '-h', 'filter=scale'], { env, signal, timeout: 30_000 });
       color = help.stdout.includes('out_primaries')
         ? 'scale=out_color_matrix=bt709:out_primaries=bt709:out_transfer=bt709'
-        : 'zscale=matrix=709:primaries=709:transfer=709:range=limited';
+        : 'zscale=matrix=709:primaries=709:transfer=709:range=limited,format=yuv420p16le,format=yuv420p';
     }
     const nativeFit = `scale=${video.width}:${video.height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=${video.width}:${video.height}:(ow-iw)/2:(oh-ih)/2,setsar=1`;
     const encode = preserveGeometry ? ['-vf', (convertColor ? color + ',' : '') + nativeFit, '-fps_mode', 'passthrough', '-enc_time_base:v', video.time_base,
