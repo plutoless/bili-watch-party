@@ -9,6 +9,7 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { openRooms } from '../src/rooms.js';
 import { createImporter } from '../src/importer.js';
+import { importTailMovie } from './progressive-tail-fixtures.mjs';
 import { publicTracks, mediaCases, syntheticImport, largeOpeningMovie } from './public-bv-fixtures.mjs';
 
 test('import metadata selects the requested part cover and drops untrusted artwork', async () => {
@@ -594,4 +595,28 @@ test('ordinary separate tracks admit the source after bounded opening decode', a
   assert.ok(!commands.some(line => line.includes('-show_frames') && !line.includes('-read_intervals')), 'no unbounded frame decode');
   assert.ok(commands.some(line => line.includes('-show_frames') && line.includes('-read_intervals')), 'decode the opening');
   assert.ok(commands.some(line => line.includes('packet=') && !line.includes('-read_intervals')), 'inspect the full packet timeline');
+});
+
+test('late picture size change is independently diagnosed and repaired at opening quality', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'rtc-late-picture-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const ffmpeg = args => execFileSync('ffmpeg', ['-v', 'error', '-y', ...args], { cwd: dir });
+  for (const [name, size] of [['opening', '1280x720'], ['later', '640x360']]) {
+    ffmpeg(['-f', 'lavfi', '-i', 'testsrc2=s=' + size + ':r=24:d=1', '-c:v', 'libx264',
+      '-threads:v', '1', '-bf', '0', name + '.mp4']);
+  }
+  await writeFile(join(dir, 'list'), "file 'opening.mp4'\nfile 'later.mp4'\n");
+  ffmpeg(['-f', 'concat', '-safe', '1', '-i', 'list', '-f', 'lavfi', '-i', 'sine=r=48000:d=2',
+    '-c:v', 'copy', '-c:a', 'aac', 'retained.mp4']);
+  const original = join(dir, 'retained.mp4'), output = join(dir, 'fixed.mp4');
+  const { output: path } = await importTailMovie(dir, { movie: original, sound: 2, listedMs: 2000 }, { runtime: { nativeVideo: true } });
+  assert.ok((await readFile(original)).equals(await readFile(path)), 'late defect passes ordinary admission');
+  const importer = createImporter({ nativeVideo: true, fetch: () => assert.fail('no redownload') });
+  const signal = new AbortController().signal;
+  assert.equal(await importer.diagnoseInterruption(path, signal, 0.96), 'picture');
+  await importer.repairPlayback(path, output, 2, signal, () => {}, 'picture');
+  assert.equal(await importer.diagnoseInterruption(output, signal, 0.96), 'original');
+  assert.deepEqual(await importer.inspectDimensions(output, signal), { width: 1280, height: 720 });
+  const pcm = file => execFileSync('ffmpeg', ['-v', 'error', '-i', file, '-map', '0:a', '-f', 'hash', '-']);
+  assert.ok(pcm(output).equals(pcm(path)));
 });

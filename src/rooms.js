@@ -4,6 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { ImportError, probeLegacySource } from './importer.js';
+import { resumeDeadline } from './room-opening.js';
 import { openSourceCache } from './source-cache.js';
 import { createPresence } from './presence.js';
 
@@ -99,6 +100,10 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
         position REAL NOT NULL,
         stoppedAt INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS interrupted_rooms (
+        roomId TEXT PRIMARY KEY REFERENCES paired_rooms(id), plan TEXT NOT NULL, generation TEXT NOT NULL
+      );
+      UPDATE interrupted_rooms SET plan='check-retry' WHERE plan='checking';
       CREATE TABLE IF NOT EXISTS room_creations (
         requestId TEXT PRIMARY KEY,
         roomId TEXT NOT NULL UNIQUE,
@@ -151,6 +156,10 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
     ON CONFLICT(roomId) DO UPDATE SET position = excluded.position, stoppedAt = excluded.stoppedAt
   `);
   const clearParkedRoom = db.prepare('DELETE FROM parked_rooms WHERE roomId = ?');
+  const interruption = db.prepare('SELECT plan, generation FROM interrupted_rooms WHERE roomId=?');
+  const recordInterruption = db.prepare('INSERT INTO interrupted_rooms VALUES (?,?,?)');
+  const changePlan = db.prepare('UPDATE interrupted_rooms SET plan=? WHERE roomId=? AND generation=?');
+  const clearInterruption = db.prepare('DELETE FROM interrupted_rooms WHERE roomId=?');
   const saveTerminalError = db.prepare('INSERT INTO paired_room_terminal_errors VALUES (?, ?)');
   const savePairedTerminal = db.prepare(`
     INSERT INTO paired_room_terminals (roomId,outcome) VALUES (?, ?)
@@ -200,7 +209,12 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
       room.status = 'expired';
     }
     if (publishing.has(id)) room.status = 'publishing';
-    const repair = cache.repairState(id) ?? (checkingRepair.has(id) ? 'checking' : undefined);
+    const plan = interruption.get(id)?.plan;
+    let repair = cache.repairState(id) ?? (checkingRepair.has(id) ? 'checking' : undefined);
+    if (plan === 'original') repair = undefined;
+    if (plan === 'checking') repair = 'checking';
+    if (plan === 'check-retry' || plan && repair === 'failed' && plan !== 'irreparable') repair = 'retry';
+    if (plan === 'irreparable') repair = 'failed';
     if (room.status === 'ready' && repair === 'processing') room.status = progress.has(id) ? 'preparing' : 'queued';
     if (room.status === 'ready' && repair === 'failed') {
       room.status = 'failed';
@@ -209,7 +223,7 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
     const terminal = pairedTerminal.get(id);
     const playbackTerminal = terminal?.outcome;
     return {
-      ...room, ...(repair && { repair }),
+      ...room, ...(repair && { repair }), ...(plan && { recoveryPlan: plan }),
       sourceQuality: room.status !== 'expired' ? cache.qualityForRoom(id) : undefined,
       ...(room.status === 'preparing' && progress.has(id) && { processingPercent: progress.get(id) }),
       error: room.error ? new ImportError(room.error).toJSON() : null, mediaUrl: null,
@@ -280,7 +294,10 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
 
   function repairable(id) {
     const room = paired.find.get(id);
-    return room?.status === 'ready' && room.firstPlaybackUntil > now() && !pairedTerminal.get(id) && !parkedRoom.get(id);
+    const parked = parkedRoom.get(id);
+    return room?.status === 'ready' && !pairedTerminal.get(id) && (parked
+      ? interruption.get(id) && now() < resumeDeadline(parked.stoppedAt)
+      : room.firstPlaybackUntil > now());
   }
 
   async function processRepair(id) {
@@ -289,15 +306,20 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
     try {
       if (!repairable(id)) throw new Error('Expired Room repair');
       const room = paired.find.get(id);
-      const budget = Math.min(30 * 60_000, Math.max(0, room.firstPlaybackUntil - now()));
+      const recovery = interruption.get(id);
+      const deadline = recovery ? resumeDeadline(parkedRoom.get(id).stoppedAt) : room.firstPlaybackUntil;
+      const budget = Math.min(30 * 60_000, Math.max(0, deadline - now()));
       const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(budget)]);
       const path = await cache.repairInput(id, signal);
       if (!path) throw new Error('Retained repair input unavailable');
       workDir = await mkdtemp(join(paired.workRoot, 'repair-'));
       const output = join(workDir, 'candidate.mp4');
-      const duration = await importVideo.repairTiming(path, output, room.duration, signal, ({ processingPercent }) => {
+      const update = ({ processingPercent }) => {
         if (!signal.aborted && cache.repairState(id) === 'processing') reportProcessing(id, processingPercent);
-      }, () => repairable(id));
+      };
+      const duration = recovery
+        ? await importVideo.repairPlayback(path, output, room.duration, signal, update, recovery.plan)
+        : await importVideo.repairTiming(path, output, room.duration, signal, update, () => repairable(id));
       if (!repairable(id)) throw new Error('Expired Room repair');
       const entry = await cache.install(room, output, duration, signal, false, id);
       transaction(db, () => {
@@ -305,13 +327,41 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
         cache.completeRepair(id, entry);
         paired.setStatus.run('ready', null, duration, id);
       });
-    } catch {
+    } catch (error) {
+      const recovery = interruption.get(id);
+      if (recovery && repairable(id)) {
+        if (error.code === 'needs-480p' && recovery.plan === 'picture') {
+          changePlan.run('480p', id, recovery.generation);
+          cache.reofferRepair(id);
+        } else if (error instanceof ImportError && !error.retryable) {
+          changePlan.run('irreparable', id, recovery.generation);
+        }
+      }
       cache.failRepair(id);
     } finally {
       progress.delete(id);
       if (workDir) await rm(workDir, { recursive: true, force: true });
       void cleanSources();
     }
+  }
+
+  function checkInterruption(id, generation) {
+    const job = async () => {
+      const live = () => repairable(id) && interruption.get(id)?.generation === generation;
+      try {
+        const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(Math.max(1,
+          Math.min(30 * 60_000, resumeDeadline(parkedRoom.get(id).stoppedAt) - now())))]);
+        const path = await cache.repairInput(id, signal);
+        if (!path) throw new Error('Retained source unavailable');
+        const plan = await importVideo.diagnoseInterruption(path, signal, parkedRoom.get(id).position);
+        signal.throwIfAborted();
+        if (live()) changePlan.run(plan, id, generation);
+      } catch {
+        if (live()) changePlan.run('check-retry', id, generation);
+      }
+    };
+    const pending = job().finally(() => checkingRepair.delete(id));
+    checkingRepair.set(id, pending);
   }
 
   function reportJobError() {
@@ -357,8 +407,31 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
       checkingRepair.set(id, job);
       return job;
     },
-    startRepair(id) {
-      if (!repairable(id) || !cache.claimRepair(id)) return false;
+    interruptPlayback(id, path, position, stoppedAt, decoderFailure) {
+      const generation = randomUUID();
+      const diagnose = decoderFailure && typeof importVideo.diagnoseInterruption === 'function';
+      transaction(db, () => {
+        saveParkedRoom.run(id, position, stoppedAt);
+        cache.viewingEnded(id, stoppedAt);
+        cache.resetRepair(id);
+        recordInterruption.run(id, diagnose ? 'checking' : 'original', generation);
+        if (diagnose) cache.offerRepair(id, path);
+      });
+      if (diagnose) checkInterruption(id, generation);
+    },
+    startRepair(id, downgrade = false) {
+      if (!repairable(id)) return false;
+      const recovery = interruption.get(id);
+      if (recovery) {
+        if (recovery.plan === 'check-retry' && !downgrade) {
+          if (checkingRepair.has(id)) return false;
+          changePlan.run('checking', id, recovery.generation);
+          checkInterruption(id, recovery.generation);
+          return true;
+        }
+        if (!['audio','picture','480p'].includes(recovery.plan) || downgrade !== (recovery.plan === '480p')) return false;
+      } else if (downgrade) return false;
+      if (!cache.claimRepair(id, Boolean(recovery))) return false;
       imports = imports.then(() => processRepair(id)).catch(reportJobError);
       return true;
     },
@@ -380,6 +453,7 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
       }
       setFirstDeadline.run(null, id);
       clearParkedRoom.run(id);
+      clearInterruption.run(id);
     }),
     parkedRoom: id => parkedRoom.get(id),
     saveParkedRoom: (id, position, stoppedAt) => transaction(db, () => {
@@ -387,7 +461,10 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
       saveParkedRoom.run(id, position, stoppedAt);
       cache.viewingEnded(id, stoppedAt);
     }),
-    clearParkedRoom: id => clearParkedRoom.run(id),
+    clearParkedRoom: id => transaction(db, () => {
+      clearParkedRoom.run(id);
+      if (clearInterruption.run(id).changes) cache.resetRepair(id);
+    }),
     pairedSource(id, attempt) {
       const eligible = room => room?.status === 'ready' && room.attempt === attempt && !room.playbackTerminal;
       const room = getPaired(id);

@@ -179,7 +179,7 @@ function openingMedia(retireExactly, controls) {
 }
 
 async function setupOpening(t, {
-  retireExactly, supportsDuration, controls, privateStore, repairTiming, canRepairTiming = async () => true, media = openingMedia(retireExactly, controls),
+  retireExactly, supportsDuration, controls, privateStore, diagnoseInterruption, repairPlayback, repairTiming, canRepairTiming = async () => true, media = openingMedia(retireExactly, controls),
 } = {}) {
   let time = 1000;
   const deadlines = new Map();
@@ -206,7 +206,7 @@ async function setupOpening(t, {
     await Promise.race([finishImport.promise, setTimeout(30_000, undefined, { signal, ref: false })]);
     await writeFile(output, 'private synthetic source');
     return 30;
-  }, { repairTiming, canRepairTiming }), { rtcMedia, privateStore, now: () => time, scheduleRoomDeadline });
+  }, { diagnoseInterruption, repairPlayback, repairTiming, canRepairTiming }), { rtcMedia, privateStore, now: () => time, scheduleRoomDeadline });
   const [, room] = await app.create();
   const host = roleToken(room.managementLink);
   const guest = roleToken(room.viewingLink);
@@ -616,10 +616,10 @@ test('RTC reentry replaces either receiver on the same publication and fences ob
   assert.equal(pub.retirements, 0);
 });
 
-async function releaseControlledRoom(t, { enabled = true, retireExactly, privateStore } = {}) {
+async function releaseControlledRoom(t, { enabled = true, retireExactly, privateStore, ...options } = {}) {
   const operations = [];
   const completions = new Map();
-  const r = await setupOpening(t, { retireExactly, privateStore, controls: enabled ? publication => {
+  const r = await setupOpening(t, { ...options, retireExactly, privateStore, controls: enabled ? publication => {
     const completion = Promise.withResolvers();
     completions.set(publication.id, completion);
     return {
@@ -1244,8 +1244,9 @@ for (const outcome of ['finished', 'failed']) {
       seek.reply.resolve({ operation: seek.operation, outcome: 'failed' });
     }
     const state = await r.open('guest');
-    assert.equal(state.playbackTerminal, outcome);
-    assert.equal(state.playback.phase, outcome);
+    assert.equal(state.playbackTerminal, outcome === 'finished' ? outcome : undefined);
+    assert.equal(state.playback.phase, outcome === 'finished' ? outcome : 'parked');
+    if (outcome === 'failed') assert.equal(state.playback.savedPosition, 0);
     assert.equal(state.playback.receiver, undefined);
     assert.equal(r.pub.retirements, 1);
   });
@@ -1296,7 +1297,9 @@ test('RTC completion from a superseded source timeline cannot mark the Room fini
   assert.equal((await r.observe('guest')).playback.control.position, 20);
   r.completion.resolve({ publication: r.pub.id, outcome: 'finished', position: 30 });
   const state = await r.open('guest');
-  assert.equal(state.playbackTerminal, 'failed');
+  assert.equal(state.playback.phase, 'parked');
+  assert.equal(state.playback.savedPosition, 20);
+  assert.equal(state.playback.canRepair, false);
   assert.equal(state.playback.receiver, undefined);
 });
 
@@ -2070,3 +2073,111 @@ test('a new host page can qualify on explicit Resume after the previous page swi
   })).status, 200);
   assert.equal(replacement.releases, 0);
 });
+
+
+test('an interrupted Publication requires a verified repair plan, consent and fresh seats', async t => {
+  let repairs = 0;
+  const r = await releaseControlledRoom(t, {
+    async diagnoseInterruption() { return '480p'; },
+    async repairPlayback(path, output, duration, _signal, _progress, plan) {
+      assert.equal(plan, '480p');
+      assert.equal(await readFile(path, 'utf8'), 'private synthetic source');
+      if (++repairs === 1) throw new Error('temporary encoder failure');
+      await writeFile(output, 'validated room-private copy');
+      return duration;
+    },
+  });
+  r.completion.resolve({ publication: r.pub.id, outcome: 'failed', reason: 'decoder', position: 7.25 });
+  const host = await r.open('host');
+  const guest = await r.open('guest');
+  assert.equal(host.playback.savedPosition, 7.25);
+  assert.equal(host.playback.resumeUntil, r.now() + 86_400_000);
+  assert.equal(guest.playback.canRepair, false);
+  assert.equal((await r.command('guest', 'repair-480p')).status, 403);
+  assert.equal((await r.command('host', 'repair')).status, 409);
+  assert.equal((await r.command('host', 'resume')).status, 409);
+  assert.equal(repairs, 0);
+  const waitState = async state => {
+    for (let i = 0; i < 80; i++) {
+      const view = await r.observe('host');
+      if (view.repair === state) return view;
+      await setTimeout(5);
+    }
+    assert.fail('did not reach ' + state);
+  };
+  await waitState('offered');
+  assert.equal((await r.command('host', 'repair-480p')).status, 200);
+  const retry = await waitState('retry');
+  assert.equal(retry.playback.savedPosition, 7.25);
+  r.advance(3000);
+  assert.equal((await r.command('host', 'repair-480p', { revision: retry.playback.revision })).status, 200);
+  const ready = await waitState('complete');
+  assert.equal(ready.playback.resumeUntil, host.playback.resumeUntil);
+  assert.equal(ready.playback.canResume, true);
+  assert.equal(repairs, 2);
+  assert.equal((await r.command('host', 'resume', { revision: ready.playback.revision })).status, 200);
+  assert.equal(r.rtcMedia.publications.length, 1);
+  const nextGuest = await r.open('guest');
+  assert.equal((await r.command('guest', 'confirm', { revision: nextGuest.playback.revision })).status, 200);
+  await r.observe('guest');
+  assert.equal(r.rtcMedia.publications[1].request.startPosition, 7.25);
+});
+
+for (const cause of ['pacer-or-sender', 'ambiguous-decoder', 'unrecoverable', 'connection']) {
+  test('an interruption retains both links and gates repair for ' + cause, async t => {
+    let checks = 0;
+    const r = await releaseControlledRoom(t, {
+      async diagnoseInterruption() { checks++; return cause === 'unrecoverable' ? 'irreparable' : 'original'; },
+      repairPlayback() { assert.fail('no repair is authorized'); },
+    });
+    r.advance(3_000);
+    if (cause === 'connection') r.pub.request.onLoss({ code: 'rtc-connection-interrupted' });
+    else r.completion.resolve({ publication: r.pub.id, outcome: 'failed', position: 2.75,
+      reason: cause === 'pacer-or-sender' ? cause : 'decoder' });
+    const host = await r.open('host');
+    const guest = await r.open('guest');
+    assert.equal(host.playback.savedPosition, cause === 'connection' ? 0 : 2.75);
+    assert.equal(guest.playback.savedPosition, host.playback.savedPosition);
+    assert.equal(host.playback.canRepair, false);
+    assert.equal((await r.command('host', 'repair')).status, 409);
+    assert.equal(checks, Number(['ambiguous-decoder','unrecoverable'].includes(cause)));
+    await r.app.restart();
+    const restored = await r.open('host');
+    assert.equal(restored.playback.resumeUntil, host.playback.resumeUntil);
+    assert.equal(restored.playback.canResume, cause !== 'unrecoverable');
+    r.advance(86_400_000);
+    const expired = await r.open('guest');
+    assert.equal(expired.playback.phase, 'expired');
+    assert.equal((await r.command('host', 'resume')).status, 409);
+  });
+}
+
+for (const stop of ['end', 'expire']) {
+  test('a repair finishing after host ' + stop + ' cannot switch the Room source', async t => {
+    const entered = Promise.withResolvers(), finish = Promise.withResolvers();
+    const r = await releaseControlledRoom(t, {
+      async diagnoseInterruption() { return 'audio'; },
+      async repairPlayback(_path, output, duration) {
+        entered.resolve();
+        await finish.promise;
+        await writeFile(output, 'late candidate');
+        return duration;
+      },
+    });
+    r.completion.resolve({ publication: r.pub.id, outcome: 'failed', position: 3, reason: 'decoder' });
+    const interrupted = await r.open('host');
+    assert.equal((await r.command('host', 'repair')).status, 200);
+    try {
+      await entered.promise;
+      if (stop === 'end') {
+        const view = await r.open('host');
+        assert.equal((await r.command('host', 'end-interruption', { revision: view.playback.revision })).status, 200);
+      } else r.advance(interrupted.playback.resumeUntil - r.now());
+    } finally { finish.resolve(); }
+    await r.app.restart();
+    const view = await r.open('guest');
+    assert.equal(view.playback.phase, stop === 'end' ? 'ended' : 'expired');
+    assert.equal(view.playback.canRepair, false);
+    assert.equal(r.imports, 1);
+  });
+}

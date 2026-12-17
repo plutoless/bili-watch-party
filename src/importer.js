@@ -500,7 +500,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     return !decoded.stderr;
   }
 
-  async function prepare({ copyVideo, video, audio, videoFile, audioFile = videoFile, output, duration, signal, update }) {
+  async function prepare({ copyVideo, preserveGeometry = false, correctAudio = false, video, audio, videoFile, audioFile = videoFile, output, duration, signal, update }) {
     // DAR includes non-square samples and FFmpeg's automatic display rotation.
     // Fit the entire image inside a square-pixel canvas, rounding chroma to even sizes.
     const fit = "scale=w='max(2,trunc(min(852,480*dar)/2)*2)':h='max(2,trunc(min(480,852/dar)/2)*2)'";
@@ -508,10 +508,12 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     const color = ['colorspace=all=bt709', ...(!knownProperty(video.color_space) ? ['ispace=bt709'] : []),
       ...(!knownProperty(video.color_transfer) ? ['itrc=bt709'] : []),
       ...(!knownProperty(video.color_primaries) ? ['iprimaries=bt709'] : [])].join(':');
-    const encode = ['-vf', (convertColor ? color + ',' : '') + fit + ',setsar=1,pad=852:480:(ow-iw)/2:(oh-ih)/2,fps=30:start_time=0',
+    const nativeFit = `scale=${video.width}:${video.height}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad=${video.width}:${video.height}:(ow-iw)/2:(oh-ih)/2,setsar=1`;
+    const encode = preserveGeometry ? ['-vf', nativeFit, '-fps_mode', 'passthrough', '-enc_time_base:v', video.time_base,
+      '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-threads:v', '2', '-preset', 'veryfast', '-crf', '18', '-bf', '0'] : ['-vf', (convertColor ? color + ',' : '') + fit + ',setsar=1,pad=852:480:(ow-iw)/2:(oh-ih)/2,fps=30:start_time=0',
       '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-threads:v', '2', '-preset', 'veryfast', '-crf', '23', '-bf', '0',
       ...(convertColor ? ['-x264-params', 'colorprim=bt709:transfer=bt709:colormatrix=bt709'] : [])];
-    const audioArgs = audio.codec_name === 'aac' && audio.start_pts === 0 ? ['-c:a', 'copy'] :
+    const audioArgs = !correctAudio && audio.codec_name === 'aac' && audio.start_pts === 0 ? ['-c:a', 'copy'] :
       ['-af', 'aresample=48000:async=1:first_pts=0', '-c:a', 'aac'];
     const encoding = spawn(ffmpeg, ['-nostdin', '-v', 'error', '-xerror', '-copyts',
       ...(update ? ['-progress', 'pipe:1', '-nostats'] : []), '-filter_threads', '1',
@@ -541,6 +543,83 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     });
     if ((await stat(output)).size >= outputLimit) throw new ImportError('limit');
     return await probePreparedSource(output, duration, signal, { ffprobe, env });
+  }
+
+  async function decodedFrames(path, selector, fields, signal) {
+    const { stdout, stderr } = await run(ffprobe, ['-v', 'error', '-threads', '1', ...input(path),
+      '-select_streams', selector, '-show_frames', '-show_entries', 'frame=' + fields + ':frame_side_data=',
+      '-of', 'compact=p=0:nk=0'], { env, signal, timeout: 300_000, maxBuffer: 48 * 1024 * 1024 });
+    if (stderr) {
+      // Only affirmative bitstream damage is a permanent refusal. I/O,
+      // resource exhaustion and process failures can be retried manually.
+      if (/Invalid NAL unit|corrupt decoded frame|error while decoding|partial file|Invalid data found/i.test(stderr)) {
+        throw new ImportError('format');
+      }
+      throw new ImportError('processing');
+    }
+    return stdout.split('\n').filter(row => row.includes('pts_time=')).map(row =>
+      Object.fromEntries(row.split('|').filter(field => field.includes('=')).map(field => field.split('='))));
+  }
+
+  async function diagnoseInterruption(path, signal, position) {
+    const tracks = await streams(path, signal);
+    const video = tracks.find(track => track.codec_type === 'video');
+    const audio = tracks.find(track => track.codec_type === 'audio');
+    if (tracks.length !== 2 || !video || !audio) return 'irreparable';
+    // The terminal cursor is the last submitted source time. Decoder read-ahead
+    // may observe the next picture or PCM block just before it would play.
+    const atStop = time => time >= position - 0.1 && time <= position + 0.5;
+    try {
+      const pictures = await decodedFrames(path, 'v:0', 'pts_time,width,height,pix_fmt,sample_aspect_ratio', signal);
+      if (!pictures.length || video.nb_frames && pictures.length !== Number(video.nb_frames)) return 'irreparable';
+      const first = pictures[0];
+      if (pictures.some(frame => atStop(Number(frame.pts_time)) && (frame.width !== first.width ||
+          frame.height !== first.height || frame.pix_fmt !== first.pix_fmt || frame.sample_aspect_ratio !== first.sample_aspect_ratio))) {
+        return nativeGeometry(video.width, video.height) ? 'picture' : '480p';
+      }
+      const sound = await decodedFrames(path, 'a:0', 'pts_time,nb_samples', signal);
+      if (!sound.length) return 'irreparable';
+      let samples = 0;
+      for (const frame of sound) {
+        const expected = samples / Number(audio.sample_rate);
+        if ((atStop(expected) || atStop(Number(frame.pts_time))) && Math.abs(Number(frame.pts_time) - expected) > 0.0025) return 'audio';
+        samples += Number(frame.nb_samples);
+      }
+      return 'original';
+    } catch (error) {
+      if (error.code === 'format') return 'irreparable';
+      throw error;
+    }
+  }
+
+  async function repairPlayback(path, output, duration, signal, update, plan) {
+    const tracks = await streams(path, signal);
+    const video = tracks.find(track => track.codec_type === 'video');
+    const audio = tracks.find(track => track.codec_type === 'audio');
+    if (!video || !audio || !['audio','picture','480p'].includes(plan)) throw new ImportError('format');
+    const seconds = await prepare({ copyVideo: plan === 'audio', correctAudio: plan === 'audio',
+      preserveGeometry: plan === 'picture', video, audio, videoFile: path, output, duration, signal, update });
+    const corrected = await streams(output, signal);
+    const picture = corrected.find(track => track.codec_type === 'video');
+    const sound = corrected.find(track => track.codec_type === 'audio');
+    if (corrected.length !== 2 || !picture || !sound || sound.start_pts !== 0 ||
+        Math.abs(Number(sound.duration) - Number(audio.duration)) > 0.1 ||
+        Math.abs(Number(picture.duration) - Number(video.duration)) > 0.1 ||
+        Math.abs(seconds - duration) > 0.1) throw new ImportError('format');
+    if (!await directVideo(picture, output, signal)) {
+      if (plan === 'picture' && Math.min(video.width, video.height) > 480) {
+        throw Object.assign(new Error('Native quality candidate exceeds the publisher profile'), { code: 'needs-480p' });
+      }
+      throw new ImportError('format');
+    }
+    const frames = await decodedFrames(output, 'a:0', 'pts_time,nb_samples', signal);
+    let samples = 0;
+    for (const frame of frames) {
+      if (Math.abs(Number(frame.pts_time) - samples / Number(sound.sample_rate)) > 0.0025) throw new ImportError('format');
+      samples += Number(frame.nb_samples);
+    }
+    if (Math.abs(samples / Number(sound.sample_rate) - Number(sound.duration)) > 0.05) throw new ImportError('format');
+    return seconds;
   }
 
   async function repairTracks(path, signal) {
@@ -882,7 +961,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     const { width, height } = await inspectDimensions(path, signal);
     return Math.min(width, height);
   }
-  return Object.assign(importVideo, { prepareCached, canRepairTiming, repairTiming, inspectDimensions, supportsAudioTail, supports25Fps, nativeVideo,
+  return Object.assign(importVideo, { prepareCached, diagnoseInterruption, repairPlayback, canRepairTiming, repairTiming, inspectDimensions, supportsAudioTail, supports25Fps, nativeVideo,
     largeOpening: nativeVideo && openingVideoLimit > legacyOpeningVideoBytes,
     inspectShortEdge: nativeVideo ? inspectShortEdge : undefined });
 }

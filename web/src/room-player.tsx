@@ -33,17 +33,17 @@ function Seek({ view, onAction }: { view: Active; onAction: Action }) {
   </>;
 }
 
-function ExitRoom({ view, onAction }: { view: Active; onAction: Action }) {
+export function ExitRoom({ view, onAction }: { view: Active; onAction: Action }) {
   const dialog = useRef<HTMLDialogElement>(null);
   return <>
     <Button aria-haspopup="dialog" onClick={() => dialog.current?.showModal()}>离场</Button>
     <dialog ref={dialog} className="sheet" aria-labelledby="leave-heading">
       <h2 id="leave-heading">{view.role === 'host' ? '要结束这场吗？' : '先离开座位？'}</h2>
-      <p>仅离开会保留房间。两人都离开后，房间将保存进度。</p>
-      {view.role === 'host' && view.actions.end && <>
+      <p>{view.interrupted ? '仅离开会保留房间和原有的续播期限。' : '仅离开会保留房间。两人都离开后，房间将保存进度。'}</p>
+      {view.role === 'host' && (view.actions.end || view.actions['end-interruption']) && <>
         <p>结束房间会停止两人的播放，原来的链接将失效。</p>
-        <Button className="danger" disabled={view.actions.end !== 'enabled'} onClick={() => {
-          dialog.current?.close(); onAction('end');
+        <Button className="danger" disabled={(view.actions.end ?? view.actions['end-interruption']) !== 'enabled'} onClick={() => {
+          dialog.current?.close(); onAction(view.actions.end ? 'end' : 'end-interruption');
         }}>结束房间</Button>
       </>}
       <a className="outline" href="/">仅离开房间</a>
