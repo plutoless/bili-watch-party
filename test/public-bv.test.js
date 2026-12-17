@@ -583,7 +583,7 @@ test('ordinary separate tracks admit the source after bounded opening decode', a
     wrappers[tool] = join(dir, tool);
     await writeFile(wrappers[tool], '#!/bin/sh\necho "$@" >> "$COMMAND_LOG"\nexec ' + tool + ' "$@"\n', { mode: 0o700 });
   }
-  const { importer } = publicTracks(dir, ['hd', '1280x720', '30'], 3, true, true, {
+  const { importer } = publicTracks(dir, ['reordered-rounded', '1280x720', '30'], 3, true, true, {
     ...wrappers, env: { ...process.env, COMMAND_LOG: log },
   });
   const output = join(dir, 'ready.mp4');

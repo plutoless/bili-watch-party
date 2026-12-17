@@ -298,9 +298,22 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     }
     if (pts.length < 2 || track.nb_frames && Number(track.nb_frames) !== pts.length) return false;
     if (!picture) return end === track.duration_ts;
-    if (!pictureCoverage(dts, pts, track.duration_ts)) return false;
     const [num, den] = track.time_base.split('/').map(Number);
+    const exact = pictureCoverage(dts, pts, track.duration_ts);
     pts.sort((a, b) => a - b);
+    if (!exact) {
+      // A reordered regular grid can round the same display interval in two
+      // directions (e.g. 533 or 534 ticks). Prove every point on both clocks,
+      // including the last sample end; the nominal frame rate is not evidence.
+      const period = track.duration_ts / pts.length;
+      const onGrid = (stamps, origin, end) => stamps.every((stamp, i) => {
+        const width = (stamps[i + 1] ?? end) - stamp;
+        return Math.abs(stamp - origin - i * period) <= 1 &&
+          width >= Math.floor(period) && width <= Math.ceil(period);
+      });
+      if (num / den > 0.001 || pts[0] !== 0 || period < 2 || dts[0] >= 0 ||
+          !onGrid(pts, 0, track.duration_ts) || !onGrid(dts, dts[0], dts[0] + track.duration_ts)) return false;
+    }
     return num > 0 && den > 0 && pts.every((stamp, i) => i < 31 || (stamp - pts[i - 31]) * num >= den);
   }
 
