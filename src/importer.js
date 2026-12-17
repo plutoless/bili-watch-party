@@ -282,17 +282,35 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
 
   // Read compressed packets across the entire selected track. A successful
   // packet walk provides timeline/extent evidence, not a full decode.
-  async function packetTimeline(path, track, signal) {
+  async function packetTracks(path, signal, selector) {
+    try {
+      const { stdout, stderr } = await run(ffprobe, ['-v', 'error', ...input(path),
+        ...(selector == null ? [] : ['-select_streams', String(selector)]),
+        '-show_entries', 'packet=stream_index,pts,dts,duration,size,flags', '-of', 'csv=p=0'],
+      { env, signal, timeout: 120_000, maxBuffer: 48 * 1024 * 1024 });
+      const tracks = new Map();
+      if (stderr) return tracks;
+      for (const row of stdout.trim().split('\n')) {
+        if (!row) continue;
+        const [index, ...fields] = row.split(',');
+        if (!tracks.has(index)) tracks.set(index, []);
+        tracks.get(index).push(fields);
+      }
+      return tracks;
+    } catch (error) {
+      signal.throwIfAborted();
+      if (error.code === 'ENOENT') throw error;
+      return new Map();
+    }
+  }
+
+  function packetTimeline(track, tracks) {
     const picture = track.codec_type === 'video';
-    const { stdout, stderr } = await run(ffprobe, ['-v', 'error', ...input(path), '-select_streams', String(track.index),
-      '-show_entries', 'packet=pts,dts,duration,size,flags', '-of', 'csv=p=0'],
-    { env, signal, timeout: 120_000, maxBuffer: 32 * 1024 * 1024 });
-    if (stderr || track.start_pts !== 0 || !(track.duration_ts > 0)) return false;
+    const packets = tracks.get(String(track.index));
+    if (!packets || track.start_pts !== 0 || !(track.duration_ts > 0)) return false;
     const pts = [], dts = [];
     let end;
-    for (const row of stdout.trim().split('\n')) {
-      if (!row) continue; // Skip Samples side data may be followed by a blank line.
-      const [p, d, length, size, flags] = row.split(',');
+    for (const [p, d, length, size, flags] of packets) {
       const stamp = Number(p), clock = Number(d), ticks = Number(length);
       if (!Number.isSafeInteger(stamp) || !Number.isSafeInteger(clock) || !(Number(size) > 0) ||
           !flags || flags.includes('C')) return false;
@@ -325,11 +343,11 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     return num > 0 && den > 0 && pts.every((stamp, i) => i < 31 || (stamp - pts[i - 31]) * num >= den);
   }
 
-  async function ordinaryAudio(path, audio, video, signal) {
+  async function ordinaryAudio(path, audio, video, signal, packets) {
     if (audio.codec_name !== 'aac' || audio.start_pts !== 0 ||
         Math.abs(Number(audio.duration) - Number(video.duration)) > 0.1) return false;
     try {
-      if (!await packetTimeline(path, audio, signal)) return false;
+      if (!packetTimeline(audio, packets ?? await packetTracks(path, signal, audio.index))) return false;
       const { stdout, stderr } = await run(ffprobe, ['-v', 'error', '-threads', '1', ...input(path),
         '-select_streams', 'a:0', '-read_intervals', '%+#8', '-show_frames',
         '-show_entries', 'frame=pts,nb_samples,channels', '-of', 'json'], { env, signal, timeout: 30_000 });
@@ -342,7 +360,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     }
   }
 
-  async function directVideo(video, path, signal, fast = false) {
+  async function directVideo(video, path, signal, fast = false, packets) {
     if (video.codec_name !== importProfile.videoCodec || video.pix_fmt !== 'yuv420p' ||
         !(video.width > 0 && video.height > 0) || video.start_pts !== 0 ||
         videoMismatch(video, importProfile)) return false;
@@ -354,7 +372,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
       const expected = Number(video.nb_frames);
       if (!(num > 0 && den > 0)) return false;
       try {
-        const bounded = fast && await packetTimeline(path, video, signal);
+        const bounded = fast && packetTimeline(video, packets ?? await packetTracks(path, signal, video.index));
         const { stdout, stderr } = await run(ffprobe, ['-v', 'error', '-threads', '1', ...input(path),
           ...(bounded ? ['-read_intervals', '%+#12'] : []), '-select_streams', 'v:0', '-show_frames', '-show_entries',
           'frame=pts,width,height,pix_fmt,sample_aspect_ratio,color_space,color_range,color_transfer,color_primaries:frame_side_data=',
@@ -683,8 +701,9 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
           }
           update({ status: 'preparing' });
           const shortEdge = Math.min(video[0].width, video[0].height);
-          const ordinary = tracks.length === 2 && await ordinaryAudio(movie, audio[0], video[0], signal);
-          const copy = (!cachedSD || shortEdge >= 720) && await directVideo(video[0], movie, signal, ordinary);
+          const packets = tracks.length === 2 ? await packetTracks(movie, signal) : new Map();
+          const ordinary = packetTimeline(video[0], packets) && await ordinaryAudio(movie, audio[0], video[0], signal, packets);
+          const copy = (!cachedSD || shortEdge >= 720) && await directVideo(video[0], movie, signal, ordinary, packets);
           single = { video: video[0], audio: audio[0], copy, ordinary };
           progressiveSDOnly = shortEdge > 0 && shortEdge <= 480 &&
             Number.isInteger(data.quality) && data.quality > 0 && data.quality <= 32 &&
