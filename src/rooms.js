@@ -8,6 +8,7 @@ import { resumeDeadline } from './room-opening.js';
 import { openSourceCache } from './source-cache.js';
 import { createPresence } from './presence.js';
 
+const requiresDowngrade = plan => plan === '480p' || plan === 'color-480p';
 const firstPlaybackWindowMs = 24 * 60 * 60_000;
 const roomColumns = 'id, bvid, part, title, partTitle, coverUrl, status, attempt, error, duration';
 const roomColumnsSchema = `
@@ -223,7 +224,7 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
     const terminal = pairedTerminal.get(id);
     const playbackTerminal = terminal?.outcome;
     return {
-      ...room, ...(repair && { repair }), ...(plan && { recoveryPlan: plan }),
+      ...room, ...(repair && { repair }), ...(plan && { recoveryPlan: requiresDowngrade(plan) ? '480p' : plan }),
       sourceQuality: room.status !== 'expired' ? cache.qualityForRoom(id) : undefined,
       ...(room.status === 'preparing' && progress.has(id) && { processingPercent: progress.get(id) }),
       error: room.error ? new ImportError(room.error).toJSON() : null, mediaUrl: null,
@@ -331,7 +332,7 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
       const recovery = interruption.get(id);
       if (recovery && repairable(id)) {
         if (error.code === 'needs-480p' && ['picture', 'color'].includes(recovery.plan)) {
-          changePlan.run('480p', id, recovery.generation);
+          changePlan.run(recovery.plan === 'color' ? 'color-480p' : '480p', id, recovery.generation);
           cache.reofferRepair(id);
         } else if (error instanceof ImportError && !error.retryable) {
           changePlan.run('irreparable', id, recovery.generation);
@@ -429,7 +430,8 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
           checkInterruption(id, recovery.generation);
           return true;
         }
-        if (!['audio', 'picture', 'color', '480p'].includes(recovery.plan) || downgrade !== (recovery.plan === '480p')) return false;
+        if (requiresDowngrade(recovery.plan) !== downgrade ||
+            !downgrade && !['audio', 'picture', 'color'].includes(recovery.plan)) return false;
       } else if (downgrade) return false;
       if (!cache.claimRepair(id, Boolean(recovery))) return false;
       imports = imports.then(() => processRepair(id)).catch(reportJobError);

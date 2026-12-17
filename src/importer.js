@@ -619,9 +619,11 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     const tracks = await streams(path, signal);
     const video = tracks.find(track => track.codec_type === 'video');
     const audio = tracks.find(track => track.codec_type === 'audio');
-    if (!video || !audio || !['audio', 'picture', 'color', '480p'].includes(plan)) throw new ImportError('format');
+    if (!video || !audio || !['audio', 'picture', 'color', '480p', 'color-480p'].includes(plan)) throw new ImportError('format');
     const seconds = await prepare({ copyVideo: plan === 'audio', correctAudio: plan === 'audio',
-      preserveGeometry: plan === 'picture' || plan === 'color', correctColor: plan === 'color' || plan === '480p' && needsColorConversion(video), video, audio, videoFile: path, output, duration, signal, update });
+      preserveGeometry: plan === 'picture' || plan === 'color',
+      correctColor: plan === 'color' || plan === 'color-480p' || plan === '480p' && needsColorConversion(video),
+      video, audio, videoFile: path, output, duration, signal, update });
     const corrected = await streams(output, signal);
     const picture = corrected.find(track => track.codec_type === 'video');
     const sound = corrected.find(track => track.codec_type === 'audio');

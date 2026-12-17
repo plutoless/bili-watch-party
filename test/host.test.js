@@ -2181,3 +2181,31 @@ for (const stop of ['end', 'expire']) {
     assert.equal(r.imports, 1);
   });
 }
+
+
+test('a declined 480p offer preserves the confirmed color defect until explicit consent', async t => {
+  const plans = [];
+  const r = await releaseControlledRoom(t, {
+    async diagnoseInterruption() { return 'color'; },
+    async repairPlayback(_path, output, duration, _signal, _progress, plan) {
+      plans.push(plan);
+      if (plan === 'color') throw Object.assign(new Error('original-quality candidate outside profile'), { code: 'needs-480p' });
+      await writeFile(output, 'normalized color at 480p');
+      return duration;
+    },
+  });
+  r.completion.resolve({ publication: r.pub.id, outcome: 'failed', position: 5, reason: 'decoder' });
+  await r.open('host');
+  assert.equal((await r.command('host', 'repair')).status, 200);
+  await t.waitFor(async () => (await r.open('host')).recoveryPlan === '480p');
+  const offer = await r.open('host');
+  assert.equal(offer.playback.savedPosition, 5);
+  assert.equal((await r.command('host', 'repair')).status, 409);
+  assert.deepEqual(plans, ['color']);
+  await r.app.restart();
+  const restored = await r.open('host');
+  assert.equal(restored.playback.resumeUntil, offer.playback.resumeUntil);
+  assert.equal((await r.command('host', 'repair-480p')).status, 200);
+  await r.app.status(r.host, r.room.id, 'ready');
+  assert.deepEqual(plans, ['color', 'color-480p']);
+});

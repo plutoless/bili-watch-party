@@ -602,7 +602,8 @@ for (const defect of ['picture', 'color']) test('late ' + defect + ' change is i
   t.after(() => rm(dir, { recursive: true, force: true }));
   const ffmpeg = args => execFileSync('ffmpeg', ['-v', 'error', '-y', ...args], { cwd: dir });
   for (const [name, size] of [['opening', '1280x720'], ['later', defect === 'picture' ? '640x360' : '1280x720']]) {
-    ffmpeg(['-f', 'lavfi', '-i', 'testsrc2=s=' + size + ':r=24:d=1', '-c:v', 'libx264',
+    const pattern = defect === 'color' ? 'color=c=0xb46845:s=' : 'testsrc2=s=';
+    ffmpeg(['-f', 'lavfi', '-i', pattern + size + ':r=24:d=1', '-c:v', 'libx264',
       '-threads:v', '1', '-bf', '0', ...(defect === 'color' ? ['-x264-params',
         'colorprim=' + (name === 'later' ? 'smpte432' : 'bt709') + ':transfer=bt709:colormatrix=bt709'] : []), name + '.mp4']);
   }
@@ -618,6 +619,19 @@ for (const defect of ['picture', 'color']) test('late ' + defect + ' change is i
   await importer.repairPlayback(path, output, 2, signal, () => {}, defect);
   assert.equal(await importer.diagnoseInterruption(output, signal, 0.96), 'original');
   assert.deepEqual(await importer.inspectDimensions(output, signal), { width: 1280, height: 720 });
+  if (defect === 'color') {
+    const sd = join(dir, 'authorized-480p.mp4');
+    await importer.repairPlayback(path, sd, 2, signal, () => {}, 'color-480p');
+    const frames = JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'v:0',
+      '-show_frames', '-show_entries', 'frame=width,height,color_primaries', '-of', 'json', sd])).frames;
+    assert.ok(frames.length >= 48 && frames.every(f => f.width === 852 && f.height === 480 && f.color_primaries === 'bt709'));
+    const rgb = (file, at) => ffmpeg(['-ss', at, '-i', file, '-frames:v', '1',
+      '-vf', 'crop=2:2:(iw-2)/2:(ih-2)/2', '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-']).subarray(0, 3);
+    const nativeLate = rgb(output, '1.5');
+    const sdLate = rgb(sd, '1.5');
+    assert.ok(nativeLate[0] - rgb(output, '0.5')[0] > 6, 'normalize the later primaries on the same color patch');
+    assert.ok(sdLate.every((channel, i) => Math.abs(channel - nativeLate[i]) <= 4), 'retain the late color transform at 480p');
+  }
   const probe = join(dir, 'busy-probe');
   await writeFile(probe, '#!/bin/sh\ncase " $* " in *" -show_frames "*) exit 75;; esac\nexec ffprobe "$@"\n', { mode: 0o700 });
   const busy = createImporter({ nativeVideo: true, ffprobe: probe });
