@@ -1289,3 +1289,33 @@ for (const action of ['hidden', 'media-pending']) {
     assert.equal(first.retired, 1);
   });
 }
+
+for (const resume of [false, true]) {
+  test((resume ? 'Resume' : 'First playback') + ' can dispatch at 9999 ms after source preparation', async t => {
+    const f = await mediaFixture(t);
+    let time = 10_000;
+    const admitted = Promise.withResolvers();
+    const room = createRoomOpening('synthetic', {
+      room: () => ({ attempt: 1, status: 'ready', duration: 686 }), source: () => admitted.promise,
+      monotonic: () => time, now: () => time, seatCurrent: (role, seat) => role === seat,
+      parkedRoom: resume ? { position: 254.016688, stoppedAt: 0 } : undefined, clearParked() {},
+      media: f.media,
+    });
+    t.after(() => room.close());
+    const command = (role, action) => {
+      const view = room.observe(role, role);
+      return room.command(role, role, { action, revision: view.revision, publication: view.publication, proof: view.receiver?.proof });
+    };
+    command('host', resume ? 'resume' : 'confirm');
+    command('guest', 'confirm');
+    f.advanceTo(time += 3000);
+    admitted.resolve(f.source);
+    await turn();
+    assert.equal(f.publications[0].cutoff, 20_000);
+    f.advanceTo(time = 19_999);
+    assert.ok(command('host', 'ready'));
+    assert.ok(command('guest', 'ready'));
+    await turn();
+    assert.equal(f.publications[0].writes, 1);
+  });
+}

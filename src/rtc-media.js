@@ -20,14 +20,14 @@ export function createRtcMedia(agora, {
 
   return {
     supportsDuration: agora.supportsDuration,
-    prepare({ roomId, attempt, revision, source, startPosition = 0, isCurrent, onLoss }) {
+    prepare({ roomId, attempt, revision, source, startPosition = 0, remainingMs = openingWindowMs, isCurrent, onLoss }) {
       const generation = randomUUID();
       const scope = Object.freeze({ roomId, attempt, generation, epoch: revision, version: 0 });
       const identity = openingSourceIdentity(source.path);
       if (!identity || source.verifiedTailIdentity && source.verifiedTailIdentity !== identity) throw new Error('The private RTC source is unavailable');
 
       const stop = new AbortController();
-      let expiresAt = clock() + openingWindowMs;
+      const expiresAt = clock() + Math.min(openingWindowMs, Math.ceil(remainingMs));
       let released = false;
       let releaseDispatched = false;
       let cancelDeadline;
@@ -63,10 +63,7 @@ export function createRtcMedia(agora, {
           return authorityReason(seatCurrent, sample);
         },
         startupWindow() {
-          // Profile preparation and native startup have separate bounded work.
           if (!current()) throw new Error('Retired RTC preparation');
-          expiresAt = clock() + openingWindowMs;
-          armWindow();
           return expiresAt;
         },
       });
