@@ -184,6 +184,8 @@ type rawMedia struct {
 	source               *os.File
 }
 
+var rawDecoderPath = "/usr/bin/ffmpeg"
+
 func rawDecoder(ctx context.Context, source *os.File, seekPTS int64, args ...string) *exec.Cmd {
 	input := []string{"-nostdin", "-hide_banner", "-nostats", "-xerror", "-threads", "1",
 		"-filter_threads", "1", "-copyts", "-protocol_whitelist", "file", "-noautorotate",
@@ -195,7 +197,7 @@ func rawDecoder(ctx context.Context, source *os.File, seekPTS int64, args ...str
 		input = append(input, "-seek_timestamp", "1", "-ss", seconds, "-noaccurate_seek")
 	}
 	input = append(input, "-i", "/proc/self/fd/3")
-	cmd := exec.CommandContext(ctx, "/usr/bin/ffmpeg", append(input, args...)...)
+	cmd := exec.CommandContext(ctx, rawDecoderPath, append(input, args...)...)
 	cmd.Env = []string{"PATH=/usr/bin:/bin", "LC_ALL=C"}
 	cmd.ExtraFiles = []*os.File{source}
 	rawDecoderLifetime(cmd)

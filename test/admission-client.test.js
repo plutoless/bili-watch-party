@@ -367,6 +367,16 @@ test('paired opening keeps the local permission action through a replacement pub
   const report = JSON.parse(guest.client.requests[4].options.body);
   assert.equal(report.action, 'gesture-ready');
   assert.equal(report.publication, replacement.playback.publication);
+  // The grant expired on the server while the live gesture report was in flight.
+  await guest.client.reply(4, { ...guest.room, playbackConflict: true, playback: {
+    phase: 'waiting', revision: guest.revision, seats: guest.seats, permissionSeats: ['guest'],
+    permissionPublication: replacement.playback.publication,
+  } }, 409);
+  await guest.client.tick();
+  const reconnect = JSON.parse(guest.client.requests[5].options.body);
+  assert.equal(reconnect.action, 'allow');
+  assert.equal(reconnect.publication, replacement.playback.publication);
+
 });
 
 test('paused RTC rejoin authorizes locally and keeps the receiver through Play', async () => {
@@ -831,7 +841,7 @@ test('a playback permission prompt waits for a reconnecting receiver before allo
   assert.equal(page.view.actions.allow, 'enabled');
   live = false;
   interrupt();
-  assert.equal(page.view.actions.allow, 'disabled');
+  assert.equal(page.view.actions.allow, undefined);
   page.act('allow');
   assert.equal(detaches, 0);
   live = true;
@@ -859,4 +869,21 @@ test('the peer sees who must allow playback and a retired receiver can request r
     }
     page.dispose();
   }
+});
+
+test('suspending an opening page holds participation and returning issues a newer visibility report', async () => {
+  const page = roomPage();
+  const room = { id: 'synthetic', role: 'guest', status: 'ready', attempt: 1, binding: randomUUID(),
+    presence: { host: true, guest: true }, playback: { phase: 'preparing', revision: randomUUID(),
+      seats: { host: 'confirmed', guest: 'confirmed' } } };
+  await page.reply(0, room);
+  page.pageEvent('pagehide');
+  assert.equal(page.requests[1]?.options.keepalive, true);
+  const hidden = JSON.parse(page.requests[1].options.body);
+  assert.equal(hidden.action, 'hidden');
+  page.pageEvent('pageshow');
+  const visible = JSON.parse(page.requests[2].options.body);
+  assert.equal(visible.action, 'visible');
+  assert.ok(visible.sequence > hidden.sequence);
+  page.dispose();
 });

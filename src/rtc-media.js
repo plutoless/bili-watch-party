@@ -21,13 +21,13 @@ export function createRtcMedia(agora, {
   return {
     supportsDuration: agora.supportsDuration,
     prepare({ roomId, attempt, revision, source, startPosition = 0, remainingMs = openingWindowMs, isCurrent, onLoss, onStage }) {
+      const expiresAt = clock() + Math.min(openingWindowMs, Math.ceil(remainingMs));
       const generation = randomUUID();
       const scope = Object.freeze({ roomId, attempt, generation, epoch: revision, version: 0 });
       const identity = openingSourceIdentity(source.path);
       if (!identity || source.verifiedTailIdentity && source.verifiedTailIdentity !== identity) throw new Error('The private RTC source is unavailable');
 
       const stop = new AbortController();
-      const expiresAt = clock() + Math.min(openingWindowMs, Math.ceil(remainingMs));
       let released = false;
       let releaseDispatched = false;
       let cancelDeadline;

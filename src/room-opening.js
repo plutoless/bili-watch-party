@@ -198,7 +198,10 @@ export function createRoomOpening(id, {
       endPreparation();
       return terminate('failed');
     }
-    if (released() && controls(opening)) return terminate('failed');
+    if (released() && controls(opening)) {
+      error = playbackError(reason);
+      return terminate('failed');
+    }
     if (timeout && Object.keys(permission).length) {
       endPreparation();
       retireOpening();
@@ -596,13 +599,14 @@ export function createRoomOpening(id, {
         if (action === 'permission-pending') {
           permission[role] = publication;
           receiver.permissionSequence = sequence;
-        }
+        } else delete permission[role];
         receiver.sequence = sequence;
         receiver.ready = false;
-        receiver.pending = true;
         if (phase === 'releasing') {
-          if (permission[role]) endPreparation();
-          retireOpening();
+          if (permission[role]) {
+            endPreparation();
+            retireOpening();
+          } else publicationFailed(active);
         }
         return true;
       }
@@ -611,7 +615,6 @@ export function createRoomOpening(id, {
       if (phase === 'releasing') return receiver.ready;
       delete permission[role];
       receiver.sequence = sequence;
-      receiver.pending = false;
       receiver.ready = true;
       if (bothCurrent() && roles.every(role => active.receivers[role]?.ready)) release(active);
       return true;

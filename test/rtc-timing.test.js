@@ -303,6 +303,7 @@ async function mediaFixture(t, renewable = false) {
 
 async function receivingRoom(t, resume = false, seats = { host: 'host-seat', guest: 'guest-seat' }) {
   const fixture = await mediaFixture(t);
+  fixture.source.duration = 686;
   const room = createRoomOpening('synthetic-room', {
     media: fixture.media, room: () => ({ attempt: 1, status: 'ready', duration: 686 }),
     monotonic: fixture.now, now: fixture.now, saveTerminal() {}, clearParked() {},
@@ -1312,12 +1313,17 @@ for (const action of ['hidden', 'media-pending']) {
     assert.equal(first.writes, 0);
     assert.equal(r.report('guest', guest, 'ready'), false);
     assert.equal(first.retired, 1);
+    if (action === 'media-pending') {
+      for (const role of ['host', 'guest']) assert.ok(r.observe(role).error);
+      assert.equal(r.publications.length, 1);
+    }
   });
 }
 
 for (const resume of [false, true]) {
   test((resume ? 'Resume' : 'First playback') + ' can dispatch at 9999 ms after source preparation', async t => {
     const f = await mediaFixture(t);
+    f.source.duration = 686;
     let time = 10_000;
     const admitted = Promise.withResolvers();
     const room = createRoomOpening('synthetic', {
@@ -1364,3 +1370,18 @@ for (const resume of [false, true]) {
     assert.equal(r.publications.length, 1);
   });
 }
+
+test('losing tracks withdraws the permission wait before the original deadline', async t => {
+  const r = await receivingRoom(t);
+  const guest = r.observe('guest');
+  r.advanceTo(18_000);
+  assert.ok(r.report('guest', guest, 'permission-pending'));
+  r.advanceTo(18_200);
+  assert.ok(r.report('guest', guest, 'media-pending'));
+  assert.deepEqual(r.observe('host').permissionSeats, []);
+  r.advanceTo(20_000);
+  r.fireDeadline();
+  await turn();
+  assert.equal(r.observe('host').error.code, 'opening-timeout');
+  assert.equal(r.publications.length, 1);
+});

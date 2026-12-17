@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { openingWindowMs } from './opening-clock.js';
 import { openingDescriptorIdentity, openingSourceIdentity } from './opening-native.js';
 
 const openingBlocks = 8;
@@ -23,7 +24,7 @@ export function inspectOpeningAudio(input, decoder) {
     '-frames:a', String(openingBlocks), '-c:a', 'pcm_s16le', '-f', 's16le', 'pipe:1',
   ], {
     stdio: ['ignore', 'pipe', 'pipe', input.sourceFd], env: { PATH: '/usr/bin:/bin', LC_ALL: 'C' },
-    timeout: 1000, killSignal: 'SIGKILL', maxBuffer: 65_536,
+    timeout: openingWindowMs, killSignal: 'SIGKILL', maxBuffer: 65_536,
   });
   if (result.error || result.status !== 0 || !sameSource()) return;
 

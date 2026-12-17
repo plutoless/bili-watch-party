@@ -97,6 +97,7 @@ function startRoom(roomPresentation) {
   let rtcState;
   let rtcSelection;
   let rtcNeedsGesture = false;
+  let clickedPermission;
   let rtcReport;
   let visibilityReport;
   let lastHidden = false;
@@ -111,7 +112,7 @@ function startRoom(roomPresentation) {
   const request = async (path, body) => readResponse(await requestHeaders(path, body, headers));
 
   function pairedTerminal(state, room) {
-    rtcState = visibilityReport = undefined;
+    rtcState = visibilityReport = clickedPermission = undefined;
     lastHidden = false;
     rtcNeedsGesture = false;
     detachRtc();
@@ -179,6 +180,7 @@ function startRoom(roomPresentation) {
     } catch (error) {
       if (rtcSelection !== selected || selected.authorizing !== attempt || selected.lost) return;
       if (error.name === 'NotAllowedError' && selected.connection.tracksPresent()) {
+        clickedPermission = undefined;
         rtcNeedsGesture = true;
         queueRtcReport(selected, 'permission-pending');
       } else rtcLost(selected);
@@ -195,11 +197,21 @@ function startRoom(roomPresentation) {
       visibilityReport = undefined;
       lastHidden = !live && Boolean(state?.hiddenSeats?.includes(room.role));
     }
-    if (!state || state.seats[room.role] === 'idle' || state.unsupportedSource) rtcNeedsGesture = false;
+    if (!state || state.seats[room.role] === 'idle' || state.error || state.unsupportedSource) rtcNeedsGesture = false;
     if (!state || state.revision !== rtcState?.revision || state.publication !== rtcState?.publication ||
         live && (!state.receiving || state.receiver && rtcSelection?.receiver.proof !== state.receiver.proof)) detachRtc();
     rtcState = state;
+    if (clickedPermission && (state?.revision !== clickedPermission.revision || live || state.error ||
+        state.publication !== clickedPermission.publication && state.permissionPublication !== clickedPermission.publication)) {
+      clickedPermission = undefined;
+    }
     if (!state) return;
+    if (clickedPermission && !state.publication && !document.hidden) {
+      // Retirement overtook the click. The same seat can request a fresh
+      // connection without reusing either receiver's old Ready proof.
+      rtcReport = clickedPermission;
+      rtcNeedsGesture = false;
+    }
 
     const { phase, receiver } = state;
     const video = roomPresentation.video;
@@ -231,6 +243,8 @@ function startRoom(roomPresentation) {
             if (rtcSelection !== selected || selected.lost) return;
             invalidateAuthorization(selected);
             if (!rtcActive(rtcState)) {
+              clickedPermission = undefined;
+              rtcNeedsGesture = false;
               queueRtcReport(selected, 'media-pending');
               if (!pendingRoomAction) void refreshRoom();
             }
@@ -480,10 +494,14 @@ function startRoom(roomPresentation) {
     });
   }
 
-  function onRoomPageHide() {
+  function onRoomPageHide(event) {
     if (suspended) return;
     suspended = true;
-    if (rtcSelection && !rtcActive(rtcState)) {
+    if (event?.persisted && rtcState && !rtcActive(rtcState) && pairedRoom && rtcState.seats[pairedRoom.role] !== 'idle') {
+      lastHidden = true;
+      visibilityReport = { action: 'hidden', revision: rtcState.revision, sequence: ++sequence };
+      void requestHeaders(roomPath + '/playback', { ...visibilityReport, binding }, headers).catch(() => {});
+    } else if (rtcSelection && !rtcActive(rtcState)) {
       rtcLost(rtcSelection);
       if (rtcReport) void fetch(apiOrigin + roomPath + '/playback', {
         method: 'POST', credentials: 'omit', keepalive: true,
@@ -500,6 +518,7 @@ function startRoom(roomPresentation) {
     if (!event.persisted || disposed) return;
     suspended = false;
     if (rtcActive(rtcState)) publishPairedRoom();
+    else if (pairedRoom) updateVisibility();
     refreshRoom(!binding);
   }
 
@@ -519,8 +538,10 @@ function startRoom(roomPresentation) {
     if (!pairedRoom || roomActions(pairedRoom)[action] !== 'enabled') return;
     switch (action) {
       case 'allow':
-        if (rtcSelection) void authorizeRtc(rtcSelection, true);
-        else if (rtcState.permissionPublication) {
+        if (rtcSelection) {
+          if (!rtcActive(rtcState)) clickedPermission = { action: 'allow', revision: rtcState.revision, publication: rtcState.publication };
+          void authorizeRtc(rtcSelection, true);
+        } else if (rtcState.permissionPublication) {
           rtcReceiver ??= createRtcReceiver();
           void rtcReceiver.prime(roomPresentation.video).catch(() => {});
           rtcNeedsGesture = false;

@@ -1499,6 +1499,17 @@ test('RTC decoded AAC overlap reaches both Room seats through profile custody', 
         }
         assert.fail('Room did not settle for ' + mode);
       };
+      async function expirePreparation() {
+        // Keep both seats occupied and drive the Room's clock through the
+        // grant even though the real decoder subprocess is still blocked.
+        r.advance(5000);
+        for (const role of ['host', 'guest']) await r.observe(role);
+        r.advance(5000);
+      }
+      if (mode === 'timeout') {
+        await settle('host', state => state.phase === 'preparing' && job !== undefined);
+        await expirePreparation();
+      }
       if (mode === 'continuous') {
         const hostView = await settle('host', state => state.phase === 'receiving');
         const guestView = await r.observe('guest');
@@ -1532,6 +1543,7 @@ test('RTC decoded AAC overlap reaches both Room seats through profile custody', 
         await settle('host', state => !state.retiring && state.failure === 'unavailable');
         assert.equal((await r.command('host', 'confirm')).status, 200);
         assert.equal(preparations, 2);
+        if (mode === 'timeout') await expirePreparation();
         await job.result.catch(() => {});
       }
     });
