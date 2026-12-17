@@ -135,7 +135,7 @@ export async function startServer({
       openings.get(id)?.refresh();
       const claim = presence.open(id, role, body);
       if (!claim) return send(res, 409, view());
-      if (claim.occupied) return send(res, 409, { occupied: true });
+      if (claim.occupied) return send(res, 409, { occupied: true, role });
       const { binding } = claim;
       opening();
       return send(res, 200, { ...view(binding), binding });

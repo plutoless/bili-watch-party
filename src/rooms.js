@@ -179,6 +179,7 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
   let imports = Promise.resolve();
 
   const progress = new Map();
+  const publishing = new Set();
   const checkingRepair = new Map();
   function reportProcessing(id, percent) {
     progress.set(id, Number.isInteger(percent) && percent > 0 && percent < 100 ? percent : undefined);
@@ -198,6 +199,7 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
       expireDue.run(time);
       room.status = 'expired';
     }
+    if (publishing.has(id)) room.status = 'publishing';
     const repair = cache.repairState(id) ?? (checkingRepair.has(id) ? 'checking' : undefined);
     if (room.status === 'ready' && repair === 'processing') room.status = progress.has(id) ? 'preparing' : 'queued';
     if (room.status === 'ready' && repair === 'failed') {
@@ -252,7 +254,11 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
             update,
           });
           signal.throwIfAborted();
-          if (duration != null) entry = await cache.install(paired.find.get(id), output, duration, signal, verifiedAudioTail);
+          if (duration != null) {
+            publishing.add(id);
+            try { entry = await cache.install(paired.find.get(id), output, duration, signal, verifiedAudioTail); }
+            finally { publishing.delete(id); }
+          }
           if (checkedAt !== undefined) cache.recordSD(room, checkedAt);
         } catch (error) {
           signal.throwIfAborted();

@@ -31,7 +31,7 @@ test('management, viewing and bare-link desktop WebKit sessions exercise the imp
     dataDir, port: 0,
     async importVideo({ output, update }) {
       update({ title: 'Synthetic film', partTitle: 'Part two',
-        coverUrl: imports === 0 ? 'https://i0.hdslb.com/bfs/archive/abcd.jpg' : undefined });
+        coverUrl: 'https://i0.hdslb.com/bfs/archive/' + (imports === 0 ? 'abcd' : 'efab') + '.jpg' });
       if (++imports === 1) {
         await firstImport.promise;
         throw new ImportError('network');
@@ -49,6 +49,10 @@ test('management, viewing and bare-link desktop WebKit sessions exercise the imp
   for (const page of [host, guest]) await page.route('https://i0.hdslb.com/**', async route => {
     assert.equal(route.request().headers().referer, undefined);
     assert.equal(route.request().headers().authorization, undefined);
+    if (route.request().url().endsWith('/efab.jpg')) {
+      return route.fulfill({ contentType: 'image/png', body: Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64') });
+    }
     if (page === host) await staleCover.promise;
     await route.abort().catch(() => {});
   });
@@ -96,7 +100,10 @@ test('management, viewing and bare-link desktop WebKit sessions exercise the imp
   await visibleText(guest, 'title', 'Synthetic film');
   await Promise.all([visibleText(host, 'presence-status', '访客在线'), visibleText(guest, 'presence-status', '房主在线')]);
 
-  assert.ok(!(await guest.locator('.cover img').evaluate(image => image.naturalWidth > 0)));
+  await guest.waitForFunction(() => {
+    const image = document.querySelector('.cover img');
+    return image?.complete && image.naturalWidth === 0;
+  });
   assert.equal(await guest.locator('.cover img.loaded').count(), 0);
   await stranger.goto(origin + '/rooms/' + firstRoom.id);
   await waitForStatus(stranger, 'unauthorized');
@@ -107,7 +114,12 @@ test('management, viewing and bare-link desktop WebKit sessions exercise the imp
   await host.locator('#retry').click();
   await Promise.all([waitForStatus(host, 'ready'), waitForStatus(guest, 'ready')]);
   staleCover.resolve();
-  for (const page of [host, guest]) assert.equal(await page.locator('.cover img').count(), 0);
+  for (const page of [host, guest]) {
+    const image = page.locator('.cover img.loaded');
+    await image.waitFor();
+    assert.equal(await image.evaluate(el => el.naturalWidth), 1);
+    assert.ok((await image.getAttribute('src')).endsWith('/efab.jpg'));
+  }
   assert.ok(host.url() === firstUrl);
   assert.equal(imports, 2);
 });

@@ -32,6 +32,7 @@ type RoomCopy = {
   processingPercent?: number;
   sourceQuality?: string;
   label: string;
+  controlLabel?: string;
   feedback: string;
   error: string;
   duration?: number;

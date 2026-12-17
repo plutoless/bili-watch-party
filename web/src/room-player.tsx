@@ -110,7 +110,7 @@ export function RoomPlayer({ view, videoRef, onAction, feedback }: {
         <ExitRoom view={view} onAction={onAction} />
       </div>
       <div className="fullscreen-feedback" role="status">
-        {feedback ?? view.feedback}
+        {view.controlLabel && <b>{view.controlLabel}　</b>}{feedback ?? view.feedback}
         {view.actions.allow && <Button disabled={view.actions.allow !== 'enabled'} onClick={() => onAction('allow')}>允许播放</Button>}
         {view.actions.renewAudience && <Button disabled={view.actions.renewAudience !== 'enabled'} onClick={() => onAction('renewAudience')}>重试本端播放授权</Button>}
         {view.role === 'host' && view.actions.renew && <Button disabled={view.actions.renew !== 'enabled'} onClick={() => onAction('renew')}>重试播放授权</Button>}
