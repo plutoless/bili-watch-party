@@ -33,6 +33,25 @@ function Seek({ view, onAction }: { view: Active; onAction: Action }) {
   </>;
 }
 
+function ExitRoom({ view, onAction }: { view: Active; onAction: Action }) {
+  const dialog = useRef<HTMLDialogElement>(null);
+  return <>
+    <Button aria-haspopup="dialog" onClick={() => dialog.current?.showModal()}>离场</Button>
+    <dialog ref={dialog} className="sheet" aria-labelledby="leave-heading">
+      <h2 id="leave-heading">{view.role === 'host' ? '要结束这场吗？' : '先离开座位？'}</h2>
+      <p>仅离开会保留房间。两人都离开后，房间将保存进度。</p>
+      {view.role === 'host' && view.actions.end && <>
+        <p>结束房间会停止两人的播放，原来的链接将失效。</p>
+        <Button className="danger" disabled={view.actions.end !== 'enabled'} onClick={() => {
+          dialog.current?.close(); onAction('end');
+        }}>结束房间</Button>
+      </>}
+      <a className="outline" href="/">仅离开房间</a>
+      <form method="dialog"><Button type="submit" autoFocus>继续观看</Button></form>
+    </dialog>
+  </>;
+}
+
 export function RoomPlayer({ view, videoRef, onAction, feedback }: {
   view?: Active; videoRef: Ref<HTMLVideoElement>; onAction: Action; feedback?: ReactNode;
 }) {
@@ -58,6 +77,10 @@ export function RoomPlayer({ view, videoRef, onAction, feedback }: {
   async function toggleFullscreen() {
     try {
       setDisplayError('');
+      if (!document.fullscreenEnabled || !stage.current?.requestFullscreen) {
+        setDisplayError('此浏览器无法全屏，可横屏继续观看。');
+        return;
+      }
       if (full) await document.exitFullscreen();
       else await stage.current?.requestFullscreen();
     } catch {
@@ -67,7 +90,7 @@ export function RoomPlayer({ view, videoRef, onAction, feedback }: {
 
   const toggle = view?.actions.play ? 'play' : 'pause';
   const showControls = !concealed || Boolean(view?.actions.allow);
-  return <div id="room-preview" className={viewing ? 'player viewing' : 'player poster'} ref={stage}
+  return <div id="room-preview" className={viewing ? 'player viewing' : 'player poster'} ref={stage} data-concealed={viewing && !showControls}
     role="region" aria-label="房间视频" hidden={!view}>
     <video id="rtc-video" ref={videoRef} hidden={!view?.hasVideo} playsInline
       disablePictureInPicture disableRemotePlayback aria-label="房间视频" />
@@ -83,13 +106,16 @@ export function RoomPlayer({ view, videoRef, onAction, feedback }: {
         {view.duration !== undefined && view.duration > 0 && view.position !== undefined &&
           <progress aria-label="播放进度" value={view.position} max={view.duration} />}
         {view.actions.seek && <Seek view={view} onAction={onAction} />}
-        {document.fullscreenEnabled && <Button onClick={() => void toggleFullscreen()}>{full ? '退出全屏' : '全屏'}</Button>}
+        <Button onClick={() => void toggleFullscreen()}>{full ? '退出全屏' : '全屏'}</Button>
+        <ExitRoom view={view} onAction={onAction} />
       </div>
-      {full && <div className="fullscreen-feedback">
+      <div className="fullscreen-feedback" role="status">
         {feedback ?? view.feedback}
         {view.actions.allow && <Button disabled={view.actions.allow !== 'enabled'} onClick={() => onAction('allow')}>允许播放</Button>}
+        {view.actions.renewAudience && <Button disabled={view.actions.renewAudience !== 'enabled'} onClick={() => onAction('renewAudience')}>重试本端播放授权</Button>}
+        {view.role === 'host' && view.actions.renew && <Button disabled={view.actions.renew !== 'enabled'} onClick={() => onAction('renew')}>重试播放授权</Button>}
         {view.error}
-      </div>}
+      </div>
       {displayError && <p className="display-error" role="alert">{displayError}</p>}
     </>}
   </div>;

@@ -958,7 +958,7 @@ else
   fi
 fi
 mkdir -p "$work/web/.vercel"
-git archive "$RELEASE_SHA" vercel.json package.json package-lock.json public scripts/build-web.js src/rtc-web.js web |
+git archive "$RELEASE_SHA" vercel.json package.json package-lock.json public scripts/build-web.js src/rtc-web.js src/cover.js web |
   tar -x -C "$work/web"
 printf '{"orgId":"%s","projectId":"%s","settings":{"framework":null,"nodeVersion":"24.x","installCommand":"npm ci --include=dev --no-audit --no-fund"}}\n' \
   "$VERCEL_ORG_ID" "$VERCEL_PROJECT_ID" >"$work/web/.vercel/project.json"

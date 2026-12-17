@@ -3,6 +3,8 @@ import { createRootRoute, createRoute, createRouter, RouterProvider } from '@tan
 import { createRoot } from 'react-dom/client';
 import { HostHome } from './host-home';
 import './tailwind.css';
+import { Companions } from './companions';
+import { WatchHeader } from './watch-header';
 
 async function appRouter() {
   const rootRoute = createRootRoute();
@@ -16,7 +18,7 @@ async function appRouter() {
   const pairingRoute = createRoute({
     getParentRoute: () => rootRoute,
     path: '/pair',
-    component: () => <section><h1>配对链接已停用</h1><p>请搭档从房间发送观看链接。</p><a href="/">返回首页</a></section>,
+    component: () => <section className="lobby"><WatchHeader /><div className="composition"><div className="intro"><h1>换张新票吧。</h1></div><Companions mood="puzzled" /><div className="panel"><p>配对链接已停用，请房主发来房间的观看链接。</p><a className="primary" href="/">返回首页</a></div></div></section>,
   });
   const roomRoute = createRoute({
     getParentRoute: () => rootRoute,

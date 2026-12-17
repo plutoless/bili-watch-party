@@ -49,19 +49,30 @@ test('the split HTTPS frontend shares and transfers Room roles in independent de
     const host = await (await browser.newContext(options)).newPage();
     const guest = await (await browser.newContext(options)).newPage();
     await host.addInitScript(() => Object.defineProperty(navigator, 'clipboard', {
-      value: { writeText: async value => { window.copied = value; } },
+      value: { writeText: async value => { if (window.denyClipboard) throw new Error(); window.copied = value; } },
     }));
     await host.goto(webOrigin);
     await host.getByLabel('粘贴 B 站视频链接').fill(source);
     await host.getByRole('button', { name: '新建观影' }).click();
     const copy = async label => {
       await host.getByRole('button', { name: label }).click();
-      return host.evaluate(() => window.copied);
+      await host.getByRole('button', { name: label === '邀请搭档' ? '复制观看链接' : '复制管理链接' }).click();
+      const link = await host.evaluate(() => window.copied);
+      await host.getByRole('button', { name: '回到房间' }).click();
+      return link;
     };
     const manager = await copy('保存管理链接');
     const viewer = await copy('邀请搭档');
     assert.ok(manager === host.url());
     assert.ok(manager !== viewer);
+    await host.evaluate(() => { window.denyClipboard = true; });
+    await host.getByRole('button', { name: '邀请搭档' }).click();
+    await host.getByRole('button', { name: '复制观看链接' }).click();
+    const manual = host.getByRole('textbox', { name: '观看链接' });
+    assert.ok(await manual.inputValue() === viewer, 'manual share contains only the Viewing link');
+    await host.getByRole('button', { name: '选中观看链接' }).click();
+    assert.ok(await manual.evaluate(el => el.selectionEnd - el.selectionStart === el.value.length));
+    await host.getByRole('button', { name: '回到房间' }).click();
     await guest.goto(viewer);
     await guest.locator('#room-role').filter({ hasText: '搭档' }).waitFor();
     assert.equal(await guest.getByRole('button', { name: '保存管理链接' }).count(), 0);

@@ -8,7 +8,7 @@ import { openSourceCache } from './source-cache.js';
 import { createPresence } from './presence.js';
 
 const firstPlaybackWindowMs = 24 * 60 * 60_000;
-const roomColumns = 'id, bvid, part, title, partTitle, status, attempt, error, duration';
+const roomColumns = 'id, bvid, part, title, partTitle, coverUrl, status, attempt, error, duration';
 const roomColumnsSchema = `
   id TEXT PRIMARY KEY,
   bvid TEXT NOT NULL,
@@ -53,7 +53,7 @@ function openImportQueue(db, dataDir) {
       WHERE id = ? AND status = 'failed' AND attempt = ?
     `),
     setStatus: db.prepare(`UPDATE paired_rooms SET status = ?, error = ?, duration = ? WHERE id = ?`),
-    setMetadata: db.prepare(`UPDATE paired_rooms SET title = ?, partTitle = ? WHERE id = ?`),
+    setMetadata: db.prepare(`UPDATE paired_rooms SET title = ?, partTitle = ?, coverUrl = ? WHERE id = ?`),
   };
 }
 
@@ -111,6 +111,9 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
 
     presence = createPresence(db, now === Date.now ? () => performance.now() : now);
     transaction(db, () => {
+      if (!db.prepare('PRAGMA table_info(paired_rooms)').all().some(column => column.name === 'coverUrl')) {
+        db.exec('ALTER TABLE paired_rooms ADD COLUMN coverUrl TEXT');
+      }
       migrateFirstPlayback(db);
       paired = openImportQueue(db, dataDir);
       cache = openSourceCache(db, paired, now, privateStore, probeLegacy, importVideo);
@@ -216,7 +219,7 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
   function markReady(id, entry) {
     transaction(db, () => {
       cache.attach(id, entry);
-      paired.setMetadata.run(entry.title, entry.partTitle, id);
+      paired.setMetadata.run(entry.title, entry.partTitle, entry.coverUrl ?? null, id);
       paired.setStatus.run('ready', null, entry.duration, id);
       setFirstDeadline.run(now() + firstPlaybackWindowMs, id);
     });
@@ -230,7 +233,7 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
     function update(metadata) {
       if (!current || signal.aborted) return;
       if (['downloading', 'preparing'].includes(metadata.status)) stage(id, metadata.status, metadata.processingPercent);
-      else setMetadata.run(metadata.title ?? null, metadata.partTitle ?? null, id);
+      else setMetadata.run(metadata.title ?? null, metadata.partTitle ?? null, metadata.coverUrl ?? null, id);
     }
     try {
       workDir = await mkdtemp(join(workRoot, 'import-'));

@@ -68,6 +68,7 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
   for (const column of ['prepared', 'prepared_25', 'prepared_native_video', 'prepared_large_opening', 'verified_audio_tail']) {
     if (!columns.includes(column)) db.exec(`ALTER TABLE private_sources ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`);
   }
+  if (!columns.includes('coverUrl')) db.exec('ALTER TABLE private_sources ADD COLUMN coverUrl TEXT');
   if (!columns.includes('shortEdge')) db.exec('ALTER TABLE private_sources ADD COLUMN shortEdge INTEGER');
   for (const column of ['width', 'height']) {
     if (!columns.includes(column)) db.exec(`ALTER TABLE private_sources ADD COLUMN ${column} INTEGER`);
@@ -82,7 +83,7 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
   if (largeOpening) profiles.push('prepared_large_opening');
   const preparedColumn = profiles.at(-1);
   const preparedValue = profiles.length > 1 ? `max(${profiles.join(',')})` : preparedColumn;
-  const sourceFields = `id,bvid,part,title,partTitle,duration,size,digest,latestEnd,destination,backup,deleting,shortEdge,width,height,repairRoomId,
+  const sourceFields = `id,bvid,part,title,partTitle,coverUrl,duration,size,digest,latestEnd,destination,backup,deleting,shortEdge,width,height,repairRoomId,
     verified_audio_tail AS verifiedAudioTail,
     CASE WHEN verified_audio_tail = 1 THEN ${supportsAudioTail ? 1 : 0} ELSE ${preparedValue} END AS prepared`;
   const markPrepared = db.prepare(`UPDATE private_sources SET ${preparedColumn} = 1 WHERE id = ?`);
@@ -90,7 +91,7 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     AND NOT EXISTS (SELECT 1 FROM source_readers WHERE roomId = room_sources.roomId)
     AND NOT EXISTS (SELECT 1 FROM room_source_repairs WHERE roomId = room_sources.roomId)`);
   const upgrades = new Map();
-  const insert = db.prepare(`INSERT INTO private_sources (id,bvid,part,title,partTitle,duration,size,digest,latestEnd,${preparedColumn},verified_audio_tail,repairRoomId) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`);
+  const insert = db.prepare(`INSERT INTO private_sources (id,bvid,part,title,partTitle,coverUrl,duration,size,digest,latestEnd,${preparedColumn},verified_audio_tail,repairRoomId) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`);
   const attach = db.prepare('INSERT INTO room_sources VALUES (?,?)');
   const forRoom = db.prepare('SELECT sourceId FROM room_sources WHERE roomId = ?');
   const repair = db.prepare('SELECT state,sourceId FROM room_source_repairs WHERE roomId=?');
@@ -146,7 +147,7 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
       LEFT JOIN parked_rooms p ON p.roomId = r.id LEFT JOIN paired_room_terminals t ON t.roomId = r.id
       WHERE r.status IN ('ready', 'expired')`).all()) {
       if (!sourceIdPattern.test(r.id) || !existsSync(mediaPath(r.id))) continue;
-      insert.run(r.id, r.bvid, r.part, r.title, r.partTitle, r.duration, null, null, r.stoppedAt ?? (r.outcome ? now() : null), 0, 0, null);
+      insert.run(r.id, r.bvid, r.part, r.title, r.partTitle, r.coverUrl ?? null, r.duration, null, null, r.stoppedAt ?? (r.outcome ? now() : null), 0, 0, null);
       attach.run(r.id, r.id);
       if (r.outcome === 'failed' || r.outcome === 'finished' || (r.status === 'ready' && !r.outcome && r.stoppedAt == null)) {
         hold.run(randomUUID(), r.id);
@@ -306,12 +307,12 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     const { size, digest } = await fingerprint(createReadStream(output), { signal });
     const quality = await inspectDimensions?.(output, signal).catch(() => undefined);
     signal.throwIfAborted();
-    insert.run(id, room.bvid, room.part, room.title, room.partTitle, duration, size, digest, room.latestEnd ?? null, verifiedAudioTail ? 0 : 1, verifiedAudioTail ? 1 : 0, repairRoomId);
+    insert.run(id, room.bvid, room.part, room.title, room.partTitle, room.coverUrl ?? null, duration, size, digest, room.latestEnd ?? null, verifiedAudioTail ? 0 : 1, verifiedAudioTail ? 1 : 0, repairRoomId);
     try { renameSync(output, mediaPath(id)); }
     catch (error) { forget.run(id); throw error; }
     if (quality) dimensions.run(quality.width, quality.height, Math.min(quality.width, quality.height), id);
     localIdentities.set(id, openingSourceIdentity(mediaPath(id)));
-    return { id, prepared: 1, verifiedAudioTail, duration, title: room.title, partTitle: room.partTitle };
+    return { id, prepared: 1, verifiedAudioTail, duration, title: room.title, partTitle: room.partTitle, coverUrl: room.coverUrl };
   }
 
   function preparedEntry(entry, signal, update) {

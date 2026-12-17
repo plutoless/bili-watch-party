@@ -30,7 +30,8 @@ test('management, viewing and bare-link desktop WebKit sessions exercise the imp
   app = await startServer({
     dataDir, port: 0,
     async importVideo({ output, update }) {
-      update({ title: 'Synthetic film', partTitle: 'Part two' });
+      update({ title: 'Synthetic film', partTitle: 'Part two',
+        coverUrl: imports === 0 ? 'https://i0.hdslb.com/bfs/archive/abcd.jpg' : undefined });
       if (++imports === 1) {
         await firstImport.promise;
         throw new ImportError('network');
@@ -43,6 +44,14 @@ test('management, viewing and bare-link desktop WebKit sessions exercise the imp
   const [host, guest, stranger] = await Promise.all(
     Array.from({ length: 3 }, async () => (await browser.newContext({ viewport: { width: 390, height: 844 } })).newPage()),
   );
+  const staleCover = Promise.withResolvers();
+  t.after(staleCover.resolve);
+  for (const page of [host, guest]) await page.route('https://i0.hdslb.com/**', async route => {
+    assert.equal(route.request().headers().referer, undefined);
+    assert.equal(route.request().headers().authorization, undefined);
+    if (page === host) await staleCover.promise;
+    await route.abort().catch(() => {});
+  });
   const origin = app.localOrigin;
   await host.goto(origin);
   await host.evaluate(url => {
@@ -87,6 +96,8 @@ test('management, viewing and bare-link desktop WebKit sessions exercise the imp
   await visibleText(guest, 'title', 'Synthetic film');
   await Promise.all([visibleText(host, 'presence-status', '访客在线'), visibleText(guest, 'presence-status', '房主在线')]);
 
+  assert.ok(!(await guest.locator('.cover img').evaluate(image => image.naturalWidth > 0)));
+  assert.equal(await guest.locator('.cover img.loaded').count(), 0);
   await stranger.goto(origin + '/rooms/' + firstRoom.id);
   await waitForStatus(stranger, 'unauthorized');
   assert.equal(await stranger.locator('#title').textContent(), '观影房间');
@@ -95,6 +106,8 @@ test('management, viewing and bare-link desktop WebKit sessions exercise the imp
   await visibleText(host, 'room-error', '重试');
   await host.locator('#retry').click();
   await Promise.all([waitForStatus(host, 'ready'), waitForStatus(guest, 'ready')]);
+  staleCover.resolve();
+  for (const page of [host, guest]) assert.equal(await page.locator('.cover img').count(), 0);
   assert.ok(host.url() === firstUrl);
   assert.equal(imports, 2);
 });

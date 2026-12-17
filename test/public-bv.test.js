@@ -11,6 +11,24 @@ import { openRooms } from '../src/rooms.js';
 import { createImporter } from '../src/importer.js';
 import { publicTracks, mediaCases, syntheticImport, largeOpeningMovie } from './public-bv-fixtures.mjs';
 
+test('import metadata selects the requested part cover and drops untrusted artwork', async () => {
+  const cover = 'https://i1.hdslb.com/bfs/archive/abcdef123456.jpg';
+  for (const [firstFrame, expected] of [[cover, cover], ['https://untrusted.invalid/image.jpg', undefined], [null, undefined]]) {
+    let metadata;
+    const importer = createImporter({ fetch: async url => {
+      assert.ok(url.pathname.endsWith('/view'));
+      return Response.json({ code: 0, data: { title: 'Two parts', rights: { pay: 1 }, pages: [
+        { page: 1, cid: 10, first_frame: 'https://i0.hdslb.com/bfs/archive/1234.jpg' },
+        { page: 2, cid: 20, part: 'Second', first_frame: firstFrame },
+      ] } });
+    } });
+    await assert.rejects(importer({ source: { bvid: 'BV1TDyazeEuY', part: 2 },
+      update: event => { metadata = event; }, signal: new AbortController().signal }), { code: 'access' });
+    assert.equal(metadata.partTitle, 'Second');
+    assert.equal(metadata.coverUrl, expected);
+  }
+});
+
 for (const row of mediaCases) {
   test('public DASH import prepares ' + row.join(' '), async t => {
     const dir = await mkdtemp(join(tmpdir(), 'bv-format-'));

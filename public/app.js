@@ -70,6 +70,40 @@ function openingLabel(room) {
   return (room.playback.error?.retryable || room.playback.failure === 'unavailable') ? '重试播放器' : room.role === 'host' ? '开始一起看' : '加入观看';
 }
 
+// Visual cues are a projection of the same authoritative snapshot as the actions.
+function openingScene(room, actions, lost) {
+  const host = room.role === 'host';
+  const other = host ? 'guest' : 'host';
+  const state = room.playback;
+  const cue = (heading, mood = 'awake', dim = false) => ({ heading, mood, dim });
+  if (room.repair === 'offered') return cue(host ? '声音来晚了。' : '等房主处理。', 'puzzled');
+  if (room.repair === 'processing') return cue('正在对齐音画。');
+  if (room.error?.code === 'media-expired') return cue('片源已过期。', 'puzzled');
+  if (room.status === 'failed') return cue(host ? room.error?.retryable ? '没下载完。' : '换部片试试。' : '等房主重试。', 'puzzled');
+  if (state?.phase === 'parking') return cue('给这幕夹个签。', 'sleep', true);
+  if (state?.error || state?.unsupportedSource || state?.failure === 'unavailable') {
+    return cue(Number.isFinite(state.savedPosition) ? '进度还在。' : host ? '没能开场。' : '暂时没连上。', 'puzzled', Number.isFinite(state.savedPosition));
+  }
+  if (state?.phase === 'parked') return cue(host ? '上次看到这。' : '座位还在。', 'sleep', true);
+  if (state?.hiddenSeats?.includes(other)) return cue(host ? '等搭档回来。' : '等房主回来。');
+  if (actions.allow || state?.permissionSeats?.includes(room.role)) return cue('点一下，开声！');
+  if (state?.permissionSeats?.includes(other)) return cue(host ? '等搭档点一下。' : '等房主点一下。');
+  if (lost || state?.reconnecting) return cue('正在重新连接。');
+  if (state?.failure === 'cancelled') return cue('先等等。');
+  if (state?.failure === 'seat-changed') return cue('重新碰个头。');
+  if (state?.phase === 'releasing') return cue('灯灭了，靠近点。', 'awake', true);
+  if (room.status === 'queued') return cue('排上队了。', 'sleep');
+  if (room.status === 'downloading') return cue('正在下载…');
+  if (room.status === 'preparing') return cue('正在处理视频。');
+  if (room.status === 'publishing') return cue('马上就好。');
+  if (state?.seats && state.seats[room.role] !== 'idle') {
+    if (state.seats[other] !== 'idle') return cue(state.phase === 'receiving' ? '准备开场…' : '碰头成功！');
+    return cue(Number.isFinite(state.savedPosition) ? '等你一起继续。' : host ? '等你入座。' : '我坐好啦！');
+  }
+  if (Number.isFinite(state?.savedPosition)) return cue('从这儿接着看。', 'awake', true);
+  return cue(host ? room.presence?.guest ? '片子准备好啦！' : '给你留个座！' : '给你留了座！');
+}
+
 function canResume(room) {
   return room.role === 'host' && room.playback?.phase === 'parked' && room.playback.canResume === true;
 }
@@ -393,6 +427,10 @@ function startRoom(roomPresentation) {
     roomPresentation.show({
       phase: viewing ? 'viewing' : parkingPhase ?? 'opening',
       role: room.role, viewingLink: room.viewingLink, title: room.title || room.bvid + ' · P' + room.part,
+      ...(!viewing && openingScene(room, actions, rtcSelection?.lost)),
+      presence: room.presence, part: room.part, coverUrl: room.coverUrl,
+      hiddenSeats: state?.hiddenSeats, permissionSeats: state?.permissionSeats,
+      processingPercent: status === 'preparing' && Number.isInteger(percent) && percent > 0 && percent < 100 ? percent : undefined,
       detail: room.partTitle, status, label: commandLabel ?? preparationLabel,
       sourceQuality: room.sourceQuality ? room.sourceQuality.width + ' × ' + room.sourceQuality.height : undefined,
       feedback: !viewing && rtcSelection?.lost ? '本端播放器连接已中断。' : roomFeedback(room),
