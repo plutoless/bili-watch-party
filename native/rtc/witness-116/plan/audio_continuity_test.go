@@ -300,3 +300,78 @@ func TestAudioContinuitySeekIntoGap(t *testing.T) {
 		t.Fatalf("error %v, want %v", err, invalidRaw)
 	}
 }
+
+// Read the test process's byte count, including the decoder pipe. This
+// measures preroll traffic without timing the runner or instrumenting playback.
+func readBytes(t *testing.T) int64 {
+	t.Helper()
+	stats, err := os.ReadFile("/proc/self/io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var n int64
+	if _, err := fmt.Sscanf(string(stats), "rchar: %d", &n); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func TestAudioContinuitySeekVideoPreroll(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "preroll.mp4")
+	ffmpegFixture(t, "-f", "lavfi", "-i", "testsrc2=s=640x480:r=25:d=2.08",
+		"-c:v", "libx264", "-threads:v", "1", "-preset", "veryfast", "-g", "100", "-bf", "3", path)
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	plan := rawVideoPlan{aspect: "1:1", endPTS: 2080000, rawSize: rawSize{640, 480}}
+	want := ffmpegFixture(t, "-threads", "1", "-i", path, "-vf", "trim=start_frame=49",
+		"-threads:v", "1", "-f", "rawvideo", "-")
+	video := make(chan frame, 52)
+	before := readBytes(t)
+	if err := readRawVideo(context.Background(), file, video, plan, 1970000, 970000); err != nil {
+		t.Fatal(err)
+	}
+	traffic := readBytes(t) - before
+	if len(video) != 3 || len(want) != 3*plan.bytes() {
+		t.Fatal("expected covering picture and two successors")
+	}
+	for i := 0; i < 3; i++ {
+		f := <-video
+		if f.pts != int64(1960000+i*40000) || !bytes.Equal(f.payload, want[i*plan.bytes():(i+1)*plan.bytes()]) {
+			t.Fatalf("picture %d differs from sequential decode at %d", i, f.pts)
+		}
+	}
+	t.Logf("read %d bytes for three pictures after seek", traffic)
+	if traffic > int64(10*plan.bytes()) {
+		t.Fatal("seek transferred the distant keyframe and intervening raw pictures")
+	}
+}
+
+func TestAudioContinuitySeekHeldPicture(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "held.mp4")
+	ffmpegFixture(t, "-f", "lavfi", "-i", "testsrc2=s=320x240:r=2:d=2.5",
+		"-c:v", "libx264", "-threads:v", "1", "-g", "20", path)
+	plan := rawVideoPlan{aspect: "1:1", endPTS: 2500000, displayEndPTS: 3000000, rawSize: rawSize{320, 240}}
+	want := ffmpegFixture(t, "-threads", "1", "-i", path, "-threads:v", "1", "-f", "rawvideo", "-")
+	for _, target := range []int64{1800000, 2300000, 2700000} {
+		file, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		video := make(chan frame, 6)
+		err = readRawVideo(context.Background(), file, video, plan, target, min(target, plan.endPTS)-1000000)
+		file.Close()
+		index := min(int(target/500000), 4)
+		if err != nil || len(video) != 5-index {
+			t.Fatalf("held picture at %d: %d frames, %v", target, len(video), err)
+		}
+		for ; index < 5; index++ {
+			f := <-video
+			if f.pts != int64(index*500000) || !bytes.Equal(f.payload, want[index*plan.bytes():(index+1)*plan.bytes()]) {
+				t.Fatalf("seek to %d lost held picture %d", target, index)
+			}
+		}
+	}
+}
