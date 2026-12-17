@@ -196,6 +196,22 @@ func TestAudioContinuitySeekWithPerceptualNoise(t *testing.T) {
 	}
 }
 
+func TestAudioContinuitySeekPastLargeOpeningPicture(t *testing.T) {
+	// The first video packet alone exhausts the normal stream probe before
+	// the AAC decoder can establish the number of samples per packet.
+	path := filepath.Join(t.TempDir(), "large-opening.mp4")
+	ffmpegFixture(t, "-f", "lavfi", "-i",
+		"color=s=1280x720:r=10:d=0.1,noise=alls=100:allf=u:all_seed=42,tpad=stop_mode=clone:stop_duration=5",
+		"-f", "lavfi", "-i", "sine=r=44100:d=5.003", "-c:v", "libx264", "-threads:v", "1",
+		"-qp", "1", "-g", "10", "-c:a", "aac", "-movflags", "+faststart", path)
+	first := ffmpegFixture(t, "-i", path, "-map", "0:v:0", "-frames:v", "1", "-c", "copy", "-f", "data", "-")
+	if len(first) <= 262144 {
+		t.Fatalf("opening packet of %d bytes must exceed the stream probe budget", len(first))
+	}
+	const start = 4 * 48000
+	checkDecodedPCM(t, path, start, indexedReference(t, path, start))
+}
+
 func TestAudioContinuityRefusals(t *testing.T) {
 	for _, start := range []int64{0, 29568000} {
 		for _, tc := range []struct {
