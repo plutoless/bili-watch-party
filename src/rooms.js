@@ -273,19 +273,21 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
     return room?.status === 'ready' && room.firstPlaybackUntil > now() && !pairedTerminal.get(id) && !parkedRoom.get(id);
   }
 
-  async function processRepair(id, signal) {
+  async function processRepair(id) {
     let workDir;
     reportProcessing(id);
     try {
       if (!repairable(id)) throw new Error('Expired Room repair');
+      const room = paired.find.get(id);
+      const budget = Math.min(30 * 60_000, Math.max(0, room.firstPlaybackUntil - now()));
+      const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(budget)]);
       const path = await cache.repairInput(id, signal);
       if (!path) throw new Error('Retained repair input unavailable');
-      const room = paired.find.get(id);
       workDir = await mkdtemp(join(paired.workRoot, 'repair-'));
       const output = join(workDir, 'candidate.mp4');
       const duration = await importVideo.repairTiming(path, output, room.duration, signal, ({ processingPercent }) => {
         if (!signal.aborted && cache.repairState(id) === 'processing') reportProcessing(id, processingPercent);
-      });
+      }, () => repairable(id));
       if (!repairable(id)) throw new Error('Expired Room repair');
       const entry = await cache.install(room, output, duration, signal, false, id);
       transaction(db, () => {
@@ -347,7 +349,7 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
     },
     startRepair(id) {
       if (!repairable(id) || !cache.claimRepair(id)) return false;
-      imports = imports.then(() => processRepair(id, AbortSignal.any([stop.signal, AbortSignal.timeout(30 * 60_000)]))).catch(reportJobError);
+      imports = imports.then(() => processRepair(id)).catch(reportJobError);
       return true;
     },
     holdSource: cache.hold,

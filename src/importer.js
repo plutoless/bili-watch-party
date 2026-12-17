@@ -436,9 +436,11 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     return Boolean(await repairTracks(path, signal));
   }
 
-  async function repairTiming(path, output, duration, signal, update) {
+  async function repairTiming(path, output, duration, signal, update, isCurrent = () => true) {
     const tracks = await repairTracks(path, signal);
     if (!tracks) throw new ImportError('format');
+    signal.throwIfAborted();
+    if (!isCurrent()) throw new ImportError('repair-unavailable');
     const seconds = await prepare({ copyVideo: true, ...tracks, videoFile: path, output, duration, signal, update });
     const corrected = await streams(output, signal);
     const picture = corrected.find(track => track.codec_type === 'video');

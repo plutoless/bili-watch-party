@@ -108,6 +108,9 @@ test('local timing repair keeps original pictures and validates the corrected ca
   const fetch = () => { downloads++; throw Error('unexpected download'); };
   const options = { nativeVideo: true, fetch };
   const signal = new AbortController().signal;
+  const expired = join(dir, 'expired.mp4');
+  await assert.rejects(createImporter(options).repairTiming(path, expired, 3, signal, () => {}, () => false));
+  await assert.rejects(readFile(expired), { code: 'ENOENT' });
   await createImporter(options).repairTiming(path, output, 3, signal, () => {});
   const starts = JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-show_streams', '-of', 'json', output])).streams;
   assert.deepEqual(starts.map(s => s.start_pts), [0, 0]);
