@@ -104,3 +104,4 @@
 @media (orientation: landscape) and (max-height: 520px) {
   .viewing:not([data-concealed=true]) #rtc-video { height: calc(100% - 50px - env(safe-area-inset-bottom)); }
 }
+.ticket strong { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }

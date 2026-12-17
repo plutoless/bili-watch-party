@@ -41,6 +41,13 @@ test('host candidate keeps the public split HTTPS homepage and Room handoff in d
     const options = { ignoreHTTPSErrors: true, viewport: { width: 1280, height: 800 } };
     const page = await browser.newPage(options);
     const indexPage = await browser.newPage(options);
+    await indexPage.emulateMedia({ reducedMotion: 'reduce' });
+    await indexPage.addInitScript(() => {
+      const getContext = HTMLCanvasElement.prototype.getContext;
+      HTMLCanvasElement.prototype.getContext = function (type, ...args) {
+        return type.includes('webgl') ? null : getContext.call(this, type, ...args);
+      };
+    });
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
 
@@ -60,6 +67,11 @@ test('host candidate keeps the public split HTTPS homepage and Room handoff in d
     assert.equal(await page.evaluate(() => fetch('/style.css').then(() => false, () => true)), true);
     await page.locator('script[type="module"][src^="/assets/"]').waitFor({ state: 'attached' });
     await indexPage.goto(webOrigin + '/index.html');
+    await indexPage.waitForFunction(() => document.querySelector('.companions img')?.naturalWidth > 0);
+    assert.equal(await indexPage.evaluate(() => document.getAnimations().length), 0);
+    await indexPage.getByLabel('粘贴 B 站视频链接').focus();
+    await indexPage.keyboard.press('Tab');
+    assert.ok(await indexPage.getByRole('button', { name: '新建观影' }).evaluate(el => el === document.activeElement));
     for (const participant of [page, indexPage]) {
       await participant.getByLabel('粘贴 B 站视频链接').fill(source);
       await participant.getByRole('button', { name: '新建观影' }).click();

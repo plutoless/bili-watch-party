@@ -30,7 +30,7 @@ test('management, viewing and bare-link desktop WebKit sessions exercise the imp
   app = await startServer({
     dataDir, port: 0,
     async importVideo({ output, update }) {
-      update({ title: 'Synthetic film', partTitle: 'Part two',
+      update({ title: 'Synthetic film · ' + '从山间观测站寄来的星空手记'.repeat(5), partTitle: 'Part two',
         coverUrl: 'https://i0.hdslb.com/bfs/archive/' + (imports === 0 ? 'abcd' : 'efab') + '.jpg' });
       if (++imports === 1) {
         await firstImport.promise;
@@ -94,10 +94,13 @@ test('management, viewing and bare-link desktop WebKit sessions exercise the imp
   await host.locator('#room-role').filter({ hasText: '房主' }).waitFor();
   const firstUrl = host.url();
   assert.ok(firstUrl === origin + firstRoom.managementLink);
+  await guest.setViewportSize({ width: 320, height: 640 });
   await guest.goto(origin + firstRoom.viewingLink);
   await Promise.all([waitForStatus(host, 'downloading'), waitForStatus(guest, 'downloading')]);
   await visibleText(host, 'title', 'Synthetic film');
   await visibleText(guest, 'title', 'Synthetic film');
+  const overflow = await guest.evaluate(() => document.documentElement.scrollWidth > innerWidth);
+  assert.equal(overflow, false, 'long film title fits the 320px viewport');
   await Promise.all([visibleText(host, 'presence-status', '访客在线'), visibleText(guest, 'presence-status', '房主在线')]);
 
   await guest.waitForFunction(() => {
