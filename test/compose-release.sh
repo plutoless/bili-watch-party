@@ -44,6 +44,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Exercise the production frontend COPY set without building the native RTC toolchain.
+{ echo 'FROM node:24-bookworm-slim AS runtime'; cat native/rtc/Dockerfile.app; } |
+  docker build --target frontend -f - "$fixture/first"
+
 export FIXTURE_DOCKER_ERROR="$fixture/docker-error"
 docker() {
   command docker "$@" 2>"$FIXTURE_DOCKER_ERROR"
