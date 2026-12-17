@@ -276,17 +276,37 @@ func rawDecoderTerminal(ctx context.Context, err error) error {
 	return err
 }
 
+var errTrimmedPicture = errors.New("covering picture precedes trim")
+
 func readRawVideo(ctx context.Context, source *os.File, output chan<- frame, plan rawVideoPlan, target, seekPTS int64) error {
-	const name = "showinfo@raw"
-	cmd := rawDecoder(ctx, source, seekPTS, "-an", "-sn", "-dn", "-map", "0:v:0",
-		"-vf", "settb=AVTB,"+name, "-c:v", "rawvideo", "-pix_fmt", "+yuv420p",
-		"-fps_mode", "passthrough", "-threads:v", "1", "-f", "rawvideo", "pipe:1")
-	return runRawDecoder(ctx, cmd, func(data, log io.Reader) error {
-		return decodeRawVideo(ctx, data, log, output, plan, target, seekPTS)
-	})
+	// Keep a short pixel window before the target. Inspect every decoded PTS
+	// before trim, even when its uncompressed picture stays inside FFmpeg.
+	var trim int64
+	if seekPTS > 0 {
+		trim = max(0, min(target, plan.endPTS)-100_000)
+	}
+	read := func(start int64) error {
+		filter := "settb=AVTB,showinfo@raw"
+		if start > 0 {
+			filter += fmt.Sprintf(",trim=start_pts=%d", start)
+		}
+		cmd := rawDecoder(ctx, source, seekPTS, "-an", "-sn", "-dn", "-map", "0:v:0",
+			"-vf", filter, "-c:v", "rawvideo", "-pix_fmt", "+yuv420p",
+			"-fps_mode", "passthrough", "-threads:v", "1", "-f", "rawvideo", "pipe:1")
+		return runRawDecoder(ctx, cmd, func(data, log io.Reader) error {
+			return decodeRawVideo(ctx, data, log, output, plan, target, seekPTS, start)
+		})
+	}
+	err := read(trim)
+	if err == errTrimmedPicture && ctx.Err() == nil {
+		// A held picture can span the whole window. No frames have been
+		// emitted yet. Recover its pixels using the original indexed read.
+		return read(0)
+	}
+	return err
 }
 
-func decodeRawVideo(ctx context.Context, data, log io.Reader, output chan<- frame, plan rawVideoPlan, target, seekPTS int64) error {
+func decodeRawVideo(ctx context.Context, data, log io.Reader, output chan<- frame, plan rawVideoPlan, target, seekPTS, trim int64) error {
 	const name = "showinfo@raw"
 	lines := bufio.NewScanner(log)
 	var parsed []string
@@ -318,6 +338,14 @@ func decodeRawVideo(ctx context.Context, data, log io.Reader, output chan<- fram
 				return invalidRaw
 			}
 			parsed = nil
+			count++
+			previous = pts
+			if pts < trim {
+				continue
+			}
+			if trim > 0 && pts > target && !started && covering.payload == nil {
+				return errTrimmedPicture
+			}
 			pixels := covering.payload
 			holding := target > 0 && pts <= target
 			if !holding || pixels == nil {
@@ -326,8 +354,6 @@ func decodeRawVideo(ctx context.Context, data, log io.Reader, output chan<- fram
 			if _, err := io.ReadFull(data, pixels); err != nil {
 				return err
 			}
-			count++
-			previous = pts
 			color.rawSize = plan.rawSize
 			current := frame{kind: 'V', pts: pts, aux: pts, payload: pixels, color: &color}
 			if holding {
@@ -356,6 +382,9 @@ func decodeRawVideo(ctx context.Context, data, log io.Reader, output chan<- fram
 	}
 	if err := lines.Err(); err != nil {
 		return err
+	}
+	if parsed == nil && count > 0 && previous < trim {
+		return errTrimmedPicture
 	}
 	if parsed == nil && !started && covering.payload != nil && target < max(plan.endPTS, plan.displayEndPTS) {
 		covering.key = true
