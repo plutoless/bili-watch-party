@@ -33,7 +33,8 @@ async function joinAudience({ sdk, binding, video, audio, mediaStream, signal, c
       connected = true;
       clearTimeout(reconnectTimer);
       reconnectTimer = undefined;
-    } else if (opening() && value === 'DISCONNECTED') {
+    } else if (opening() && (value === 'DISCONNECTED' ||
+        value === 'RECONNECTING' && reason && reason !== 'NETWORK_ERROR')) {
       cease(reason === 'NETWORK_ERROR' ? 'rtc-connection-interrupted' :
         reason === 'TOKEN_EXPIRE' ? 'rtc-credentials-expired' : undefined);
     } else if (connected && value === 'RECONNECTING' && !reconnectTimer) {

@@ -597,9 +597,10 @@ export function createRoomOpening(id, {
           sequence < (visibility[role]?.sequence ?? 0)) return false;
       if (['permission-pending', 'media-pending', 'connection-pending'].includes(action)) {
         if (active.dispatched) return false;
-        receiver.reconnecting = action === 'connection-pending';
+        if (action === 'connection-pending') receiver.reconnecting = true;
         if (action === 'permission-pending') {
           permission[role] = publication;
+          receiver.reconnecting = false;
           receiver.permissionSequence = sequence;
         } else delete permission[role];
         receiver.sequence = sequence;
@@ -608,7 +609,7 @@ export function createRoomOpening(id, {
           if (permission[role]) {
             endPreparation();
             retireOpening();
-          } else publicationFailed(active);
+          } else publicationFailed(active, action === 'connection-pending' ? { code: 'rtc-connection-interrupted' } : undefined);
         }
         return true;
       }

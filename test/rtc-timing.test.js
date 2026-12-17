@@ -1390,9 +1390,34 @@ test('both seats see an in-place receiver reconnection until fresh track readine
   const r = await receivingRoom(t);
   const guest = r.observe('guest');
   assert.ok(r.report('guest', guest, 'connection-pending'));
+  assert.ok(r.report('guest', guest, 'media-pending'));
   for (const role of ['host', 'guest']) assert.ok(r.observe(role).reconnecting);
   assert.ok(r.report('guest', guest, 'ready'));
   for (const role of ['host', 'guest']) assert.equal(r.observe(role).reconnecting, false);
   assert.equal(r.publications.length, 1);
   assert.equal(r.publications[0].writes, 0);
+});
+
+test('RTC reconnection before the Release write uses the one remaining retry', async t => {
+  const r = await receivingRoom(t);
+  const host = r.observe('host'), guest = r.observe('guest');
+  const first = r.publications[0];
+  first.beforeWrite = Promise.withResolvers();
+  assert.ok(r.report('host', host, 'ready'));
+  assert.ok(r.report('guest', guest, 'ready'));
+  await turn();
+  r.advanceTo(13_000);
+  assert.ok(r.report('guest', guest, 'connection-pending'));
+  first.beforeWrite.resolve();
+  await turn();
+  const replacement = r.observe('host');
+  assert.equal(first.writes, 0);
+  assert.equal(first.retired, 1);
+  assert.ok(replacement.reconnecting);
+  assert.equal(r.publications.length, 2);
+  assert.equal(r.publications[1].cutoff, first.cutoff);
+  assert.ok(r.report('host', replacement, 'connection-interrupted'));
+  await turn();
+  assert.ok(r.observe('host').error);
+  assert.equal(r.publications.length, 2);
 });
