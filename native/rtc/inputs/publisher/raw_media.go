@@ -142,6 +142,8 @@ const (
 	rawWindow = 8 * time.Second
 )
 
+const decoderCloseLimit = time.Second
+
 var invalidRaw = errors.New("raw opening media refused")
 var rawCloseUnconfirmed = errors.New("raw decoder closure unconfirmed")
 
@@ -518,7 +520,7 @@ func prepareRawMedia(parent, preparation context.Context, source *os.File, plan 
 			}
 		case <-preparation.Done():
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), decoderCloseLimit)
 		defer cancel()
 		if !media.close(ctx) {
 			return nil, rawCloseUnconfirmed
@@ -529,7 +531,7 @@ func prepareRawMedia(parent, preparation context.Context, source *os.File, plan 
 	if first.color == nil || !media.video.eof && (next.color == nil || *first.color != *next.color || targetPTS >= next.pts) ||
 		first.pts > targetPTS ||
 		media.staged[1].aux != audioStart || media.staged[2].aux != audioStart+nativeSamples {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), decoderCloseLimit)
 		defer cancel()
 		if !media.close(ctx) {
 			return nil, rawCloseUnconfirmed
@@ -668,7 +670,7 @@ func rawProbe(sampleAspect string) int {
 		digest(media.staged[0].payload), digest(media.staged[3].payload),
 		media.staged[1].aux, media.staged[2].aux, digest(media.staged[1].payload),
 		digest(media.staged[2].payload), media.color)
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), decoderCloseLimit)
 	defer cancel()
 	if !media.close(ctx) {
 		return 1

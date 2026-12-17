@@ -446,7 +446,7 @@ func TestAudioContinuitySeekBudget(t *testing.T) {
 				if tc.wantEvent == "controlled" {
 					receive("controlled", pts)
 				} else {
-					receive("control-refused", 0)
+					receive("control-refused", 500_000)
 				}
 				if elapsed := time.Since(start); elapsed != tc.wantElapsed {
 					t.Fatalf("seek settled after %s, want %s", elapsed, tc.wantElapsed)

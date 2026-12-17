@@ -387,6 +387,7 @@ async function fd6Room(t, { playbackReceipts = true, closeProfile = () => true, 
   await writeFile(path, 'synthetic private source');
   const transport = fd6Transport({ onRetire, exitBeforeReceipts, exactRetire });
   const { ns, domain, child } = transport;
+  let publisherTime = ns;
   const terminalStates = [];
   const parkedWrites = [];
   const parkedSaved = Promise.withResolvers();
@@ -398,7 +399,7 @@ async function fd6Room(t, { playbackReceipts = true, closeProfile = () => true, 
   const publisher = createRtcPublisher({
     root, cleanupWaitMs: 60,
     acquire: () => ({
-      sample: () => ({ domain, ns }), playbackReceipts, closeProfile, positionedOpening: true,
+      sample: () => ({ domain, ns: publisherTime }), playbackReceipts, closeProfile, positionedOpening: true,
       prepareProfile(input, records) {
         assert.equal(records[0].pts, 0);
         targets.push(input.target);
@@ -498,6 +499,7 @@ async function fd6Room(t, { playbackReceipts = true, closeProfile = () => true, 
   return {
     ...transport, release: await transport.releaseWritten.promise, publication, terminalStates, parkedWrites, parkedSaved: parkedSaved.promise, acknowledged, observe, control, targets,
     closeReader,
+    advance(ms) { time += ms; publisherTime += BigInt(ms) * 1_000_000n; },
     close: () => room.close(),
     emptyRoom() {
       time = 68_000;
@@ -570,6 +572,34 @@ test('FD6 allows a slow Seek and retains the paused cursor when the next prepara
   assert.equal(r.observe().phase, 'playing');
   assert.equal(r.observe().control.position, 12);
   assert.deepEqual(r.acknowledged, [12]);
+});
+
+test('FD6 a refused playing Seek restarts display time at the retained native cursor', async t => {
+  const r = await fd6Room(t);
+  r.advance(1_000);
+  assert.equal(r.control('seek', 25), true);
+  await turn();
+  const seek = r.wire.at(-1);
+  r.advance(6_100);
+  const retained = { event: 'control-refused', op: 'seek', playing: true, pts: 1_020_000,
+    cursorId: r.release.id, atNs: String(r.ns + 7_100_000_000n) };
+  r.send(r.row(seek, { ...retained, cursorId: seek.id, pts: seek.pts }));
+  await turn();
+  assert.equal(r.observe().control.pending, 'seek');
+  r.send(r.row(seek, retained));
+  await turn();
+  assert.equal(r.observe().phase, 'playing');
+  assert.equal(r.observe().control.failure, 'refused');
+  assert.equal(r.observe().displayPosition, 1.02);
+  r.advance(500);
+  assert.equal(r.observe('guest').displayPosition, 1.52);
+  assert.deepEqual(r.acknowledged, []);
+  r.send(r.finish(r.release.id, { atNs: String(BigInt(retained.atNs) - 1n) }));
+  await turn();
+  assert.equal(r.observe().phase, 'playing');
+  r.send(r.finish(r.release.id, { atNs: String(r.ns + 7_600_000_000n) }));
+  await turn();
+  assert.deepEqual(r.terminalStates, ['finished']);
 });
 
 test('FD6 local receive deadline wins for applied, refused and failed replies', { timeout: 5000 }, async t => {

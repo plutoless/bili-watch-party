@@ -236,7 +236,10 @@ export function createRtcPublisher({ root, acquire, cleanupWaitMs = 15_000 }) {
               if (op === 'seek') pendingSeek = { operation, id: reply.cursorId };
               return { operation, outcome: 'applied', position: reply.pts / 1_000_000, playing: reply.playing };
             }
-            if (reply.event === 'control-refused') return { operation, outcome: 'refused' };
+            if (reply.event === 'control-refused') {
+              const retained = reply.pts === undefined ? undefined : reply.pts / 1_000_000;
+              return { operation, outcome: 'refused', retained };
+            }
             if (reply.event === 'control-failed') return { operation, outcome: 'failed' };
             return { operation, outcome: 'unconfirmed' };
           },
