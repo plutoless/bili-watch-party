@@ -7,7 +7,7 @@ import test from 'node:test';
 import { chromium, webkit } from 'playwright';
 import { startServer } from '../src/server.js';
 
-// Runs in the browser. Only the bundled SDK's client factory is replaced.
+// Runs in the browser with the bundled SDK and a synthetic publisher.
 async function installPublisher({ sdkUrl, publisher }) {
   const { AgoraRTC } = await import(sdkUrl);
   const canvas = document.createElement('canvas');
@@ -34,13 +34,30 @@ async function installPublisher({ sdkUrl, publisher }) {
 
   // Hold audio until the browser has presented a video frame on the waiting screen.
   const audioGate = Promise.withResolvers();
+  const frames = {};
+  function presented() {
+    const quality = document.querySelector('#rtc-video').getVideoPlaybackQuality();
+    return quality.totalVideoFrames - quality.droppedVideoFrames;
+  }
+  // Sample both boundaries in the page. A round trip to the test runner
+  // could otherwise count a frame presented after Ready was sent.
+  const send = window.fetch.bind(window);
+  window.fetch = (url, options) => {
+    if (String(url).endsWith('/playback') && JSON.parse(options.body).action === 'ready') {
+      frames.ready ??= presented();
+    }
+    return send(url, options);
+  };
   const user = { uid: publisher, hasVideo: true, hasAudio: true };
   AgoraRTC.createClient = () => ({
     connectionState: 'CONNECTED', remoteUsers: [user],
     on() {}, off() {}, setClientRole() {}, leave() {},
     join(_app, _channel, _token, uid) { return uid; },
     async subscribe(remote, type) {
-      if (type === 'audio') await audioGate.promise;
+      if (type === 'audio') {
+        await audioGate.promise;
+        frames.audio = presented();
+      }
       const track = type === 'video' ? videoTrack : audioTrack;
       remote[type + 'Track'] = { getMediaStreamTrack: () => track, stop: () => track.stop() };
     },
@@ -58,7 +75,10 @@ async function installPublisher({ sdkUrl, publisher }) {
     }
     return element;
   };
-  return { releaseAudio: audioGate.resolve, paint, context, audioTrack, videoTrack, get audio() { return audio; } };
+  return {
+    presented, frames, releaseAudio: audioGate.resolve,
+    paint, context, audioTrack, videoTrack, get audio() { return audio; },
+  };
 }
 
 test('mounted React Room presents changing video frames and plays the selected audio track', {
@@ -89,16 +109,10 @@ test('mounted React Room presents changing video frames and plays the selected a
     scope: { roomId, attempt: 1, epoch: revision, version: 0, generation: publication },
     proof: randomUUID(), rtc: { publisher: 21, uid: 22 },
   };
-  const video = page.locator('.room-presentation #rtc-video');
   let phase = 'waiting';
-  const presented = video => {
-    const quality = video.getVideoPlaybackQuality();
-    return quality.totalVideoFrames - quality.droppedVideoFrames;
-  };
-  let framesAtReady;
   let position = 0;
   let controlRevision = randomUUID();
-  await page.route(app.localOrigin + '/api/rooms/' + roomId + '/*', async route => {
+  await page.route(app.localOrigin + '/api/rooms/' + roomId + '/*', route => {
     const body = route.request().postDataJSON();
     const { action } = body;
     if (['play', 'pause', 'seek'].includes(action)) {
@@ -109,7 +123,10 @@ test('mounted React Room presents changing video frames and plays the selected a
     }
     if (action === 'confirm') phase = 'receiving';
     if (action === 'ready') {
-      framesAtReady = await video.evaluate(presented);
+      assert.equal(body.binding, binding);
+      assert.equal(body.publication, publication);
+      assert.equal(body.revision, revision);
+      assert.equal(body.proof, receiver.proof);
       phase = 'playing';
     }
     return route.fulfill({ json: {
@@ -132,14 +149,16 @@ test('mounted React Room presents changing video frames and plays the selected a
     sdkUrl: '/assets/' + rtcChunks[0], publisher: receiver.rtc.publisher,
   });
   await start.click();
+  const video = page.locator('.room-presentation #rtc-video');
   await video.waitFor({ state: 'visible' });
   const player = await video.elementHandle();
-  await page.waitForFunction(presented, player);
+  await page.waitForFunction(source => source.presented() > 0, source);
   assert.equal(phase, 'receiving');
-  const first = await video.evaluate(presented);
   await source.evaluate(source => source.releaseAudio());
   await page.locator('#status[data-status="playing"]').waitFor();
-  assert.ok(framesAtReady > first, 'Ready requires a new presented frame after audio arrives');
+  const frames = await source.evaluate(source => source.frames);
+  assert.ok(frames.audio > 0, 'a video frame preceded audio');
+  assert.ok(frames.ready > frames.audio, 'Ready requires a new presented frame after audio arrives');
 
   // Sample the mounted player's decoded pixels, then change the source marker.
   const frame = await page.evaluateHandle(() => {
@@ -183,5 +202,5 @@ test('mounted React Room presents changing video frames and plays the selected a
   await page.getByRole('button', { name: '播放', exact: true }).click();
   await page.locator('#status[data-status="playing"]').waitFor();
   assert.equal(await page.getByRole('button', { name: '结束房间' }).count(), 0);
-  t.diagnostic(`${chrome ? 'Chrome' : 'WebKit'} ${browser.version()} presented ${first} frames before audio and ${framesAtReady} by Ready.`);
+  t.diagnostic(`${chrome ? 'Chrome' : 'WebKit'} ${browser.version()} presented frames at audio and Ready: ${frames.audio} → ${frames.ready}.`);
 });
