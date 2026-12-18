@@ -319,7 +319,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     }
   }
 
-  function packetTimeline(track, tracks) {
+  function packetTimeline(track, tracks, { decodedGaps = false } = {}) {
     const picture = track.codec_type === 'video';
     const packets = tracks.get(String(track.index));
     if (!packets || track.start_pts !== 0 || !(track.duration_ts > 0)) return false;
@@ -338,8 +338,16 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
       dts.push(clock);
     }
     if (pts.length < 2 || track.nb_frames && Number(track.nb_frames) !== pts.length) return false;
-    if (!picture) return end === track.duration_ts;
     const [num, den] = track.time_base.split('/').map(Number);
+    if (!picture) {
+      if (end === track.duration_ts) return true;
+      // FFmpeg 8 can report the millisecond MOV edit end for the stream
+      // while retaining the complete final packet. Require exact rounding
+      // and full decoded coverage. Never excuse a short packet walk.
+      if (!decodedGaps || end < track.duration_ts || !(num > 0 && den > 0)) return false;
+      const editMs = Math.round(end * num * 1000 / den);
+      return Math.round(editMs * den / (1000 * num)) === track.duration_ts;
+    }
     const exact = pictureCoverage(dts, pts, track.duration_ts);
     pts.sort((a, b) => a - b);
     if (!exact) {
@@ -612,7 +620,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     // Some decoders trim the last unit to the MOV end time.
     if (frames.some((frame, index) => index === frames.length - 1
       ? Number(frame.nb_samples) > 1024 : Number(frame.nb_samples) !== 1024) ||
-        !packetTimeline(sound, tracks) || tail < -0.0025 || tail > clock.lastDuration + 0.0025 ||
+        !packetTimeline(sound, tracks, { decodedGaps: true }) || tail < -0.0025 || tail > clock.lastDuration + 0.0025 ||
         tracks.get(String(sound.index)).filter(([pts]) => Number(pts) >= 0).length !== frames.length) {
       throw new ImportError('format');
     }
