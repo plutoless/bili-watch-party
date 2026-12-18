@@ -564,3 +564,48 @@ func TestAudioContinuityPauseInGap(t *testing.T) {
 		t.Fatalf("gap shifted: pause=%d resume=%d due=%d", pause, resume, due)
 	}
 }
+
+// Cut before conversion. A continuous resampler retains ~17 samples which
+// otherwise cross the gap and advance the next onset by its filter delay.
+func TestAudioContinuityResamplerBoundary(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "regular.m4a")
+	path := filepath.Join(t.TempDir(), "gaps.m4a")
+	ffmpegFixture(t, "-f", "lavfi", "-i", "sine=f=997:r=44100:d=6.82", "-c:a", "aac", "-aac_pns", "0", base)
+	ffmpegFixture(t, "-i", base, "-c", "copy", "-bsf:a", "setts=ts=PTS+3438*gte(N\\,2)+2700*gte(N\\,142)+3100*gte(N\\,235)", path)
+	type span struct {
+		at  int64
+		pcm []byte
+	}
+	var spans []span
+	for _, s := range []struct{ from, to, delta int64 }{{0, 1, 0}, {1, 141, 3438}, {141, 234, 6138}, {234, 1000, 9238}} {
+		filter := fmt.Sprintf("atrim=start_sample=%d:end_sample=%d,aresample=48000:osf=s16:ochl=mono", s.from*1024, s.to*1024)
+		pcm := ffmpegFixture(t, "-i", base, "-af", filter, "-f", "s16le", "-")
+		spans = append(spans, span{((s.from*1024+s.delta)*48000 + 22050) / 44100, pcm})
+	}
+	for _, start := range []int64{0, 1080, 2400, 4857, 3 * 48000, 161760, 6 * 48000} {
+		file, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch := make(chan frame, 750)
+		_, err = readRecoveryAudio(context.Background(), file, ch, start)
+		file.Close()
+		close(ch)
+		if err != nil {
+			t.Fatalf("at %d: %v", start, err)
+		}
+		for _, s := range spans {
+			for at := max(start, s.at); at < s.at+int64(len(s.pcm)/2); at += 480 {
+				want := make([]byte, 960)
+				copy(want, s.pcm[(at-s.at)*2:])
+				f := <-ch
+				if f.aux != at || !bytes.Equal(want, f.payload) {
+					t.Fatalf("start %d: expected PCM at %d, got sample %d padding %d", start, at, f.aux, f.padding)
+				}
+			}
+		}
+		if len(ch) != 0 {
+			t.Fatal("unexpected audio after end")
+		}
+	}
+}

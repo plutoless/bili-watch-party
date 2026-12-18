@@ -356,7 +356,9 @@ export function createRoomOpening(id, {
     void Promise.resolve().then(() => current() && opening.publication.release(current, dispatch)).then(receipt => {
       if (active !== opening) return;
       if (receipt === true && current()) {
-        opening.control.measuredAt = monotonic();
+        // Pictures advanced during a positioned opening inside an AAC gap.
+        // Only adjust display interpolation after the complete pair receipt.
+        opening.control.measuredAt = monotonic() - (opening.resume ? opening.publication.openingGapMs ?? 0 : 0);
         endPreparation();
         phase = 'playing';
         watchAbsence();

@@ -22,6 +22,7 @@ type nativePublisher struct {
 	calls                                  sdkCalls
 	owner                                  *preparedNativeConnection
 	opening                                command
+	openingGapUS                           int64
 	videoAccepted, audioAccepted           bool
 	inFlight, stopping, ambiguous, settled bool
 	disconnectStarted, disconnectOK        bool
@@ -74,6 +75,11 @@ func (p *peer) beginNative(cmd command, video, audio frame) (uint64, bool) {
 	if n.owner != nil && !n.owner.available() {
 		p.stopNative("connection-not-ready")
 		return 0, false
+	}
+	// A positioned release can already have played pictures while waiting
+	// for the first real PCM. Report only this authored interval.
+	if p.raw != nil && p.raw.position != nil && audio.pts > p.raw.position.PTS {
+		n.openingGapUS = audio.pts - p.raw.position.PTS
 	}
 	return now, true
 }
@@ -277,8 +283,12 @@ func (p *peer) finishNative(outcome, reason string) {
 	if outcome == "unknown" {
 		sent = "unknown"
 	}
-	p.reply(n.opening, outcome, message{"outcome": outcome, "sent": sent, "spent": p.spent, "reason": reason,
-		"videoAccepted": n.videoAccepted, "audioAccepted": n.audioAccepted})
+	fields := message{"outcome": outcome, "sent": sent, "spent": p.spent, "reason": reason,
+		"videoAccepted": n.videoAccepted, "audioAccepted": n.audioAccepted}
+	if outcome == "sent" && n.openingGapUS > 0 {
+		fields["openingGapUs"] = n.openingGapUS
+	}
+	p.reply(n.opening, outcome, fields)
 }
 
 // No Disconnect overlaps an active native call. The prepared connection

@@ -535,7 +535,7 @@ func prepareRawMedia(parent, preparation context.Context, source *os.File, plan 
 	first, next := media.staged[0], media.staged[3]
 	if first.color == nil || !media.video.eof && (next.color == nil || *first.color != *next.color || targetPTS >= next.pts) ||
 		first.pts > targetPTS ||
-		media.staged[1].aux < audioStart || media.staged[1].aux-audioStart > 100*48+1 ||
+		media.staged[1].aux < audioStart || media.staged[1].aux-audioStart > maxAudioGap ||
 		media.staged[2].aux < media.staged[1].aux+nativeSamples {
 		ctx, cancel := context.WithTimeout(context.Background(), decoderCloseLimit)
 		defer cancel()

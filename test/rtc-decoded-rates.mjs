@@ -1,6 +1,6 @@
 // Run in the final AMD64 App image as its service user with networking disabled.
 import assert from 'node:assert/strict';
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, openSync, readFileSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -287,26 +287,17 @@ async function checkProgressiveTail() {
 // Derive expected SDK blocks independently from decoded source spans.
 // Reading as PCM without async compensation leaves gaps out of the bytes.
 function gapBlocks(path, start) {
-  const seek = start > 2 ? ['-seek_timestamp', '1', '-ss', (start - 2).toFixed(6), '-noaccurate_seek'] : [];
-  const decoded = spawnSync('ffmpeg', ['-nostdin', '-copyts', ...seek, '-i', path, '-vn', '-af',
-    'aresample=48000:osf=s16:ochl=mono,asettb=1/48000,ashowinfo', '-f', 's16le', '-'], { maxBuffer: 4 * 1024 * 1024 });
-  assert.equal(decoded.status, 0);
-  const spans = [];
-  let offset = 0;
-  for (const row of decoded.stderr.toString().matchAll(/ n:\s*\d+ pts:\s*(\d+).*?nb_samples:(\d+)/g)) {
-    const at = Number(row[1]), count = Number(row[2]);
-    const prior = spans.at(-1);
-    if (prior && Math.abs(at - prior.end) < 3) prior.end += count;
-    else spans.push({ at, end: at + count, offset });
-    offset += count;
-  }
-  assert.equal(offset * 2, decoded.stdout.length);
+  // The fixture's first encoded packet is AAC priming. Split by decoded
+  // sample ordinal, before rate conversion, independently of reader metadata.
   const blocks = new Map();
-  for (const span of spans) {
-    for (let sample = Math.max(span.at, Math.round(start * 48000)); sample < span.end; sample += 480) {
+  for (const [from, to, shift] of [[0, 1, 0], [1, 141, 3438], [141, 234, 6138], [234, 1000, 9238]]) {
+    const pcm = execFileSync('ffmpeg', ['-nostdin', '-v', 'error', '-i', path, '-vn', '-af',
+      `atrim=start_sample=${from * 1024}:end_sample=${to * 1024},aresample=48000:osf=s16:ochl=mono`, '-f', 's16le', '-']);
+    const at = Math.round((from * 1024 + shift) * 48000 / 44100);
+    for (let sample = Math.max(at, Math.round(start * 48000)); sample < at + pcm.length / 2; sample += 480) {
       const block = Buffer.alloc(960);
-      const index = (span.offset + sample - span.at) * 2;
-      decoded.stdout.copy(block, 0, index, index + 2 * Math.min(480, span.end - sample));
+      const index = (sample - at) * 2;
+      pcm.copy(block, 0, index, index + 960);
       blocks.set(sample, createHash('sha256').update(block).digest('hex'));
     }
   }
@@ -344,12 +335,25 @@ async function checkAudioGaps() {
   assert.equal(saved.position, gapPosition);
   for (const row of before.filter(row => row.track === 'A')) assert.equal(row.hash, first.get(row.sample));
   await withReleasedWitness(output, duration, { roomId, startPosition: saved.position, onSource: row => after.push(row) },
-    async publication => assert.equal((await publication.controls.completion).outcome, 'finished'));
+    async publication => {
+      assert.equal(publication.openingGapMs, (Math.round(firstAfter * 1e6 / 48000) - gapPosition * 1e6) / 1000);
+      assert.equal((await publication.controls.completion).outcome, 'finished');
+    });
   const audio = after.filter(row => row.track === 'A');
   assert.equal(audio[0].sample, firstAfter);
   assert.ok(after.some(row => row.track === 'V' && row.pts > gapPosition * 1e6 && row.pts < audio[0].pts));
   assert.deepEqual(audio.map(row => [row.sample, row.hash]), [...resumed]);
-  assert.equal(after.filter(row => row.track === 'V').at(-1).pts, 7_000_000);
+  const pictures = after.filter(row => row.track === 'V');
+  assert.equal(pictures.at(-1).pts, 7_000_000);
+  const marker = execFileSync('ffmpeg', ['-v', 'error', '-ss', '3.36', '-i', movie, '-frames:v', '1',
+    '-threads:v', '1', '-pix_fmt', 'yuv420p', '-f', 'rawvideo', '-'], { maxBuffer: 2 * 1024 * 1024 });
+  assert.equal(pictures[0].pts, 3_360_000);
+  assert.equal(pictures[0].hash, createHash('sha256').update(marker).digest('hex'));
+  for (const row of after) {
+    const elapsed = Math.max(0, row.pts / 1000 - gapPosition * 1000);
+    assert.ok(Math.abs(row.sdkTimestamp - pictures[0].sdkTimestamp - elapsed) <= 1, 'SDK deadline at ' + row.pts);
+  }
+  await checkControls(output, duration, { beforePauseUs: 3_500_000, seekPosition: 6, afterSeekUs: 6_750_000 });
   console.log('AAC intervals preserved across positioned Resume through the last partial block');
 }
 

@@ -19,7 +19,7 @@ const hash = /^[0-9a-f]{64}$/;
 const bundleDirectory = '/opt/bili-rtc';
 const manifestName = 'runtime.json';
 const nativeVideoManifest = 'a2100950f9f0b365332581d31ed6518a9df853316b7896043a0052da285cb451';
-const audioGapManifest = '0dfdf48b4fc1537085021abd097f1df18bd03807ac1c8efcf743a3089bf2d958';
+const audioGapManifest = '8036fe6d5eb97d665851cfd8e6068f4182f98806c7fda8f028bdb6f9e6a749a8';
 const verifiedTailManifests = new Set([
   audioGapManifest,
   'c6dd4e4d82a1a60157f8c7931c8d99612436fd4f49dbb2551541ae13ab7fadd3',

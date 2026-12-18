@@ -31,7 +31,8 @@ static int64_t next_input_sample = AV_NOPTS_VALUE, previous_end = AV_NOPTS_VALUE
 static int short_gap(int64_t delta, int rate) {
     return (rate == 44100 || rate == 48000) && delta >= rate * 30 / 1000 && delta <= rate / 10;
 }
-static int input_eof, flushed, audio_eof;
+static int input_eof, flushed, audio_eof, span_output;
+static int64_t pcm_ordinal;
 
 static void check(int code, const char *step) {
     if (code >= 0) return;
@@ -87,8 +88,14 @@ static int emit_audio(const AVFrame *decoded) {
         if (at < 0 || at > INT64_MAX - decoded->nb_samples)
             check(AVERROR_INVALIDDATA, "invalid decoded AAC time");
         if (previous_end != AV_NOPTS_VALUE && short_gap(at - previous_end, decoder->sample_rate)) {
+            // Drain the old filter before accepting any samples from the
+            // next span. The pull-based opening relay only needs its first
+            // complete block. It never submits the later PCM to the SDK.
+            if (span_output) while (emit_audio(NULL)) {}
+            swr_close(resampler);
+            check(swr_init(resampler), "restart AAC resampler");
             next_input_sample = at;
-            next_sample = av_sat_add64(next_sample, av_rescale_q(at - previous_end, input_clock, sample_clock));
+            next_sample = AV_NOPTS_VALUE;
         }
         previous_end = at + decoded->nb_samples;
         if (next_input_sample == AV_NOPTS_VALUE) next_input_sample = at;
@@ -111,8 +118,14 @@ static int emit_audio(const AVFrame *decoded) {
     int samples = swr_convert(resampler, &pcm, capacity, input, inputs);
     check(samples, "resample AAC");
     if (samples) {
-        record('A', 0, av_rescale_q(next_sample, sample_clock, AV_TIME_BASE_Q),
-               next_sample, pcm, samples * 2);
+        if (span_output) {
+            fprintf(stderr, "PCM %" PRId64 " %" PRId64 " %d\n", pcm_ordinal++, next_sample, samples);
+            if (fwrite(pcm, 2, samples, stdout) != (size_t)samples || fflush(stdout))
+                check(AVERROR(EIO), "PCM pipe");
+        } else {
+            record('A', 0, av_rescale_q(next_sample, sample_clock, AV_TIME_BASE_Q),
+                   next_sample, pcm, samples * 2);
+        }
         next_sample += samples;
     }
     av_free(pcm);
@@ -162,16 +175,24 @@ static int next_record(void) {
     }
 }
 
-// Map the first decoded packet of an indexed AAC preroll back to its sample
-// ordinal. The MOV index includes encoder priming (often a negative first DTS).
-// Opening the inherited descriptor again keeps this lookup's cursor independent.
-static int audio_preroll_offset(const char *position, const char *sample_pts) {
-    char *end;
-    errno = 0;
-    int64_t pos = strtoll(position, &end, 10);
-    if (errno || *end || pos < 0) return 1;
-    int64_t pts = strtoll(sample_pts, &end, 10);
-    if (errno || *end || pts < 0) return 1;
+static void open_decoder(void) {
+    const AVCodec *aac = avcodec_find_decoder(AV_CODEC_ID_AAC);
+    decoder = avcodec_alloc_context3(aac);
+    if (!decoder) check(AVERROR(ENOMEM), "allocate AAC decoder");
+    check(avcodec_parameters_to_context(decoder, audio->codecpar), "copy audio parameters");
+    decoder->pkt_timebase = audio->time_base;
+    check(avcodec_open2(decoder, aac, NULL), "open AAC");
+    AVChannelLayout mono = AV_CHANNEL_LAYOUT_MONO;
+    check(swr_alloc_set_opts2(&resampler, &mono, AV_SAMPLE_FMT_S16, 48000, &decoder->ch_layout,
+          decoder->sample_fmt, decoder->sample_rate, 0, NULL), "allocate PCM resampler");
+    check(swr_init(resampler), "initialize PCM resampler");
+    packet = av_packet_alloc();
+
+    frame = av_frame_alloc();
+    if (!packet || !frame) check(AVERROR(ENOMEM), "allocate record scratch");
+}
+
+static int open_audio_index(void) {
     AVDictionary *options = NULL;
     av_dict_set(&options, "protocol_whitelist", "file", 0);
     av_dict_set(&options, "enable_drefs", "0", 0);
@@ -188,6 +209,85 @@ static int audio_preroll_offset(const char *position, const char *sample_pts) {
     check(avformat_find_stream_info(format, NULL), "read AAC frame size");
     int ai = av_find_best_stream(format, AVMEDIA_TYPE_AUDIO, -1, -1, NULL, 0);
     check(ai, "find AAC index");
+    return ai;
+}
+
+// Read only the resident MOV index to choose the audio path. Continuous
+// tracks retain the existing FFmpeg decoder and its indexed preroll.
+static int audio_spans(const char *target) {
+    char *end;
+    errno = 0;
+    int64_t start = strtoll(target, &end, 10);
+    if (errno || *end || start < 0) return 1;
+    int ai = open_audio_index();
+    audio = format->streams[ai];
+    AVCodecParameters *codec = audio->codecpar;
+    int rate = codec->sample_rate, unit = codec->frame_size;
+    if (codec->codec_id != AV_CODEC_ID_AAC || unit != 1024 || (rate != 44100 && rate != 48000)) return 3;
+    AVRational input_clock = {1, rate};
+    int entries = avformat_index_get_entries_count(audio);
+    int64_t previous = AV_NOPTS_VALUE, first = 0, seek = 0;
+    int has_gap = 0, span = -1;
+    int64_t preroll = av_rescale_q(FFMAX(start - 96000, 0), sample_clock, input_clock);
+    for (int i = 0; i < entries; i++) {
+        const AVIndexEntry *item = avformat_index_get_entry(audio, i);
+        if (!item || item->timestamp == AV_NOPTS_VALUE) return 1;
+        int64_t at = av_rescale_q(item->timestamp, audio->time_base, input_clock);
+        if (previous != AV_NOPTS_VALUE && short_gap(av_sat_sub64(at, previous), rate)) {
+            has_gap = 1;
+            span = i;
+        }
+        if (span < 0 && at >= 0) span = i;
+        // 147 AAC units at 44.1 kHz advance the output phase by an
+        // integer number of samples. Decode a previous unit for overlap.
+        if (i > 0 && span >= 0 && at > 0 && at <= preroll && (i - span) % 147 == 0) {
+            first = item->timestamp;
+            seek = avformat_index_get_entry(audio, i-1)->timestamp;
+        }
+        previous = av_sat_add64(at, unit);
+    }
+    if (!has_gap) return 3;
+    span_output = 1;
+    open_decoder();
+    decoder->err_recognition |= AV_EF_EXPLODE;
+    if (first > 0) check(av_seek_frame(format, audio->index, seek, AVSEEK_FLAG_BACKWARD), "seek AAC preroll");
+    for (;;) {
+        int result = av_read_frame(format, packet);
+        if (result != AVERROR_EOF) {
+            check(result, "read AAC packet");
+            if (packet->stream_index != audio->index) {
+                av_packet_unref(packet);
+                continue;
+            }
+            if (packet->flags & AV_PKT_FLAG_CORRUPT) return 2;
+        }
+        check(avcodec_send_packet(decoder, result == AVERROR_EOF ? NULL : packet), "decode AAC packet");
+        av_packet_unref(packet);
+        for (;;) {
+            int code = avcodec_receive_frame(decoder, frame);
+            if (code == AVERROR_EOF || code == AVERROR(EAGAIN)) break;
+            check(code, "receive AAC samples");
+            if (frame->best_effort_timestamp == AV_NOPTS_VALUE || frame->flags & AV_FRAME_FLAG_CORRUPT) return 2;
+            if (frame->best_effort_timestamp >= first) emit_audio(frame);
+            av_frame_unref(frame);
+        }
+        if (result == AVERROR_EOF) break;
+    }
+    while (emit_audio(NULL)) {}
+    return 0;
+}
+
+// Map the first decoded packet of an indexed AAC preroll back to its sample
+// ordinal. The MOV index includes encoder priming (often a negative first DTS).
+// Opening the inherited descriptor again keeps this lookup's cursor independent.
+static int audio_preroll_offset(const char *position, const char *sample_pts) {
+    char *end;
+    errno = 0;
+    int64_t pos = strtoll(position, &end, 10);
+    if (errno || *end || pos < 0) return 1;
+    int64_t pts = strtoll(sample_pts, &end, 10);
+    if (errno || *end || pts < 0) return 1;
+    int ai = open_audio_index();
     AVStream *stream = format->streams[ai];
     AVCodecParameters *codec = stream->codecpar;
     if (codec->codec_id != AV_CODEC_ID_AAC || codec->frame_size <= 0 || codec->sample_rate <= 0) return 1;
@@ -203,21 +303,9 @@ static int audio_preroll_offset(const char *position, const char *sample_pts) {
     if (!entry || entry->pos != pos) return 1;
     AVRational input_clock = {1, codec->sample_rate};
     int64_t origin = av_rescale_q(first->timestamp, stream->time_base, input_clock);
-    // The MOV index is already resident. Account for prior gaps without
-    // decoding from zero or erasing small cumulative clock errors.
-    int64_t expected = origin, previous = origin;
-    int rate = codec->sample_rate;
-    int64_t tolerance = av_rescale_q_rnd(120, sample_clock, input_clock, AV_ROUND_DOWN);
-    for (int i = 1; i <= index; i++) {
-        const AVIndexEntry *item = avformat_index_get_entry(stream, i);
-        if (!item || expected > INT64_MAX - codec->frame_size || previous > INT64_MAX - codec->frame_size) return 1;
-        int64_t at = av_rescale_q(item->timestamp, stream->time_base, input_clock);
-        int64_t step = av_sat_sub64(at, previous + codec->frame_size);
-        expected = short_gap(step, rate) ? at : expected + codec->frame_size;
-        if (at < av_sat_sub64(expected, tolerance) || at > av_sat_add64(expected, tolerance)) return 2;
-        previous = at;
-    }
-    int64_t nominal = av_rescale_q(expected, input_clock, sample_clock);
+    int64_t samples = (int64_t)index * codec->frame_size;
+    if (origin > INT64_MAX - samples) return 1;
+    int64_t nominal = av_rescale_q(origin + samples, input_clock, sample_clock);
     int64_t actual = av_rescale_q(entry->timestamp, stream->time_base, sample_clock);
     if (nominal < 0 || actual < 0) return 1;
     printf("%" PRId64 "\n", actual - nominal);
@@ -226,6 +314,8 @@ static int audio_preroll_offset(const char *position, const char *sample_pts) {
 }
 
 int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "--audio-spans"))
+        return audio_spans(argv[2]);
     if (argc == 4 && !strcmp(argv[1], "--audio-preroll-offset"))
         return audio_preroll_offset(argv[2], argv[3]);
     setvbuf(stdin, NULL, _IONBF, 0);
@@ -250,20 +340,9 @@ int main(int argc, char **argv) {
     check(avcodec_parameters_copy(annexb->par_in, video->codecpar), "copy video parameters");
     annexb->time_base_in = video->time_base;
     check(av_bsf_init(annexb), "initialize Annex B filter");
-    const AVCodec *aac = avcodec_find_decoder(AV_CODEC_ID_AAC);
-    decoder = avcodec_alloc_context3(aac);
-    if (!decoder) check(AVERROR(ENOMEM), "allocate AAC decoder");
-    check(avcodec_parameters_to_context(decoder, audio->codecpar), "copy audio parameters");
-    decoder->pkt_timebase = audio->time_base;
-    check(avcodec_open2(decoder, aac, NULL), "open AAC");
-    AVChannelLayout mono = AV_CHANNEL_LAYOUT_MONO;
-    check(swr_alloc_set_opts2(&resampler, &mono, AV_SAMPLE_FMT_S16, 48000, &decoder->ch_layout,
-          decoder->sample_fmt, decoder->sample_rate, 0, NULL), "allocate PCM resampler");
-    check(swr_init(resampler), "initialize PCM resampler");
-    packet = av_packet_alloc();
+    open_decoder();
     encoded = av_packet_alloc();
-    frame = av_frame_alloc();
-    if (!packet || !encoded || !frame) check(AVERROR(ENOMEM), "allocate record scratch");
+    if (!encoded) check(AVERROR(ENOMEM), "allocate video packet");
     int c;
     while ((c = fgetc(stdin)) == 'N' && next_record()) {}
     av_frame_free(&frame);

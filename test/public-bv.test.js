@@ -677,7 +677,7 @@ test('short forward AAC gaps retain the original 720p tracks and packet times on
     '-of', 'csv', file], { cwd: dir, encoding: 'utf8' });
   const movie = join(dir, 'movie.mp4'), signal = new AbortController().signal;
   const progressive = runtime => importTailMovie(dir, { movie, sound: 7.04, listedMs: 7040 }, { runtime });
-  make('3438*gte(N\\,2)+2700*gte(N\\,142)+3100*gte(N\\,235)');
+  make('3438*gte(N\\,2)+2700*gte(N\\,142)+3100*gte(N\\,169)');
   await assert.rejects(progressive({ nativeVideo: true }), { code: 'format' });
   const { output } = await progressive(runtime);
   const dash = join(dir, 'dash.mp4');

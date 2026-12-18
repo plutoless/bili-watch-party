@@ -28,7 +28,7 @@ export function createRtcMedia(agora, {
       if (!identity || source.verifiedTailIdentity && source.verifiedTailIdentity !== identity) throw new Error('The private RTC source is unavailable');
 
       const stop = new AbortController();
-      let released = false;
+      let released = false, openingGapMs = 0;
       let releaseDispatched = false;
       let cancelDeadline;
       function authorityReason(seatCurrent, sample) {
@@ -91,6 +91,7 @@ export function createRtcMedia(agora, {
       return {
         id: generation,
         prepared: native.prepared,
+        get openingGapMs() { return openingGapMs; },
         get renewalFailed() { return renewalFailed; },
         retryRenewal() {
           if (!renewalFailed || retiring || !current()) return false;
@@ -115,6 +116,9 @@ export function createRtcMedia(agora, {
             },
           });
           if (receipt?.scope !== scope || !eligible()) return false;
+          if (Number.isSafeInteger(receipt.openingGapUs) && receipt.openingGapUs > 0 && receipt.openingGapUs <= 100_000) {
+            openingGapMs = receipt.openingGapUs / 1000;
+          }
           released = true;
           scheduleRenewal();
           cancelDeadline();
