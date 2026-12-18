@@ -41,7 +41,9 @@
 .peach .barcode { background: repeating-linear-gradient(45deg,#683650 0 3px,transparent 3px 7px); }
 .manual-link { width: 100%; padding: 10px; min-height: 44px; border: 1px dashed var(--ink); border-radius: 12px; background: #fffc; }
 .player { position: relative; min-width: 0; isolation: isolate; }
-.poster { position: absolute; width: 2px; height: 2px; overflow: hidden; opacity: 0; pointer-events: none; }
+/* Chrome can drop every frame after the first at zero opacity. Keep the
+   neutral preview in the viewport until both players are ready. */
+.poster { position: fixed; top: 0; left: 0; width: 2px; height: 2px; overflow: hidden; opacity: .001; pointer-events: none; }
 .viewing { width: 100%; aspect-ratio: 16/9; background: #080611; color: white; border-radius: 18px; overflow: hidden; }
 #rtc-video { display: block; width: 100%; height: 100%; position: absolute; inset: 0; object-fit: contain; }
 .screen-tap { position: absolute; inset: 0; width: 100%; background: transparent; }
