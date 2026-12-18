@@ -609,7 +609,9 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     // incomplete final extent. The final AAC unit can include encoder padding.
     const tracks = packets ?? await packetTracks(path, signal, sound.index);
     const tail = clock.end - Number(sound.duration);
-    if (frames.some(frame => Number(frame.nb_samples) !== 1024) ||
+    // Some decoders trim the last unit to the MOV end time.
+    if (frames.some((frame, index) => index === frames.length - 1
+      ? Number(frame.nb_samples) > 1024 : Number(frame.nb_samples) !== 1024) ||
         !packetTimeline(sound, tracks) || tail < -0.0025 || tail > clock.lastDuration + 0.0025 ||
         tracks.get(String(sound.index)).filter(([pts]) => Number(pts) >= 0).length !== frames.length) {
       throw new ImportError('format');
