@@ -31,6 +31,7 @@ var errMalformedFrame = errors.New("invalid media frame")
 type message map[string]any
 
 type command struct {
+	receivedNS  uint64 // Trusted local arrival time, never read from the wire.
 	ID          int    `json:"id"`
 	Op          string `json:"op"`
 	Generation  int    `json:"generation"`
@@ -49,6 +50,7 @@ type frame struct {
 	payload      []byte
 	color        *rawColor
 	sdkTimestamp int64
+	padding      int    // PCM transport samples after the end of a real fragment.
 	paceEnd      uint64 // Exclusive BOOTTIME end of the decoded source interval, when set.
 }
 

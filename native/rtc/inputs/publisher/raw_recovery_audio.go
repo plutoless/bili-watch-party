@@ -27,6 +27,9 @@ func indexedAudioStart(ctx context.Context, source *os.File, pts int64, line str
 	cmd.ExtraFiles = []*os.File{source}
 	rawDecoderLifetime(cmd)
 	out, err := cmd.Output()
+	if exit, ok := err.(*exec.ExitError); ok && exit.ExitCode() == 2 {
+		return 0, invalidRaw
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -61,10 +64,29 @@ func readRecoveryAudio(ctx context.Context, source *os.File, output chan<- frame
 
 func reblockRecoveryPCM(data, log io.Reader, start int64, anchor func(int64, string) (int64, error), emit func(frame) bool) (*rawPartial, error) {
 	lines := bufio.NewScanner(log)
-	var expected int64
+	var expected, previousEnd int64
 	blockStart := start
 	var ordinal, size int
 	var block [nativePCMBytes]byte
+	// Flush only real data. A short block is a transport boundary, never
+	// a reason to consume samples from the far side of a gap.
+	flush := func() error {
+		if size == 0 {
+			return nil
+		}
+		pts, ok := pcmPTS(blockStart)
+		if !ok {
+			return invalidRaw
+		}
+		payload := make([]byte, nativePCMBytes)
+		copy(payload, block[:size])
+		if !emit(frame{kind: 'A', pts: pts, aux: blockStart, payload: payload, padding: nativeSamples - size/2}) {
+			return context.Canceled
+		}
+		blockStart += int64(size / 2)
+		size = 0
+		return nil
+	}
 	for lines.Scan() {
 		line := lines.Text()
 		if !strings.Contains(line, "ashowinfo@recoveryPCM") {
@@ -88,6 +110,16 @@ func reblockRecoveryPCM(data, log io.Reader, start int64, anchor func(int64, str
 				return nil, invalidRaw
 			}
 		}
+		// Measure a jump against the preceding frame, not the counting
+		// cursor. Tiny clock errors must not accumulate into a false gap.
+		if ordinal > 0 && pts > previousEnd && shortAudioGap(pts-previousEnd) {
+			if err := flush(); err != nil {
+				return nil, err
+			}
+			expected = pts
+			blockStart = max(start, pts)
+		}
+		previousEnd = pts + int64(samples)
 		ordinal++
 		if !rawAudioAligned(pts, expected) || expected > math.MaxInt64-int64(samples) {
 			return nil, invalidRaw
@@ -114,15 +146,9 @@ func reblockRecoveryPCM(data, log io.Reader, start int64, anchor func(int64, str
 			size += n
 			remaining -= n
 			if size == len(block) {
-				pts, ok := pcmPTS(blockStart)
-				if !ok {
-					return nil, invalidRaw
+				if err := flush(); err != nil {
+					return nil, err
 				}
-				if !emit(frame{kind: 'A', pts: pts, aux: blockStart, payload: append([]byte(nil), block[:]...)}) {
-					return nil, context.Canceled
-				}
-				size = 0
-				blockStart += nativeSamples
 			}
 		}
 	}
@@ -130,7 +156,14 @@ func reblockRecoveryPCM(data, log io.Reader, start int64, anchor func(int64, str
 		return nil, err
 	}
 	if size != 0 {
-		return &rawPartial{blockStart, size / 2, digest(block[:size])}, nil
+		tail := &rawPartial{blockStart, size / 2, digest(block[:size])}
+		return tail, flush()
 	}
 	return nil, nil
+}
+
+// Mirrors the 30–100 ms AAC interval in timed-reader and the importer.
+// The resampler rounds both ends onto the 48 kHz clock.
+func shortAudioGap(samples int64) bool {
+	return samples >= 30*48-1 && samples <= 100*48+1
 }

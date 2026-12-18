@@ -151,6 +151,7 @@ function videoPriority(track, rates) {
 export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffprobe = 'ffprobe', env, runtime,
   supports25Fps = runtime?.supports25Fps ?? false, nativeVideo = runtime?.nativeVideo ?? false,
   supportsAudioTail = runtime?.supportsAudioTail ?? false } = {}) {
+  const supportsAudioGaps = nativeVideo && runtime?.supportsAudioGaps === true;
   const openingVideoLimit = runtime?.openingVideoLimit ?? maxOpeningVideoBytes;
   async function upstream(url, options, signal) {
     try {
@@ -574,14 +575,45 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
       Object.fromEntries(row.split('|').filter(field => field.includes('=')).map(field => field.split('='))));
   }
 
-  async function validateAudioClock(path, sound, signal) {
-    const frames = await decodedFrames(path, 'a:0', 'pts_time,nb_samples', signal);
-    let samples = 0;
+  // Keep the counting clock between discontinuities. Only a discrete
+  // forward step between adjacent AAC frames can start a new span. A
+  // missing 1024-sample unit and accumulated drift remain out of bounds.
+  function audioClock(frames, sound, atStop = () => true) {
+    const rate = Number(sound.sample_rate);
+    const [num, den] = String(sound.time_base).split('/').map(Number);
+    const canSkip = supportsAudioGaps && sound.codec_name === 'aac' && sound.start_pts === 0 &&
+      [44100, 48000].includes(rate);
+    let expected = 0, previousEnd, lastGap, count = 0;
     for (const frame of frames) {
-      if (Math.abs(Number(frame.pts_time) - samples / Number(sound.sample_rate)) > 0.0025) throw new ImportError('format');
-      samples += Number(frame.nb_samples);
+      const at = Math.round(Number(frame.pts) * num * rate / den);
+      count = Number(frame.nb_samples);
+      if (!Number.isSafeInteger(at) || at < 0 || !Number.isSafeInteger(count) || count <= 0) return;
+      const jump = at - previousEnd;
+      if (canSkip && jump >= rate * 0.03 && jump <= rate * 0.1 && at - (lastGap ?? -rate) >= rate) {
+        lastGap = at;
+        expected = at;
+      }
+      if (Math.abs(at - expected) > rate * 0.0025 && (atStop(expected / rate) || atStop(at / rate))) return;
+      expected += count;
+      previousEnd = at + count;
     }
-    if (Math.abs(samples / Number(sound.sample_rate) - Number(sound.duration)) > 0.05) throw new ImportError('format');
+    return { end: expected / rate, hasGaps: lastGap !== undefined, lastDuration: count / rate };
+  }
+
+  async function validateAudioClock(path, sound, signal, packets) {
+    const frames = await decodedFrames(path, 'a:0', 'pts,pts_time,nb_samples', signal);
+    const clock = audioClock(frames, sound);
+    if (!clock || !frames.length || Math.abs(clock.end - Number(sound.duration)) > 0.05) throw new ImportError('format');
+    if (!clock.hasGaps) return false;
+    // A decodable short interval cannot excuse a damaged packet or
+    // incomplete final extent. The final AAC unit can include encoder padding.
+    const tracks = packets ?? await packetTracks(path, signal, sound.index);
+    const tail = clock.end - Number(sound.duration);
+    if (!packetTimeline(sound, tracks) || tail < -0.0025 || tail > clock.lastDuration + 0.0025 ||
+        tracks.get(String(sound.index)).filter(([pts]) => Number(pts) >= 0).length !== frames.length) {
+      throw new ImportError('format');
+    }
+    return true;
   }
 
   async function diagnoseInterruption(path, signal, position) {
@@ -601,14 +633,9 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
           frame.height !== first.height || frame.pix_fmt !== first.pix_fmt || frame.sample_aspect_ratio !== first.sample_aspect_ratio))) {
         return nativeGeometry(video.width, video.height) ? 'picture' : '480p';
       }
-      const sound = await decodedFrames(path, 'a:0', 'pts_time,nb_samples', signal);
+      const sound = await decodedFrames(path, 'a:0', 'pts,pts_time,nb_samples', signal);
       if (!sound.length) return 'irreparable';
-      let samples = 0;
-      for (const frame of sound) {
-        const expected = samples / Number(audio.sample_rate);
-        if ((atStop(expected) || atStop(Number(frame.pts_time))) && Math.abs(Number(frame.pts_time) - expected) > 0.0025) return 'audio';
-        samples += Number(frame.nb_samples);
-      }
+      if (!audioClock(sound, audio, atStop)) return 'audio';
       return 'original';
     } catch (error) {
       if (error.code === 'format') return 'irreparable';
@@ -678,7 +705,10 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
       const audio = tracks.find(stream => stream.codec_type === 'audio');
       if (!video || !audio) throw new ImportError('missing-tracks');
       const copyVideo = await directVideo(video, path, signal);
-      if (copyVideo && audio.codec_name === 'aac' && audio.start_pts === 0) return { reuse: true };
+      if (copyVideo && audio.codec_name === 'aac' && audio.start_pts === 0) {
+        if (!supportsAudioGaps) await validateAudioClock(path, audio, signal);
+        return { reuse: true };
+      }
       return { duration: await prepare({ copyVideo, video, audio, videoFile: path, output, duration, signal, update }) };
     } catch (error) {
       signal.throwIfAborted();
@@ -831,9 +861,10 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
           update({ status: 'preparing' });
           const shortEdge = Math.min(video[0].width, video[0].height);
           const packets = tracks.length === 2 ? await packetTracks(movie, signal) : new Map();
-          const ordinary = packetTimeline(video[0], packets) && await ordinaryAudio(movie, audio[0], video[0], signal, packets, media.frames);
+          const pictureChecked = packetTimeline(video[0], packets);
+          let ordinary = pictureChecked && await ordinaryAudio(movie, audio[0], video[0], signal, packets, media.frames);
           if (!ordinary && audio[0].codec_name === 'aac' && audio[0].start_pts === 0) {
-            await validateAudioClock(movie, audio[0], signal);
+            ordinary = await validateAudioClock(movie, audio[0], signal, packets) && pictureChecked;
           }
           const copy = (!cachedSD || shortEdge >= 720) && await directVideo(video[0], movie, signal, { fast: ordinary, opening: media.frames });
           single = { video: video[0], audio: audio[0], copy, ordinary, media };
@@ -990,7 +1021,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     const { width, height } = await inspectDimensions(path, signal);
     return Math.min(width, height);
   }
-  return Object.assign(importVideo, { prepareCached, diagnoseInterruption, repairPlayback, canRepairTiming, repairTiming, inspectDimensions, supportsAudioTail, supports25Fps, nativeVideo,
+  return Object.assign(importVideo, { prepareCached, diagnoseInterruption, repairPlayback, canRepairTiming, repairTiming, inspectDimensions, supportsAudioTail, supportsAudioGaps, supports25Fps, nativeVideo,
     largeOpening: nativeVideo && openingVideoLimit > legacyOpeningVideoBytes,
     inspectShortEdge: nativeVideo ? inspectShortEdge : undefined });
 }

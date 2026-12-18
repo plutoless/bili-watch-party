@@ -19,7 +19,9 @@ const hash = /^[0-9a-f]{64}$/;
 const bundleDirectory = '/opt/bili-rtc';
 const manifestName = 'runtime.json';
 const nativeVideoManifest = 'a2100950f9f0b365332581d31ed6518a9df853316b7896043a0052da285cb451';
+const audioGapManifest = '0dfdf48b4fc1537085021abd097f1df18bd03807ac1c8efcf743a3089bf2d958';
 const verifiedTailManifests = new Set([
+  audioGapManifest,
   'c6dd4e4d82a1a60157f8c7931c8d99612436fd4f49dbb2551541ae13ab7fadd3',
   '745e2d6483385a91a0341fcb5c70de8ce618ac3e445ddf50f7c6bc66fcd283d3',
   'a9d6b160a14dc8214d24782a9c2aa79a19174486d40713b0a041d145f415c38c',
@@ -181,7 +183,7 @@ export async function loadPackagedRtcRuntime(env, {
     return {
       clockNow, close, supportsDuration, nativeVideo: largeOpening || manifestDigest === nativeVideoManifest,
       openingVideoLimit: largeOpening ? maxOpeningVideoBytes : legacyOpeningVideoBytes,
-      supportsAudioTail,
+      supportsAudioTail, supportsAudioGaps: manifestDigest === audioGapManifest,
       supports25Fps: direct25FpsManifests.has(manifestDigest),
       acquirePublisher({ scope, duration, generation, isCurrent }) {
         if (closing) throw new Error('Owned RTC runtime is closing');

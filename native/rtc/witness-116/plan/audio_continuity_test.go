@@ -95,8 +95,9 @@ func checkDecodedPCM(t *testing.T, path string, start int64, want []byte) {
 		if f.kind != 'A' || f.aux != sample || f.pts != (sample*1000000+24000)/48000 || len(f.payload) != 960 {
 			t.Errorf("unexpected PCM block at sample %d: kind %c sample %d pts %d bytes %d", sample, f.kind, f.aux, f.pts, len(f.payload))
 		}
-		end := n + len(f.payload)
-		if end > len(want) || !bytes.Equal(f.payload, want[n:end]) {
+		end := min(n+len(f.payload), len(want))
+		if n >= len(want) || !bytes.Equal(f.payload[:end-n], want[n:end]) ||
+			f.padding != (960-(end-n))/2 || !bytes.Equal(f.payload[end-n:], make([]byte, 960-(end-n))) {
 			mismatch = true
 		}
 		n = end
@@ -104,9 +105,10 @@ func checkDecodedPCM(t *testing.T, path string, start int64, want []byte) {
 	if err != nil {
 		t.Fatalf("decoder stopped at sample %d: %v", start+int64(n/2), err)
 	}
-	if mismatch || n != len(want)/960*960 {
-		t.Fatal("full PCM blocks differ from regular source")
+	if mismatch || n != len(want) {
+		t.Fatal("PCM blocks differ from regular source")
 	}
+	n = len(want) / 960 * 960
 	last := rawPartial{start + int64(n/2), (len(want) - n) / 2, digest(want[n:])}
 	if last.count == 0 || tail == nil || *tail != last {
 		t.Fatalf("final short block %v, want %v", tail, last)
@@ -519,5 +521,46 @@ func TestAudioContinuityOpeningDeadline(t *testing.T) {
 				t.Fatalf("%v: %s", err, output)
 			}
 		})
+	}
+}
+
+func TestAudioContinuityShortGaps(t *testing.T) {
+	// Real samples are nonzero and distinct on either side of each gap.
+	spans := []struct{ at, count int64 }{{0, 1098}, {4840, 2230}, {10000, 1999}}
+	for _, start := range []int64{0, 1000, 1098, 2100, 4840, 5000, 8000, 11000} {
+		var data, log bytes.Buffer
+		var want []frame
+		for i, span := range spans {
+			fmt.Fprintf(&log, "[ashowinfo@recoveryPCM] n:%d pts:%d fmt:s16 channels:1 chlayout:mono rate:48000 nb_samples:%d\n", i, span.at, span.count)
+			source := bytes.Repeat([]byte{byte(i + 1), byte(i + 7)}, int(span.count))
+			data.Write(source)
+			for at := max(start, span.at); at < span.at+span.count; at += 480 {
+				buf := make([]byte, 960)
+				copy(buf, source[(at-span.at)*2:])
+				want = append(want, frame{aux: at, payload: buf})
+			}
+		}
+		var got []frame
+		tail, err := reblockRecoveryPCM(&data, &log, start, func(int64, string) (int64, error) { return 0, nil }, func(f frame) bool { got = append(got, f); return true })
+		if err != nil || data.Len() != 0 || len(got) != len(want) || tail == nil {
+			t.Fatalf("start %d, got %d blocks want %d, tail %v, error %v", start, len(got), len(want), tail, err)
+		}
+		for i, f := range got {
+			pts, _ := pcmPTS(want[i].aux)
+			if f.kind != 'A' || f.aux != want[i].aux || f.pts != pts || !bytes.Equal(f.payload, want[i].payload) {
+				t.Fatalf("start %d, block %d, got sample %d want %d or invalid padding", start, i, f.aux, want[i].aux)
+			}
+		}
+	}
+}
+
+func TestAudioContinuityPauseInGap(t *testing.T) {
+	cursor := rawRoomCursor{pts: 3_274_000}
+	pause := cursor.controlPosition(3_320_000, 3_000_000, 1_000_000_000, 1_300_000_000, true)
+	resume := cursor.controlPosition(3_320_000, pause, 1_320_000_000, 9_000_000_000, false)
+	epoch := sourceEpoch{resume, 9_000_000_000}
+	due, ok := epoch.deadlineAt(3_352_000)
+	if !ok || pause != 3_300_000 || resume != pause || due != 9_052_000_000 {
+		t.Fatalf("gap shifted: pause=%d resume=%d due=%d", pause, resume, due)
 	}
 }

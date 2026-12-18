@@ -11,6 +11,7 @@ type paceResult uint8
 const (
 	paceStopped paceResult = iota
 	paceDropped
+	paceInterrupted
 	paceSubmitted
 )
 
@@ -85,11 +86,11 @@ func (p *peer) paceNative(media *nativeMedia, acceptedAt uint64, firstDecodeUS i
 }
 
 func (p *peer) paceSource(next func(int) (frame, bool), normalized *nativeMedia, acceptedAt uint64, firstDecodeUS int64) {
-	p.paceMedia(next, normalized, p.raw, acceptedAt, firstDecodeUS, &counts{}, nil)
+	p.paceMedia(next, normalized, p.raw, acceptedAt, firstDecodeUS, &counts{}, nil, nil)
 }
 
 func (p *peer) paceMedia(next func(int) (frame, bool), normalized *nativeMedia, raw *rawMedia,
-	acceptedAt uint64, firstDecodeUS int64, totals *counts, wrote func(frame, uint64)) bool {
+	acceptedAt uint64, firstDecodeUS int64, totals *counts, wrote func(frame, uint64), retain func(frame)) bool {
 	epoch := sourceEpoch{firstDecodeUS, acceptedAt}
 	previousDue := acceptedAt
 	var lastSend, lastAudio sendHistory
@@ -149,6 +150,10 @@ func (p *peer) paceMedia(next func(int) (frame, bool), normalized *nativeMedia, 
 			return false
 		}
 		deliveredAt, result := p.paceOne(index, record, due, totals)
+		if result == paceInterrupted {
+			retain(record)
+			return false
+		}
 		if result == paceStopped {
 			return false
 		}
@@ -239,6 +244,11 @@ func (p *peer) paceOne(index int, record frame, due uint64, totals *counts) (uin
 			p.trace("pace-wait", message{"index": index, "at": strconv.FormatUint(now, 10)})
 			p.mu.Unlock()
 			continue
+		case p.roomPlayback != nil && len(p.roomPlayback.commands) > 0:
+			// A Pause can arrive while waiting for the first sound after
+			// a gap. Leave this unsubmitted record with the same cursor.
+			p.mu.Unlock()
+			return 0, paceInterrupted
 		case record.paceEnd != 0 && record.paceLate(due, now):
 			result := paceDropped
 			if p.native != nil {

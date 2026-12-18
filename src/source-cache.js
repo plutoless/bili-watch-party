@@ -30,7 +30,7 @@ const sourceIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const objectKey = entry => `bwp/private-sources/v1/${entry.bvid}/${entry.part}/${entry.id}.mp4`;
 const matches = (actual, entry) => actual.size === entry.size && actual.digest === entry.digest;
 
-export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLegacy, { prepareCached, supports25Fps, nativeVideo, inspectShortEdge, inspectDimensions, largeOpening, supportsAudioTail }) {
+export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLegacy, { prepareCached, supports25Fps, nativeVideo, inspectShortEdge, inspectDimensions, largeOpening, supportsAudioTail, supportsAudioGaps }) {
   const localIdentities = new Map();
   const localReads = new Map();
   const restorations = new Map();
@@ -65,7 +65,7 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
   // Older apps read only "prepared". Sources admitted by the wider profile must
   // still go through their existing local preparation path after a downgrade.
   const columns = db.prepare('PRAGMA table_info(private_sources)').all().map(column => column.name);
-  for (const column of ['prepared', 'prepared_25', 'prepared_native_video', 'prepared_large_opening', 'verified_audio_tail']) {
+  for (const column of ['prepared', 'prepared_25', 'prepared_native_video', 'prepared_large_opening', 'prepared_audio_gaps', 'verified_audio_tail']) {
     if (!columns.includes(column)) db.exec(`ALTER TABLE private_sources ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`);
   }
   if (!columns.includes('coverUrl')) db.exec('ALTER TABLE private_sources ADD COLUMN coverUrl TEXT');
@@ -81,6 +81,7 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
   if (supports25Fps || nativeVideo) profiles.push('prepared_25');
   if (nativeVideo) profiles.push('prepared_native_video');
   if (largeOpening) profiles.push('prepared_large_opening');
+  if (supportsAudioGaps) profiles.push('prepared_audio_gaps');
   const preparedColumn = profiles.at(-1);
   const preparedValue = profiles.length > 1 ? `max(${profiles.join(',')})` : preparedColumn;
   const sourceFields = `id,bvid,part,title,partTitle,coverUrl,duration,size,digest,latestEnd,destination,backup,deleting,shortEdge,width,height,repairRoomId,

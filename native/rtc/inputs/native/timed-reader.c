@@ -24,7 +24,13 @@ static AVPacket *packet, *encoded;
 static AVFrame *frame;
 static AVStream *video, *audio;
 static int64_t origin_us, next_sample = AV_NOPTS_VALUE;
-static int64_t next_input_sample = AV_NOPTS_VALUE;
+static int64_t next_input_sample = AV_NOPTS_VALUE, previous_end = AV_NOPTS_VALUE;
+
+// The original AAC clock is authoritative at discrete forward intervals.
+// Do not mistake a growing offset from the sample count for a single jump.
+static int short_gap(int64_t delta, int rate) {
+    return (rate == 44100 || rate == 48000) && delta >= rate * 30 / 1000 && delta <= rate / 10;
+}
 static int input_eof, flushed, audio_eof;
 
 static void check(int code, const char *step) {
@@ -78,6 +84,13 @@ static int emit_audio(const AVFrame *decoded) {
         // Match the publisher's quarter-block envelope, in source samples.
         // Advance the reference by the decoded length even across a PTS step.
         int64_t tolerance = av_rescale_q_rnd(120, sample_clock, input_clock, AV_ROUND_DOWN);
+        if (at < 0 || at > INT64_MAX - decoded->nb_samples)
+            check(AVERROR_INVALIDDATA, "invalid decoded AAC time");
+        if (previous_end != AV_NOPTS_VALUE && short_gap(at - previous_end, decoder->sample_rate)) {
+            next_input_sample = at;
+            next_sample = av_sat_add64(next_sample, av_rescale_q(at - previous_end, input_clock, sample_clock));
+        }
+        previous_end = at + decoded->nb_samples;
         if (next_input_sample == AV_NOPTS_VALUE) next_input_sample = at;
         if (at < av_sat_sub64(next_input_sample, tolerance) || at > av_sat_add64(next_input_sample, tolerance) ||
             next_input_sample > INT64_MAX - decoded->nb_samples)
@@ -190,9 +203,21 @@ static int audio_preroll_offset(const char *position, const char *sample_pts) {
     if (!entry || entry->pos != pos) return 1;
     AVRational input_clock = {1, codec->sample_rate};
     int64_t origin = av_rescale_q(first->timestamp, stream->time_base, input_clock);
-    int64_t samples = (int64_t)index * codec->frame_size;
-    if (origin > INT64_MAX - samples) return 1;
-    int64_t nominal = av_rescale_q(origin + samples, input_clock, sample_clock);
+    // The MOV index is already resident. Account for prior gaps without
+    // decoding from zero or erasing small cumulative clock errors.
+    int64_t expected = origin, previous = origin;
+    int rate = codec->sample_rate;
+    int64_t tolerance = av_rescale_q_rnd(120, sample_clock, input_clock, AV_ROUND_DOWN);
+    for (int i = 1; i <= index; i++) {
+        const AVIndexEntry *item = avformat_index_get_entry(stream, i);
+        if (!item || expected > INT64_MAX - codec->frame_size || previous > INT64_MAX - codec->frame_size) return 1;
+        int64_t at = av_rescale_q(item->timestamp, stream->time_base, input_clock);
+        int64_t step = av_sat_sub64(at, previous + codec->frame_size);
+        expected = short_gap(step, rate) ? at : expected + codec->frame_size;
+        if (at < av_sat_sub64(expected, tolerance) || at > av_sat_add64(expected, tolerance)) return 2;
+        previous = at;
+    }
+    int64_t nominal = av_rescale_q(expected, input_clock, sample_clock);
     int64_t actual = av_rescale_q(entry->timestamp, stream->time_base, sample_clock);
     if (nominal < 0 || actual < 0) return 1;
     printf("%" PRId64 "\n", actual - nominal);
