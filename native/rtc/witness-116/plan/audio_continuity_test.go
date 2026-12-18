@@ -531,7 +531,11 @@ func TestAudioContinuityShortGaps(t *testing.T) {
 		var data, log bytes.Buffer
 		var want []frame
 		for i, span := range spans {
-			fmt.Fprintf(&log, "[ashowinfo@recoveryPCM] n:%d pts:%d fmt:s16 channels:1 chlayout:mono rate:48000 nb_samples:%d\n", i, span.at, span.count)
+			kind := "PCM"
+			if i > 0 {
+				kind = "SPAN"
+			}
+			fmt.Fprintf(&log, "%s %d %d %d\n", kind, i, span.at, span.count)
 			source := bytes.Repeat([]byte{byte(i + 1), byte(i + 7)}, int(span.count))
 			data.Write(source)
 			for at := max(start, span.at); at < span.at+span.count; at += 480 {
@@ -570,8 +574,8 @@ func TestAudioContinuityPauseInGap(t *testing.T) {
 func TestAudioContinuityResamplerBoundary(t *testing.T) {
 	base := filepath.Join(t.TempDir(), "regular.m4a")
 	path := filepath.Join(t.TempDir(), "gaps.m4a")
-	ffmpegFixture(t, "-f", "lavfi", "-i", "sine=f=997:r=44100:d=6.82", "-c:a", "aac", "-aac_pns", "0", base)
-	ffmpegFixture(t, "-i", base, "-c", "copy", "-bsf:a", "setts=ts=PTS+3438*gte(N\\,2)+2700*gte(N\\,142)+3100*gte(N\\,235)", path)
+	ffmpegFixture(t, "-f", "lavfi", "-i", "sine=f=997:r=44100:d=13.82", "-c:a", "aac", "-aac_pns", "0", base)
+	ffmpegFixture(t, "-i", base, "-c", "copy", "-bsf:a", "setts=ts=PTS+3438*gte(N\\,2)+2700*gte(N\\,142)+3100*gte(N\\,235)+82*gte(N\\,270)", path)
 	type span struct {
 		at  int64
 		pcm []byte
@@ -582,12 +586,12 @@ func TestAudioContinuityResamplerBoundary(t *testing.T) {
 		pcm := ffmpegFixture(t, "-i", base, "-af", filter, "-f", "s16le", "-")
 		spans = append(spans, span{((s.from*1024+s.delta)*48000 + 22050) / 44100, pcm})
 	}
-	for _, start := range []int64{0, 1080, 2400, 4857, 3 * 48000, 161760, 6 * 48000} {
+	for _, start := range []int64{0, 1080, 2400, 4857, 3 * 48000, 161760, 6 * 48000, 12 * 48000} {
 		file, err := os.Open(path)
 		if err != nil {
 			t.Fatal(err)
 		}
-		ch := make(chan frame, 750)
+		ch := make(chan frame, 1500)
 		_, err = readRecoveryAudio(context.Background(), file, ch, start)
 		file.Close()
 		close(ch)
@@ -606,6 +610,30 @@ func TestAudioContinuityResamplerBoundary(t *testing.T) {
 		}
 		if len(ch) != 0 {
 			t.Fatal("unexpected audio after end")
+		}
+	}
+}
+
+func TestAudioContinuityJitterBeforeGap(t *testing.T) {
+	for _, tc := range []struct{ jitter, gap int64 }{{2, 4800}, {-10, 1440}} {
+		path := filepath.Join(t.TempDir(), "jitter.m4a")
+		steps := fmt.Sprintf("setts=ts=PTS+(%d)*gte(N\\,2)+%d*gte(N\\,3)", tc.jitter, tc.gap)
+		ffmpegFixture(t, "-f", "lavfi", "-i", "sine=f=997:r=48000:d=1", "-c:a", "aac", "-bsf:a", steps, path)
+		file, err := os.Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		blocks := make(chan frame, 120)
+		_, err = readRecoveryAudio(context.Background(), file, blocks, 0)
+		file.Close()
+		close(blocks)
+		if err != nil {
+			t.Fatalf("%+v: %v", tc, err)
+		}
+		for i, want := range []int64{0, 480, 960, 1440, 1920, 2048 + tc.jitter + tc.gap} {
+			if f := <-blocks; f.aux != want || i == 4 && f.padding != 352 {
+				t.Fatalf("%+v: expected %d, got %d padding %d", tc, want, f.aux, f.padding)
+			}
 		}
 	}
 }

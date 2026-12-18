@@ -46,6 +46,7 @@ const runtime = await loadPackagedRtcRuntime(env, {
     if (observe?.terminal) createInterface({ input: child.stdio[6] }).on('line', line => {
       const reply = JSON.parse(line);
       if (reply.event === 'playback-terminal') observe.terminal.resolve(reply);
+      if (reply.event === 'controlled') observe.terminal.controlled?.(reply);
     });
     createInterface({ input: child.stderr }).on('line', line => {
       // The production executable emits this only after validating its grant
@@ -321,11 +322,32 @@ async function checkAudioGaps() {
   const firstAfter = resumed.keys().next().value;
   assert.ok(firstAfter > gapPosition * 48000);
   const before = [], after = [];
-  const saved = await withReleasedWitness(output, duration, { roomId, park: true, onSource: row => before.push(row) },
+  const inside = Promise.withResolvers(), nextAudio = Promise.withResolvers();
+  const terminal = Promise.withResolvers();
+  let continued;
+  terminal.controlled = reply => { if (reply.op === 'resume') continued = reply; };
+  const saved = await withReleasedWitness(output, duration, { roomId, park: true, terminal, onSource(row) {
+    before.push(row);
+    if (row.track === 'V' && row.pts >= 40_000) inside.resolve();
+    if (row.track === 'A' && row.sample > 960) nextAudio.resolve(row);
+  } },
     async publication => {
       const op = action => ({ action, playing: action === 'play', roomId, publication: publication.id, position: gapPosition });
+      const until = signal => Promise.race([signal.promise, publication.controls.completion.then(() => {
+        throw new Error('Playback ended before the first gap control');
+      })]);
+      await until(inside);
       const pause = await publication.controls.execute(op('pause'), () => true);
       assert.equal(pause.outcome, 'applied');
+      assert.ok(pause.position >= 0.04 && pause.position < 4857 / 48000);
+      const play = await publication.controls.execute(op('play'), () => true);
+      assert.equal(play.outcome, 'applied');
+      assert.equal(play.position, pause.position);
+      const onset = await until(nextAudio);
+      assert.equal(onset.sample, 4857);
+      const remainingMs = onset.pts / 1000 - pause.position * 1000;
+      assert.ok(Math.abs(onset.sdkTimestamp - Number(continued.atNs) / 1e6 - remainingMs) <= 1);
+      assert.equal((await publication.controls.execute(op('pause'), () => true)).outcome, 'applied');
       const seek = op('seek');
       const result = await publication.controls.execute(seek, () => true);
       assert.equal(result.outcome, 'applied');

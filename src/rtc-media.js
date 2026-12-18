@@ -116,7 +116,8 @@ export function createRtcMedia(agora, {
             },
           });
           if (receipt?.scope !== scope || !eligible()) return false;
-          if (Number.isSafeInteger(receipt.openingGapUs) && receipt.openingGapUs > 0 && receipt.openingGapUs <= 100_000) {
+          // At most 100 ms plus the allowed 2.5 ms clock offset and one 48 kHz sample.
+          if (Number.isSafeInteger(receipt.openingGapUs) && receipt.openingGapUs > 0 && receipt.openingGapUs <= 102_521) {
             openingGapMs = receipt.openingGapUs / 1000;
           }
           released = true;

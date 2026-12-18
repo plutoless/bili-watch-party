@@ -80,7 +80,7 @@ func readRecoveryAudio(ctx context.Context, source *os.File, output chan<- frame
 
 func reblockRecoveryPCM(data, log io.Reader, start int64, anchor func(int64, string) (int64, error), emit func(frame) bool) (*rawPartial, error) {
 	lines := bufio.NewScanner(log)
-	var expected, previousEnd int64
+	var expected int64
 	blockStart := start
 	var ordinal, size int
 	var block [nativePCMBytes]byte
@@ -107,7 +107,7 @@ func reblockRecoveryPCM(data, log io.Reader, start int64, anchor func(int64, str
 		line := lines.Text()
 		var fields []string
 		switch {
-		case strings.HasPrefix(line, "PCM "):
+		case strings.HasPrefix(line, "PCM "), strings.HasPrefix(line, "SPAN "):
 			fields = strings.Fields(line)
 		case strings.Contains(line, "ashowinfo@recoveryPCM"):
 			fields = audioInfo.FindStringSubmatch(line)
@@ -131,16 +131,18 @@ func reblockRecoveryPCM(data, log io.Reader, start int64, anchor func(int64, str
 				return nil, invalidRaw
 			}
 		}
-		// Measure a jump against the preceding frame, not the counting
-		// cursor. Tiny clock errors must not accumulate into a false gap.
-		if ordinal > 0 && pts > previousEnd && shortAudioGap(pts-previousEnd) {
+		// Only the reader sees the original AAC timestamps. Never apply
+		// the same thresholds a second time on the resampled clock.
+		if fields[0] == "SPAN" {
+			if ordinal == 0 || pts <= expected || pts-expected < 30*48-rawAudioTolerance-1 || pts-expected > maxAudioGap {
+				return nil, invalidRaw
+			}
 			if err := flush(); err != nil {
 				return nil, err
 			}
 			expected = pts
 			blockStart = max(start, pts)
 		}
-		previousEnd = pts + int64(samples)
 		ordinal++
 		if !rawAudioAligned(pts, expected) || expected > math.MaxInt64-int64(samples) {
 			return nil, invalidRaw
@@ -183,10 +185,6 @@ func reblockRecoveryPCM(data, log io.Reader, start int64, anchor func(int64, str
 	return nil, nil
 }
 
-// Mirrors the 30–100 ms AAC interval in timed-reader and the importer.
-// The resampler rounds both ends onto the 48 kHz clock.
-const maxAudioGap = 100*48 + 1
-
-func shortAudioGap(samples int64) bool {
-	return samples >= 30*48-1 && samples <= maxAudioGap
-}
+// The authored gap can follow a tolerated clock offset. The resampler
+// also rounds both ends onto the 48 kHz clock.
+const maxAudioGap = 100*48 + rawAudioTolerance + 1

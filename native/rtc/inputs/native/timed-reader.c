@@ -33,6 +33,7 @@ static int short_gap(int64_t delta, int rate) {
 }
 static int input_eof, flushed, audio_eof, span_output;
 static int64_t pcm_ordinal;
+static int span_start;
 
 static void check(int code, const char *step) {
     if (code >= 0) return;
@@ -96,6 +97,7 @@ static int emit_audio(const AVFrame *decoded) {
             check(swr_init(resampler), "restart AAC resampler");
             next_input_sample = at;
             next_sample = AV_NOPTS_VALUE;
+            span_start = 1;
         }
         previous_end = at + decoded->nb_samples;
         if (next_input_sample == AV_NOPTS_VALUE) next_input_sample = at;
@@ -119,7 +121,9 @@ static int emit_audio(const AVFrame *decoded) {
     check(samples, "resample AAC");
     if (samples) {
         if (span_output) {
-            fprintf(stderr, "PCM %" PRId64 " %" PRId64 " %d\n", pcm_ordinal++, next_sample, samples);
+            fprintf(stderr, "%s %" PRId64 " %" PRId64 " %d\n",
+                    span_start ? "SPAN" : "PCM", pcm_ordinal++, next_sample, samples);
+            span_start = 0;
             if (fwrite(pcm, 2, samples, stdout) != (size_t)samples || fflush(stdout))
                 check(AVERROR(EIO), "PCM pipe");
         } else {
@@ -226,7 +230,7 @@ static int audio_spans(const char *target) {
     if (codec->codec_id != AV_CODEC_ID_AAC || unit != 1024 || (rate != 44100 && rate != 48000)) return 3;
     AVRational input_clock = {1, rate};
     int entries = avformat_index_get_entries_count(audio);
-    int64_t previous = AV_NOPTS_VALUE, first = 0, seek = 0;
+    int64_t previous = AV_NOPTS_VALUE, first = 0, seek = 0, anchor = 0;
     int has_gap = 0, span = -1;
     int64_t preroll = av_rescale_q(FFMAX(start - 96000, 0), sample_clock, input_clock);
     for (int i = 0; i < entries; i++) {
@@ -241,6 +245,10 @@ static int audio_spans(const char *target) {
         // 147 AAC units at 44.1 kHz advance the output phase by an
         // integer number of samples. Decode a previous unit for overlap.
         if (i > 0 && span >= 0 && at > 0 && at <= preroll && (i - span) % 147 == 0) {
+            // A small timestamp offset within a span is not a new clock
+            // origin. Recover the same sample ordinal as sequential playback.
+            int64_t base = avformat_index_get_entry(audio, span)->timestamp;
+            anchor = av_sat_add64(av_rescale_q(base, audio->time_base, input_clock), (int64_t)(i - span) * unit);
             first = item->timestamp;
             seek = avformat_index_get_entry(audio, i-1)->timestamp;
         }
@@ -250,7 +258,11 @@ static int audio_spans(const char *target) {
     span_output = 1;
     open_decoder();
     decoder->err_recognition |= AV_EF_EXPLODE;
-    if (first > 0) check(av_seek_frame(format, audio->index, seek, AVSEEK_FLAG_BACKWARD), "seek AAC preroll");
+    if (first > 0) {
+        check(av_seek_frame(format, audio->index, seek, AVSEEK_FLAG_BACKWARD), "seek AAC preroll");
+        next_input_sample = anchor;
+        next_sample = av_rescale_q(anchor, input_clock, sample_clock);
+    }
     for (;;) {
         int result = av_read_frame(format, packet);
         if (result != AVERROR_EOF) {
