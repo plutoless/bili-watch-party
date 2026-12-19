@@ -69,9 +69,18 @@ func (b *roomBuffer) observe(p *peer, m *rawMedia, discard bool) bool {
 	// Counts are cumulative uint32s. Consume any neutral or previous-track
 	// prefix before advancing this cursor. A clear can cancel only a suffix.
 	delta := int(s.sent - b.baseline.sent)
-	if s.dropped != b.baseline.dropped || delta+s.queued > b.pending+b.baseline.queued ||
-		(!discard && delta+s.queued != b.pending+b.baseline.queued) || discard && s.queued > 1 {
+	outstanding := b.pending + b.baseline.queued - delta
+	if s.dropped != b.baseline.dropped || s.queued > outstanding || discard && s.queued > 1 {
 		return false
+	}
+	if !discard {
+		// The pinned mixer dequeues before incrementing sent. Keep that
+		// single in-flight block charged until sent actually advances.
+		// An unresolved handoff cannot finish or renew the stall timer.
+		if outstanding-s.queued > 1 {
+			return false
+		}
+		s.queued = outstanding
 	}
 	taken := max(0, delta-b.baseline.queued)
 	if taken > 0 {

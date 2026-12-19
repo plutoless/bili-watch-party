@@ -93,7 +93,7 @@ input="$job/rtc/inputs" recipe="$job/rtc/recipe"
 [[ $(find "$job/rtc" -type f | wc -l) -eq 47 && $(find "$recipe" -type f | wc -l) -eq 8 ]]
 (cd "$recipe"; sha256sum --strict -c - <<'SHA256'
 6e85df3fbdfef4dd81cf34a296675056175dcebafd794c392bfd365e91978e5b  AGORA-INPUT-SHA256SUMS
-f43d25b7baa854b6f4a2c0a14367b2a9f1b35420d02db886ec1c3ea1aad00f2b  BILI-SOURCE-ONLY-SHA256SUMS
+57e7915c3f44af5f888b33e619a1c1668bc524d15e64565f9c88668d7d70592c  BILI-SOURCE-ONLY-SHA256SUMS
 aeb10a4a659f8b96a15e08132707525379a613c11793fd8acf6202b571667f52  acquire-agora.py
 0fdc08ceb7bd732d57aacdff6c98cffa13e1f7db006b47cc0d11dec595219c8e  build-source-only.sh
 eac9592ce7f51df4369a22b120103a9ce617e5741a91e0e6e45ece4d43b0dbfb  production-pins.mjs

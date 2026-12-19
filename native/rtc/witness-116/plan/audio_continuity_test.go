@@ -1624,3 +1624,27 @@ func TestAudioContinuityRoomReserveBlockedQuery(t *testing.T) {
 		<-p.roomPlayback.done
 	})
 }
+
+// The real mixer can pop a block before publishing its sent count. Do
+// not grant a slot, advance a receipt or interrupt on that split read.
+func TestAudioContinuityRoomReserveMixerHandoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := roomFixture(t, 2, 40, 200000, false)
+		var out bytes.Buffer
+		s := new(mixer)
+		p := reserveWorker(t, m, s, &out)
+		split := false
+		p.native.calls.pcmState = func(clear bool) (pcmState, bool) {
+			state, ok := s.state(clear)
+			if !split && state.queued == 18 {
+				split = true
+				state.queued--
+			}
+			return state, ok
+		}
+		p.playRawRoom(1_000_000_000, 0)
+		if !split || len(s.played) != 40 || s.peak != 18 || !bytes.Contains(out.Bytes(), []byte(`"outcome":"finished"`)) {
+			t.Fatalf("split %t played %d peak %d replies %s", split, len(s.played), s.peak, &out)
+		}
+	})
+}
