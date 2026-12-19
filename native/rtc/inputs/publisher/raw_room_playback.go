@@ -295,6 +295,9 @@ func (p *peer) playRawRoom(at uint64, origin int64) {
 			clearQueue := applied && (cmd.Op == "pause" || prepared != nil && expiryRemaining(cmd, now) > uint64(decoderCloseLimit))
 			p.mu.Unlock()
 			observed := b.observe(p, cursor.media, clearQueue && b.pending > 0)
+			if observed && clearQueue && prepared != nil {
+				observed = b.fenceSeek(p, cursor.media, cmd)
+			}
 			p.mu.Lock()
 			now, valid = p.roomControlNow(r)
 			if !observed || clearQueue && (!valid || expiryRemaining(cmd, now) == 0 || prepared != nil && expiryRemaining(cmd, now) <= uint64(decoderCloseLimit)) {
@@ -371,6 +374,9 @@ func (p *peer) playRawRoom(at uint64, origin int64) {
 				playing = false
 			case "resume":
 				playing = true
+				if cursor.buffer != nil {
+					cursor.buffer.restart = true
+				}
 			}
 			fields := message{"op": cmd.Op, "playing": playing, "pts": position,
 				"cursorId": cursor.id, "atNs": strconv.FormatUint(now, 10)}

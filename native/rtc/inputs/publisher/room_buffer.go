@@ -25,6 +25,8 @@ type roomBuffer struct {
 	baseline    pcmState
 	initialized bool
 	opening     bool
+	restart     bool
+	offset      uint64
 	picture     frame
 }
 
@@ -147,8 +149,12 @@ func (p *peer) playBuffered(c *rawRoomCursor, at *uint64, origin int64, lastDue 
 	defer func() { *at = epoch.acceptedNS }()
 	// Preserve per-track SDK ordering after a seek without delaying the
 	// first physical submission until old, canceled timestamps elapse.
-	floor := (*lastDue/1_000_000 + 1) * 1_000_000
-	offset := max(*at, floor) - *at
+	if !b.initialized || b.restart {
+		floor := (*lastDue/1_000_000 + 1) * 1_000_000
+		b.offset = max(*at, floor) - *at
+		b.restart = false
+	}
+	var suspended bool
 	for {
 		p.mu.Lock()
 		now, valid := p.roomControlNow(r)
@@ -162,6 +168,15 @@ func (p *peer) playBuffered(c *rawRoomCursor, at *uint64, origin int64, lastDue 
 		}
 		before := m.acceptedAudioEnd
 		if !b.initialized || b.pending > 0 || b.baseline.queued > 0 {
+			// A new cursor or a completed picture may have disarmed the
+			// previous watchdog. Querying the mixer can itself block.
+			head := min(b.videoPTS(m, origin), b.audioPTS(m, origin))
+			if head != math.MaxInt64 {
+				deadline, ok := epoch.deadlineAt(head)
+				if !ok || !p.watchRoom(deadline, c.pts) {
+					return false, false
+				}
+			}
 			if !b.observe(p, m, false) {
 				return false, false
 			}
@@ -180,12 +195,27 @@ func (p *peer) playBuffered(c *rawRoomCursor, at *uint64, origin int64, lastDue 
 				w.retained = false
 			}
 			p.mu.Unlock()
+			// A previously observed stopped mixer has resumed. Rebase at
+			// the consumed sample, before looking across a source gap.
+			if suspended {
+				end, ok := epoch.deadlineAt(m.acceptedAudioEnd)
+				if !ok {
+					return false, false
+				}
+				if now > end {
+					epoch.acceptedNS += now - end
+				}
+				suspended = false
+			}
 		}
 		c.pts = max(c.pts, min(v, m.acceptedAudioEnd))
 		if v == math.MaxInt64 && a == math.MaxInt64 {
 			return true, false
 		}
 		nowPTS := origin + int64((max(now, epoch.acceptedNS)-epoch.acceptedNS)/1000)
+		if b.pending > 0 && nowPTS-a >= int64(roomDisplayDelayNS/1000) {
+			suspended = true
+		}
 		next := min(v, a)
 		due, ok := epoch.deadlineAt(next)
 		if !ok || !p.watchRoom(due, c.pts) {
@@ -237,7 +267,7 @@ func (p *peer) playBuffered(c *rawRoomCursor, at *uint64, origin int64, lastDue 
 				epoch.acceptedNS += now - presentation
 				presentation = now
 			}
-			presentation += offset
+			presentation += b.offset
 			f.sdkTimestamp = int64(presentation / 1_000_000)
 			f.paceEnd = math.MaxUint64
 			p.mu.Lock()
@@ -267,13 +297,19 @@ func (p *peer) playBuffered(c *rawRoomCursor, at *uint64, origin int64, lastDue 
 			}
 			continue
 		}
-		if !b.wait(m, r, epoch, input, v, a, nowPTS, now) {
+		if !b.wait(m, r, epoch, input, reserveTime{video: v, audio: a, position: nowPTS, now: now}) {
 			return false, false
 		}
 	}
 }
 
-func (b *roomBuffer) wait(m *rawMedia, r *rawRoomPlayback, epoch sourceEpoch, input <-chan frame, v, a, nowPTS int64, now uint64) bool {
+type reserveTime struct {
+	video, audio, position int64  // Authored microseconds.
+	now                    uint64 // Monotonic nanoseconds.
+}
+
+func (b *roomBuffer) wait(m *rawMedia, r *rawRoomPlayback, epoch sourceEpoch, input <-chan frame, clocks reserveTime) bool {
+	v, a, nowPTS, now := clocks.video, clocks.audio, clocks.position, clocks.now
 	wake := uint64(math.MaxUint64)
 	if v != math.MaxInt64 && v > nowPTS {
 		wake, _ = epoch.deadlineAt(v)
@@ -330,4 +366,28 @@ func (b *roomBuffer) nextPicture(m *rawMedia, v int64) (frame, bool) {
 		return frame{}, false
 	}
 	return f, true
+}
+
+// A clear may leave the one block already owned by the mixer. Pause
+// preserves it immediately. Seek must fence it before acknowledging a
+// replacement, within the command's original cleanup budget.
+func (b *roomBuffer) fenceSeek(p *peer, m *rawMedia, cmd command) bool {
+	r := p.roomPlayback
+	for b.pending > 0 {
+		p.mu.Lock()
+		now, valid := p.roomControlNow(r)
+		p.mu.Unlock()
+		if !valid || expiryRemaining(cmd, now) <= uint64(decoderCloseLimit) {
+			return false
+		}
+		select {
+		case <-r.ctx.Done():
+			return false
+		case <-time.After(time.Millisecond):
+		}
+		if !b.observe(p, m, false) {
+			return false
+		}
+	}
+	return true
 }
