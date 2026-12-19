@@ -49,6 +49,11 @@ for name in "${vendor[@]}"; do
   cp "/input/sdk/agora_sdk/$name" /output/bundle/
 done
 node /recipe/production-pins.mjs build /input /output
+# Extend a private build copy of the verified SDK with the local track adapter.
+mkdir -p "$work/sdk"
+cp -R /input/sdk/. "$work/sdk/"
+chmod u+w "$work/sdk/go_sdk/rtc"
+cp /input/publisher/room_pcm.go.txt "$work/sdk/go_sdk/rtc/room_pcm.go"
 go_command() {
   env -i PATH="$PATH" GOOS=linux GOARCH=amd64 GOAMD64=v1 CGO_ENABLED=1 GOTOOLCHAIN=local GOENV=off \
     GOPROXY=off GOSUMDB=off GOWORK=off GOCACHE="$work/go-cache" GOMODCACHE="$work/mod" \
@@ -57,7 +62,7 @@ go_command() {
 }
 cp -R /input/publisher "$work/publisher"
 chmod -R u+w "$work/publisher"
-cp /recipe/publisher.go.mod "$work/publisher/go.mod"
+sed "s|=> /input/sdk$|=> $work/sdk|" /recipe/publisher.go.mod > "$work/publisher/go.mod"
 cd "$work/publisher"
 cp /output/bundle/raw-profile.json raw-profile.json
 go_command build -trimpath -buildvcs=false -mod=mod -tags agora_native,raw_opening_trial,bili_decoded_production -o /output/bundle/publisher .

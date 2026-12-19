@@ -90,19 +90,19 @@ tar -xf "$job/source.tar" --no-same-owner --same-permissions -C "$job/source"
 [[ -z $(find "$job/source" ! -type f ! -type d -print -quit) ]]
 mv -- "$job/source/native/rtc" "$job/rtc"
 input="$job/rtc/inputs" recipe="$job/rtc/recipe"
-[[ $(find "$job/rtc" -type f | wc -l) -eq 45 && $(find "$recipe" -type f | wc -l) -eq 8 ]]
+[[ $(find "$job/rtc" -type f | wc -l) -eq 47 && $(find "$recipe" -type f | wc -l) -eq 8 ]]
 (cd "$recipe"; sha256sum --strict -c - <<'SHA256'
 6e85df3fbdfef4dd81cf34a296675056175dcebafd794c392bfd365e91978e5b  AGORA-INPUT-SHA256SUMS
-145554127fd905569e3f4b7e9539befc80aba46f5d36e7682c49ad8236ee7d6e  BILI-SOURCE-ONLY-SHA256SUMS
+49b62365520df912753b02b2c0ca67e5d9fa4dbf18dee8c2e2923c5ed2f1befd  BILI-SOURCE-ONLY-SHA256SUMS
 aeb10a4a659f8b96a15e08132707525379a613c11793fd8acf6202b571667f52  acquire-agora.py
-54c7b7539533a58b2e47519c2eef2f38777964f4d4a3a984908829b6926b58f0  build-source-only.sh
+0fdc08ceb7bd732d57aacdff6c98cffa13e1f7db006b47cc0d11dec595219c8e  build-source-only.sh
 eac9592ce7f51df4369a22b120103a9ce617e5741a91e0e6e45ece4d43b0dbfb  production-pins.mjs
 5c8525139a8c1bc316b078eeef6d648bcaf072fea55a687962c7f8aee47e58ea  publisher.go.mod
 a11f63b6f2f24ee3252b5ea400c466fc842caff5062a98145bd857c07a9f3c59  Dockerfile.toolchain
 1bdf567cf211694171aceb527759fabf1848b70f4f28acdac118619b7215c346  TOOLCHAIN-INPUTS.tsv
 SHA256
 )
-(cd "$input"; [[ $(find . -type f | wc -l) -eq 37 ]]; sha256sum --strict -c "$recipe/BILI-SOURCE-ONLY-SHA256SUMS")
+(cd "$input"; [[ $(find . -type f | wc -l) -eq 39 ]]; sha256sum --strict -c "$recipe/BILI-SOURCE-ONLY-SHA256SUMS")
 (cd "$job/source";
   printf '%s  Dockerfile\n%s  src/server.js\n%s  src/rtc-runtime.js\n' "$dockerfile" "$entrypoint" "$loader" | sha256sum --strict -c -
 )

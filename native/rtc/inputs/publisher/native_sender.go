@@ -15,6 +15,7 @@ type sdkCalls struct {
 	video, audio func(frame) int
 	disconnect   func() int
 	videoGuard   func(int) sdkVideoGuard
+	pcmState     func(clear bool) (pcmState, bool)
 }
 
 // Mutable fields are protected by the exact peer's permit mutex.
@@ -217,7 +218,9 @@ func (p *peer) submitNative(f frame, due uint64, admitted *uint64) (uint64, pace
 	if f.kind == 'A' {
 		push = n.calls.audio
 	}
-	f.sdkTimestamp = int64(due / 1_000_000)
+	if f.sdkTimestamp == 0 {
+		f.sdkTimestamp = int64(due / 1_000_000)
+	}
 	code, returned := invokeSDK(func() int {
 		// Dispatch is ordered with queueRoomControl. Release at the SDK
 		// boundary so even a hung call cannot block Pause or the watchdog.

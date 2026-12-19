@@ -128,7 +128,7 @@ jobs:
       RELEASE_SHA: ${{ github.sha }}
       # Account-owned private package and playback-qualified AMD64 runtime.
       PACKAGE_ID: '17650960'
-      PLAYBACK_MANIFEST: a44bb0ffa6c6032b47f2babb61ba10d25e6cfeffec4f73786c83e15d8fcb7173
+      PLAYBACK_MANIFEST: 4a4011aea31521d9cbc33b40e6cef4e55508e308694b3d47f8849ee0396345f9
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:

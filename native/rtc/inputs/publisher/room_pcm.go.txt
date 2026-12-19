@@ -1,0 +1,32 @@
+// Compiled into the pinned SDK package only in the private build tree.
+// InterruptAudio discards the native clear result in this audio scenario.
+// Inspect the same local track under the publisher's lifetime reservation.
+package agoraservice
+
+// #include "agora_service.h"
+// #include "agora_audio_track.h"
+import "C"
+
+func (c *RtcConnection) RoomPCMState(clear bool) (sent, dropped uint32, queued int, ok bool) {
+	if c == nil || c.cConnection == nil || c.audioTrack == nil || c.audioScenario == AudioScenarioAiServer {
+		return
+	}
+	h := c.audioTrack.cTrack
+	if h == nil {
+		return
+	}
+	if clear {
+		if c.audioTrack.ClearSenderBuffer() < 0 {
+			return
+		}
+		if c.pcmConsumeStats != nil {
+			c.pcmConsumeStats.reset()
+		}
+	}
+	s := C.agora_local_audio_track_get_stats(h)
+	if s == nil {
+		return
+	}
+	defer C.agora_local_audio_track_destroy_stats(h, s)
+	return uint32(s.sent_audio_frames), uint32(s.dropped_audio_frames), int(s.buffered_pcm_data_list_size), true
+}

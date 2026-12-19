@@ -166,7 +166,14 @@ func init() {
 				}
 				ops.connect = event(nativeConnected)
 				ops.publishVideo = event(nativeVideoPublished)
-				ops.publishAudio = event(nativeAudioPublished)
+				// Run the real offline mixer so the SDK consumes queued PCM.
+				publishAudio := ops.publishAudio
+				ops.publishAudio = func() int {
+					if code := publishAudio(); code != 0 {
+						return code
+					}
+					return event(nativeAudioPublished)()
+				}
 				ops.calls.disconnect = event(nativeDisconnected)
 				video, audio := ops.calls.video, ops.calls.audio
 				var source bool
