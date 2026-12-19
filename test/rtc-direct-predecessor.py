@@ -121,6 +121,10 @@ with TemporaryDirectory() as tmp:
         host.rollback_command.assert_called_once()
         verify.assert_called_once()
         (storage/"predecessor.json").unlink()
+        host.inventory.return_value = {"app": app, "caddy": caddy}
+        isolated = direct.capture(root,config,storage,["docker"],web,prior,hashes)
+        assert isolated["preview"] is None and isolated["serviceIds"] == ["app", "caddy"]
+        (storage/"predecessor.json").unlink()
         host.rollback_command.side_effect = RuntimeError("Compose service configuration changed")
         try: direct.capture(root,config,storage,["docker"],web,prior,hashes)
         except RuntimeError as exc: assert "configuration changed" in str(exc)
@@ -189,6 +193,39 @@ except RuntimeError as exc:
     assert str(exc) == "Approved preview changed"
 else:
     raise AssertionError("Accepted changed preview mount")
+
+def reject_inventory(inventory, expected):
+    try:
+        host.original_services(inventory, healthy=True)
+    except RuntimeError as exc:
+        assert str(exc) == expected
+    else:
+        raise AssertionError("Accepted unexpected deployment inventory")
+
+reject_inventory(owned, "Approved preview changed")
+host.intent = {"preview": None}
+reject_inventory(dict(owned, preview=preview), "Ambiguous live service")
+for service, item in owned.items():
+    item["Id"] = service
+    item["Config"]["Labels"].update({direct.pair.PREFIX + k: v for k, v in {
+        "project.working_dir":"/fixture", "project.config_files":"/fixture/compose.yaml",
+        "config-hash":"a"*64}.items()})
+owned["caddy"]["HostConfig"] = {"NetworkMode":"container:app"}
+with patch.object(host, "run") as run:
+    version = b"2.40.3+ds2-0ubuntu2"
+    run.side_effect = [version, b'[{"address":"127.0.0.1:3000"}]']
+    assert host.original_services(owned, healthy=True) == (owned["app"], owned["caddy"])
+    run.side_effect = [version, b'[]']
+    reject_inventory(owned, "Ambiguous serving upstream")
+    run.side_effect = [b"unknown"]
+    reject_inventory(owned, "Unqualified Compose preview isolation")
+    run.side_effect = [version]
+    owned["caddy"]["HostConfig"]["NetworkMode"] = "container:foreign"
+    reject_inventory(owned, "Ambiguous serving namespace")
+    run.side_effect = [version]
+    del owned["app"]["Config"]["Labels"][direct.pair.PREFIX+"config-hash"]
+    reject_inventory(owned, "Ambiguous Compose ownership")
+print("Two-service deployment enforces stable inventory, ownership, version, namespace and upstream")
 
 # The coordinator prints only a fixed diagnostic, even for a malformed peer frame.
 import contextlib
