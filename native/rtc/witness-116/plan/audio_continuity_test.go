@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -695,7 +696,7 @@ func TestAudioContinuityRoomSender(t *testing.T) {
 				synctest.Wait()
 				term := []byte(`"event":"playback-terminal"`)
 				if delay < 8*time.Second {
-					if bytes.Contains(out.Bytes(), term) || !<-finished || calls != 2 {
+					if !<-finished || bytes.Contains(out.Bytes(), term) || calls != 2 {
 						t.Fatalf("separate stalls: calls=%d %s", calls, &out)
 					}
 				} else {
@@ -763,9 +764,11 @@ func TestAudioContinuityRoomBlockedPicture(t *testing.T) {
 			go p.playRawRoom(base, 500_000)
 			time.Sleep(2 * time.Second)
 			synctest.Wait()
+			p.mu.Lock()
 			if !bytes.Contains(out.Bytes(), []byte(`"holding":true`)) {
 				t.Errorf("display ran ahead: %s", &out)
 			}
+			p.mu.Unlock()
 			if op != "" {
 				p.mu.Lock()
 				p.queueRoomControl(command{ID: 13, Op: op, ExpiryNS: "5000000000"})
@@ -840,4 +843,316 @@ func TestAudioContinuityRoomHeldPicture(t *testing.T) {
 			t.Error("unexpected stall during authored hold")
 		}
 	})
+}
+
+// An SDK accepting every block can still run out of audio. Consume the
+// submitted PCM in real time, independently of the publisher's timestamps.
+type playbackSink struct {
+	start                    time.Time
+	covered, longest, silent time.Duration
+	gaps, blocks             int
+	peak, spacing, last      time.Duration
+	t                        *testing.T
+}
+
+func (s *playbackSink) audio(f frame) int {
+	if f.aux != int64(s.blocks)*480 {
+		s.t.Fatalf("block %d received sample %d", s.blocks, f.aux)
+	}
+	now := time.Since(s.start)
+	if now > s.covered {
+		gap := now - s.covered
+		s.longest = max(s.longest, gap)
+		s.silent += gap
+		s.gaps++
+		s.covered = now
+	}
+	s.covered += 10 * time.Millisecond
+	s.peak = max(s.peak, s.covered-now)
+	if s.blocks == 1 || s.blocks > 1 && now-s.last < s.spacing {
+		s.spacing = now - s.last
+	}
+	s.last = now
+	s.blocks++
+	return 0
+}
+func (s *playbackSink) publisher(m *rawMedia, video func(frame) int) *peer {
+	const base = 1_000_000_000
+	r := newRawRoomPlayback(m.ctx, m, rawVideoPlan{})
+	n := &nativePublisher{opening: command{ID: 12}, settled: true, videoAccepted: true, audioAccepted: true,
+		calls: sdkCalls{video: video, audio: s.audio}}
+	return &peer{roomPlayback: r, outcome: "sent", control: io.Discard, native: n, raw: m,
+		clock:     func() (clockSample, error) { return clockSample{ns: base + uint64(time.Since(s.start))}, nil },
+		paceTimer: func(d uint64, _ func()) error { time.Sleep(time.Duration(d-base) - time.Since(s.start)); return nil }}
+}
+
+func TestAudioContinuityRoomPendingPixels(t *testing.T) {
+	for _, delay := range []time.Duration{90 * time.Millisecond, 140 * time.Millisecond} {
+		t.Run(delay.String(), func(t *testing.T) { checkPendingPixels(t, delay) })
+	}
+}
+
+func checkPendingPixels(t *testing.T, delay time.Duration) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		video, audio := make(chan frame, 3), make(chan frame, 16)
+		m := &rawMedia{ctx: ctx, authoredPacing: true, video: rawLane{frames: video}, audio: rawLane{frames: audio}, videoEndPTS: 160000}
+		var log bytes.Buffer
+		for i, pts := range []int{0, 40000, 120000} {
+			fmt.Fprintf(&log, "showinfo@raw n: %d pts: %d fmt:yuv420p sar:1/1 s:2x2\nshowinfo@raw color_range:tv color_space:bt709 color_primaries:bt709 color_trc:bt709\n", i, pts)
+		}
+		rd, wr := io.Pipe()
+		go func() {
+			defer close(video)
+			m.video.err = decodeRawVideo(ctx, rd, &log, video, rawVideoPlan{aspect: "1:1", rawSize: rawSize{2, 2}}, 0, 0, 0)
+		}()
+		go func() {
+			defer wr.Close()
+			wr.Write(make([]byte, 12))
+			// The second picture is valid through 120 ms. Its successor's
+			// timestamp precedes the actual pixels.
+			time.Sleep(delay)
+			wr.Write(make([]byte, 6))
+		}()
+		for i := range 16 {
+			audio <- frame{kind: 'A', pts: int64(i) * 10000, aux: int64(i) * 480, payload: make([]byte, 960)}
+		}
+		close(audio)
+		m.staged[0], m.nextVideo = <-video, <-video
+		m.color = *m.staged[0].color
+		m.staged[1], m.nextAudio = <-audio, <-audio
+		sink := playbackSink{start: time.Now(), t: t}
+		var pictures []int64
+		p := sink.publisher(m, func(f frame) int { pictures = append(pictures, f.pts); return 1 })
+		defer p.endRoomWait()
+		// Both SDK calls are instantaneous. Time outside the timer
+		// covers waiting for headers and payloads, including paceEndPTS.
+		var timerTime time.Duration
+		wait := p.paceTimer
+		p.paceTimer = func(d uint64, armed func()) error {
+			start := time.Now()
+			err := wait(d, armed)
+			timerTime += time.Since(start)
+			return err
+		}
+		if !p.paceMedia(m.next, nil, m, 1_000_000_000, 0, &counts{}, func(frame, uint64) {}, nil) || sink.blocks != 16 || fmt.Sprint(pictures) != "[0 40000 120000]" {
+			t.Fatalf("lost media: %d blocks, pictures %v", sink.blocks, pictures)
+		}
+		want := max(0, delay-120*time.Millisecond)
+		t.Logf("source=160ms total=%v longest=%v duration=%v dataWait=%v minSpacing=%v peakPCM=%v", sink.silent, sink.longest, sink.covered, time.Since(sink.start)-timerTime, sink.spacing, sink.peak)
+		if sink.silent != want || sink.longest != want || sink.spacing < 10*time.Millisecond {
+			t.Errorf("all %d blocks arrived but audio starved for %v, want %v", sink.blocks, sink.silent, want)
+		}
+	})
+}
+
+// Stage the same two records per track as the production opening.
+func roomFixture(t *testing.T, pictures, blocks int, interval int64, delayLast bool) *rawMedia {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	v, a := make(chan frame, pictures), make(chan frame, blocks)
+	color := rawColor{rawSize: rawSize{2, 2}}
+	for i := range pictures {
+		pts := int64(i) * interval
+		v <- frame{kind: 'V', pts: pts, aux: pts, color: &color, payload: make([]byte, 6)}
+	}
+	close(v)
+	go func() {
+		defer close(a)
+		for i := range blocks {
+			if delayLast && i == blocks-1 {
+				time.Sleep(90 * time.Millisecond)
+			}
+			a <- frame{kind: 'A', pts: int64(i) * 10000, aux: int64(i) * 480, payload: make([]byte, 960)}
+		}
+	}()
+	m := &rawMedia{ctx: ctx, cancel: cancel, done: make(chan struct{}), authoredPacing: true, color: color, video: rawLane{frames: v}, audio: rawLane{frames: a}, videoEndPTS: int64(blocks) * 10000}
+	close(m.done)
+	m.staged[0], m.nextVideo = <-v, <-v
+	m.staged[1], m.nextAudio = <-a, <-a
+	return m
+}
+
+// The first picture still opens the publication. Once playing, a coincident
+// picture must not consume the entire time budget of a ready sound block.
+func TestAudioContinuityRoomJitter(t *testing.T) {
+	for _, mode := range []string{"video", "audio", "wake", "near"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const base = 1_000_000_000
+				const ms = time.Millisecond
+				m := roomFixture(t, 6, 24, 40000, false)
+				s := playbackSink{start: time.Now(), t: t}
+				pictures := 0
+				var sendTime, separation time.Duration
+				p := s.publisher(m, func(f frame) int {
+					if f.pts != int64(pictures)*40000 {
+						t.Fatal("picture order")
+					}
+					pictures++
+					start := time.Since(s.start)
+					// Compare at each actual picture entry, excluding the initial opener.
+					if f.pts > 0 {
+						delta := time.Duration(f.pts)*time.Microsecond - time.Duration(s.blocks)*10*ms
+						separation = max(separation, delta, -delta)
+					}
+					if mode == "near" && f.pts == 40000 {
+						time.Sleep(19 * ms)
+					}
+					if mode == "video" && f.pts > 0 {
+						time.Sleep(12 * ms)
+					}
+					sendTime += time.Since(s.start) - start
+					return 1
+				})
+				defer p.endRoomWait()
+
+				p.native.calls.audio = func(f frame) int {
+					now := time.Since(s.start)
+					code := s.audio(f)
+					if mode == "audio" && f.pts%40000 == 10000 {
+						time.Sleep(12 * ms)
+					}
+					sendTime += time.Since(s.start) - now
+					return code
+				}
+				if mode == "wake" {
+					delay := true
+					p.paceTimer = func(d uint64, _ func()) error {
+						time.Sleep(time.Duration(d-base) - time.Since(s.start))
+						if delay {
+							time.Sleep(35 * ms)
+							delay = false
+						}
+						return nil
+					}
+				}
+				if !p.paceMedia(m.next, nil, m, base, 0, &counts{}, func(frame, uint64) {}, nil) || s.blocks != 24 || pictures != 6 {
+					t.Fatal("missing media")
+				}
+				t.Logf("gaps=%d total=%v longest=%v duration=%v minSpacing=%v peakPCM=%v maxSeparation=%v inCalls=%v", s.gaps, s.silent, s.longest, s.covered, s.spacing, s.peak, separation, sendTime)
+				if s.spacing < 8*ms || s.peak > 12*ms || separation > 10*ms {
+					t.Error("burst or unbounded track separation")
+				}
+				switch mode {
+				case "video":
+					if s.silent > 2*ms || s.longest > 2*ms {
+						t.Error("coincident video stalled audio")
+					}
+				case "audio":
+					if s.silent > 12*ms || s.longest > 2*ms {
+						t.Error("spent the same PCM slot twice")
+					}
+				case "near":
+					if s.gaps != 1 || s.silent != 9*ms {
+						t.Error("incorrect recovery after late entry")
+					}
+				case "wake":
+					if s.gaps != 1 || s.silent != 35*ms {
+						t.Error("lost the common hold")
+					}
+				}
+			})
+		})
+	}
+}
+
+// Inject Pause at the connection reservation clock sample, or from inside
+// the SDK. In both cases the next unsent record must survive Continue.
+func TestAudioContinuityRoomPauseAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		target int
+		step   int64
+	}{
+		{"picture", 0, 30000},
+		{"sound", 1, 30000},
+		// A40 spans the next picture. A50 is not available at Pause.
+		{"straddle", 5, 41667},
+		{"tie", 5, 40000},
+	} {
+		for _, inside := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/entered=%t", tc.name, inside), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					m := roomFixture(t, 2, 6, tc.step, tc.target == 5)
+					sink := playbackSink{start: time.Now(), t: t}
+					var replies bytes.Buffer
+					p := sink.publisher(m, nil)
+					p.control = &replies
+					var stop [2]int
+					if err := syscall.Pipe2(stop[:], syscall.O_NONBLOCK); err != nil {
+						t.Fatal(err)
+					}
+					defer syscall.Close(stop[0])
+					defer syscall.Close(stop[1])
+					p.neutral = &neutralAuthority{stopFD: stop[0]}
+					p.released = true
+					owner := &preparedNativeConnection{prepared: true, stopping: make(chan struct{})}
+					p.native.owner = owner
+					commandAt := func(op string, id int) {
+						p.mu.Lock()
+						defer p.mu.Unlock()
+						p.queueRoomControl(command{ID: id, Op: op, ExpiryNS: "9000000000"})
+					}
+					calls := 0
+					target := tc.target
+					paused := false
+					pause := func() {
+						if !paused && calls == target {
+							paused = true
+							commandAt("pause", 13)
+						}
+					}
+					clock := p.clock
+					p.clock = func() (clockSample, error) {
+						if !inside && owner.sendDone != nil && !owner.sendEntered {
+							pause()
+						}
+						return clock()
+					}
+					send := func(f frame) int {
+						if inside {
+							pause()
+						}
+						calls++
+						if f.kind == 'A' {
+							return sink.audio(f)
+						}
+						return 1
+					}
+					p.native.calls = sdkCalls{video: send, audio: send}
+					go p.playRawRoom(1_000_000_000, 0)
+					time.Sleep(100 * time.Millisecond)
+					synctest.Wait()
+					want := target
+					if inside {
+						want++
+					}
+					if calls != want || !bytes.Contains(replies.Bytes(), []byte(`"playing":false`)) {
+						t.Errorf("calls at pause %d, want %d: %s", calls, want, &replies)
+					}
+					stopPTS := int64(40000)
+					if inside {
+						stopPTS = tc.step
+					}
+					if target == 5 && !bytes.Contains(replies.Bytes(), []byte(fmt.Sprintf(`"pts":%d`, stopPTS))) {
+						t.Errorf("pause moved past outstanding content: %s", &replies)
+					}
+					commandAt("resume", 14)
+					time.Sleep(100 * time.Millisecond)
+					synctest.Wait()
+					if target == 5 {
+						end := 1_100_000_000 + (60000-stopPTS)*1000
+						if !bytes.Contains(replies.Bytes(), []byte(fmt.Sprintf(`"atNs":"%d"`, end))) {
+							t.Errorf("wrong end: %s", &replies)
+						}
+					}
+					if calls != 8 || sink.blocks != 6 || !bytes.Contains(replies.Bytes(), []byte(`"outcome":"finished"`)) {
+						t.Errorf("after Continue %d calls, %d audio: %s", calls, sink.blocks, &replies)
+					}
+				})
+			})
+		}
+	}
 }

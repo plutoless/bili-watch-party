@@ -140,8 +140,9 @@ func (p *peer) dropExpiredNative(f frame, now uint64) paceResult {
 
 // Called with mu by the pacing worker, immediately after its clock and deadline
 // check. Reserving one call makes concurrent Retire conservative without holding
-// the control lock across the native SDK. A reserved call is never retried.
-func (p *peer) submitNative(f frame, due, now uint64) (uint64, paceResult) {
+// the control lock across the native SDK. Only an unentered reservation can be returned to the cursor.
+func (p *peer) submitNative(f frame, due uint64, admitted *uint64) (uint64, paceResult) {
+	now := *admitted
 	n := p.native
 	if n.opening.ID == 0 || n.inFlight || n.stopping || p.retired {
 		return 0, paceStopped
@@ -165,6 +166,13 @@ func (p *peer) submitNative(f frame, due, now uint64) (uint64, paceResult) {
 			owner.mu.Unlock()
 			p.stallExpired(now)
 			return 0, paceStopped
+		}
+		// Sampling released the peer lock. A control queued during that
+		// window wins over a reservation that has not entered the SDK.
+		if r := p.roomPlayback; r != nil && len(r.commands) > 0 && !p.retired && !n.stopping && owner.stopErr == nil {
+			owner.finishSendLocked()
+			owner.mu.Unlock()
+			return now, paceInterrupted
 		}
 		reason := "deadline-after-connection-reservation"
 		if trusted && now >= due && (f.paceEnd != 0 || !f.paceLate(due, now)) {
@@ -203,14 +211,19 @@ func (p *peer) submitNative(f frame, due, now uint64) (uint64, paceResult) {
 		p.stopNative(reason)
 		return 0, paceStopped
 	}
+	*admitted = now
 	n.inFlight = true
 	push := n.calls.video
 	if f.kind == 'A' {
 		push = n.calls.audio
 	}
-	p.mu.Unlock()
 	f.sdkTimestamp = int64(due / 1_000_000)
-	code, returned := invokeSDK(func() int { return push(f) })
+	code, returned := invokeSDK(func() int {
+		// Dispatch is ordered with queueRoomControl. Release at the SDK
+		// boundary so even a hung call cannot block Pause or the watchdog.
+		p.mu.Unlock()
+		return push(f)
+	})
 	p.mu.Lock()
 	accepted := returned && (f.kind == 'V' && code == 1 || f.kind == 'A' && code == 0)
 	var guard sdkVideoGuard

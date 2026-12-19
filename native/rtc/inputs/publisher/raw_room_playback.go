@@ -182,11 +182,24 @@ func (p *peer) playRawRoom(at uint64, origin int64) {
 				lastDue = due
 				// The shared epoch may have moved since the last control.
 				at = due - uint64(max(0, f.pts-origin))*1000
-				cursor.pts = confirmedPosition(cursor.pts, f)
+				cursor.pts = cursor.media.confirmedPosition(cursor.pts, f)
 			}, func(f frame) {
 				cursor.next = f
 				interrupted = true
 			})
+			if drained {
+				// Clean decoder EOF can precede the end of the final
+				// sample or held picture. Controls still wake this wait.
+				end := max(cursor.media.acceptedAudioEnd, cursor.media.videoEndPTS)
+				deadline, ok := (sourceEpoch{origin, at}).deadlineAt(end)
+				drained = ok && p.waitRoomTail(r, deadline)
+				if drained {
+					cursor.pts = max(cursor.pts, end)
+				} else if len(r.commands) > 0 && r.ctx.Err() == nil {
+					cursor.next = frame{kind: 'E', pts: end}
+					interrupted = true
+				}
+			}
 			if !interrupted && !cursor.media.interrupted {
 				p.finishRoomPlayback(r, &cursor, drained, cursorFailure(cursor.media))
 				return
@@ -365,6 +378,26 @@ func (p *peer) playRawRoom(at uint64, origin int64) {
 		at = max(now, (lastDue/1_000_000+1)*1_000_000)
 		origin = position
 	}
+}
+
+func (p *peer) waitRoomTail(r *rawRoomPlayback, deadline uint64) bool {
+	p.endRoomWait()
+	p.mu.Lock()
+	now, valid := p.roomControlNow(r)
+	p.mu.Unlock()
+	if !valid || now >= deadline {
+		return valid
+	}
+	timer := time.NewTimer(time.Duration(deadline - now))
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-r.wake:
+	case <-r.ctx.Done():
+	case <-p.native.owner.stopping:
+	}
+	return false
 }
 
 func cursorFailure(media *rawMedia) string {
@@ -572,25 +605,50 @@ func (p *peer) endRoomWait() {
 	p.mu.Unlock()
 }
 
-func confirmedPosition(previous int64, f frame) int64 {
-	if end, ok := pcmSourceEndPTS(f); ok {
-		return max(previous, end)
+// An accepted PCM block may straddle an unsent picture. Keep its
+// samples committed without moving Continue past that picture.
+func (m *rawMedia) confirmedPosition(previous int64, f frame) int64 {
+	pos := max(f.pts, m.acceptedAudioEnd)
+	if pts, known := m.pictureHead(); known {
+		pos = min(pos, pts)
 	}
-	return max(previous, f.pts)
+	return max(previous, pos)
 }
 
 // Settle a successful send before releasing peer.mu. A timer running a
 // moment later cannot turn an on-time acceptance into an interruption.
-func (p *peer) roomAdvanced(f frame, due, completed uint64) {
+func (p *peer) roomAdvanced(f frame, due, anchor, completed uint64) {
 	r := p.roomPlayback
 	if r == nil || r.wait == nil {
 		return
 	}
 	w := r.wait
 	r.clearWait()
-	if w.holding || due != w.due || f.shiftAfterSend(due, completed) {
-		p.displayClock(w, false, max(w.position, f.pts), completed)
+	if w.holding || due != w.due || anchor != due {
+		pts := f.pts
+		if end, ok := pcmSourceEndPTS(f); ok && anchor != due {
+			pts = min(end, pts+int64((completed-anchor)/1000))
+		}
+		p.displayClock(w, false, max(w.position, pts), completed)
 	}
+}
+
+// A PCM block occupies its slot starting at admission. On a slow return,
+// wait only for the unspent part of that slot. Never schedule the next
+// block before this one entered, or drain a backlog of expired blocks.
+func (f frame) roomAnchor(due, admitted, completed uint64) uint64 {
+	if !f.shiftAfterSend(due, completed) {
+		// Allow up to 2 ms timer jitter within a 10 ms PCM slot.
+		// A later entry must not squeeze the next block into a burst.
+		if f.kind == 'A' && admitted-due > uint64(2*time.Millisecond) {
+			return admitted
+		}
+		return due
+	}
+	if f.kind == 'A' && f.paceEnd > due && completed >= f.paceEnd {
+		return max(admitted, completed-(f.paceEnd-due))
+	}
+	return completed
 }
 
 func (f frame) shiftAfterSend(due, completed uint64) bool {
