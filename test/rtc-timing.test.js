@@ -275,7 +275,7 @@ async function mediaFixture(t, renewable = false) {
             if (!grant.dispatch()) return;
             publication.writes++;
             await publication.afterWrite?.promise;
-            return { scope };
+            return { scope, openingGapUs: publication.openingGapUs };
           },
           retire() { publication.retired++; return publication.exact; },
           resourcesClosed: () => publication.retired > 0,
@@ -1076,6 +1076,21 @@ test('RTC signer distinguishes a stale seat, an expired dispatched opening, and 
   assert.equal(await healthy.release(() => true, () => true), true);
   advanceTo(publications[1].cutoff);
   assert.equal(healthy.bind('guest', () => true).scope.generation, healthy.id);
+});
+
+test('Resume display includes the part of an audio gap already played before the pair receipt', async t => {
+  const r = await receivingRoom(t, true);
+  const publication = r.publications[0];
+  publication.afterWrite = Promise.withResolvers();
+  publication.openingGapUs = 43_125;
+  for (const role of ['host', 'guest']) assert.ok(r.report(role, r.observe(role), 'ready'));
+  await turn();
+  assert.equal(publication.writes, 1);
+  assert.equal(r.observe('host').displayPosition, undefined);
+  r.advanceTo(r.now() + 50);
+  publication.afterWrite.resolve();
+  await turn();
+  assert.ok(Math.abs(r.observe('host').displayPosition - 254.059813) < 1e-6);
 });
 
 for (const resume of [false, true]) {

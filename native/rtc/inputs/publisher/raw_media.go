@@ -535,7 +535,8 @@ func prepareRawMedia(parent, preparation context.Context, source *os.File, plan 
 	first, next := media.staged[0], media.staged[3]
 	if first.color == nil || !media.video.eof && (next.color == nil || *first.color != *next.color || targetPTS >= next.pts) ||
 		first.pts > targetPTS ||
-		media.staged[1].aux != audioStart || media.staged[2].aux != audioStart+nativeSamples {
+		media.staged[1].aux < audioStart || media.staged[1].aux-audioStart > maxAudioGap ||
+		media.staged[2].aux < media.staged[1].aux+nativeSamples {
 		ctx, cancel := context.WithTimeout(context.Background(), decoderCloseLimit)
 		defer cancel()
 		if !media.close(ctx) {
@@ -551,12 +552,24 @@ func prepareRawMedia(parent, preparation context.Context, source *os.File, plan 
 }
 
 func (m *rawMedia) next(index int) (frame, bool) {
-	if index <= 2 {
-		f := m.staged[index-1]
-		m.staged[index-1] = frame{}
-		if index == 2 {
-			m.staged[2], m.staged[3] = frame{}, frame{}
+	if index == 1 {
+		f := m.staged[0]
+		m.staged[0] = frame{}
+		return f, true
+	}
+	// On a positioned opening inside a gap, one or more pictures
+	// can be due before the first real audio block.
+	if m.staged[1].payload != nil {
+		if !m.fillHead(&m.video, &m.nextVideo, true) {
+			return frame{}, false
 		}
+		if !m.video.eof && m.nextVideo.pts < m.staged[1].pts {
+			f := m.nextVideo
+			m.nextVideo = frame{}
+			return f, true
+		}
+		f := m.staged[1]
+		m.staged[1], m.staged[2], m.staged[3] = frame{}, frame{}, frame{}
 		return f, true
 	}
 	if !m.fillHead(&m.video, &m.nextVideo, true) || !m.fillHead(&m.audio, &m.nextAudio, false) {

@@ -66,6 +66,12 @@ func (p *peer) queueRoomControl(cmd command) {
 		p.reply(cmd, "control-refused", message{"op": cmd.Op})
 		return
 	}
+	now, valid := p.roomControlNow(r)
+	if !valid {
+		p.reply(cmd, "control-refused", message{"op": cmd.Op})
+		return
+	}
+	cmd.receivedNS = now
 	r.lastID = cmd.ID
 	select {
 	case r.commands <- cmd:
@@ -162,10 +168,13 @@ func (p *peer) playRawRoom(at uint64, origin int64) {
 			}, nil, cursor.media, at, origin, &cursor.submitted, func(f frame, due uint64) {
 				lastDue = due
 				pos := f.pts
-				if end, ok := pcmBlockEndPTS(f); ok {
+				if end, ok := pcmSourceEndPTS(f); ok {
 					pos = end
 				}
 				cursor.pts = max(cursor.pts, pos)
+			}, func(f frame) {
+				cursor.next = f
+				interrupted = true
 			})
 			if !interrupted {
 				p.finishRoomPlayback(r, &cursor, drained, cursorFailure(cursor.media))
@@ -193,6 +202,10 @@ func (p *peer) playRawRoom(at uint64, origin int64) {
 		position := cursor.next.pts
 		if cursor.index == 1 && cursor.media.position != nil {
 			position = cursor.media.position.PTS
+		} else if cmd.receivedNS != 0 {
+			// The next record may be far beyond the pause instant. Freeze
+			// the elapsed gap, keeping already submitted sound committed.
+			position = cursor.controlPosition(position, origin, at, cmd.receivedNS, playing)
 		}
 
 		p.mu.Lock()
@@ -404,4 +417,20 @@ func preparationCurrent(ctx context.Context) bool {
 func seekPreparationBudget(remainingNS uint64) time.Duration {
 	const limit = 6 * time.Second
 	return time.Duration(min(remainingNS, uint64(limit+decoderCloseLimit))) - decoderCloseLimit
+}
+
+// Transport padding consumes a send slot but never extends Room progress.
+func pcmSourceEndPTS(f frame) (int64, bool) {
+	if f.kind != 'A' || f.padding < 0 || f.padding >= nativeSamples {
+		return 0, false
+	}
+	return pcmPTS(f.aux + int64(nativeSamples-f.padding))
+}
+
+func (c *rawRoomCursor) controlPosition(next, origin int64, epoch, arrival uint64, playing bool) int64 {
+	if !playing {
+		return origin
+	}
+	elapsed := int64((max(arrival, epoch) - epoch) / 1000)
+	return min(next, max(c.pts, origin+elapsed))
 }

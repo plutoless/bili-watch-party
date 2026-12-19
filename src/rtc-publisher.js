@@ -289,7 +289,7 @@ export function createRtcPublisher({ root, acquire, cleanupWaitMs = 15_000 }) {
             canRelease: grant.isCurrent, dispatch: grant.dispatch,
           });
           accepted = grant.isCurrent() && openingAcceptedPair(owner, result);
-          if (accepted) return { scope };
+          if (accepted) return { scope, openingGapUs: result.openingGapUs };
         },
         async retire(exact, savePosition) {
           if (exact !== scope || !await boundedCleanup(retire(savePosition))) return false;

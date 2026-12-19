@@ -660,3 +660,35 @@ test('equal-length tracks with a missing middle AAC unit require deep inspection
   const picture = file => execFileSync('ffmpeg', ['-v', 'error', '-i', file, '-map', '0:v', '-c:v', 'copy', '-f', 'hash', '-']);
   assert.ok(picture(path).equals(picture(fixed)));
 });
+
+test('short forward AAC gaps retain the original 720p tracks and packet times on both import paths', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'rtc-forward-aac-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const runtime = { nativeVideo: true, supportsAudioGaps: true };
+  const { importer } = publicTracks(dir, ['hd', '1280x720', '25'], 7.04, true, true, { runtime });
+  const ffmpeg = args => execFileSync('ffmpeg', ['-v', 'error', '-y', ...args], { cwd: dir });
+  ffmpeg(['-f', 'lavfi', '-i', 'sine=r=44100:d=6.82', '-c:a', 'aac', 'regular.m4a']);
+  const make = expression => {
+    ffmpeg(['-i', 'regular.m4a', '-c', 'copy', '-bsf:a', 'setts=ts=PTS+' + expression, 'sound.m4a']);
+    ffmpeg(['-i', 'sample.mp4', '-i', 'sound.m4a', '-c', 'copy', 'movie.mp4']);
+  };
+  const packets = (file, stream) => execFileSync('ffprobe', ['-v', 'error', '-select_streams', stream,
+    '-show_packets', '-show_data_hash', 'sha256', '-show_entries', 'packet=pts_time,dts_time,data_hash',
+    '-of', 'csv', file], { cwd: dir, encoding: 'utf8' });
+  const movie = join(dir, 'movie.mp4'), signal = new AbortController().signal;
+  const progressive = runtime => importTailMovie(dir, { movie, sound: 7.04, listedMs: 7040 }, { runtime });
+  make('3438*gte(N\\,2)+2700*gte(N\\,142)+3100*gte(N\\,169)');
+  await assert.rejects(progressive({ nativeVideo: true }), { code: 'format' });
+  const { output } = await progressive(runtime);
+  const dash = join(dir, 'dash.mp4');
+  await importer({ source: { bvid: 'BV1TDyazeEuY', part: 2 }, workDir: dir, output: dash, update() {}, signal });
+  for (const file of [output, dash]) {
+    assert.equal(packets(file, 'v'), packets('sample.mp4', 'v'));
+    assert.equal(packets(file, 'a'), packets('sound.m4a', 'a'));
+    assert.equal(await importer.diagnoseInterruption(file, signal, 3.4), 'original');
+  }
+  for (const invalid of ['9238*gte(N\\,142)', '31*N', '3438*gte(N\\,2)+6000*gte(N\\,100)-500*gte(N\\,220)']) {
+    make(invalid);
+    await assert.rejects(progressive(runtime));
+  }
+});

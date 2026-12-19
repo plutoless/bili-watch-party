@@ -46,6 +46,7 @@ const runtime = await loadPackagedRtcRuntime(env, {
     if (observe?.terminal) createInterface({ input: child.stdio[6] }).on('line', line => {
       const reply = JSON.parse(line);
       if (reply.event === 'playback-terminal') observe.terminal.resolve(reply);
+      if (reply.event === 'controlled') observe.terminal.controlled?.(reply);
     });
     createInterface({ input: child.stderr }).on('line', line => {
       // The production executable emits this only after validating its grant
@@ -233,7 +234,9 @@ async function checkProgressiveTail() {
       if (row.track === 'V') pictures.push(row);
       else {
         const offset = (sample - firstSample) * 2;
-        const hash = sha(pcm.subarray(offset, offset + 960));
+        const block = Buffer.alloc(960);
+        pcm.subarray(offset, offset + 960).copy(block);
+        const hash = sha(block);
         if (row.sample !== sample || row.hash !== hash) badPCM ??= { expectedSample: sample, actualSample: row.sample };
         sample += 480;
       }
@@ -245,13 +248,14 @@ async function checkProgressiveTail() {
         const receipt = await terminal.promise;
         assert.equal(receipt.pts / 1e6, result.position);
         assert.equal(receipt.audioBlocks * 480, sample - Math.round(startPosition * 48000));
-        const rem = pcm.subarray((sample - firstSample) * 2);
-        assert.deepEqual(receipt.pcmRemainder, { sample, samples: rem.length / 2, sha256: sha(rem) });
+        assert.equal(receipt.audioBlocks, Math.ceil(pcm.length / 960));
+        const rem = pcm.subarray(Math.floor(pcm.length / 960) * 960);
+        assert.deepEqual(receipt.pcmRemainder, { sample: sample - 480, samples: rem.length / 2, sha256: sha(rem) });
         assert.equal(pictures.length, startPosition ? 1 : 100);
         assert.equal(pictures.at(-1).pts, 3_960_000);
         assert.equal(pictures.at(-1).hash, sha(finalPicture));
         assert.equal(badPCM, undefined, JSON.stringify(badPCM));
-        console.log('Progressive tail:', startPosition, 'to', sample + rem.length / 2,
+        console.log('Progressive tail:', startPosition, 'to', firstSample + pcm.length / 2,
           'PCM samples including', rem.length / 2, 'in EOF receipt;', pictures.length, 'actual pictures');
       });
   }
@@ -281,6 +285,100 @@ async function checkProgressiveTail() {
   stage = 'progressive tail Resume';
   await throughEOF(saved.position);
 }
+// Derive expected SDK blocks independently from decoded source spans.
+// Reading as PCM without async compensation leaves gaps out of the bytes.
+function gapBlocks(path, start) {
+  // The fixture's first encoded packet is AAC priming. Split by decoded
+  // sample ordinal, before rate conversion, independently of reader metadata.
+  const blocks = new Map();
+  for (const [from, to, shift] of [[0, 1, 0], [1, 141, 3438], [141, 234, 6138], [234, 1000, 9238]]) {
+    const pcm = execFileSync('ffmpeg', ['-nostdin', '-v', 'error', '-i', path, '-vn', '-af',
+      `atrim=start_sample=${from * 1024}:end_sample=${to * 1024},aresample=48000:osf=s16:ochl=mono`, '-f', 's16le', '-']);
+    const at = Math.round((from * 1024 + shift) * 48000 / 44100);
+    for (let sample = Math.max(at, Math.round(start * 48000)); sample < at + pcm.length / 2; sample += 480) {
+      const block = Buffer.alloc(960);
+      const index = (sample - at) * 2;
+      pcm.copy(block, 0, index, index + 960);
+      blocks.set(sample, createHash('sha256').update(block).digest('hex'));
+    }
+  }
+  return blocks;
+}
+
+async function checkAudioGaps() {
+  stage = 'short AAC intervals in the offline SDK witness';
+  assert.equal(runtime.supportsAudioGaps, true);
+  const dir = await mkdtemp(join(directory, 'intervals-'));
+  const movie = join(dir, 'input.mp4');
+  execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', "color=blue:s=1280x720:r=25:d=7.04,drawbox=x=20:y=20:w=48:h=48:c=red:t=fill:enable='between(t,3.36,3.40)'",
+    '-f', 'lavfi', '-i', 'sine=f=997:r=44100:d=6.82', '-c:v', 'libx264', '-threads:v', '1',
+    '-preset', 'ultrafast', '-g', '25', '-bf', '0', '-c:a', 'aac', '-aac_pns', '0',
+    '-bsf:a', 'setts=ts=PTS+3438*gte(N\\,2)+2700*gte(N\\,142)+3100*gte(N\\,235)', movie]);
+  const { output, duration } = await importTailMovie(dir, { movie, sound: 7.04, listedMs: 7040 }, { runtime });
+  const roomId = randomUUID();
+  const first = gapBlocks(movie, 0);
+  const gapPosition = 3.37;
+  const resumed = gapBlocks(movie, gapPosition);
+  const firstAfter = resumed.keys().next().value;
+  assert.ok(firstAfter > gapPosition * 48000);
+  const before = [], after = [];
+  const inside = Promise.withResolvers(), nextAudio = Promise.withResolvers();
+  const terminal = Promise.withResolvers();
+  let continued;
+  terminal.controlled = reply => { if (reply.op === 'resume') continued = reply; };
+  const saved = await withReleasedWitness(output, duration, { roomId, park: true, terminal, onSource(row) {
+    before.push(row);
+    if (row.track === 'V' && row.pts >= 40_000) inside.resolve();
+    if (row.track === 'A' && row.sample > 960) nextAudio.resolve(row);
+  } },
+    async publication => {
+      const op = action => ({ action, playing: action === 'play', roomId, publication: publication.id, position: gapPosition });
+      const until = signal => Promise.race([signal.promise, publication.controls.completion.then(() => {
+        throw new Error('Playback ended before the first gap control');
+      })]);
+      await until(inside);
+      const pause = await publication.controls.execute(op('pause'), () => true);
+      assert.equal(pause.outcome, 'applied');
+      assert.ok(pause.position >= 0.04 && pause.position < 4857 / 48000);
+      const play = await publication.controls.execute(op('play'), () => true);
+      assert.equal(play.outcome, 'applied');
+      assert.equal(play.position, pause.position);
+      const onset = await until(nextAudio);
+      assert.equal(onset.sample, 4857);
+      const remainingMs = onset.pts / 1000 - pause.position * 1000;
+      assert.ok(Math.abs(onset.sdkTimestamp - Number(continued.atNs) / 1e6 - remainingMs) <= 1);
+      assert.equal((await publication.controls.execute(op('pause'), () => true)).outcome, 'applied');
+      const seek = op('seek');
+      const result = await publication.controls.execute(seek, () => true);
+      assert.equal(result.outcome, 'applied');
+      assert.equal(result.position, gapPosition);
+      publication.controls.acknowledgeSeek(seek);
+    });
+  assert.equal(saved.position, gapPosition);
+  for (const row of before.filter(row => row.track === 'A')) assert.equal(row.hash, first.get(row.sample));
+  await withReleasedWitness(output, duration, { roomId, startPosition: saved.position, onSource: row => after.push(row) },
+    async publication => {
+      assert.equal(publication.openingGapMs, (Math.round(firstAfter * 1e6 / 48000) - gapPosition * 1e6) / 1000);
+      assert.equal((await publication.controls.completion).outcome, 'finished');
+    });
+  const audio = after.filter(row => row.track === 'A');
+  assert.equal(audio[0].sample, firstAfter);
+  assert.ok(after.some(row => row.track === 'V' && row.pts > gapPosition * 1e6 && row.pts < audio[0].pts));
+  assert.deepEqual(audio.map(row => [row.sample, row.hash]), [...resumed]);
+  const pictures = after.filter(row => row.track === 'V');
+  assert.equal(pictures.at(-1).pts, 7_000_000);
+  const marker = execFileSync('ffmpeg', ['-v', 'error', '-ss', '3.36', '-i', movie, '-frames:v', '1',
+    '-threads:v', '1', '-pix_fmt', 'yuv420p', '-f', 'rawvideo', '-'], { maxBuffer: 2 * 1024 * 1024 });
+  assert.equal(pictures[0].pts, 3_360_000);
+  assert.equal(pictures[0].hash, createHash('sha256').update(marker).digest('hex'));
+  for (const row of after) {
+    const elapsed = Math.max(0, row.pts / 1000 - gapPosition * 1000);
+    assert.ok(Math.abs(row.sdkTimestamp - pictures[0].sdkTimestamp - elapsed) <= 1, 'SDK deadline at ' + row.pts);
+  }
+  await checkControls(output, duration, { beforePauseUs: 3_500_000, seekPosition: 6, afterSeekUs: 6_750_000 });
+  console.log('AAC intervals preserved across positioned Resume through the last partial block');
+}
+
 async function check(rate, secondPTS) {
   stage = 'profile ' + rate;
   const mediaPath = join(directory, rate.replace('/', '-') + '.mp4');
@@ -388,6 +486,7 @@ try {
     await checkControls(output, duration);
     console.log('200314-byte Annex B first packet: single progressive transfer, original A/V packets, 1280x720 production prime and offline SDK Release.');
     await checkProgressiveTail();
+    await checkAudioGaps();
     stage = 'synthetic 720p timing-step fixture';
     const movie = makeSteppedMovie(directory);
     stage = 'cold anonymous progressive 720p';
