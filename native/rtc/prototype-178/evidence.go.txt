@@ -1,0 +1,19 @@
+// Throwaway sender probe. Compile only in a scratch copy of the pinned SDK.
+package agoraservice
+
+// #include "agora_service.h"
+// #include "agora_audio_track.h"
+import "C"
+import "fmt"
+
+func (c *RtcConnection) ProbeClear() int { return c.audioTrack.ClearSenderBuffer() }
+func (c *RtcConnection) ProbeStats() string {
+	h := c.audioTrack.cTrack
+	s := C.agora_local_audio_track_get_stats(h)
+	if s == nil {
+		return "nil"
+	}
+	defer C.agora_local_audio_track_destroy_stats(h, s)
+	return fmt.Sprintf("%d/%d/%d/%d/%d", s.buffered_pcm_data_list_size, s.sent_audio_frames, s.pushed_audio_frames, s.dropped_audio_frames, s.missed_audio_frames)
+}
+func (c *RtcConnection) ProbeEnabled(enabled bool) { c.audioTrack.SetEnabled(enabled) }
