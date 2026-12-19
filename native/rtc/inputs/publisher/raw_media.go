@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -177,7 +178,9 @@ type rawMedia struct {
 	failure              error
 	lastPicturePTS       int64
 	acceptedAudioEnd     int64 // Source samples only, excluding transport padding.
-	pendingPicturePTS    int64 // Known next PTS while its pixels are pending.
+	coverageChanged      chan struct{}
+	readyThrough         atomic.Int64 // Ordered, validated decoded picture frontier.
+	pendingPicturePTS    int64        // Known next PTS while its pixels are pending.
 	videoEndPTS          int64
 	pictureInterval      int64
 	nextVideo, nextAudio frame
@@ -208,12 +211,21 @@ func rawDecoder(ctx context.Context, source *os.File, seekPTS int64, args ...str
 	return cmd
 }
 
+func (m *rawMedia) coverThrough(pts int64) {
+	m.readyThrough.Store(pts)
+	select {
+	case m.coverageChanged <- struct{}{}:
+	default:
+	}
+}
+
 // Read opportunistically up to a quarter second or the record cap,
 // whichever comes first. A single frame can straddle the time bound (VFR
 // or an authored gap). The first record is available immediately.
-func bufferRaw(ctx context.Context, input <-chan frame, output chan<- frame, capacity int) {
+func bufferRaw(ctx context.Context, input <-chan frame, output chan<- frame, capacity int, frontier *rawMedia) {
 	defer close(output)
 	queue := make([]frame, 0, capacity)
+	var color *rawColor
 	for input != nil || len(queue) > 0 {
 		read := input
 		var write chan<- frame
@@ -230,8 +242,23 @@ func bufferRaw(ctx context.Context, input <-chan frame, output chan<- frame, cap
 			return
 		case f, ok := <-read:
 			if ok {
+				if frontier != nil {
+					if color == nil {
+						color = f.color
+					}
+					if f.color == nil || *f.color != *color {
+						// Leave validation failure to the ordered consumer.
+						frontier = nil
+					} else {
+						frontier.coverThrough(f.pts)
+					}
+				}
 				queue = append(queue, f)
 			} else {
+				if frontier != nil && frontier.video.err == nil && ctx.Err() == nil {
+					// Only clean EOF establishes the final picture hold.
+					frontier.coverThrough(frontier.videoEndPTS)
+				}
 				input = nil
 			}
 		case write <- head:
@@ -524,7 +551,7 @@ func prepareRawMedia(parent, preparation context.Context, source *os.File, plan 
 	ctx, cancel := context.WithCancel(parent)
 	video, audio := make(chan frame), make(chan frame)
 	pictures, sound := make(chan frame), make(chan frame)
-	media := &rawMedia{cancel: cancel, done: make(chan struct{}), ctx: ctx, video: rawLane{frames: video}, audio: rawLane{frames: audio},
+	media := &rawMedia{coverageChanged: make(chan struct{}, 1), cancel: cancel, done: make(chan struct{}), ctx: ctx, video: rawLane{frames: video}, audio: rawLane{frames: audio},
 		position: position, videoEndPTS: max(plan.endPTS, plan.displayEndPTS), authoredPacing: rawProfile.usesGenerationLifetime()}
 	var audioStart, targetPTS, videoSeekPTS int64
 	if position != nil {
@@ -549,8 +576,8 @@ func prepareRawMedia(parent, preparation context.Context, source *os.File, plan 
 	}
 	var wg sync.WaitGroup
 	wg.Add(4)
-	go func() { defer wg.Done(); bufferRaw(ctx, pictures, video, 8) }()
-	go func() { defer wg.Done(); bufferRaw(ctx, sound, audio, 25) }()
+	go func() { defer wg.Done(); bufferRaw(ctx, pictures, video, 8, media) }()
+	go func() { defer wg.Done(); bufferRaw(ctx, sound, audio, 25, nil) }()
 	go func() {
 		defer wg.Done()
 		defer close(pictures)

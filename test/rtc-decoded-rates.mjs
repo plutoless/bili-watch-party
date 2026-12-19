@@ -269,7 +269,9 @@ async function checkProgressiveTail() {
   const saved = await withReleasedWitness(output, duration, { roomId, verifiedTailIdentity, startPosition: 3.8, park: true,
     onSource(row) {
       if (row.track === 'A' && row.pts >= 4_100_000) reached.resolve();
-      if (row.track === 'A' && row.pts >= 4_900_000) afterSeek.resolve();
+      // A submission can lead consumption by 180 ms. Keep the original
+      // 4.9 s parking checkpoint even when the reserve is full.
+      if (row.track === 'A' && row.pts >= 5_080_000) afterSeek.resolve();
     } }, async publication => {
     await Promise.race([reached.promise, publication.controls.completion.then(() => { throw Error('early EOF'); })]);
     for (const [action, position, outcome] of [['pause', 0, 'applied'], ['seek', 5.712, 'refused'], ['seek', 4.8, 'applied']]) {

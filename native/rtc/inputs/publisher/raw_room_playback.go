@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"io"
+	"math"
 	"os"
 	"strconv"
 	"time"
@@ -107,6 +108,7 @@ type rawRoomCursor struct {
 	index     int
 	next      frame
 	submitted counts
+	buffer    *roomBuffer
 	pts       int64
 }
 
@@ -163,30 +165,38 @@ func (p *peer) playRawRoom(at uint64, origin int64) {
 			cursor.media.wake = r.wake
 			cursor.media.interrupted = false
 			interrupted := false
-			drained := p.paceMedia(func(_ int) (frame, bool) {
-				if len(r.commands) != 0 {
-					// The last SDK call may have returned with a command
-					// waiting. Inspect the cursor before yielding to it.
-					if !cursor.peek() {
-						return frame{}, false
-					}
-					if cursor.next.kind != 'E' {
-						interrupted = true
-						return frame{}, false
-					}
-					// Leave the command queued for the clean terminal
-					// fence to refuse before publishing completion.
+			var drained bool
+			if p.native.calls.pcmState != nil && cursor.media.authoredPacing {
+				if cursor.buffer == nil {
+					cursor.buffer = newRoomBuffer(cursor.media)
 				}
-				return cursor.take()
-			}, nil, cursor.media, at, origin, &cursor.submitted, func(f frame, due uint64) {
-				lastDue = due
-				// The shared epoch may have moved since the last control.
-				at = due - uint64(max(0, f.pts-origin))*1000
-				cursor.pts = cursor.media.confirmedPosition(cursor.pts, f)
-			}, func(f frame) {
-				cursor.next = f
-				interrupted = true
-			})
+				drained, interrupted = p.playBuffered(&cursor, &at, origin, &lastDue)
+			} else {
+				drained = p.paceMedia(func(_ int) (frame, bool) {
+					if len(r.commands) != 0 {
+						// The last SDK call may have returned with a command
+						// waiting. Inspect the cursor before yielding to it.
+						if !cursor.peek() {
+							return frame{}, false
+						}
+						if cursor.next.kind != 'E' {
+							interrupted = true
+							return frame{}, false
+						}
+						// Leave the command queued for the clean terminal
+						// fence to refuse before publishing completion.
+					}
+					return cursor.take()
+				}, nil, cursor.media, at, origin, &cursor.submitted, func(f frame, due uint64) {
+					lastDue = due
+					// The shared epoch may have moved since the last control.
+					at = due - uint64(max(0, f.pts-origin))*1000
+					cursor.pts = cursor.media.confirmedPosition(cursor.pts, f)
+				}, func(f frame) {
+					cursor.next = f
+					interrupted = true
+				})
+			}
 			if drained {
 				// Clean decoder EOF can precede the end of the final
 				// sample or held picture. Controls still wake this wait.
@@ -279,6 +289,34 @@ func (p *peer) playRawRoom(at uint64, origin int64) {
 		p.mu.Lock()
 		now, valid = p.roomControlNow(r)
 		applied = applied && valid && expiryRemaining(cmd, now) > 0
+		// Stage a replacement before touching the outgoing audio. If it
+		// cannot commit, the old queue and its stall deadline remain valid.
+		if b := cursor.buffer; b != nil && valid && b.initialized {
+			clearQueue := applied && (cmd.Op == "pause" || prepared != nil && expiryRemaining(cmd, now) > uint64(decoderCloseLimit))
+			p.mu.Unlock()
+			observed := b.observe(p, cursor.media, clearQueue && b.pending > 0)
+			if observed && clearQueue && prepared != nil {
+				observed = b.fenceSeek(p, cursor.media, cmd)
+			}
+			p.mu.Lock()
+			now, valid = p.roomControlNow(r)
+			if !observed || clearQueue && (!valid || expiryRemaining(cmd, now) == 0 || prepared != nil && expiryRemaining(cmd, now) <= uint64(decoderCloseLimit)) {
+				if valid {
+					p.reply(cmd, "control-failed", message{"op": cmd.Op, "reason": "pcm-unconfirmed"})
+				}
+				p.mu.Unlock()
+				p.finishRoomPlayback(r, &cursor, false, "pacer-or-sender")
+				return
+			}
+			if playing {
+				v := b.videoPTS(cursor.media, origin)
+				head := min(v, b.audioPTS(cursor.media, origin))
+				if head == math.MaxInt64 {
+					head = max(cursor.media.videoEndPTS, cursor.media.acceptedAudioEnd)
+				}
+				position = max(min(v, cursor.media.acceptedAudioEnd), cursor.controlPosition(head, origin, at, cmd.receivedNS, true))
+			}
+		}
 		if prepared != nil {
 			// An expired request can still discard the candidate and keep the
 			// predecessor. Once predecessor cleanup starts, a timeout is a
@@ -336,6 +374,9 @@ func (p *peer) playRawRoom(at uint64, origin int64) {
 				playing = false
 			case "resume":
 				playing = true
+				if cursor.buffer != nil {
+					cursor.buffer.restart = true
+				}
 			}
 			fields := message{"op": cmd.Op, "playing": playing, "pts": position,
 				"cursorId": cursor.id, "atNs": strconv.FormatUint(now, 10)}
@@ -375,7 +416,10 @@ func (p *peer) playRawRoom(at uint64, origin int64) {
 		}
 		// The raw PTS stays authored, while the SDK clock keeps advancing across
 		// a pause or seek, including when the source moves backward.
-		at = max(now, (lastDue/1_000_000+1)*1_000_000)
+		at = now
+		if p.native.calls.pcmState == nil {
+			at = max(now, (lastDue/1_000_000+1)*1_000_000)
+		}
 		origin = position
 	}
 }
@@ -565,7 +609,7 @@ func (p *peer) watchRoom(due uint64, position int64) bool {
 	}
 	// A newly decoded head can establish a real gap in the source.
 	if w := r.wait; w != nil && w.holding {
-		p.displayClock(w, false, w.position, now)
+		p.displayClock(w, false, max(position, w.position), now)
 	}
 	r.clearWait()
 	w := &roomWait{due: due, cursorID: r.cursorID, position: position}
@@ -595,7 +639,12 @@ func (p *peer) watchRoom(due uint64, position int64) bool {
 		w.timer = time.AfterFunc(time.Duration(w.due+roomStallNS-now), tick)
 	}
 	// Never signal ordinary per-frame scheduling jitter as buffering.
-	w.timer = time.AfterFunc(time.Duration(max(due+roomDisplayDelayNS, p.lastNS)-p.lastNS), tick)
+	displayDelay := roomDisplayDelayNS
+	if p.native != nil && p.native.calls.pcmState != nil {
+		// A healthy mixer can consume five blocks between observations.
+		displayDelay += refillNS
+	}
+	w.timer = time.AfterFunc(time.Duration(max(due+displayDelay, p.lastNS)-p.lastNS), tick)
 	return !p.stallExpired(p.lastNS)
 }
 

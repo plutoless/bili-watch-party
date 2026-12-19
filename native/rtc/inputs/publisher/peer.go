@@ -97,10 +97,21 @@ func (p *peer) openingNow() (uint64, bool) {
 		return p.now()
 	}
 	clock := p.clock
-	p.mu.Unlock()
-	sample, err := clock()
-	p.mu.Lock()
-	return p.acceptSample(sample, err)
+	for {
+		prior := p.lastNS
+		p.mu.Unlock()
+		sample, err := clock()
+		p.mu.Lock()
+		if !p.superseded(prior, sample, err) {
+			return p.acceptSample(sample, err)
+		}
+	}
+}
+
+// A watchdog can complete a later read while this reader is descheduled.
+// Retry only a sample valid at entry, never a rollback or domain change.
+func (p *peer) superseded(prior uint64, sample clockSample, err error) bool {
+	return err == nil && sample.domain == p.domain && prior <= sample.ns && sample.ns < p.lastNS
 }
 
 // Enter with only the peer lock held. Return holding both locks, using a
@@ -109,9 +120,13 @@ func (p *peer) openingNow() (uint64, bool) {
 func (p *peer) admissionSample(owner *preparedNativeConnection) (uint64, bool) {
 	clock := p.clock
 	for {
+		prior := p.lastNS
 		p.mu.Unlock()
 		sample, err := clock()
 		if p.mu.TryLock() {
+			if p.superseded(prior, sample, err) {
+				continue
+			}
 			if owner.mu.TryLock() {
 				return p.acceptSample(sample, err)
 			}

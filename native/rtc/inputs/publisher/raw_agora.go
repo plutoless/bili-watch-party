@@ -46,7 +46,11 @@ func bindAgoraRawSender(connection *rtc.RtcConnection, width, height int) (*nati
 			}
 			return -2
 		},
-		audio:      func(f frame) int { return connection.PushAudioPcmData(f.payload, 48_000, 1, f.sdkTimestamp) },
+		audio: func(f frame) int { return connection.PushAudioPcmData(f.payload, 48_000, 1, f.sdkTimestamp) },
+		pcmState: func(clear bool) (pcmState, bool) {
+			sent, dropped, queued, ok := connection.RoomPCMState(clear)
+			return pcmState{sent: sent, dropped: dropped, queued: queued}, ok
+		},
 		disconnect: connection.Disconnect,
 	}}, nil
 }
