@@ -49,6 +49,7 @@ type frame struct {
 	pts, aux     int64
 	payload      []byte
 	color        *rawColor
+	followingPTS <-chan int64 // Timestamp of the next decoded picture, before its pixel transfer.
 	sdkTimestamp int64
 	padding      int    // PCM transport samples after the end of a real fragment.
 	paceEnd      uint64 // Exclusive BOOTTIME end of the decoded source interval, when set.

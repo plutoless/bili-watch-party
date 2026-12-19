@@ -381,11 +381,20 @@ async function checkAudioGaps() {
     assert.equal(row.pts, shift.pts);
     const at = BigInt(shift.at), due = BigInt(shift.due);
     const returned = shift.kind === 'pace-delayed';
-    assert.ok(at >= BigInt(shift.end) || (returned && at - due >= 40_000_000n));
+    assert.ok(at >= BigInt(shift.end) || (returned && (at - due >= 40_000_000n ||
+      row.track === 'A' && BigInt(shift.admitted) - due > 2_000_000n)));
     if (returned) assert.ok(at >= BigInt(row.atNs));
     else assert.ok(at <= BigInt(row.atNs));
     const index = shift.index - (returned ? 0 : 1);
-    delays.set(index, (delays.get(index) ?? 0n) + at - due);
+    // PCM already occupied its slot while the synchronous call was in flight.
+    let moved = at - due;
+    if (returned && row.track === 'A') {
+      const admission = BigInt(shift.admitted);
+      assert.ok(admission >= due && admission <= BigInt(row.atNs));
+      const overrun = at - BigInt(shift.end);
+      moved = admission - due > overrun ? admission - due : overrun;
+    }
+    delays.set(index, (delays.get(index) ?? 0n) + moved);
   }
   let held = 0n;
   for (const [index, row] of after.entries()) {

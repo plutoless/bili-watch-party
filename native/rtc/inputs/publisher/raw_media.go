@@ -176,6 +176,8 @@ type rawMedia struct {
 	video, audio         rawLane
 	failure              error
 	lastPicturePTS       int64
+	acceptedAudioEnd     int64 // Source samples only, excluding transport padding.
+	pendingPicturePTS    int64 // Known next PTS while its pixels are pending.
 	videoEndPTS          int64
 	pictureInterval      int64
 	nextVideo, nextAudio frame
@@ -353,6 +355,15 @@ func decodeRawVideo(ctx context.Context, data, log io.Reader, output chan<- fram
 	var count int64
 	var previous int64 = -1
 	var covering frame
+	// A valid showinfo header precedes the (potentially slow) raw pipe
+	// transfer. Give the preceding picture its exact end as soon as known.
+	// Closing without a timestamp still requires a clean decoder EOF.
+	var following chan int64
+	defer func() {
+		if following != nil {
+			close(following)
+		}
+	}()
 	var started bool
 	wantSAR := strings.Replace(plan.aspect, ":", "/", 1)
 	for lines.Scan() {
@@ -386,6 +397,11 @@ func decodeRawVideo(ctx context.Context, data, log io.Reader, output chan<- fram
 			if trim > 0 && pts > target && !started && covering.payload == nil {
 				return errTrimmedPicture
 			}
+			if following != nil {
+				following <- pts
+				close(following)
+				following = nil
+			}
 			pixels := covering.payload
 			holding := target > 0 && pts <= target
 			if !holding || pixels == nil {
@@ -413,6 +429,8 @@ func decodeRawVideo(ctx context.Context, data, log io.Reader, output chan<- fram
 				covering = frame{}
 				started = true
 			}
+			following = make(chan int64, 1)
+			current.followingPTS = following
 			current.key = !started
 			if !putRaw(ctx, output, current) {
 				return ctx.Err()
@@ -599,10 +617,10 @@ func (m *rawMedia) next(index int) (frame, bool) {
 	// On a positioned opening inside a gap, one or more pictures
 	// can be due before the first real audio block.
 	if m.staged[1].payload != nil {
-		if !m.fillHead(&m.video, &m.nextVideo, true) {
+		if !m.pictureAfter(m.staged[1].pts) && !m.fillHead(&m.video, &m.nextVideo, true) {
 			return frame{}, false
 		}
-		if !m.video.eof && m.nextVideo.pts < m.staged[1].pts {
+		if m.nextVideo.payload != nil && m.nextVideo.pts < m.staged[1].pts {
 			f := m.nextVideo
 			m.nextVideo = frame{}
 			return f, true
@@ -611,13 +629,28 @@ func (m *rawMedia) next(index int) (frame, bool) {
 		m.staged[1], m.staged[2], m.staged[3] = frame{}, frame{}, frame{}
 		return f, true
 	}
-	if !m.fillHead(&m.video, &m.nextVideo, true) || !m.fillHead(&m.audio, &m.nextAudio, false) {
+	// The last PCM block can span a picture boundary. The next sound
+	// cannot precede that picture, even if its decoder is still busy.
+	if pts, known := m.pictureHead(); known && pts < m.acceptedAudioEnd {
+		if !m.fillHead(&m.video, &m.nextVideo, true) || m.video.eof {
+			return frame{}, false
+		}
+		f := m.nextVideo
+		m.nextVideo = frame{}
+		return f, true
+	}
+	if !m.fillHead(&m.audio, &m.nextAudio, false) {
+		return frame{}, false
+	}
+	// After the opening picture, give PCM the tie. A simultaneous
+	// video call can easily outlast an entire 10 ms sound block.
+	if (m.audio.eof || !m.pictureAfter(m.nextAudio.pts)) && !m.fillHead(&m.video, &m.nextVideo, true) {
 		return frame{}, false
 	}
 	if m.video.eof && m.audio.eof {
 		return frame{kind: 'E'}, true
 	}
-	if m.audio.eof || !m.video.eof && m.nextVideo.pts <= m.nextAudio.pts {
+	if m.audio.eof || m.nextVideo.payload != nil && (m.nextVideo.pts < m.nextAudio.pts || !m.authoredPacing && m.nextVideo.pts == m.nextAudio.pts) {
 		f := m.nextVideo
 		m.nextVideo = frame{}
 		return f, true
@@ -625,6 +658,17 @@ func (m *rawMedia) next(index int) (frame, bool) {
 	f := m.nextAudio
 	m.nextAudio = frame{}
 	return f, true
+}
+
+func (m *rawMedia) pictureHead() (int64, bool) {
+	if m.nextVideo.payload != nil {
+		return m.nextVideo.pts, true
+	}
+	return m.pendingPicturePTS, m.pendingPicturePTS != 0
+}
+
+func (m *rawMedia) pictureAfter(pts int64) bool {
+	return m.nextVideo.payload == nil && m.pendingPicturePTS > pts
 }
 
 func (m *rawMedia) fillHead(lane *rawLane, head *frame, picture bool) bool {
@@ -650,9 +694,12 @@ func (m *rawMedia) fillHead(lane *rawLane, head *frame, picture bool) bool {
 			lane.eof = true
 			return true
 		}
-		if picture && (f.color == nil || *f.color != m.color) {
+		if picture && (f.color == nil || *f.color != m.color || m.pendingPicturePTS != 0 && m.pendingPicturePTS != f.pts) {
 			m.failure = invalidRaw
 			return false
+		}
+		if picture {
+			m.pendingPicturePTS = 0
 		}
 		*head = f
 		return true
@@ -667,6 +714,23 @@ func (m *rawMedia) paceEndPTS(f frame) (int64, bool) {
 			m.pictureInterval = f.pts - m.lastPicturePTS
 		}
 		m.lastPicturePTS = f.pts
+		if m.pendingPicturePTS > f.pts {
+			return m.pendingPicturePTS, true
+		}
+		if f.followingPTS != nil && m.nextVideo.payload == nil {
+			select {
+			case <-m.ctx.Done():
+				return 0, false
+			case <-m.wake:
+				m.interrupted = true
+				return 0, false
+			case pts, ok := <-f.followingPTS:
+				if ok {
+					m.pendingPicturePTS = pts
+					return pts, true
+				}
+			}
+		}
 		if !m.fillHead(&m.video, &m.nextVideo, true) {
 			return 0, false
 		}
@@ -746,6 +810,9 @@ func (m *rawMedia) nextDuePTS(position int64) int64 {
 		return position
 	}
 	pts := m.nextAudio.pts
+	if m.pendingPicturePTS != 0 && (m.audio.eof || m.pendingPicturePTS < pts) {
+		pts = m.pendingPicturePTS
+	}
 	if m.nextVideo.payload != nil && (m.audio.eof || m.nextVideo.pts < pts) {
 		pts = m.nextVideo.pts
 	}

@@ -85,7 +85,7 @@ jobs:
       packages: read
     env:
       # Qualified AMD64 publisher with renewable credentials and indexed late seeks.
-      EXPECTED_PLAYBACK_MANIFEST: 619701bcbb834c1e5e15cae192ef64f8694930a03bff1cbd9c0cbc2ed7f8ed34
+      EXPECTED_PLAYBACK_MANIFEST: a44bb0ffa6c6032b47f2babb61ba10d25e6cfeffec4f73786c83e15d8fcb7173
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:

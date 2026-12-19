@@ -166,18 +166,18 @@ func (p *peer) paceMedia(next func(int) (frame, bool), normalized *nativeMedia, 
 			p.mu.Unlock()
 			return false
 		}
-		deliveredAt, result := p.paceOne(index, record, due, totals)
+		anchor, result := p.paceOne(index, record, due, totals)
 		// A missed admission has not entered the SDK. Move the shared
 		// epoch before trying this same record, never a later one.
 		for result == paceDropped && wrote != nil && raw != nil && raw.authoredPacing {
-			shift := deliveredAt - due
+			shift := anchor - due
 			if shift > ^uint64(0)-record.paceEnd {
 				return false
 			}
 			epoch.acceptedNS += shift
 			record.paceEnd += shift
-			due = deliveredAt
-			deliveredAt, result = p.paceOne(index, record, due, totals)
+			due = anchor
+			anchor, result = p.paceOne(index, record, due, totals)
 		}
 		if result == paceInterrupted {
 			retain(record)
@@ -191,18 +191,20 @@ func (p *peer) paceMedia(next func(int) (frame, bool), normalized *nativeMedia, 
 			continue
 		}
 		if room {
-			// An accepted synchronous call is never retried. Absorb the
-			// time spent inside it before scheduling the following record.
-			if record.shiftAfterSend(due, deliveredAt) {
-				epoch.acceptedNS += deliveredAt - due
-				due = deliveredAt
+			// The settled record supplies the new shared timeline anchor.
+			epoch.acceptedNS += anchor - due
+			due = anchor
+			if end, ok := pcmSourceEndPTS(record); ok {
+				raw.acceptedAudioEnd = end
 			}
-			position = confirmedPosition(position, record)
+			position = raw.confirmedPosition(position, record)
 		}
 		if wrote != nil {
 			wrote(record, due)
 		}
-		*history = sendHistory{due: due, completed: deliveredAt}
+		if raw == nil || !raw.authoredPacing {
+			*history = sendHistory{due: due, completed: anchor}
+		}
 	}
 }
 
@@ -319,7 +321,7 @@ func (p *peer) paceOne(index int, record frame, due uint64, totals *counts) (uin
 			completed := now
 			if p.native != nil {
 				var result paceResult
-				completed, result = p.submitNative(record, due, now)
+				completed, result = p.submitNative(record, due, &now)
 				if result != paceSubmitted {
 					if result == paceDropped {
 						p.tracePaceDrop(index, record, due, completed, "owner-admission")
@@ -330,18 +332,23 @@ func (p *peer) paceOne(index int, record frame, due uint64, totals *counts) (uin
 			}
 			// This synthetic sink consumes only when the timeline and current
 			// generation agree, under the same fence as the Retire verdict.
-			if p.roomPlayback != nil && record.shiftAfterSend(due, completed) {
+			anchor := completed
+			if p.roomPlayback != nil {
+				anchor = record.roomAnchor(due, now, completed)
+			}
+			if p.roomPlayback != nil && anchor != due {
 				fields := pacedFields(index, record, due)
 				fields["at"], fields["end"] = strconv.FormatUint(completed, 10), strconv.FormatUint(record.paceEnd, 10)
+				fields["admitted"] = strconv.FormatUint(now, 10)
 				p.trace("pace-delayed", fields)
 			}
-			p.roomAdvanced(record, due, completed)
+			p.roomAdvanced(record, due, anchor, completed)
 			totals.add(record)
 			fields := pacedFields(index, record, due)
 			fields["at"] = strconv.FormatUint(now, 10)
 			p.trace("paced", fields)
 			p.mu.Unlock()
-			return completed, paceSubmitted
+			return anchor, paceSubmitted
 		}
 		p.mu.Unlock()
 		return 0, paceStopped
