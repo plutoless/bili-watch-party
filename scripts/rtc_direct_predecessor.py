@@ -31,9 +31,11 @@ def capture(root, config, directory, docker, web, expected_web, source_hashes):
         previous = pair.read(journal) if journal.exists() else None
         inventory = host.inventory()
         previews = [item for item in inventory.values() if item["HostConfig"]["NetworkMode"] == "host"]
-        pair.require(len(previews) == 1, "Unexpected preview inventory")
-        preview, = previews
-        pin = {"id": preview["Id"], "identity": host.preview_pin(preview)}
+        pair.require(len(previews) <= 1, "Unexpected preview inventory")
+        pin = None
+        if previews:
+            preview, = previews
+            pin = {"id": preview["Id"], "identity": host.preview_pin(preview)}
         host.intent = {"preview": pin}
         app, caddy = host.original_services(inventory, healthy=True)
         labels = [item["Config"]["Labels"] for item in (app, caddy)]

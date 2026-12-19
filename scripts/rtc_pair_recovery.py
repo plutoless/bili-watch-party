@@ -100,16 +100,17 @@ class ComposePair:
         candidates = [item for item in apps if owned(item, "app")]
         require(len(candidates) == 1 and owned(caddy, "caddy"), "Ambiguous Compose ownership")
         app, = candidates
-        preview, = [item for item in apps if item is not app]
-        labels = {k: v for k, v in preview["Config"]["Labels"].items() if k.startswith(prefix)}
-        require(set(labels) == {prefix + k for k in ("project", "service", "version")}
-                and labels[prefix + "project"] == self.project and labels[prefix + "service"] == "app"
-                and preview["HostConfig"]["NetworkMode"] == "host", "Unexpected additional App")
-        inherited = json.loads(self.run("image", "inspect", "--format", "{{json .Config.Labels}}", preview["Image"]))
-        require(all(inherited.get(k) == v for k, v in labels.items()), "Additional App labels are not inherited")
-        require(not ({m["Source"] for m in preview["Mounts"] if m.get("Source")} &
-                     {m["Source"] for item in (app, caddy) for m in item["Mounts"] if m.get("Source")}),
-                "Additional App shares a deployment mount")
+        if len(apps) > 1:
+            preview, = [item for item in apps if item is not app]
+            labels = {k: v for k, v in preview["Config"]["Labels"].items() if k.startswith(prefix)}
+            require(set(labels) == {prefix + k for k in ("project", "service", "version")}
+                    and labels[prefix + "project"] == self.project and labels[prefix + "service"] == "app"
+                    and preview["HostConfig"]["NetworkMode"] == "host", "Unexpected additional App")
+            inherited = json.loads(self.run("image", "inspect", "--format", "{{json .Config.Labels}}", preview["Image"]))
+            require(all(inherited.get(k) == v for k, v in labels.items()), "Additional App labels are not inherited")
+            require(not ({m["Source"] for m in preview["Mounts"] if m.get("Source")} &
+                         {m["Source"] for item in (app, caddy) for m in item["Mounts"] if m.get("Source")}),
+                    "Additional App shares a deployment mount")
         require(caddy["HostConfig"]["NetworkMode"] == "container:" + app["Id"], "Ambiguous serving namespace")
         upstreams = json.loads(self.run("exec", caddy["Id"], "wget", "-T", "3", "-qO-",
                                         "http://127.0.0.1:2019/reverse_proxy/upstreams"))
@@ -136,7 +137,7 @@ class ComposePair:
     def original_services(self, inventory, *, healthy):
         remaining = inventory.copy()
         preview = None
-        if "preview" in self.intent:
+        if self.intent.get("preview") is not None:
             pin = self.intent["preview"]
             preview = remaining.pop(pin["id"], None)
             require(preview and (self.preview_pin(preview) == pin["identity"] or
@@ -152,8 +153,8 @@ class ComposePair:
             services[service] = item
         require(set(services) == {"app", "caddy"}, "Ambiguous live service")
         app, caddy = services["app"], services["caddy"]
-        if preview is not None and healthy:
-            self.serving_app([app, preview], caddy)
+        if "preview" in self.intent and healthy:
+            self.serving_app([app] if preview is None else [app, preview], caddy)
         return app, caddy
 
     def observe(self, *, unhealthy=None, compare=False):
