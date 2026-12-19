@@ -1,6 +1,9 @@
 package main
 
-import "strconv"
+import (
+	"strconv"
+	"time"
+)
 
 // A scratch fixture tolerance. A larger jump stops the generation's paced
 // output instead of rebasing the source or draining a backlog in a burst.
@@ -93,8 +96,15 @@ func (p *peer) paceMedia(next func(int) (frame, bool), normalized *nativeMedia, 
 	acceptedAt uint64, firstDecodeUS int64, totals *counts, wrote func(frame, uint64), retain func(frame)) bool {
 	epoch := sourceEpoch{firstDecodeUS, acceptedAt}
 	previousDue := acceptedAt
+	room := p.roomPlayback != nil && wrote != nil && raw != nil && raw.authoredPacing
+	position := firstDecodeUS
 	var lastSend, lastAudio sendHistory
 	for index := 1; ; index++ {
+		if room {
+			if deadline, ok := epoch.deadlineAt(raw.nextDuePTS(position)); ok && !p.watchRoom(deadline, position) {
+				return false
+			}
+		}
 		record, ok := next(index)
 		if !ok {
 			return false
@@ -131,7 +141,14 @@ func (p *peer) paceMedia(next func(int) (frame, bool), normalized *nativeMedia, 
 			history = &lastAudio
 		}
 		if valid && raw != nil && raw.authoredPacing {
+			if room && !p.watchRoom(due, position) {
+				return false
+			}
 			endPTS, hasEnd := raw.paceEndPTS(record)
+			if !hasEnd && room && raw.interrupted {
+				retain(record)
+				return false
+			}
 			end, inEpoch := epoch.deadlineAt(endPTS)
 			valid = hasEnd && inEpoch && end > due
 			record.paceEnd = end
@@ -150,6 +167,18 @@ func (p *peer) paceMedia(next func(int) (frame, bool), normalized *nativeMedia, 
 			return false
 		}
 		deliveredAt, result := p.paceOne(index, record, due, totals)
+		// A missed admission has not entered the SDK. Move the shared
+		// epoch before trying this same record, never a later one.
+		for result == paceDropped && wrote != nil && raw != nil && raw.authoredPacing {
+			shift := deliveredAt - due
+			if shift > ^uint64(0)-record.paceEnd {
+				return false
+			}
+			epoch.acceptedNS += shift
+			record.paceEnd += shift
+			due = deliveredAt
+			deliveredAt, result = p.paceOne(index, record, due, totals)
+		}
 		if result == paceInterrupted {
 			retain(record)
 			return false
@@ -160,6 +189,15 @@ func (p *peer) paceMedia(next func(int) (frame, bool), normalized *nativeMedia, 
 		previousDue = due
 		if result == paceDropped {
 			continue
+		}
+		if room {
+			// An accepted synchronous call is never retried. Absorb the
+			// time spent inside it before scheduling the following record.
+			if record.shiftAfterSend(due, deliveredAt) {
+				epoch.acceptedNS += deliveredAt - due
+				due = deliveredAt
+			}
+			position = confirmedPosition(position, record)
 		}
 		if wrote != nil {
 			wrote(record, due)
@@ -194,6 +232,19 @@ func (p *peer) waitPace(index int, due uint64) bool {
 	p.mu.Unlock()
 	if !valid || now >= due {
 		return valid
+	}
+	// Long authored gaps must not hold a control behind a kernel wait.
+	if r := p.roomPlayback; r != nil && due-now > 100_000_000 {
+		timer := time.NewTimer(time.Duration(due - now))
+		defer timer.Stop()
+		select {
+		case <-r.ctx.Done():
+			return false
+		case <-r.wake:
+			return true
+		case <-timer.C:
+			return true
+		}
 	}
 	err := p.paceTimer(due, func() {
 		p.mu.Lock()
@@ -238,17 +289,20 @@ func (p *peer) paceOne(index int, record frame, due uint64, totals *counts) (uin
 		switch {
 		case !valid:
 			p.trace("pace-stopped", message{"index": index, "reason": "clock"})
+		case p.stallExpired(now):
+			p.mu.Unlock()
+			return 0, paceStopped
+		case p.roomPlayback != nil && len(p.roomPlayback.commands) > 0:
+			// A Pause can arrive while waiting for the first sound after
+			// a gap. Leave this unsubmitted record with the same cursor.
+			p.mu.Unlock()
+			return 0, paceInterrupted
 		case now < due && p.paceTimer != nil:
 			p.trace("pace-stopped", message{"index": index, "reason": "early-wake"})
 		case now < due:
 			p.trace("pace-wait", message{"index": index, "at": strconv.FormatUint(now, 10)})
 			p.mu.Unlock()
 			continue
-		case p.roomPlayback != nil && len(p.roomPlayback.commands) > 0:
-			// A Pause can arrive while waiting for the first sound after
-			// a gap. Leave this unsubmitted record with the same cursor.
-			p.mu.Unlock()
-			return 0, paceInterrupted
 		case record.paceEnd != 0 && record.paceLate(due, now):
 			result := paceDropped
 			if p.native != nil {
@@ -258,7 +312,7 @@ func (p *peer) paceOne(index int, record frame, due uint64, totals *counts) (uin
 				p.tracePaceDrop(index, record, due, now, "pacer")
 			}
 			p.mu.Unlock()
-			return 0, result
+			return now, result
 		case record.paceLate(due, now):
 			p.trace("pace-stopped", message{"index": index, "reason": "late", "at": strconv.FormatUint(now, 10)})
 		default:
@@ -271,11 +325,17 @@ func (p *peer) paceOne(index int, record frame, due uint64, totals *counts) (uin
 						p.tracePaceDrop(index, record, due, completed, "owner-admission")
 					}
 					p.mu.Unlock()
-					return 0, result
+					return completed, result
 				}
 			}
 			// This synthetic sink consumes only when the timeline and current
 			// generation agree, under the same fence as the Retire verdict.
+			if p.roomPlayback != nil && record.shiftAfterSend(due, completed) {
+				fields := pacedFields(index, record, due)
+				fields["at"], fields["end"] = strconv.FormatUint(completed, 10), strconv.FormatUint(record.paceEnd, 10)
+				p.trace("pace-delayed", fields)
+			}
+			p.roomAdvanced(record, due, completed)
 			totals.add(record)
 			fields := pacedFields(index, record, due)
 			fields["at"] = strconv.FormatUint(now, 10)
@@ -293,5 +353,9 @@ func (p *peer) tracePaceDrop(index int, record frame, due, now uint64, phase str
 	fields := pacedFields(index, record, due)
 	fields["at"], fields["end"] = strconv.FormatUint(now, 10), strconv.FormatUint(record.paceEnd, 10)
 	fields["phase"] = phase
-	p.trace("pace-dropped", fields)
+	if p.roomPlayback != nil {
+		p.trace("pace-retained", fields)
+	} else {
+		p.trace("pace-dropped", fields)
+	}
 }

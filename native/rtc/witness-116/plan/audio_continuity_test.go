@@ -637,3 +637,207 @@ func TestAudioContinuityJitterBeforeGap(t *testing.T) {
 		}
 	}
 }
+
+func TestAudioContinuityRoomDelay(t *testing.T) {
+	const start = uint64(10_000_000_000)
+	now := start
+	p := peer{clock: func() (clockSample, error) { return clockSample{ns: now}, nil },
+		paceTimer: func(d uint64, _ func()) error { now = d; return nil }}
+	raw := &rawMedia{authoredPacing: true, nextVideo: frame{kind: 'V', pts: 40_000, payload: []byte{1}}}
+	records := []frame{{kind: 'V'}, {kind: 'A', payload: make([]byte, 960)}, {kind: 'A', pts: 10_000, aux: 480, payload: make([]byte, 960)}, {kind: 'E'}}
+	next := func(i int) (frame, bool) {
+		if i == 1 {
+			now += 200_000_000
+		}
+		return records[i-1], true
+	}
+	var sent []string
+	if !p.paceMedia(next, nil, raw, start, 0, &counts{}, func(f frame, due uint64) {
+		sent = append(sent, fmt.Sprintf("%c:%d@%d", f.kind, f.pts, (due-start)/1e6))
+	}, nil) || fmt.Sprint(sent) != "[V:0@200 A:0@200 A:10000@210]" {
+		t.Fatalf("expected all source records on a single shifted clock, got %v", sent)
+	}
+}
+
+// The synchronous sender is deliberately stuck past the cutoff. The
+// interruption must be observable before it returns, without a second send.
+func TestAudioContinuityRoomSender(t *testing.T) {
+	for _, delay := range []time.Duration{7999 * time.Millisecond, 8 * time.Second, 9 * time.Second} {
+		t.Run(delay.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				const base = uint64(1_000_000_000)
+				now := func() uint64 { return base + uint64(time.Since(start)) }
+				raw := &rawMedia{authoredPacing: true}
+				r := newRawRoomPlayback(context.Background(), raw, rawVideoPlan{})
+				defer r.cancel()
+				var out bytes.Buffer
+				calls := 0
+				n := &nativePublisher{opening: command{ID: 12}, settled: true, videoAccepted: true, audioAccepted: true,
+					calls: sdkCalls{disconnect: func() int { return 0 }, audio: func(f frame) int {
+						calls++
+						time.Sleep(delay)
+						return 0
+					}}}
+				p := peer{roomPlayback: r, control: &out, native: n, outcome: "sent",
+					clock:     func() (clockSample, error) { return clockSample{ns: now()}, nil },
+					paceTimer: func(d uint64, _ func()) error { time.Sleep(time.Duration(d - now())); return nil }}
+				finished := make(chan bool, 1)
+				go func() {
+					finished <- p.paceMedia(func(i int) (frame, bool) {
+						if i > 2 {
+							return frame{kind: 'E'}, true
+						}
+						return frame{kind: 'A', pts: int64(i-1) * 10_000, aux: int64(i-1) * 480, payload: make([]byte, 960)}, true
+					}, nil, raw, base, 0, &counts{}, func(frame, uint64) {}, nil)
+				}()
+				time.Sleep(8 * time.Second)
+				synctest.Wait()
+				term := []byte(`"event":"playback-terminal"`)
+				if delay < 8*time.Second {
+					if bytes.Contains(out.Bytes(), term) || !<-finished || calls != 2 {
+						t.Fatalf("separate stalls: calls=%d %s", calls, &out)
+					}
+				} else {
+					if bytes.Count(out.Bytes(), term) != 1 {
+						t.Fatalf("missing interruption at 8s: %s", &out)
+					}
+					if <-finished || calls != 1 || bytes.Count(out.Bytes(), term) != 1 {
+						t.Fatalf("late SDK success advanced playback: %s", &out)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestAudioContinuityRoomReadAhead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		for _, step := range []int64{10_000, 100_000} {
+			input, output := make(chan frame), make(chan frame)
+			read := 0
+			go func() {
+				defer close(input)
+				for i := range 30 {
+					input <- frame{pts: int64(i) * step}
+					read++
+				}
+			}()
+			go bufferRaw(ctx, input, output, 8)
+			synctest.Wait()
+			if read != min(8, int((250_000+step-1)/step)+1) {
+				t.Fatalf("read %d at step %d", read, step)
+			}
+			n := 0
+			for f := range output {
+				if f.pts != int64(n)*step {
+					t.Fatalf("reordered at %d", n)
+				}
+				n++
+			}
+			if n != 30 {
+				t.Fatalf("lost records: %d", n)
+			}
+		}
+	})
+}
+
+func TestAudioContinuityRoomBlockedPicture(t *testing.T) {
+	for _, op := range []string{"", "pause", "seek"} {
+		synctest.Test(t, func(t *testing.T) {
+			start := time.Now()
+			const base = uint64(1_000_000_000)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			m := &rawMedia{authoredPacing: true, ctx: ctx, cancel: cancel, done: make(chan struct{}), video: rawLane{frames: make(chan frame)}}
+			close(m.done)
+			m.staged[0] = frame{kind: 'V', pts: 500_000, aux: 500_000}
+			r := newRawRoomPlayback(ctx, m, rawVideoPlan{})
+			var out bytes.Buffer
+			p := peer{released: true, outcome: "sent", control: &out, raw: m, roomPlayback: r,
+				native: &nativePublisher{opening: command{ID: 12}, settled: true, videoAccepted: true, audioAccepted: true,
+					calls: sdkCalls{disconnect: func() int { return 0 }}, owner: &preparedNativeConnection{prepared: true, stopping: make(chan struct{})}},
+				clock: func() (clockSample, error) { return clockSample{ns: base + uint64(time.Since(start))}, nil }}
+			go p.playRawRoom(base, 500_000)
+			time.Sleep(2 * time.Second)
+			synctest.Wait()
+			if !bytes.Contains(out.Bytes(), []byte(`"holding":true`)) {
+				t.Errorf("display ran ahead: %s", &out)
+			}
+			if op != "" {
+				p.mu.Lock()
+				p.queueRoomControl(command{ID: 13, Op: op, ExpiryNS: "5000000000"})
+				p.mu.Unlock()
+				synctest.Wait()
+				if op == "pause" && !bytes.Contains(out.Bytes(), []byte(`"event":"controlled"`)) {
+					t.Errorf("pause blocked: %s", &out)
+				}
+			}
+			time.Sleep(7 * time.Second)
+			synctest.Wait()
+			if bytes.Contains(out.Bytes(), []byte(`"event":"playback-terminal"`)) == (op == "pause") {
+				t.Errorf("wrong terminal: %s", &out)
+			}
+			p.mu.Lock()
+			p.retired = true
+			p.cancelRawPlayback()
+			p.mu.Unlock()
+			<-r.done
+		})
+	}
+}
+
+// A slow accepted picture may still be inside its own long display slot.
+// The display resume must use the later receipt, even when no PCM is due.
+func TestAudioContinuityRoomHeldPicture(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		const base = uint64(1_000_000_000)
+		raw := &rawMedia{authoredPacing: true, nextVideo: frame{kind: 'V', pts: 12_000_000, payload: []byte{1}}, audio: rawLane{eof: true}}
+		r := newRawRoomPlayback(context.Background(), raw, rawVideoPlan{})
+		defer r.cancel()
+		var out bytes.Buffer
+		n := &nativePublisher{opening: command{ID: 12}, settled: true, videoAccepted: true, audioAccepted: true,
+			calls: sdkCalls{video: func(f frame) int {
+				if f.pts == 0 {
+					time.Sleep(60 * time.Millisecond)
+				}
+				return 1
+			}}}
+		p := peer{roomPlayback: r, control: &out, native: n, outcome: "sent", lastNS: base,
+			clock:     func() (clockSample, error) { return clockSample{ns: base + uint64(time.Since(start))}, nil },
+			paceTimer: func(d uint64, _ func()) error { t.Fatal("unexpected short wait"); return nil }}
+		if !p.paceMedia(func(i int) (frame, bool) {
+			if i == 3 {
+				return frame{kind: 'E'}, true
+			}
+			pts := int64(i-1) * 12_000_000
+			raw.nextVideo.pts = pts + 12_000_000
+			return frame{kind: 'V', pts: pts, aux: pts, payload: make([]byte, 4)}, true
+		}, nil, raw, base, 0, &counts{}, func(frame, uint64) {}, nil) {
+			t.Fatal("held picture interrupted")
+		}
+		p.endRoomWait()
+		if time.Since(start) != 12*time.Second+60*time.Millisecond {
+			t.Fatalf("wrong elapsed %v", time.Since(start))
+		}
+		dec := json.NewDecoder(&out)
+		for _, expected := range []struct {
+			Holding bool
+			AtNS    string
+		}{{true, "1040000000"}, {false, "1060000000"}} {
+			var row struct {
+				Holding bool
+				AtNS    string
+			}
+			if dec.Decode(&row) != nil || row != expected {
+				t.Fatalf("clock %+v, want %+v", row, expected)
+			}
+		}
+		if dec.More() {
+			t.Error("unexpected stall during authored hold")
+		}
+	})
+}

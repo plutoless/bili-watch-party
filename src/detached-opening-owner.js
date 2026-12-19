@@ -92,7 +92,7 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
     }
   }
 
-  function receiveTerminal(reply) {
+  function receivePlayback(reply) {
     const retiringFinish = preserveFinish && !retirementReply && reply.outcome === 'finished';
     const draining = retiringFinish && retirementRequest?.written && !replyDrainClosed;
     if (!playbackReceipts || (revoked && !retiringFinish) || (exited && !draining) ||
@@ -102,6 +102,12 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
         !Number.isSafeInteger(reply.pts) || reply.pts < 0) return;
     const at = clockReceipt(reply.atNs);
     if (reply.atNs !== undefined && (at === undefined || at < cursor.at || !receiptTimeIsCurrent(at))) return;
+    if (reply.event === 'playback-clock') {
+      if (revoked || exited || at === undefined || typeof reply.holding !== 'boolean' ||
+          at <= cursor.at || at <= (cursor.display?.at ?? 0n)) return;
+      cursor.display = { at, pts: reply.pts, holding: reply.holding };
+      return;
+    }
     if (reply.outcome === 'finished') {
       if (!cleanDrain(reply) || at === undefined) return;
     } else if (reply.outcome !== 'failed' || !['decoder', 'pacer-or-sender', 'seek'].includes(reply.reason)) return;
@@ -169,7 +175,7 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
       return;
     }
     if (!reply || !Number.isSafeInteger(reply.id)) return;
-    if (reply.event === 'playback-terminal') return receiveTerminal(reply);
+    if (['playback-terminal', 'playback-clock'].includes(reply.event)) return receivePlayback(reply);
     // A spent permit vetoes silence even if delivery remains unknown and the wait has expired.
     if (reply.id === releaseId && reply.generation === generation && reply.incarnation === incarnation &&
         reply.domain === domain && reply.permitId === permit?.permitId &&
@@ -380,12 +386,14 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
       if (!playbackReceipts) return;
       if (response.event === 'control-refused' && response.pts !== undefined) {
         cursor.at = clockReceipt(response.atNs);
+        cursor.display = response.holding === true
+          ? { at: cursor.at, pts: response.pts, holding: true } : undefined;
         return;
       }
       if (response.event !== 'controlled') return;
       const at = clockReceipt(response.atNs);
       if (op === 'seek') cursor = { id: response.id, at, committed: false };
-      else cursor.at = at;
+      else cursor = { ...cursor, at, display: undefined };
     };
     return exchange({
       op, generation, permitId: permit.permitId, expiryNs: String(cutoff), ...target,
@@ -436,6 +444,17 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
     },
     ...(playbackReceipts && { playback: {
       completion: completion.promise,
+      displayPosition() {
+        const display = cursor?.display;
+        if (!display || !cursor.committed || revoked || exited || terminal) return;
+        const { at, pts, holding } = display;
+        if (holding) return pts / 1e6;
+        try {
+          return pts / 1e6 + Math.max(0, Number(sample().ns - at) / 1e9);
+        } catch {
+          connectionLost();
+        }
+      },
       acknowledgeSeek(id) {
         if (revoked || cursor?.id !== id) return;
         cursor.committed = true;

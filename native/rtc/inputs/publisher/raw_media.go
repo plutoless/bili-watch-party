@@ -168,6 +168,8 @@ type rawLane struct {
 }
 
 type rawMedia struct {
+	wake                 <-chan struct{}
+	interrupted          bool
 	cancel               context.CancelFunc
 	done                 chan struct{}
 	ctx                  context.Context
@@ -202,6 +204,40 @@ func rawDecoder(ctx context.Context, source *os.File, seekPTS int64, args ...str
 	cmd.ExtraFiles = []*os.File{source}
 	rawDecoderLifetime(cmd)
 	return cmd
+}
+
+// Read opportunistically up to a quarter second or the record cap,
+// whichever comes first. A single frame can straddle the time bound (VFR
+// or an authored gap). The first record is available immediately.
+func bufferRaw(ctx context.Context, input <-chan frame, output chan<- frame, capacity int) {
+	defer close(output)
+	queue := make([]frame, 0, capacity)
+	for input != nil || len(queue) > 0 {
+		read := input
+		var write chan<- frame
+		var head frame
+		if n := len(queue); n > 0 {
+			head = queue[0]
+			write = output
+			if n == capacity || queue[n-1].pts-head.pts >= 250_000 {
+				read = nil
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case f, ok := <-read:
+			if ok {
+				queue = append(queue, f)
+			} else {
+				input = nil
+			}
+		case write <- head:
+			copy(queue, queue[1:])
+			queue[len(queue)-1] = frame{}
+			queue = queue[:len(queue)-1]
+		}
+	}
 }
 
 func putRaw(ctx context.Context, output chan<- frame, f frame) bool {
@@ -468,7 +504,8 @@ func prepareRawMedia(parent, preparation context.Context, source *os.File, plan 
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(parent)
-	video, audio := make(chan frame, 1), make(chan frame, 1)
+	video, audio := make(chan frame), make(chan frame)
+	pictures, sound := make(chan frame), make(chan frame)
 	media := &rawMedia{cancel: cancel, done: make(chan struct{}), ctx: ctx, video: rawLane{frames: video}, audio: rawLane{frames: audio},
 		position: position, videoEndPTS: max(plan.endPTS, plan.displayEndPTS), authoredPacing: rawProfile.usesGenerationLifetime()}
 	var audioStart, targetPTS, videoSeekPTS int64
@@ -493,19 +530,21 @@ func prepareRawMedia(parent, preparation context.Context, source *os.File, plan 
 		}
 	}
 	var wg sync.WaitGroup
-	wg.Add(2)
+	wg.Add(4)
+	go func() { defer wg.Done(); bufferRaw(ctx, pictures, video, 8) }()
+	go func() { defer wg.Done(); bufferRaw(ctx, sound, audio, 25) }()
 	go func() {
 		defer wg.Done()
-		defer close(video)
-		media.video.err = readRawVideo(ctx, source, video, plan, targetPTS, videoSeekPTS)
+		defer close(pictures)
+		media.video.err = readRawVideo(ctx, source, pictures, plan, targetPTS, videoSeekPTS)
 	}()
 	go func() {
 		defer wg.Done()
-		defer close(audio)
+		defer close(sound)
 		if position == nil {
-			media.audio.partial, media.audio.err = readRawAudio(ctx, source, audio)
+			media.audio.partial, media.audio.err = readRawAudio(ctx, source, sound)
 		} else {
-			media.audio.partial, media.audio.err = readRecoveryAudio(ctx, source, audio, audioStart)
+			media.audio.partial, media.audio.err = readRecoveryAudio(ctx, source, sound, audioStart)
 		}
 	}()
 	go func() { wg.Wait(); close(media.done) }()
@@ -516,7 +555,7 @@ func prepareRawMedia(parent, preparation context.Context, source *os.File, plan 
 				media.staged[i] = f
 				continue
 			}
-			if i == 3 && media.video.err == nil && position != nil && targetPTS < max(plan.endPTS, plan.displayEndPTS) {
+			if i == 3 && ctx.Err() == nil && media.video.err == nil && position != nil && targetPTS < max(plan.endPTS, plan.displayEndPTS) {
 				media.video.eof = true
 				continue
 			}
@@ -595,13 +634,17 @@ func (m *rawMedia) fillHead(lane *rawLane, head *frame, picture bool) bool {
 	select {
 	case <-m.ctx.Done():
 		return false
+	case <-m.wake:
+		m.interrupted = true
+		return false
 	case f, open := <-lane.frames:
 		if !open {
-			if lane.err != nil {
-				m.failure = lane.err
+			// Cancellation can close the buffer before the producer exits.
+			if m.ctx.Err() != nil {
 				return false
 			}
-			if m.ctx.Err() != nil {
+			if lane.err != nil {
+				m.failure = lane.err
 				return false
 			}
 			lane.eof = true
@@ -694,4 +737,17 @@ func rawProbe(sampleAspect string) int {
 		return 1
 	}
 	return 0
+}
+
+// Until both heads are available, use the last confirmed source position.
+// Known future heads preserve an authored gap without consuming stall time.
+func (m *rawMedia) nextDuePTS(position int64) int64 {
+	if m.nextAudio.payload == nil && !m.audio.eof {
+		return position
+	}
+	pts := m.nextAudio.pts
+	if m.nextVideo.payload != nil && (m.audio.eof || m.nextVideo.pts < pts) {
+		pts = m.nextVideo.pts
+	}
+	return max(position, pts)
 }
