@@ -158,6 +158,14 @@ func (p *peer) submitNative(f frame, due, now uint64) (uint64, paceResult) {
 		}
 		var trusted bool
 		now, trusted = p.admissionSample(owner)
+		// The reservation may have waited across the Room cutoff. Release
+		// the owner lock before stopping the publication.
+		if trusted && p.roomPlayback.overdue(now) {
+			owner.finishSendLocked()
+			owner.mu.Unlock()
+			p.stallExpired(now)
+			return 0, paceStopped
+		}
 		reason := "deadline-after-connection-reservation"
 		if trusted && now >= due && (f.paceEnd != 0 || !f.paceLate(due, now)) {
 			reason = p.nativeAdmissionFailure(owner, f, now)
@@ -238,6 +246,9 @@ func (p *peer) submitNative(f frame, due, now uint64) (uint64, paceResult) {
 		owner.finishSend()
 	}
 	n.inFlight = false
+	if trusted && p.stallExpired(completed) {
+		return 0, paceStopped
+	}
 	if accepted {
 		if !trusted || (!n.settled && completed >= p.cutoff) || connectionLost {
 			reason := "opening-cutoff-after-call"

@@ -1458,3 +1458,57 @@ test('RTC reconnection before the Release write uses the one remaining retry', a
   assert.ok(r.observe('host').error);
   assert.equal(r.publications.length, 2);
 });
+
+test('FD6 holds both displays and resumes the current cursor without authorizing a save', async t => {
+  const r = await fd6Room(t);
+  const clock = (holding, pts, ms, cursorId = r.release.id) => r.row(r.release, {
+    event: 'playback-clock', holding, cursorId, pts, atNs: String(r.ns + BigInt(ms) * 1_000_000n),
+  });
+  r.advance(1_000);
+  r.send(clock(true, 950_000, 1_000));
+  await turn();
+  r.advance(3_000);
+  for (const role of ['host', 'guest']) {
+    assert.equal(r.observe(role).displayPosition, 0.95);
+    assert.equal(r.observe(role).control.position, 0);
+  }
+  r.send(clock(false, 950_000, 4_000));
+  await turn();
+  r.advance(500);
+  r.send(clock(true, 300_000, 3_900), clock(true, 750_000, 4_500, r.release.id + 1));
+  await turn();
+  assert.equal(r.observe().displayPosition, 1.45);
+  assert.equal(r.control('pause'), true);
+  await turn();
+  const pause = r.wire.at(-1);
+  r.send(r.controlled(pause, { playing: false, pts: 1_460_000, cursorId: r.release.id,
+    atNs: String(r.ns + 4_500_000_000n) }));
+  await turn();
+  r.advance(9_000);
+  assert.equal(r.observe().displayPosition, 1.46);
+  assert.deepEqual(r.parkedWrites, []);
+});
+
+test('a refused Seek preserves the hold and only the stall terminal supplies a recovery position', async t => {
+  const saved = [];
+  const r = await fd6Room(t, { interruptPlayback: (_path, position, _stoppedAt, decoder) => saved.push({ position, decoder }) });
+  const cursorId = r.release.id;
+  const at = ms => String(r.ns + BigInt(ms) * 1_000_000n);
+  r.advance(1_000);
+  r.send(r.row(r.release, { event: 'playback-clock', cursorId, pts: 950_000, holding: true, atNs: at(1_000) }));
+  await turn();
+  assert.ok(r.control('seek', 20));
+  await turn();
+  r.advance(2_000);
+  r.send(r.row(r.wire.at(-1), { event: 'control-refused', op: 'seek', cursorId,
+    playing: true, holding: true, pts: 950_000, atNs: at(3_000) }));
+  await turn();
+  r.advance(5_950);
+  assert.equal(r.observe('guest').displayPosition, 0.95);
+  assert.deepEqual(saved, []);
+  const failure = r.finish(cursorId, { outcome: 'failed', reason: 'pacer-or-sender', pts: 960_000, atNs: at(8_950) });
+  r.send(failure, failure);
+  await turn();
+  assert.deepEqual(saved, [{ position: 0.96, decoder: false }]);
+  assert.equal(r.observe().savedPosition, 0.96);
+});

@@ -12,11 +12,14 @@ type rawRoomPlayback struct {
 	ctx      context.Context
 	cancel   context.CancelFunc
 	commands chan command
+	wake     chan struct{}
 	done     chan struct{}
-	started  bool // guarded by peer.mu
-	closed   bool // published by done
-	lastID   int  // guarded by peer.mu
-	terminal bool // guarded by peer.mu
+	started  bool      // guarded by peer.mu
+	closed   bool      // published by done
+	lastID   int       // guarded by peer.mu
+	terminal bool      // guarded by peer.mu
+	wait     *roomWait // guarded by peer.mu
+	cursorID int       // worker-owned
 	source   *rawMedia
 	plan     rawVideoPlan
 	prepare  func(context.Context, context.Context, *os.File, rawVideoPlan, *rawRecovery) (*rawMedia, error)
@@ -24,7 +27,7 @@ type rawRoomPlayback struct {
 
 func newRawRoomPlayback(parent context.Context, source *rawMedia, plan rawVideoPlan) *rawRoomPlayback {
 	ctx, cancel := context.WithCancel(parent)
-	return &rawRoomPlayback{ctx: ctx, cancel: cancel, commands: make(chan command, 1),
+	return &rawRoomPlayback{ctx: ctx, cancel: cancel, commands: make(chan command, 1), wake: make(chan struct{}, 1),
 		done: make(chan struct{}), source: source, plan: plan, prepare: prepareRawMedia}
 }
 
@@ -75,6 +78,10 @@ func (p *peer) queueRoomControl(cmd command) {
 	r.lastID = cmd.ID
 	select {
 	case r.commands <- cmd:
+		select {
+		case r.wake <- struct{}{}:
+		default:
+		}
 	default:
 		p.reply(cmd, "control-refused", message{"op": cmd.Op})
 	}
@@ -107,8 +114,10 @@ func (c *rawRoomCursor) peek() bool {
 	if c.next.kind != 0 {
 		return true
 	}
-	c.index++
-	f, ok := c.media.next(c.index)
+	f, ok := c.media.next(c.index + 1)
+	if ok {
+		c.index++
+	}
 	c.next = f
 	return ok
 }
@@ -136,6 +145,7 @@ func (p *peer) playRawRoom(at uint64, origin int64) {
 	var prepared *rawMedia
 	preparationClosed := true
 	defer func() {
+		p.endRoomWait()
 		ctx, cancel := context.WithTimeout(context.Background(), decoderCloseLimit)
 		defer cancel()
 		if prepared != nil {
@@ -149,6 +159,9 @@ func (p *peer) playRawRoom(at uint64, origin int64) {
 	playing := true
 	for {
 		if playing {
+			r.cursorID = cursor.id
+			cursor.media.wake = r.wake
+			cursor.media.interrupted = false
 			interrupted := false
 			drained := p.paceMedia(func(_ int) (frame, bool) {
 				if len(r.commands) != 0 {
@@ -167,16 +180,14 @@ func (p *peer) playRawRoom(at uint64, origin int64) {
 				return cursor.take()
 			}, nil, cursor.media, at, origin, &cursor.submitted, func(f frame, due uint64) {
 				lastDue = due
-				pos := f.pts
-				if end, ok := pcmSourceEndPTS(f); ok {
-					pos = end
-				}
-				cursor.pts = max(cursor.pts, pos)
+				// The shared epoch may have moved since the last control.
+				at = due - uint64(max(0, f.pts-origin))*1000
+				cursor.pts = confirmedPosition(cursor.pts, f)
 			}, func(f frame) {
 				cursor.next = f
 				interrupted = true
 			})
-			if !interrupted {
+			if !interrupted && !cursor.media.interrupted {
 				p.finishRoomPlayback(r, &cursor, drained, cursorFailure(cursor.media))
 				return
 			}
@@ -193,14 +204,21 @@ func (p *peer) playRawRoom(at uint64, origin int64) {
 		case cmd = <-r.commands:
 		}
 
-		if !cursor.peek() {
-			p.finishRoomPlayback(r, &cursor, false, cursorFailure(cursor.media))
-			return
+		// Pair draining the wake with the enqueue under the same lock.
+		p.mu.Lock()
+		if len(r.commands) == 0 {
+			select {
+			case <-r.wake:
+			default:
+			}
 		}
+		p.mu.Unlock()
 		// Keep the covering picture mapped to its requested position until it
 		// has sent. Otherwise the retained next record is the resume position.
 		position := cursor.next.pts
-		if cursor.index == 1 && cursor.media.position != nil {
+		if cursor.next.kind == 0 {
+			position = cursor.pts
+		} else if cursor.index == 1 && cursor.media.position != nil {
 			position = cursor.media.position.PTS
 		} else if cmd.receivedNS != 0 {
 			// The next record may be far beyond the pause instant. Freeze
@@ -294,7 +312,12 @@ func (p *peer) playRawRoom(at uint64, origin int64) {
 			p.finishRoomPlayback(r, &cursor, false, "pacer-or-sender")
 			return
 		}
+		if p.stallExpired(now) {
+			p.mu.Unlock()
+			return
+		}
 		if applied {
+			r.clearWait()
 			switch cmd.Op {
 			case "pause":
 				playing = false
@@ -322,6 +345,13 @@ func (p *peer) playRawRoom(at uint64, origin int64) {
 				// retained cursor rather than counting the wait as playback.
 				fields["cursorId"], fields["pts"] = cursor.id, position
 				fields["playing"], fields["atNs"] = playing, strconv.FormatUint(now, 10)
+			}
+			// A refused control cannot renew an existing stall budget.
+			if r.wait != nil && now >= r.wait.due {
+				r.wait.retained = true
+				fields["holding"] = r.wait.holding
+			} else {
+				r.clearWait()
 			}
 			p.reply(cmd, "control-refused", fields)
 		}
@@ -433,4 +463,140 @@ func (c *rawRoomCursor) controlPosition(next, origin int64, epoch, arrival uint6
 	}
 	elapsed := int64((max(arrival, epoch) - epoch) / 1000)
 	return min(next, max(c.pts, origin+elapsed))
+}
+
+// Only the room worker advances the cursor. A timer takes a snapshot so
+// it can interrupt a blocked decoder or SDK call without touching either.
+const roomDisplayDelayNS = uint64(40 * time.Millisecond)
+const roomStallNS = uint64(8 * time.Second)
+
+type roomWait struct {
+	due      uint64
+	cursorID int
+	position int64
+	timer    *time.Timer
+	holding  bool
+	retained bool
+}
+
+// All changes to the pending wait are serialized with Retire by peer.mu.
+func (r *rawRoomPlayback) clearWait() {
+	if r.wait != nil {
+		r.wait.timer.Stop()
+		r.wait = nil
+	}
+}
+
+func (p *peer) displayClock(w *roomWait, holding bool, pts int64, at uint64) {
+	if p.reply(p.native.opening, "playback-clock", message{"cursorId": w.cursorID,
+		"holding": holding, "pts": pts, "atNs": strconv.FormatUint(at, 10)}) != nil {
+		p.closeRoomReplies()
+	}
+}
+
+func (p *peer) stallExpired(now uint64) bool {
+	r := p.roomPlayback
+	if !r.overdue(now) {
+		return false
+	}
+	w := r.wait
+	r.clearWait()
+	if !p.retired && !r.terminal && r.ctx.Err() == nil && !p.native.stopping {
+		r.terminal = true
+		if p.reply(p.native.opening, "playback-terminal", message{"outcome": "failed",
+			"reason": "pacer-or-sender", "cursorId": w.cursorID, "pts": w.position,
+			"atNs": strconv.FormatUint(now, 10)}) != nil {
+			p.closeRoomReplies()
+		}
+		p.stopNative("room-stall")
+	}
+	return true
+}
+
+func (p *peer) watchRoom(due uint64, position int64) bool {
+	r := p.roomPlayback
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if r.terminal || p.retired || r.ctx.Err() != nil {
+		return false
+	}
+	if p.outcome != "sent" {
+		return true
+	}
+	if r.wait != nil && (r.wait.due == due || r.wait.retained) {
+		return !p.stallExpired(p.lastNS)
+	}
+	now, valid := p.roomControlNow(r)
+	if !valid || p.stallExpired(now) {
+		return false
+	}
+	// A newly decoded head can establish a real gap in the source.
+	if w := r.wait; w != nil && w.holding {
+		p.displayClock(w, false, w.position, now)
+	}
+	r.clearWait()
+	w := &roomWait{due: due, cursorID: r.cursorID, position: position}
+	r.wait = w
+	var tick func()
+	tick = func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if r.wait != w {
+			return
+		}
+		now, valid := p.roomControlNow(r)
+		if r.wait != w || r.terminal || p.retired || r.ctx.Err() != nil {
+			return
+		}
+		if !valid {
+			p.stopNative("room-clock")
+			return
+		}
+		if p.stallExpired(now) {
+			return
+		}
+		if !w.holding {
+			w.holding = true
+			p.displayClock(w, true, w.position, now)
+		}
+		w.timer = time.AfterFunc(time.Duration(w.due+roomStallNS-now), tick)
+	}
+	// Never signal ordinary per-frame scheduling jitter as buffering.
+	w.timer = time.AfterFunc(time.Duration(max(due+roomDisplayDelayNS, p.lastNS)-p.lastNS), tick)
+	return !p.stallExpired(p.lastNS)
+}
+
+func (p *peer) endRoomWait() {
+	p.mu.Lock()
+	p.roomPlayback.clearWait()
+	p.mu.Unlock()
+}
+
+func confirmedPosition(previous int64, f frame) int64 {
+	if end, ok := pcmSourceEndPTS(f); ok {
+		return max(previous, end)
+	}
+	return max(previous, f.pts)
+}
+
+// Settle a successful send before releasing peer.mu. A timer running a
+// moment later cannot turn an on-time acceptance into an interruption.
+func (p *peer) roomAdvanced(f frame, due, completed uint64) {
+	r := p.roomPlayback
+	if r == nil || r.wait == nil {
+		return
+	}
+	w := r.wait
+	r.clearWait()
+	if w.holding || due != w.due || f.shiftAfterSend(due, completed) {
+		p.displayClock(w, false, max(w.position, f.pts), completed)
+	}
+}
+
+func (f frame) shiftAfterSend(due, completed uint64) bool {
+	return completed >= f.paceEnd || completed-due >= roomDisplayDelayNS
+}
+
+func (r *rawRoomPlayback) overdue(now uint64) bool {
+	return r != nil && r.wait != nil && now >= r.wait.due && now-r.wait.due >= roomStallNS
 }

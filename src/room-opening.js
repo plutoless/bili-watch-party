@@ -439,8 +439,9 @@ export function createRoomOpening(id, {
       ...(owns && released() && slot?.seat === binding && slot.binding && { receiving: true }),
       // Display-only interpolation. Retirement and commands still use native receipts.
       ...(released() && !control.pending && control.failure !== 'unconfirmed' && {
-        displayPosition: Math.min(room().duration, control.position +
-          (phase === 'playing' ? (monotonic() - control.measuredAt) / 1000 : 0)),
+        displayPosition: Math.min(room().duration, phase === 'playing'
+          ? controls(active)?.displayPosition?.() ?? control.position + (monotonic() - control.measuredAt) / 1000
+          : control.position),
       }),
       ...(released() && controls(active) && { control: {
         revision: control.revision, position: control.position, pending: control.pending?.action, failure: control.failure,
