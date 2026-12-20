@@ -1,11 +1,18 @@
-import { useEffect, useRef, useState } from 'react';
-import { Companions } from './companions';
+import { type ReactNode, useEffect, useRef, useState } from 'react';
+import { FilmTitle } from './film-title';
+import { Avatar, Companions } from './companions';
 import { formatRoomTime } from '../../public/app.js';
 import { WatchHeader } from './watch-header';
 import type { RoomView } from './room-presentation';
 
 type Active = Extract<RoomView, { actions: object }>;
 type Pass = 'viewing' | 'management';
+
+function Lock() {
+  return <svg className="lock" aria-hidden="true" viewBox="0 0 24 24">
+    <path d="M5 10h14v11H5zM8 10V7a4 4 0 1 1 8 0v3m-4 4v3" />
+  </svg>;
+}
 
 function Cover({ url }: { url?: string }) {
   const [loaded, setLoaded] = useState(false);
@@ -18,17 +25,28 @@ function Cover({ url }: { url?: string }) {
 export function Ticket({ view, pass }: { view: Active; pass?: Pass }) {
   const part = [view.part && 'P' + view.part, view.detail].filter(Boolean).join(' · ');
   const privatePass = pass === 'management';
-  return <article className={pass ? 'ticket pass' : 'ticket stub'} aria-label={pass ? '入场券' : '本场影片'}>
+  const saved = !pass ? view.savedPosition : undefined;
+  const duration = view.duration !== undefined ? formatRoomTime(view.duration) : undefined;
+  const detail = [part, pass && duration].filter(Boolean).join(' · ');
+  return <article className={pass ? 'film-card pass' : 'film-card stub'} aria-label={pass ? '入场券' : '本场影片'}>
+    {pass && <div className="pass-kind">
+      <b>{privatePass && <Lock />}{privatePass ? '房主管理票' : '搭档观看票'}</b><small>{privatePass ? '01 房主席' : '02 搭档席'}</small>
+    </div>}
     <Cover key={view.coverUrl} url={view.coverUrl} />
     <div className="ticket-info">
-      {pass && <b>{privatePass ? '🔒 房主管理链接' : '🎟 搭档观看链接'}</b>}
-      <strong id={pass ? undefined : 'title'}>{view.title}</strong>
-      {part && <small id={pass ? undefined : 'source-detail'}>{part}</small>}
+      <FilmTitle id={pass ? undefined : 'title'} title={view.title} />
+      {(detail || view.sourceQuality) && <small id={pass ? undefined : 'source-detail'}>
+        {detail}{detail && view.sourceQuality && ' · '}{view.sourceQuality && <span>{view.sourceQuality}</span>}
+      </small>}
+      {saved !== undefined && <div className="bookmark">
+        <span>{view.interrupted ? (saved === 0 ? '从片头开始' : '续播起点') : '上次看到'} <b>{formatRoomTime(saved)}</b></span>
+        {duration && <span>{duration}</span>}
+        {view.duration !== undefined && view.duration > 0 &&
+          <progress aria-label="已保存的进度" value={saved} max={view.duration} />}
+      </div>}
     </div>
-    {pass ? <i className="barcode" aria-hidden="true" /> : <aside>
-      {view.duration !== undefined && <b>{formatRoomTime(view.duration)}</b>}
-      <small>{view.sourceQuality ?? '画质待确认'}</small>
-    </aside>}
+    {pass ? <i className="barcode" aria-hidden="true" /> :
+      saved === undefined && duration && <aside>{duration}</aside>}
   </article>;
 }
 
@@ -48,13 +66,13 @@ function TicketDialog({ view, pass, onClose }: { view: Active; pass: Pass; onClo
       setResult('manual');
     }
   }
-  return <dialog className={'ticket-dialog lobby ' + (privatePass ? 'peach' : 'lilac')} ref={dialog} onClose={onClose} aria-labelledby="pass-heading">
-    <WatchHeader><span>房主</span></WatchHeader>
+  return <dialog className={'ticket-dialog lobby ' + (privatePass ? 'private-pass' : 'lilac')} ref={dialog} onClose={onClose} aria-labelledby="pass-heading">
+    <WatchHeader><span className="identity"><Avatar seat="host" />房主</span></WatchHeader>
     <div className="composition">
-      <div className="intro"><h1 id="pass-heading">{result === 'manual' ? '长按复制吧。' : result === 'copied' ? '票准备好了！' : privatePass ? '这张自己留。' : '一起看这部？'}</h1></div>
-      <div className="pass-art"><Companions presence={{ host: true }} /><Ticket view={view} pass={pass} /></div>
+      <div className="intro"><h1 id="pass-heading">{result === 'manual' ? '长按复制吧。' : result === 'copied' ? '票准备好了！' : privatePass ? '这张自己留' : '一起看这部？'}</h1></div>
+      <div className="pass-art"><Companions scene={privatePass ? 'key' : 'ticket'} /><Ticket view={view} pass={pass} /></div>
       <div className="panel">
-        <p>{privatePass ? '用它回来管理房间、续播。请别把它发给搭档。' : '只有一个搭档席位，把这张票发给想邀请的人。'}</p>
+        <p>{privatePass ? '用管理链接回来续播或管理房间。请只留给自己。' : '只有一个搭档席位，把这张票发给想邀请的人。'}</p>
         <p role="status">{result === 'copied' ? label + '已复制' : result === 'manual' ? '请手动复制' + label : ''}</p>
         {result === 'manual' ? <><input className="manual-link" aria-label={label} ref={manual} value={link} readOnly onFocus={e => e.target.select()} />
           <button className="primary" onClick={() => { manual.current?.focus(); manual.current?.select(); }}>选中{label}</button></> :
@@ -65,13 +83,15 @@ function TicketDialog({ view, pass, onClose }: { view: Active; pass: Pass; onClo
   </dialog>;
 }
 
-export function RoomLinks({ view }: { view: Active }) {
+export function RoomLinks({ view, inviting, children }: { view: Active; inviting: boolean; children?: ReactNode }) {
   const [pass, setPass] = useState<Pass>();
   if (view.role !== 'host' || !view.viewingLink) return null;
   return <>
     <div className="room-links">
-      <button onClick={() => setPass('viewing')}>邀请搭档</button>
-      <button onClick={() => setPass('management')}>保存管理链接</button>
+      <button className={inviting ? 'primary' : undefined}
+        onClick={() => setPass('viewing')}>邀请搭档</button>
+      {children}
+      <button onClick={() => setPass('management')}><Lock />保存管理链接</button>
     </div>
     {pass && <TicketDialog view={view} pass={pass} onClose={() => setPass(undefined)} />}
   </>;

@@ -1,3 +1,3 @@
-# PengTou character artwork
+# Peach Room v2
 
-The room poses are transparent renders of the two characters and striped popcorn carton from the pinned PengTou model. Awake, blink, gaze, puzzled and sleepy renders share the same camera and canvas so each seat can enter independently. The homepage uses the original transparent still from the same handoff. These assets require no client graphics context. [Source artwork at 92f5ce3](https://github.com/plutoless/bili-watch-party/tree/92f5ce37fcd85a7de8a3eebc8274e73c9f026944/design/pengtou-03)
+The ten static illustrations and renamed [ChillRound](https://github.com/Warren2060/ChillRound) subset come from the [approved design](https://github.com/plutoless/bili-watch-party/tree/15994ddcd2ed39200bff21040c1fac7d9d9aeb82/design/peach-room-v2). The solo portraits also provide the seat avatars. Use system fonts for missing glyphs. See [FONT-LICENSE](FONT-LICENSE) for the SIL Open Font License.

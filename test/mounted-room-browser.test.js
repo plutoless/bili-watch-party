@@ -95,6 +95,7 @@ test('mounted React Room presents changing video frames and plays the selected a
     }
   });
   app = await startServer({ dataDir, port: 0 });
+  const title = '海边的列车 · ' + 'BehindTheScenes'.repeat(8);
   const chrome = process.env.ROOM_BROWSER === 'chrome';
   browser = chrome ? await chromium.launch({ channel: 'chrome' }) : await webkit.launch();
   const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
@@ -130,7 +131,7 @@ test('mounted React Room presents changing video frames and plays the selected a
       phase = 'playing';
     }
     return route.fulfill({ json: {
-      id: roomId, attempt: 1, role: 'guest', status: 'ready', binding, duration: 30, title: 'Synthetic film',
+      id: roomId, attempt: 1, role: 'guest', status: 'ready', binding, duration: 30, title,
       presence: { host: true, guest: true },
       playback: {
         phase, revision, publication, seats: { guest: phase === 'waiting' ? 'idle' : 'confirmed', host: 'ready' },
@@ -187,6 +188,15 @@ test('mounted React Room presents changing video frames and plays the selected a
   }), [source, player]);
   assert.deepEqual(playback, { displayedTrack: true, selectedAudio: true, playingAudio: true });
   await page.setViewportSize({ width: 390, height: 844 });
+  const disclosure = page.getByRole('button', { name: /查看完整片名/ });
+  await disclosure.waitFor({ timeout: 3000 });
+  const bounds = await video.boundingBox();
+  await disclosure.click();
+  const sheet = page.getByRole('dialog', { name: '完整片名' });
+  assert.ok((await sheet.innerText()).includes(title));
+  assert.deepEqual(await video.boundingBox(), bounds);
+  await sheet.getByRole('button', { name: '关闭' }).click();
+  assert.equal(await disclosure.evaluate(el => document.activeElement === el), true);
   await page.getByRole('button', { name: '隐藏播放控件' }).click();
   await page.setViewportSize({ width: 844, height: 390 });
   await page.getByRole('button', { name: '显示播放控件' }).click();
@@ -199,7 +209,7 @@ test('mounted React Room presents changing video frames and plays the selected a
   await page.getByRole('slider').fill('12');
   await page.getByRole('button', { name: '跳到 00:12' }).click();
   await page.locator('.player-bar .time').filter({ hasText: '00:12' }).waitFor();
-  await page.getByRole('button', { name: '播放', exact: true }).click();
+  await page.getByRole('button', { name: '继续播放', exact: true }).click();
   await page.locator('#status[data-status="playing"]').waitFor();
   assert.equal(await page.getByRole('button', { name: '结束房间' }).count(), 0);
   t.diagnostic(`${chrome ? 'Chrome' : 'WebKit'} ${browser.version()} presented frames at audio and Ready: ${frames.audio} → ${frames.ready}.`);

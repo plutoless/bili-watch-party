@@ -36,7 +36,7 @@ function Seek({ view, onAction }: { view: Active; onAction: Action }) {
 export function ExitRoom({ view, onAction }: { view: Active; onAction: Action }) {
   const dialog = useRef<HTMLDialogElement>(null);
   return <>
-    <Button aria-haspopup="dialog" onClick={() => dialog.current?.showModal()}>离场</Button>
+    <Button className="exit" aria-haspopup="dialog" onClick={() => dialog.current?.showModal()}>离场</Button>
     <dialog ref={dialog} className="sheet" aria-labelledby="leave-heading">
       <h2 id="leave-heading">{view.role === 'host' ? '要结束这场吗？' : '先离开座位？'}</h2>
       <p>{view.interrupted ? '仅离开会保留房间和原有的续播期限。' : '仅离开会保留房间。两人都离开后，房间将保存进度。'}</p>
@@ -99,7 +99,7 @@ export function RoomPlayer({ view, videoRef, onAction, feedback }: {
         onClick={() => setConcealed(!concealed)} />
       <div className="player-bar" hidden={!showControls}>
         {view.actions[toggle] && <Button id="rtc-toggle"
-          aria-label={toggle === 'play' ? '播放' : '暂停'} aria-disabled={view.actions[toggle] === 'disabled'}
+          aria-label={toggle === 'play' ? '继续播放' : '暂停'} aria-disabled={view.actions[toggle] === 'disabled'}
           onClick={() => { if (view.actions[toggle] === 'enabled') onAction(toggle); }}>
           {toggle === 'play' ? '▶' : 'Ⅱ'}</Button>}
         {view.position !== undefined && <span className="time">{clockTime(view.position)}{view.duration !== undefined && ' / ' + clockTime(view.duration)}</span>}
@@ -107,7 +107,7 @@ export function RoomPlayer({ view, videoRef, onAction, feedback }: {
           <progress aria-label="播放进度" value={view.position} max={view.duration} />}
         {view.actions.seek && <Seek view={view} onAction={onAction} />}
         <Button onClick={() => void toggleFullscreen()}>{full ? '退出全屏' : '全屏'}</Button>
-        <ExitRoom view={view} onAction={onAction} />
+        {full && <ExitRoom view={view} onAction={onAction} />}
       </div>
       <div className="fullscreen-feedback" role="status">
         {view.controlLabel && <b>{view.controlLabel} </b>}{feedback ?? view.feedback}

@@ -1,54 +1,35 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import together from './art/together.webp';
+import error from './art/error.webp';
+import host from './art/host.webp';
+import guest from './art/guest.webp';
+import ticket from './art/ticket.webp';
+import key from './art/key.webp';
+import ready from './art/ready.webp';
+import audience from './art/audience.webp';
+import rest from './art/rest.webp';
+import bye from './art/bye.webp';
 
-export type Seat = 'host' | 'guest';
-export type Mood = 'awake' | 'sleep' | 'puzzled';
-const artwork = import.meta.glob('./art/*-*.webp', { eager: true, import: 'default' }) as Record<string, string>;
+const art = { together, error, host, guest, ticket, key, ready, audience, rest, bye };
+export type Scene = keyof typeof art;
 
-export function Companions({ presence, mood = 'awake', hero = false, playful = false, complete = false }: {
-  presence?: Partial<Record<Seat, boolean>>;
-  mood?: Mood;
-  hero?: boolean;
-  playful?: boolean;
-  complete?: boolean;
-}) {
+export function Avatar({ seat }: { seat: 'host' | 'guest' }) {
+  return <span className={'face ' + seat}><img src={art[seat]} alt="" /></span>;
+}
+
+export function Companions({ scene, playful = false }: { scene: Scene; playful?: boolean }) {
   const [toss, setToss] = useState(0);
-  const [gaze, setGaze] = useState<'look-left' | 'look-right'>();
-  const [visible, setVisible] = useState(!document.hidden);
-  useEffect(() => {
-    const changed = () => setVisible(!document.hidden);
-    document.addEventListener('visibilitychange', changed);
-    return () => document.removeEventListener('visibilitychange', changed);
-  }, []);
-  const interactive = playful || hero;
-  const pose = mood === 'awake' && interactive && gaze ? gaze : mood;
-  const occupancy = !presence || presence.host && presence.guest ? 'both' : presence.host ? 'host' : presence.guest ? 'guest' : 'empty';
-  const [previous, setPrevious] = useState(occupancy);
-  const [arrival, setArrival] = useState<Seat>();
-  if (previous !== occupancy) {
-    setPrevious(occupancy);
-    setArrival(occupancy === 'both' && previous === 'host' ? 'guest' :
-      occupancy === 'both' && previous === 'guest' ? 'host' : undefined);
-  }
-  return <div className={'companions' + (occupancy === 'both' ? ' paired' : '') + (complete ? ' complete' : '')} data-arrival={arrival} data-mood={mood} data-hidden={!visible}>
-    <div className="cast" aria-hidden="true"
-      onPointerMove={interactive ? event => {
-        const box = event.currentTarget.getBoundingClientRect();
-        setGaze(event.clientX < box.left + box.width / 2 ? 'look-left' : 'look-right');
-      } : undefined}
-      onPointerLeave={interactive ? () => setGaze(undefined) : undefined}>
-      {hero && pose === 'awake' ? <img className="together" src={together} alt="" /> :
-        (['guest', 'host'] as const).map(seat => !presence || presence[seat]
-          ? <div className={'character ' + seat} key={seat}>
-            <img src={artwork['./art/' + seat + '-' + pose + '.webp']} alt="" />
-            {mood === 'awake' && <img className="blink" src={artwork['./art/' + seat + '-blink.webp']} alt="" />}
-          </div>
-          : <div className={'empty-seat ' + seat} key={seat}><span>＋</span>{seat === 'host' ? '等房主入座' : '等你入座'}</div>)}
-      <i className="spark">{mood === 'sleep' ? 'Z' : mood === 'puzzled' ? '？' : '✦'}</i>
-      <i className="spark small">{mood === 'sleep' ? 'z' : '✦'}</i>
-      {toss > 0 && playful && <span className="kernel" key={toss}>🍿</span>}
+  const solo = scene === 'host' || scene === 'guest';
+  return <div className={'companions ' + scene}>
+    <div className={solo ? 'slot' : 'cast'} aria-hidden="true">
+      <img alt="" src={art[scene]} />
+      {solo && <div className="vacancy"><span>＋</span>{scene === 'host' ? '等搭档' : '等房主'}</div>}
+      {scene === 'rest' && <svg className="dusk" viewBox="0 0 90 70">
+        <path d="M39 6a20 20 0 1 0 22 28A23 23 0 0 1 39 6" fill="#ffe49e" />
+        <path d="M71 8v12m-6-6h12M14 49v10m-5-5h10" stroke="#ffebc8" strokeWidth="4" />
+      </svg>}
     </div>
     {playful && <button className="snack" onClick={() => setToss(n => n + 1)}>接一颗爆米花</button>}
-    {toss > 0 && playful && <span className="snack-count" role="status">已接住 {toss} 颗</span>}
+    {playful && toss > 0 && <span className="snack-count" role="status">已接住 {toss} 颗</span>}
   </div>;
 }
