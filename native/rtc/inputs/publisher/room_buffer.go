@@ -6,7 +6,7 @@ import (
 )
 
 const (
-	reserveBlocks = 18
+	reserveBlocks = 36
 	refillNS      = uint64(50 * time.Millisecond)
 )
 
@@ -20,14 +20,17 @@ type pcmState struct {
 // One worker owns the ordered prefix handed to the SDK and its unsent
 // suffix. Keep original samples until consumption is observed.
 type roomBuffer struct {
-	audio       []frame
-	pending     int
-	baseline    pcmState
-	initialized bool
-	opening     bool
-	restart     bool
-	offset      uint64
-	picture     frame
+	audio         []frame
+	pending       int
+	baseline      pcmState
+	initialized   bool
+	opening       bool
+	restart       bool
+	offset        uint64
+	picture       frame
+	flight        *pictureCall
+	pictureEnd    int64
+	waitForSample bool
 }
 
 func newRoomBuffer(m *rawMedia) *roomBuffer {
@@ -42,12 +45,12 @@ func newRoomBuffer(m *rawMedia) *roomBuffer {
 // Never block the command loop or stall watchdog on a native query.
 func (p *peer) readPCM(clear bool) (pcmState, bool) {
 	owner := p.native.owner
-	if !owner.reserveSend() {
+	if !owner.reserveSend(&owner.sendSlot) {
 		return pcmState{}, false
 	}
-	defer owner.finishSend()
+	defer owner.finishSend(&owner.sendSlot)
 	owner.mu.Lock()
-	entered := owner.enterSendLocked()
+	entered := owner.enterSendLocked(&owner.sendSlot)
 	owner.mu.Unlock()
 	if !entered {
 		return pcmState{}, false
@@ -57,6 +60,17 @@ func (p *peer) readPCM(clear bool) (pcmState, bool) {
 }
 
 func (b *roomBuffer) observe(p *peer, m *rawMedia, discard bool) bool {
+	// A clear removes the queued suffix. An already dequeued block is
+	// invisible to the clear and still belongs to the mixer.
+	var before pcmState
+	if discard {
+		var valid bool
+		before, valid = p.readPCM(false)
+		outstanding := b.pending + b.baseline.queued - int(before.sent-b.baseline.sent)
+		if !valid || before.dropped != b.baseline.dropped || outstanding < before.queued || outstanding > before.queued+1 {
+			return false
+		}
+	}
 	s, ok := p.readPCM(discard)
 	if !ok {
 		return false
@@ -72,6 +86,9 @@ func (b *roomBuffer) observe(p *peer, m *rawMedia, discard bool) bool {
 	outstanding := b.pending + b.baseline.queued - delta
 	if s.dropped != b.baseline.dropped || s.queued > outstanding || discard && s.queued > 1 {
 		return false
+	}
+	if discard && s.sent == before.sent && outstanding == before.queued+1 {
+		s.queued = 1
 	}
 	if !discard {
 		// The pinned mixer dequeues before incrementing sent. Keep that
@@ -89,6 +106,13 @@ func (b *roomBuffer) observe(p *peer, m *rawMedia, discard bool) bool {
 			return false
 		}
 		m.acceptedAudioEnd = end
+		if b.flight != nil && !m.video.eof && b.pictureEnd <= end {
+			// The reservation may still be waiting for its admission clock.
+			// An already entered call retains its normal result.
+			p.mu.Lock()
+			p.roomPlayback.pictureExpired = true
+			p.mu.Unlock()
+		}
 		copy(b.audio, b.audio[taken:])
 		clear(b.audio[len(b.audio)-taken:])
 		b.audio = b.audio[:len(b.audio)-taken]
@@ -104,7 +128,7 @@ func (b *roomBuffer) videoPTS(m *rawMedia, origin int64) int64 {
 		return max(origin, b.picture.pts)
 	}
 	if pts, ok := m.pictureHead(); ok {
-		return pts
+		return max(origin, pts)
 	}
 	return math.MaxInt64
 }
@@ -140,14 +164,80 @@ func (b *roomBuffer) canSubmit(m *rawMedia, nowPTS, videoPTS int64) bool {
 	}
 	f := b.audio[b.pending]
 	if b.pending == 0 {
-		return f.pts <= nowPTS
+		// Depleting the reserve cannot grant another block beyond the
+		// validated interval while a picture is outstanding.
+		return f.pts <= nowPTS && f.pts < max(videoPTS, b.pictureEnd, m.readyThrough.Load())
 	}
 	prev := b.audio[b.pending-1]
 	if prev.padding != 0 || f.aux != prev.aux+nativeSamples {
 		return false
 	}
 	end, ok := pcmSourceEndPTS(f)
-	return ok && end <= max(videoPTS, m.readyThrough.Load()) && end <= nowPTS+reserveBlocks*10000
+	return ok && end <= max(videoPTS, b.pictureEnd, m.readyThrough.Load()) && end <= nowPTS+reserveBlocks*10000
+}
+
+// The clock owner hands off at most one picture and keeps its source
+// record until the result has been accounted for. The video worker never
+// moves the cursor or touches the mixer.
+type pictureCall struct {
+	frame             frame
+	due, presentation uint64
+	done              chan struct{}
+	result            paceResult
+}
+
+func (r *rawRoomPlayback) runPictures() {
+	for work := range r.pictures {
+		work()
+	}
+}
+
+func (p *peer) sendRoomPicture(r *rawRoomPlayback, job *pictureCall) {
+	p.mu.Lock()
+	if r.pendingControls != 0 {
+		job.result = paceInterrupted
+	} else {
+		admitted := job.due
+		_, job.result = p.submitNative(job.frame, job.due, &admitted)
+	}
+	p.mu.Unlock()
+	close(job.done)
+}
+
+func (p *peer) waitPicture(c *rawRoomCursor, lastDue *uint64, cmd command, now uint64) bool {
+	if c.buffer.flight == nil {
+		return true
+	}
+	timer := time.NewTimer(time.Duration(expiryRemaining(cmd, now)))
+	defer timer.Stop()
+	select {
+	case <-c.buffer.flight.done:
+		return c.settlePicture(lastDue)
+	case <-p.roomPlayback.ctx.Done():
+		return false
+	case <-timer.C:
+		return false
+	}
+}
+
+func (c *rawRoomCursor) settlePicture(lastDue *uint64) bool {
+	b := c.buffer
+	job := b.flight
+	b.flight = nil
+	if job.result == paceInterrupted {
+		return true
+	}
+	if job.result == paceDropped {
+		b.picture = frame{}
+		return true
+	}
+	if job.result != paceSubmitted {
+		return false
+	}
+	c.submitted.add(job.frame)
+	b.picture = frame{}
+	*lastDue = max(*lastDue, job.presentation)
+	return true
 }
 
 // Returns (clean EOF, interrupted). Every iteration rechecks the command
@@ -175,6 +265,15 @@ func (p *peer) playBuffered(c *rawRoomCursor, at *uint64, origin int64, lastDue 
 		if len(r.commands) > 0 {
 			return false, true
 		}
+		if b.flight != nil {
+			select {
+			case <-b.flight.done:
+				if !c.settlePicture(lastDue) {
+					return false, false
+				}
+			default:
+			}
+		}
 		before := m.acceptedAudioEnd
 		if !b.initialized || b.pending > 0 || b.baseline.queued > 0 {
 			// A new cursor or a completed picture may have disarmed the
@@ -182,6 +281,9 @@ func (p *peer) playBuffered(c *rawRoomCursor, at *uint64, origin int64, lastDue 
 			head := min(b.videoPTS(m, origin), b.audioPTS(m, origin))
 			if head != math.MaxInt64 {
 				deadline, ok := epoch.deadlineAt(head)
+				if b.flight != nil {
+					deadline = min(deadline, b.flight.due)
+				}
 				if !ok || !p.watchRoom(deadline, c.pts) {
 					return false, false
 				}
@@ -227,6 +329,9 @@ func (p *peer) playBuffered(c *rawRoomCursor, at *uint64, origin int64, lastDue 
 		}
 		next := min(v, a)
 		due, ok := epoch.deadlineAt(next)
+		if b.flight != nil {
+			due = min(due, b.flight.due)
+		}
 		if !ok || !p.watchRoom(due, c.pts) {
 			return false, false
 		}
@@ -251,12 +356,41 @@ func (p *peer) playBuffered(c *rawRoomCursor, at *uint64, origin int64, lastDue 
 			picture = true
 		}
 		sound := b.canSubmit(m, nowPTS, v)
+		if v == a && !sound && v <= nowPTS {
+			picture = true
+		}
+		if b.waitForSample && a < v && b.pending > 0 {
+			picture = false
+		}
+		picture = picture && b.flight == nil
+		if b.opening {
+			sound = false
+		}
 		if picture || sound {
 			var f frame
 			if picture {
-				f, ok = b.nextPicture(m, v)
-				if !ok {
-					return false, m.interrupted
+				if b.picture.kind == 0 || b.pictureEnd <= b.picture.pts {
+					// Only this worker advances the picture decoder. A read
+					// runs at the verified frontier and wakes on control or cancel.
+					ready := make(chan struct{})
+					r.pictures <- func() {
+						b.pictureEnd, ok = b.nextPicture(m, v)
+						close(ready)
+					}
+					<-ready
+					if !ok {
+						return false, m.interrupted
+					}
+					// Decoding may have waited for pixels or the next timestamp.
+					// Recheck commands and actual consumption before selecting a frame.
+					continue
+				}
+				f = b.picture
+				// Only confirmed real samples can expire an unsent interval.
+				// A held final image must reach the publication even after its end.
+				if !b.opening && !m.video.eof && b.pictureEnd <= m.acceptedAudioEnd {
+					b.picture = frame{}
+					continue
 				}
 			} else {
 				f = b.audio[b.pending]
@@ -283,6 +417,19 @@ func (p *peer) playBuffered(c *rawRoomCursor, at *uint64, origin int64, lastDue 
 			if len(r.commands) > 0 {
 				p.mu.Unlock()
 				return false, true
+			}
+			if picture {
+				r.pictureExpired = false
+			}
+			if picture && !b.opening {
+				// A mixer tick can straddle two source deadlines. Let the
+				// covering image finish its remaining samples before moving on.
+				b.waitForSample = b.pending > 0 && b.pictureEnd <= nowPTS && b.pictureEnd > m.acceptedAudioEnd
+				b.flight = &pictureCall{frame: f, due: now, presentation: presentation, done: make(chan struct{})}
+				job := b.flight
+				r.pictures <- func() { p.sendRoomPicture(r, job) }
+				p.mu.Unlock()
+				continue
 			}
 			admitted := now
 			completed, result := p.submitNative(f, now, &admitted)
@@ -331,11 +478,24 @@ func (b *roomBuffer) wait(m *rawMedia, r *rawRoomPlayback, epoch sourceEpoch, in
 		// Wake early on a short queue. A missing picture keeps its own deadline.
 		wake = min(wake, now+min(refillNS, uint64(max(1, b.pending-1))*10_000_000))
 	}
+	if b.flight == nil && b.pending > 0 && a < v && v <= nowPTS {
+		// The due picture is waiting on consumption, not a refill. Ask
+		// again within one mixer period, including after a late tick.
+		tick, _ := epoch.deadlineAt(a + 10000)
+		if tick <= now {
+			tick = now + 10_000_000
+		}
+		wake = min(wake, tick)
+	}
 	if b.pending > 0 && (m.audio.eof || b.pending == 1) {
 		tail, _ := pcmSourceEndPTS(b.audio[b.pending-1])
 		if end, ok := epoch.deadlineAt(tail); ok && end > now {
 			wake = min(wake, end)
 		}
+	}
+	var result <-chan struct{}
+	if b.flight != nil {
+		result = b.flight.done
 	}
 	var timer *time.Timer
 	var tick <-chan time.Time
@@ -344,6 +504,7 @@ func (b *roomBuffer) wait(m *rawMedia, r *rawRoomPlayback, epoch sourceEpoch, in
 		tick = timer.C
 	}
 	select {
+	case <-result:
 	case <-r.ctx.Done():
 	case <-r.wake:
 	case <-m.coverageChanged:
@@ -362,19 +523,19 @@ func (b *roomBuffer) wait(m *rawMedia, r *rawRoomPlayback, epoch sourceEpoch, in
 	return true
 }
 
-func (b *roomBuffer) nextPicture(m *rawMedia, v int64) (frame, bool) {
+func (b *roomBuffer) nextPicture(m *rawMedia, v int64) (int64, bool) {
 	if b.picture.kind == 0 {
 		if !m.fillHead(&m.video, &m.nextVideo, true) || m.video.eof {
-			return frame{}, false
+			return 0, false
 		}
 		b.picture, m.nextVideo = m.nextVideo, frame{}
 	}
 	f := b.picture
 	end, known := m.paceEndPTS(f)
-	if !known || end <= v {
-		return frame{}, false
+	if !known || end <= f.pts || b.opening && end <= v {
+		return 0, false
 	}
-	return f, true
+	return end, true
 }
 
 // A clear may leave the one block already owned by the mixer. Pause

@@ -208,7 +208,7 @@ func (n *neutralAuthority) send(o *preparedNativeConnection, f frame, call func(
 		n.mu.Unlock()
 		f.sdkTimestamp = int64(due / 1_000_000)
 		code, returned := invokeSDK(func() int { return call(f) })
-		lost := o.finishSend()
+		lost := o.finishSend(&o.sendSlot)
 		accepted := returned && !lost && ((!video && code == 0) || (video && (code == 1 || (firstVideo && code == 0))))
 		if !accepted {
 			n.mu.Lock()

@@ -10,20 +10,23 @@ import (
 )
 
 type rawRoomPlayback struct {
-	ctx      context.Context
-	cancel   context.CancelFunc
-	commands chan command
-	wake     chan struct{}
-	done     chan struct{}
-	started  bool      // guarded by peer.mu
-	closed   bool      // published by done
-	lastID   int       // guarded by peer.mu
-	terminal bool      // guarded by peer.mu
-	wait     *roomWait // guarded by peer.mu
-	cursorID int       // worker-owned
-	source   *rawMedia
-	plan     rawVideoPlan
-	prepare  func(context.Context, context.Context, *os.File, rawVideoPlan, *rawRecovery) (*rawMedia, error)
+	ctx             context.Context
+	cancel          context.CancelFunc
+	commands        chan command
+	pictureExpired  bool // guarded by peer.mu until the next picture is dispatched
+	pendingControls int  // guarded by peer.mu, includes an active command
+	pictures        chan func()
+	wake            chan struct{}
+	done            chan struct{}
+	started         bool      // guarded by peer.mu
+	closed          bool      // published by done
+	lastID          int       // guarded by peer.mu
+	terminal        bool      // guarded by peer.mu
+	wait            *roomWait // guarded by peer.mu
+	cursorID        int       // worker-owned
+	source          *rawMedia
+	plan            rawVideoPlan
+	prepare         func(context.Context, context.Context, *os.File, rawVideoPlan, *rawRecovery) (*rawMedia, error)
 }
 
 func newRawRoomPlayback(parent context.Context, source *rawMedia, plan rawVideoPlan) *rawRoomPlayback {
@@ -79,6 +82,7 @@ func (p *peer) queueRoomControl(cmd command) {
 	r.lastID = cmd.ID
 	select {
 	case r.commands <- cmd:
+		r.pendingControls++
 		select {
 		case r.wake <- struct{}{}:
 		default:
@@ -131,8 +135,8 @@ func (c *rawRoomCursor) take() (frame, bool) {
 	return f, ok
 }
 
-// One worker owns every source write and decoder transition. Controls enter
-// between admitted sends, including after any synchronous SDK call in flight.
+// The Room clock owns controls and decoder transitions. Buffered playback
+// delegates picture reads and submissions to a single video worker.
 func (p *peer) playRawRoom(at uint64, origin int64) {
 	r := p.roomPlayback
 	p.mu.Lock()
@@ -144,10 +148,20 @@ func (p *peer) playRawRoom(at uint64, origin int64) {
 	p.mu.Unlock()
 
 	cursor := rawRoomCursor{media: r.source, id: p.native.opening.ID, pts: origin}
+	if p.native.calls.pcmState != nil && cursor.media.authoredPacing {
+		r.pictures = make(chan func(), 1)
+		go r.runPictures()
+	}
 	var prepared *rawMedia
 	preparationClosed := true
 	defer func() {
 		p.endRoomWait()
+		if r.pictures != nil {
+			close(r.pictures)
+			if b := cursor.buffer; b != nil && b.flight != nil {
+				<-b.flight.done
+			}
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), decoderCloseLimit)
 		defer cancel()
 		if prepared != nil {
@@ -295,6 +309,10 @@ func (p *peer) playRawRoom(at uint64, origin int64) {
 			clearQueue := applied && (cmd.Op == "pause" || prepared != nil && expiryRemaining(cmd, now) > uint64(decoderCloseLimit))
 			p.mu.Unlock()
 			observed := b.observe(p, cursor.media, clearQueue && b.pending > 0)
+			if observed && clearQueue {
+				// Stop the mixer first. A late video return belongs to this cursor.
+				observed = p.waitPicture(&cursor, &lastDue, cmd, now)
+			}
 			if observed && clearQueue && prepared != nil {
 				observed = b.fenceSeek(p, cursor.media, cmd)
 			}
@@ -367,6 +385,7 @@ func (p *peer) playRawRoom(at uint64, origin int64) {
 			p.mu.Unlock()
 			return
 		}
+		r.pendingControls--
 		if applied {
 			r.clearWait()
 			switch cmd.Op {
@@ -376,6 +395,9 @@ func (p *peer) playRawRoom(at uint64, origin int64) {
 				playing = true
 				if cursor.buffer != nil {
 					cursor.buffer.restart = true
+					// Continue from the first unplayed sample. An outstanding
+					// picture may have left expired intervals ahead of the cursor.
+					position = max(position, cursor.media.acceptedAudioEnd)
 				}
 			}
 			fields := message{"op": cmd.Op, "playing": playing, "pts": position,
@@ -413,6 +435,10 @@ func (p *peer) playRawRoom(at uint64, origin int64) {
 
 		if r.ctx.Err() != nil {
 			return
+		}
+		if !applied && cursor.buffer != nil {
+			// The outgoing PCM and its original deadlines survived refusal.
+			continue
 		}
 		// The raw PTS stays authored, while the SDK clock keeps advancing across
 		// a pause or seek, including when the source moves backward.
@@ -470,7 +496,7 @@ func (p *peer) finishRoomPlayback(r *rawRoomPlayback, cursor *rawRoomCursor, dra
 		return
 	}
 	media := cursor.media
-	clean := drained && clockOK && media.video.eof && media.audio.eof && media.ctx.Err() == nil &&
+	clean := drained && !n.pictureInFlight && clockOK && media.video.eof && media.audio.eof && media.ctx.Err() == nil &&
 		!n.stopping && owner.prepared && owner.stopErr == nil
 	r.terminal = true
 	owner.mu.Unlock()

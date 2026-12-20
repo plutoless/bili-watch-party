@@ -219,12 +219,17 @@ func (m *rawMedia) coverThrough(pts int64) {
 	}
 }
 
-// Read opportunistically up to a quarter second or the record cap,
+type readAhead struct {
+	records int
+	spanUS  int64
+}
+
+// Read opportunistically up to the timestamp span or the record cap,
 // whichever comes first. A single frame can straddle the time bound (VFR
 // or an authored gap). The first record is available immediately.
-func bufferRaw(ctx context.Context, input <-chan frame, output chan<- frame, capacity int, frontier *rawMedia) {
+func bufferRaw(ctx context.Context, input <-chan frame, output chan<- frame, limit readAhead, frontier *rawMedia) {
 	defer close(output)
-	queue := make([]frame, 0, capacity)
+	queue := make([]frame, 0, limit.records)
 	var color *rawColor
 	for input != nil || len(queue) > 0 {
 		read := input
@@ -233,7 +238,7 @@ func bufferRaw(ctx context.Context, input <-chan frame, output chan<- frame, cap
 		if n := len(queue); n > 0 {
 			head = queue[0]
 			write = output
-			if n == capacity || queue[n-1].pts-head.pts >= 250_000 {
+			if n == limit.records || queue[n-1].pts-head.pts >= limit.spanUS {
 				read = nil
 			}
 		}
@@ -576,8 +581,12 @@ func prepareRawMedia(parent, preparation context.Context, source *os.File, plan 
 	}
 	var wg sync.WaitGroup
 	wg.Add(4)
-	go func() { defer wg.Done(); bufferRaw(ctx, pictures, video, 8, media) }()
-	go func() { defer wg.Done(); bufferRaw(ctx, sound, audio, 25, nil) }()
+	picturesAhead, soundAhead := readAhead{8, 250_000}, readAhead{25, 250_000}
+	if media.authoredPacing {
+		picturesAhead, soundAhead = readAhead{30, 1_000_000}, readAhead{100, 1_000_000}
+	}
+	go func() { defer wg.Done(); bufferRaw(ctx, pictures, video, picturesAhead, media) }()
+	go func() { defer wg.Done(); bufferRaw(ctx, sound, audio, soundAhead, nil) }()
 	go func() {
 		defer wg.Done()
 		defer close(pictures)
