@@ -1,0 +1,128 @@
+// Disposable driver for the upstream send_mp4 example, issue #193.
+package main
+
+import (
+	"bufio"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	rtc "github.com/AgoraIO-Extensions/Agora-Golang-Server-SDK/v2/go_sdk/rtc"
+	"hash"
+	"os"
+	"time"
+)
+
+type authorization struct{ App, Channel, UID, Token string }
+
+var live = os.Getenv("LIVE") == "yes"
+var input = bufio.NewReader(os.Stdin)
+
+func authorize() authorization {
+	auth := authorization{App: "00000000000000000000000000000000"}
+	if live {
+		line, err := input.ReadBytes('\n')
+		if err != nil || json.Unmarshal(line, &auth) != nil || auth.App == "" || auth.Channel == "" || auth.UID == "" || auth.Token == "" {
+			panic("missing test authorization")
+		}
+	}
+	return auth
+}
+
+// Silence and a black keyframe run only before release. The sample's
+// packet loop owns both tracks after the two viewers have qualified.
+func ready(c *rtc.RtcConnection) {
+	if !live {
+		return
+	}
+	black, err := os.ReadFile("hold.264")
+	if err != nil {
+		panic("missing neutral frame")
+	}
+	goSignal := make(chan bool, 1)
+	go func() { msg, e := input.ReadString('\n'); goSignal <- e == nil && msg == "GO\n" }()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	timeout := time.After(22 * time.Second)
+	silence := make([]byte, 960)
+	fmt.Println("AB prepared upstream=send_mp4")
+	for n := 0; ; n++ {
+		select {
+		case ok := <-goSignal:
+			if !ok {
+				panic("release denied")
+			}
+			return
+		case <-timeout:
+			panic("release timeout")
+		case <-ticker.C:
+			if c.PushAudioPcmData(silence, 48000, 1, 0) != 0 {
+				panic("silent track refused")
+			}
+			if n%10 == 0 && c.PushVideoEncodedData(black, &rtc.EncodedVideoFrameInfo{CodecType: rtc.VideoCodecTypeH264, Width: 1280, Height: 720, FrameType: rtc.VideoFrameTypeKeyFrame}) != 1 {
+				panic("neutral picture refused")
+			}
+		}
+	}
+}
+
+type trial struct {
+	start                   time.Time
+	partial                 []byte
+	size, audio, video, pad int
+	pcm, stream             hash.Hash
+}
+
+func newTrial() *trial {
+	return &trial{partial: make([]byte, 960), start: time.Now(), pcm: sha256.New(), stream: sha256.New()}
+}
+
+// The pinned Go binding rejects an unmodified AAC decoder block. Retain
+// every real sample, including those carried across packet boundaries.
+func (t *trial) feed(c *rtc.RtcConnection, data []byte) {
+	t.pcm.Write(data)
+	for len(data) > 0 {
+		n := copy(t.partial[t.size:], data)
+		t.size += n
+		data = data[n:]
+		if t.size == len(t.partial) {
+			t.push(c)
+		}
+	}
+}
+func (t *trial) push(c *rtc.RtcConnection) {
+	before := time.Since(t.start)
+	if rc := c.PushAudioPcmData(t.partial[:], 48000, 1, 0); rc != 0 {
+		panic(fmt.Sprintf("audio refused %d", rc))
+	}
+	t.audio++
+	t.size = 0
+	if t.audio == 1 || t.audio%10 == 0 {
+		fmt.Printf("AB a %d %d %d %d 0 -1 -1 -1 -1\n", t.audio, before.Microseconds(), (t.audio-1)*10000, (time.Since(t.start) - before).Microseconds())
+	}
+}
+func (t *trial) picture(data []byte, pts, dts int64, before time.Duration, rc int) {
+	if rc != 1 {
+		panic(fmt.Sprintf("video refused %d", rc))
+	}
+	t.video++
+	if !live {
+		t.stream.Write(data)
+	}
+	if t.video < 5 || t.video%6 == 0 {
+		fmt.Printf("AB v %d %d %d %d %d %d\n", t.video, before.Microseconds(), pts, dts, (time.Since(t.start) - before).Microseconds(), rc)
+	}
+}
+func (t *trial) finish(c *rtc.RtcConnection) {
+	if t.size != 0 {
+		t.pad = len(t.partial) - t.size
+		clear(t.partial[t.size:])
+		t.push(c)
+	}
+	if t.audio == 0 || t.video == 0 || live && (t.audio < 10400 || t.video < 2400) {
+		panic("incomplete tracks")
+	}
+	if !live {
+		fmt.Printf("HASH pcm=%x h264=%x paddingBytes=%d\n", t.pcm.Sum(nil), t.stream.Sum(nil), t.pad)
+	}
+	fmt.Printf("AB done video=%d audio=%d refusals=0 ms=%d\n", t.video, t.audio, time.Since(t.start).Milliseconds())
+}

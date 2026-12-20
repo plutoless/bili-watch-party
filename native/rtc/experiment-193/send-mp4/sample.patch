@@ -1,0 +1,195 @@
+--- a/decode_media.c
++++ b/decode_media.c
+@@ -72 +71,0 @@
+-  AVChannelLayout stereo_layout = AV_CHANNEL_LAYOUT_STEREO;
+@@ -74,8 +73,2 @@
+-  decode_ctx->dst_ch_layout = codec_ctx->ch_layout;
+-  if (decode_ctx->dst_ch_layout.nb_channels > 2) {
+-    decode_ctx->dst_ch_layout = stereo_layout;
+-  }
+-  decode_ctx->dst_sample_rate = codec_ctx->sample_rate;
+-  if (decode_ctx->dst_sample_rate > 48000) {
+-    decode_ctx->dst_sample_rate = 48000;
+-  }
++  decode_ctx->dst_ch_layout = (AVChannelLayout)AV_CHANNEL_LAYOUT_MONO;
++  decode_ctx->dst_sample_rate = 48000;
+@@ -153,0 +147,3 @@
++  // The capacity includes resampler delay. Only emit written samples.
++  decode_ctx->dst_nb_samples = result;
++  decode_ctx->actual_buffer_size = result * 2;
+@@ -826 +822,10 @@
+-}
+\ No newline at end of file
++}
++int drain_pcm(void *decoder, MediaFrame *frame) {
++  DecodeContext *a = &((MediaDecoder *)decoder)->audio_ctx;
++  if (!a->swr_ctx || !a->buffer) return 0;
++  int samples = swr_convert(a->swr_ctx, a->samples, a->buffer_size / 2, NULL, 0);
++  if (samples <= 0) return samples;
++  frame->buffer = a->buffer;
++  frame->buffer_size = samples * 2;
++  return samples;
++}
+--- a/decode_media.h
++++ b/decode_media.h
+@@ -59 +59,2 @@
+-extern void close_media_file(void *decoder);
+\ No newline at end of file
++extern void close_media_file(void *decoder);
++int drain_pcm(void *decoder, MediaFrame *frame);
+--- a/send_mp4.go
++++ b/send_mp4.go
+@@ -15 +15 @@
+-	"os/signal"
++
+@@ -21 +21 @@
+-	rtctokenbuilder "github.com/AgoraIO/Tools/DynamicKey/AgoraDynamicKey/go/src/rtctokenbuilder2"
++
+@@ -25,44 +25,3 @@
+-	bStop := new(bool)
+-	*bStop = false
+-	// catch ternimal signal
+-	go func() {
+-		c := make(chan os.Signal, 1)
+-		signal.Notify(c, os.Interrupt)
+-		<-c
+-		*bStop = true
+-		fmt.Println("Application terminated")
+-	}()
+-
+-	// get parameter from arguments： appid, channel_name
+-
+-	argus := os.Args
+-	if len(argus) < 4 {
+-		fmt.Println("Please input appid, channel name")
+-		return
+-	}
+-	appid := argus[1]
+-	channelName := argus[2]
+-	filePath := argus[3]
+-
+-	// get environment variable
+-
+-	cert := os.Getenv("AGORA_APP_CERTIFICATE")
+-
+-	userId := "0"
+-	if appid == "" {
+-		fmt.Println("Please set AGORA_APP_ID environment variable, and AGORA_APP_CERTIFICATE if needed")
+-		return
+-	}
+-	token := ""
+-	if cert != "" {
+-		tokenExpirationInSeconds := uint32(3600)
+-		privilegeExpirationInSeconds := uint32(3600)
+-		var err error
+-		token, err = rtctokenbuilder.BuildTokenWithUserAccount(appid, cert, channelName, userId,
+-			rtctokenbuilder.RolePublisher, tokenExpirationInSeconds, privilegeExpirationInSeconds)
+-		if err != nil {
+-			fmt.Println("Failed to build token: ", err)
+-			return
+-		}
+-	}
+-	svcCfg := agoraservice.NewAgoraServiceConfig()
++	auth := authorize()
++    appid, filePath := auth.App, os.Args[1]
++    svcCfg := agoraservice.NewAgoraServiceConfig()
+@@ -79 +38 @@
+-	conSignal := make(chan struct{})
++	conSignal := make(chan struct{}, 1)
+@@ -84 +43 @@
+-			conSignal <- struct{}{}
++			select {case conSignal <- struct{}{}: default:}
+@@ -91 +50 @@
+-			fmt.Println("user joined, " + uid)
++
+@@ -94 +53 @@
+-			fmt.Println("user left, " + uid)
++
+@@ -97 +56 @@
+-			fmt.Printf("onAIQoSCapabilityMissing, defaultFallbackSenario: %d\n", defaultFallbackSenario)
++			fmt.Printf("AB onAIQoSCapabilityMissing, defaultFallbackSenario: %d\n", defaultFallbackSenario)
+@@ -135,7 +94,9 @@
+-	con.Connect(token, channelName, userId)
+-	<-conSignal
+-
+-	con.PublishAudio()
+-	con.PublishVideo()
+-
+-	fn := C.CString(filePath)
++	if live {
++        if con.Connect(auth.Token, auth.Channel, auth.UID) != 0 { panic("connect refused") }
++        select { case <-conSignal: case <-time.After(12*time.Second): panic("join timeout") }
++    }
++    if con.PublishAudio()!=0 || con.PublishVideo()!=0 {panic("publish refused")}
++    ready(con)
++    run := newTrial()
++    fmt.Printf("AB begin %d path=send_mp4\n", time.Now().UnixMilli())
++    fn := C.CString(filePath)
+@@ -145,2 +106 @@
+-		fmt.Println("Error opening media file")
+-		return
++		panic("open failed")
+@@ -157 +117 @@
+-	for !(*bStop) {
++	for !live || time.Since(run.start) < 106*time.Second {
+@@ -161 +121 @@
+-			fmt.Println("Finished reading file:", ret)
++			if ret != C.AVERROR_EOF {panic("read failed")}
+@@ -183 +143 @@
+-			fmt.Println("First pts:", firstPts)
++
+@@ -189 +149 @@
+-			fmt.Println("Sleeping for 50ms")
++
+@@ -198,2 +158 @@
+-				fmt.Printf("decode audio finished, %d\n", ret)
+-				break
++				panic("decode failed")
+@@ -206,12 +165,6 @@
+-			// no memory copy, but should be careful about the life time of the audio data,
+-			// should not be released before the audio frame is sent
+-			audioData := unsafe.Slice((*byte)(unsafe.Pointer(cFrame.buffer)), cFrame.buffer_size)
+-			sampleRate := int(cFrame.sample_rate)
+-			channels := int(cFrame.channels)
+-			ret := con.PushAudioPcmData(audioData, sampleRate, channels, 0)
+-			fmt.Printf("SendPcmData %d ret: %d\n", cFrame.pts, ret)
+-		} else if cPkt.media_type == C.AVMEDIA_TYPE_VIDEO {
+-			ret = C.h264_to_annexb(decoder, &cPkt)
+-			if cPkt == nil {
+-				continue
+-			}
++			if cFrame.sample_rate != 48000 || cFrame.channels != 1 {panic("unexpected PCM")}
++            run.feed(con, unsafe.Slice((*byte)(unsafe.Pointer(cFrame.buffer)), cFrame.buffer_size))
++        } else if cPkt.media_type == C.AVMEDIA_TYPE_VIDEO {
++			pts := int64(cPkt.pkt.pts)*1000000*int64(cPkt.pkt.time_base.num)/int64(cPkt.pkt.time_base.den)
++            dts := int64(cPkt.pkt.dts)*1000000*int64(cPkt.pkt.time_base.num)/int64(cPkt.pkt.time_base.den)
++            if C.h264_to_annexb(decoder, &cPkt) < 0 || cPkt == nil {panic("conversion failed")}
+@@ -224 +177 @@
+-			curFrameRate := int(cPkt.framerate_num / cPkt.framerate_den)
++			before := time.Since(run.start)
+@@ -239,8 +192,14 @@
+-			fmt.Printf("SendVideoFrame %d, data size %d, sync header %x%x%x%x, frametype %d ret: %d, frame rate %d\n",
+-				cPkt.pts, cPkt.pkt.size, data[0], data[1], data[2], data[3], frameType, ret, curFrameRate)
+-			C.free_packet(&cPkt)
+-		}
+-	}
+-
+-
+-	con.Disconnect()
++			run.picture(data,pts,dts,before,ret)
++            C.free_packet(&cPkt)
++		}
++	}
++
++
++	for {
++        n := C.drain_pcm(decoder,&cFrame)
++        if n<0 {panic("audio drain failed")}
++        if n==0 {break}
++        run.feed(con,unsafe.Slice((*byte)(unsafe.Pointer(cFrame.buffer)),cFrame.buffer_size))
++    }
++    run.finish(con)
++    con.Disconnect()
+@@ -249 +208 @@
+-	fmt.Println("Application terminated")
++	fmt.Println("PASS")
