@@ -607,7 +607,21 @@ test('verified private backup restores a new Room and expires 24 hours from the 
   await f.rooms.cleanSources();
   await assert.rejects(readFile(path), { code: 'ENOENT' });
   assert.ok(f.objects.has(key));
+  const proceed = Promise.withResolvers();
+  const get = f.store.get;
+  f.store.get = async () => Readable.from((async function* () {
+    yield f.objects.get(key).subarray(0, 4);
+    await proceed.promise;
+    yield f.objects.get(key).subarray(4);
+  })());
   const third = f.submit();
+  try {
+    await t.waitFor(() => assert.equal(f.rooms.getPaired(third).download?.receivedBytes, 4), { timeout: 1000 });
+    assert.equal(f.rooms.getPaired(third).download.totalBytes, 15);
+  } finally {
+    proceed.resolve();
+    f.store.get = get;
+  }
   assert.equal(await readFile(await f.ready(third), 'utf8'), 'prepared part 1');
   assert.equal(f.imports, 1);
   assert.ok(f.gets.length > gets);

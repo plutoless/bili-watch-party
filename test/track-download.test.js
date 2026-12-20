@@ -67,10 +67,23 @@ function paced(media, signal, beforeChunk) {
 }
 
 test('progressing video and audio each cross 180 seconds and make the Room ready', async t => {
-  const chunks = [];
-  const { finished, paths } = await roomFixture(t, (path, media, signal) =>
-    paced(media, signal, () => { t.mock.timers.tick(10_000); if (!signal.aborted) chunks.push(path); }));
+  const chunks = [], readings = [];
+  const fixture = await roomFixture(t, (path, media, signal) =>
+    paced(media, signal, () => {
+      t.mock.timers.tick(10_000);
+      if (!signal.aborted) chunks.push(path);
+      if (chunks.length === 2 || chunks.length === 22) {
+        readings.push([fixture.rooms.getPaired(fixture.id).download, media.length]);
+      }
+    }));
+  const { finished, paths } = fixture;
   const room = await finished();
+  assert.equal(room.download, undefined);
+  assert.deepEqual(readings.map(([d]) => d?.kind), ['video', 'audio']);
+  for (const [download, length] of readings) {
+    assert.equal(download.totalBytes, length);
+    assert.equal(download.receivedBytes, Math.ceil(length / 20));
+  }
   assert.equal(room.status, 'ready', JSON.stringify({ error: room.error?.code, received: chunks.length }));
   assert.equal(chunks.length, 40);
   assert.deepEqual(paths, ['/video', '/audio']);
@@ -97,6 +110,8 @@ async function assertEmptyImport(t, fixture) {
 
 for (const stage of ['connection', 'first byte', 'body']) {
   test('silent ' + stage + ' fails the Room and releases the partial download', async t => {
+    let elapsed = 0;
+    if (stage === 'body') t.mock.method(performance, 'now', () => elapsed);
     const waiting = Promise.withResolvers();
     const fixture = await roomFixture(t, (path, media, signal) => {
       if (stage === 'connection') {
@@ -106,6 +121,16 @@ for (const stage of ['connection', 'first byte', 'body']) {
       return silentBody(waiting, signal, stage === 'body' ? media.subarray(0, 8) : new Uint8Array());
     });
     const signal = await waiting.promise;
+    if (stage === 'body') {
+      await t.waitFor(() => assert.equal(fixture.rooms.getPaired(fixture.id).download?.receivedBytes, 8));
+      const measurement = () => fixture.rooms.getPaired(fixture.id).download;
+      assert.equal(measurement().totalBytes, undefined);
+      assert.equal(measurement().bytesPerSecond, undefined);
+      elapsed = 1_000;
+      assert.equal(measurement().bytesPerSecond, 8);
+      elapsed = 6_000;
+      assert.equal(measurement().bytesPerSecond, 0);
+    }
     t.mock.timers.tick((stage === 'body' ? 60_000 : 30_000) - 1);
     assert.equal(signal.aborted, false);
     assert.equal(fixture.rooms.getPaired(fixture.id).status, 'downloading');
@@ -120,13 +145,19 @@ for (const stage of ['connection', 'first byte', 'body']) {
 
 test('a stalled video releases its partial file and a complete backup makes the Room ready', async t => {
   const waiting = Promise.withResolvers();
-  const fixture = await roomFixture(t, (path, media, signal) => path === '/video'
-    ? silentBody(waiting, signal, Buffer.from('partial')) : new Response(media), ['/backup']);
+  let backupStart;
+  const fixture = await roomFixture(t, (path, media, signal) => {
+    if (path === '/video') return silentBody(waiting, signal, Buffer.from('partial'));
+    if (path === '/backup') backupStart = fixture.rooms.getPaired(fixture.id);
+    return new Response(media);
+  }, ['/backup']);
   const signal = await waiting.promise;
   t.mock.timers.tick(60_000);
   assert.equal((await fixture.finished()).status, 'ready');
   assert.equal(signal.aborted, true);
   assert.deepEqual(fixture.paths, ['/video', '/backup', '/audio']);
+  assert.equal(backupStart.status, 'downloading');
+  assert.equal(backupStart.download, undefined);
   assert.ok(await fixture.rooms.pairedSource(fixture.id, 1));
   await t.waitFor(async () => assert.deepEqual(await readdir(join(fixture.dir, 'paired/work')), []));
 });

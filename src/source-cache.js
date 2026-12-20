@@ -1,3 +1,4 @@
+import { downloadProgress } from './download-progress.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream, existsSync, renameSync, rmSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -10,13 +11,14 @@ import { resumeDeadline, resumeWindowMs } from './room-opening.js';
 
 // Hash the bytes actually read. A HEAD response, ETag, or successful PUT alone
 // cannot establish that the publisher could restore this entire MP4.
-async function fingerprint(stream, { output, limit = Infinity, signal } = {}) {
+async function fingerprint(stream, { output, limit = Infinity, signal, meter } = {}) {
   const hash = createHash('sha256');
   let size = 0;
   await pipeline(stream, async function* (chunks) {
     for await (const chunk of chunks) {
       size += chunk.length;
       if (size > limit) throw new Error('Oversized private source');
+      meter?.add(chunk.length);
       hash.update(chunk);
       yield chunk;
     }
@@ -192,22 +194,25 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     return true;
   }
 
-  async function verifyRemote(entry, signal, output) {
+  async function verifyRemote(entry, signal, output, meter) {
     signal = AbortSignal.any([signal, AbortSignal.timeout(15 * 60_000)]);
     const stream = await store.get(objectKey(entry), signal);
-    const actual = await fingerprint(stream, { output, limit: entry.size, signal });
+    const actual = await fingerprint(stream, { output, limit: entry.size, signal, meter });
     if (!matches(actual, entry)) throw new Error('Private backup differs from prepared source');
   }
 
-  function restore(entry) {
+  function restore(entry, update) {
     if (!store || stop.signal.aborted || entry.destination !== store.identity || !entry.digest ||
         get.get(entry.id)?.deleting !== 0) return false;
-    if (restorations.has(entry.id)) return restorations.get(entry.id);
+    const existing = restorations.get(entry.id);
+    const meter = existing?.meter ?? downloadProgress('movie', entry.size);
+    update?.({ status: 'downloading', readDownload: meter.read });
+    if (existing) return existing.transfer;
     const transfer = (async () => {
       const directory = await mkdtemp(join(workRoot, 'restore-'));
       const output = join(directory, 'verified.mp4');
       try {
-        await verifyRemote(entry, stop.signal, output);
+        await verifyRemote(entry, stop.signal, output, meter);
         const path = mediaPath(entry.id);
         renameSync(output, path);
         localIdentities.set(entry.id, openingSourceIdentity(path));
@@ -215,7 +220,7 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
       } catch { return false; }
       finally { await rm(directory, { recursive: true, force: true }); }
     })().finally(() => restorations.delete(entry.id));
-    restorations.set(entry.id, transfer);
+    restorations.set(entry.id, { meter, transfer });
     return transfer;
   }
 
@@ -393,10 +398,7 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
       entry.id !== skipped && (skipped === undefined || entry.duration === room.duration));
     let fallback;
     const tried = new Set();
-    for (const acquire of [entry => localMatch(entry, signal), entry => {
-      if (store && entry.destination === store.identity) update?.({ status: 'downloading' });
-      return restore(entry);
-    }]) {
+    for (const acquire of [entry => localMatch(entry, signal), entry => restore(entry, update)]) {
       for (const entry of reusable) {
         if (tried.has(entry.id) || fallback && entry.shortEdge > 0 && entry.shortEdge < 720) continue;
         signal.throwIfAborted();
@@ -418,7 +420,7 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     clean,
     async close() {
       stop.abort();
-      await Promise.allSettled([running, ...acquisitions.keys(), ...restorations.values(), ...upgrades.values(), ...qualityReads.values()]);
+      await Promise.allSettled([running, ...acquisitions.keys(), ...Array.from(restorations.values(), r => r.transfer), ...upgrades.values(), ...qualityReads.values()]);
       store?.close?.();
     },
     repairState: id => repair.get(id)?.state,
