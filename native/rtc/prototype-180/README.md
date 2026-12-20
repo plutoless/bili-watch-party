@@ -66,3 +66,5 @@ Three rotated repetitions per operation, delay and order produced 24 trials. The
 | Clear audio independently | 12 | 10 ms (10–20) | 0.73 ms | 340.5 ms |
 
 Measured clear time has finer resolution than reported settlement time, which truncates to integer milliseconds. All 48 explicit stale attempts were rejected and all 24 replacements accounted for twelve blocks. Early clear left at most one queued block immediately after the call. No fixed one-block adjustment is safe. The 10 ms median is a sender counter delta. It does not measure perceived stop time or demonstrate sample identity. No test forces a vendor-internal lock, proves flush of a remote decoder, or establishes a safe concurrent SDK release. The native library reported the same ains.so startup warning as in the playback probe.
+
+[Compare against the actual tagged Agora queue workers](REFERENCE.md) for the independent reference experiment, including recovery bursts, late audio supply, repeated holds and an AV1 profile cross-check.
