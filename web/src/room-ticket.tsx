@@ -66,7 +66,8 @@ function TicketDialog({ view, pass, onClose }: { view: Active; pass: Pass; onClo
       setResult('manual');
     }
   }
-  return <dialog className={'ticket-dialog lobby ' + (privatePass ? 'private-pass' : 'lilac')} ref={dialog} onClose={onClose} aria-labelledby="pass-heading">
+  return <dialog className={'ticket-dialog lobby ' + (privatePass ? 'private-pass' : 'lilac')} ref={dialog}
+    onClose={event => { if (event.target === event.currentTarget) onClose(); }} aria-labelledby="pass-heading">
     <WatchHeader><span className="identity"><Avatar seat="host" />房主</span></WatchHeader>
     <div className="composition">
       <div className="intro"><h1 id="pass-heading">{result === 'manual' ? '长按复制吧。' : result === 'copied' ? '票准备好了！' : privatePass ? '这张自己留' : '一起看这部？'}</h1></div>

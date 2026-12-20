@@ -79,9 +79,10 @@ function Seats({ view }: { view: Active }) {
   return <dl className="seats" aria-label="两人准备状态">
     {(['host', 'guest'] as const).map(seat => {
       const state = view.seats?.[seat];
-      const label = view.hiddenSeats?.includes(seat) ? '在后台' : view.permissionSeats?.includes(seat) ? '待授权'
-        : !view.presence?.[seat] ? '待入座' : state === 'ready' ? '播放器就绪' : state === 'confirmed' ? '已准备' : '待确认';
-      const prepared = label === '已准备' || label === '播放器就绪';
+      const unavailable = !view.presence?.[seat] ? '待入座' : view.hiddenSeats?.includes(seat) ? '在后台'
+        : view.permissionSeats?.includes(seat) ? '待授权' : undefined;
+      const prepared = !unavailable && (state === 'ready' || state === 'confirmed');
+      const label = unavailable ?? (state === 'ready' ? '播放器就绪' : state === 'confirmed' ? '已准备' : '待确认');
       return <div key={seat}><dt><Avatar seat={seat} />{seat === 'host' ? '房主' : '搭档'}</dt>
         <dd className={prepared ? 'prepared' : undefined}>{prepared && <span aria-hidden="true">✓ </span>}{label}</dd>
       </div>;

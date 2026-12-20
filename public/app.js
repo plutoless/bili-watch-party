@@ -67,7 +67,7 @@ function formatRoomTime(seconds) {
 }
 
 function openingLabel(room) {
-  if (Number.isFinite(room.playback.savedPosition)) return room.recoveryPlan && room.playback.savedPosition === 0 ? '从 00:00 开始' : '从 ' + formatRoomTime(room.playback.savedPosition) + ' 继续';
+  if (Number.isFinite(room.playback.savedPosition)) return '确认续播';
   return (room.playback.error?.retryable || room.playback.failure === 'unavailable') ? '重试播放器' : room.role === 'host' ? '开始一起看' : '加入观看';
 }
 
@@ -334,7 +334,7 @@ function startRoom(roomPresentation) {
   function roomFeedback(room) {
     const host = room.role === 'host';
     const otherRole = host ? 'guest' : 'host';
-    const other = host ? '访客' : '房主';
+    const other = host ? '搭档' : '房主';
     const state = room.playback;
     if (state?.audienceFailures?.length) {
       return state.audienceFailures.includes(room.role) ? '本端播放授权更新失败，正在重试。' : other + '的播放授权更新失败，正在重试。';
@@ -397,10 +397,12 @@ function startRoom(roomPresentation) {
       : lastHidden ? '返回此页面后将继续准备开播。'
       : phase === 'releasing' ? '两端已就绪，正在开播…'
       : needsGesture ? '浏览器需要你允许播放。'
-      : local === 'idle' && peer !== 'idle' ? other + '已准备。' + (host ? '点开始一起看' : '点加入观看') +
+      : local === 'idle' && peer !== 'idle' ? other + '已准备。点「' + openingLabel(room) + '」' +
         (Number.isFinite(state.savedPosition) ? '，从 ' + formatRoomTime(state.savedPosition) + ' 继续。' : '，两端就绪后一起开播。')
+      : local === 'idle' && Number.isFinite(state.savedPosition) ? '请确认续播，双方确认后从 ' + formatRoomTime(state.savedPosition) + ' 继续。'
       : local === 'idle' ? (host ? '两端都准备好后，从片头一起播放。' : '点加入观看，等房主准备好后一起开播。')
       : !room.presence[otherRole] ? '等待' + other + '进入。'
+      : peer === 'idle' && Number.isFinite(state.savedPosition) ? '等待' + other + '确认续播。'
       : peer === 'idle' ? '等待' + other + (host ? '加入观看。' : '开始一起看。')
       : room.status !== 'ready' ? '等待视频导入完成。'
       : local === 'ready' ? '等待' + other + '的播放器就绪。' : '正在准备本端播放器…';

@@ -482,6 +482,8 @@ test('parked Room shows the saved time and requires an explicit host Resume', as
   await guest.reply(1, { ...room, role: 'guest', playback: { ...playback, phase: 'waiting',
     seats: { host: 'confirmed', guest: 'idle' } } });
   assert.match(guest.view.feedback, /房主已准备.*01:07/);
+  assert.equal(guest.view.openingLabel, '确认续播');
+  assert.ok(guest.view.feedback.includes(guest.view.openingLabel));
   assert.equal(host.requests.length, 1);
   host.act('resume');
   assert.deepEqual(JSON.parse(host.requests[1].options.body), { binding, action: 'resume', revision: playback.revision });
@@ -867,7 +869,7 @@ test('the peer sees who must allow playback and a retired receiver can request r
     const page = roomPage({ createRtcReceiver: () => ({ prime: async () => {} }) });
     await page.reply(0, { id: 'synthetic', role, status: 'ready', attempt: 1, binding: randomUUID(), presence: { host: true, guest: true },
       playback: { ...playback, ...(role === 'guest' && { permissionPublication: id }) } });
-    if (role === 'host') assert.match(page.view.feedback, /等待访客允许播放/);
+    if (role === 'host') assert.match(page.view.feedback, /等待搭档允许播放/);
     else {
       assert.equal(page.view.actions.allow, 'enabled');
       page.act('allow');

@@ -10,9 +10,15 @@ export function FilmTitle({ title, heading = false, id }: { title: string; headi
 
   useLayoutEffect(() => {
     const element = text.current!;
-    const measure = () => setTruncated(element.scrollHeight > element.clientHeight + 1);
+    const measure = () => {
+      // A previous disclosure arrow must not keep a now-short title truncated after rotation.
+      element.toggleAttribute('data-measuring', true);
+      const overflow = element.scrollHeight > element.clientHeight + 1;
+      element.removeAttribute('data-measuring');
+      setTruncated(overflow);
+    };
     const observer = new ResizeObserver(measure);
-    observer.observe(element);
+    observer.observe(element.parentElement!);
     measure();
     return () => observer.disconnect();
   }, [title]);
