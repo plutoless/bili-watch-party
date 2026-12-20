@@ -84,8 +84,26 @@ test('the split HTTPS frontend shares and transfers Room roles in independent de
     assert.equal(await guest.getByRole('button', { name: '保存管理链接' }).count(), 0);
     const bothSee = text => Promise.all([host, guest].map(page => page.getByText(text, { exact: true }).waitFor()));
     await bothSee('正在下载');
+    reportStage({ status: 'downloading', readDownload: () => ({
+      kind: 'movie', receivedBytes: 84840000, totalBytes: 202000000, bytesPerSecond: 2350000,
+    }) });
+    await bothSee('42%');
+    await bothSee('2.35 MB/s');
+    await bothSee('84.8 MB / 202 MB');
+    for (const page of [host, guest]) {
+      assert.equal(await page.getByRole('progressbar', { name: '服务器下载进度' }).evaluate(el => el.position), 0.42);
+    }
+    reportStage({ status: 'downloading', readDownload: () => ({
+      kind: 'audio', receivedBytes: 640000, bytesPerSecond: 0,
+    }) });
+    await bothSee('已下载 640 KB');
+    await bothSee('0 B/s');
+    for (const page of [host, guest]) {
+      assert.equal(await page.getByRole('progressbar', { name: '服务器下载进度' }).evaluate(el => el.position), -1);
+    }
     reportStage({ status: 'preparing' });
     await bothSee('正在处理视频');
+    for (const page of [host, guest]) assert.equal(await page.getByText('0 B/s').count(), 0);
     reportStage({ status: 'preparing', processingPercent: 42 });
     await bothSee('正在处理视频 · 42%');
     finish.resolve();

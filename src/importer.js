@@ -1,3 +1,4 @@
+import { downloadProgress } from './download-progress.js';
 import { coverUrl } from './cover.js';
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -188,7 +189,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     throw new ImportError('network');
   }
 
-  async function downloadCandidate(url, destination, referer, budget, transfer, prefixBytes, onComplete) {
+  async function downloadCandidate(url, destination, referer, budget, transfer, { prefixBytes, onComplete, kind, update }) {
     const timeout = new AbortController();
     const signal = AbortSignal.any([budget, timeout.signal]);
     const expire = () => timeout.abort();
@@ -221,6 +222,12 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
           await response.body.cancel();
           throw new ImportError('limit');
         }
+        const total = range?.size ?? Number(length);
+        // A CDN may ignore a probe range and send the entire track.
+        const complete = !range || range.bytes === range.size;
+        const meter = complete && downloadProgress(kind,
+          !encoded && Number.isSafeInteger(total) && total > 0 ? total : undefined);
+        if (meter) update({ status: 'downloading', readDownload: meter.read });
         const hash = onComplete && createHash('sha256');
         let size = 0;
         const limit = new Transform({
@@ -229,6 +236,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
               clearTimeout(timer);
               timer = setTimeout(expire, 60_000);
               size += chunk.length;
+              if (meter) meter.add(chunk.length);
               hash?.update(chunk);
               if (transfer) transfer.remaining -= chunk.length;
             }
@@ -240,7 +248,6 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
         // Fetch decodes compressed bodies. Content-Length then measures wire bytes.
         if (size > 0 && (!range || size === range.bytes) &&
             (length === null || encoded || size === Number(length))) {
-          const complete = !range || range.bytes === range.size;
           if (complete && hash) onComplete({ digest: hash.digest('hex'), size, identity: openingSourceIdentity(destination) });
           return complete;
         }
@@ -252,7 +259,7 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     }
   }
 
-  async function download(track, destination, referer, budget, transfer, prefixBytes, onComplete) {
+  async function download(track, destination, referer, budget, transfer, options) {
     const urls = new Set([track.baseUrl ?? track.base_url, ...(track.backupUrl ?? track.backup_url ?? [])]);
     const failedCandidates = new Set();
     for (const candidate of urls) {
@@ -260,8 +267,9 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
       const url = cdnUrl(candidate);
       if (!url) continue;
       try {
-        return await downloadCandidate(url, destination, referer, budget, transfer, prefixBytes, onComplete);
+        return await downloadCandidate(url, destination, referer, budget, transfer, options);
       } catch (error) {
+        options.update({ status: 'downloading' });
         await rm(destination, { force: true });
         if (['ENOSPC', 'EACCES', 'EROFS'].includes(error.code)) throw new ImportError('processing');
         if (error.code === 'limit') throw error;
@@ -754,9 +762,10 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
     const audioFile = join(workDir, 'audio.m4s');
     const transfer = nativeVideo ? { remaining: trackLimit * 2 } : undefined;
     const downloadBudget = AbortSignal.any([signal, AbortSignal.timeout(30 * 60_000)]);
-    async function fetchTrack(track, path, prefixBytes, onComplete) {
+    async function fetchTrack(track, path, options) {
       update({ status: 'downloading' });
-      const complete = await download(track, path, referer, downloadBudget, transfer, prefixBytes, onComplete);
+      const complete = await download(track, path, referer, downloadBudget, transfer,
+        { ...options, update });
       update({ status: 'preparing' });
       return complete;
     }
@@ -783,13 +792,13 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
         try {
           const inspectSD = type === 'video' && sdOffer(track) &&
             (cachedSD || single?.copy && area(single.video) >= area(track));
-          const completeFile = await fetchTrack(track, path, inspectSD ? 256 * 1024 : undefined);
+          const completeFile = await fetchTrack(track, path, { kind: type, prefixBytes: inspectSD ? 256 * 1024 : undefined });
           if (!completeFile) {
             if (await sdPicture(path, track)) {
               observedSD(track);
               continue;
             }
-            await fetchTrack(track, path);
+            await fetchTrack(track, path, { kind: type });
           }
           const stream = (await streams(path, signal)).find(stream => stream.codec_type === type);
           if (!(Number(stream?.duration) > 0) || (nativeVideo ? !pageMatches(Number(stream.duration)) : Number(stream.duration) < duration - 2)) throw new ImportError('missing-tracks');
@@ -847,7 +856,9 @@ export function createImporter({ fetch: request = fetch, ffmpeg = 'ffmpeg', ffpr
         }
         const part = data.durl?.length === 1 && data.durl[0];
         if (part && (!part.order || part.order === 1) && Number(data.timelength) > 0) {
-          await fetchTrack({ baseUrl: part.url, backupUrl: part.backup_url }, movie, undefined, proof => { downloadedMovie = proof; });
+          await fetchTrack({ baseUrl: part.url, backupUrl: part.backup_url }, movie, {
+            kind: 'movie', onComplete(proof) { downloadedMovie = proof; },
+          });
           if (part.size > 0 && Number(part.size) !== (await stat(movie)).size) throw new ImportError('network');
           const media = await progressiveOpening(movie, signal);
           const tracks = media.streams ?? [];

@@ -189,12 +189,15 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
   let imports = Promise.resolve();
 
   const progress = new Map();
+  const downloads = new Map();
   const publishing = new Set();
   const checkingRepair = new Map();
   function reportProcessing(id, percent) {
     progress.set(id, Number.isInteger(percent) && percent > 0 && percent < 100 ? percent : undefined);
   }
-  function stage(id, status, processingPercent) {
+  function stage(id, { status, processingPercent, readDownload }) {
+    if (status === 'downloading' && readDownload) downloads.set(id, readDownload);
+    else downloads.delete(id);
     paired.setStatus.run(status, null, null, id);
     if (status === 'preparing') reportProcessing(id, processingPercent);
     else progress.delete(id);
@@ -226,6 +229,7 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
     return {
       ...room, ...(repair && { repair }), ...(plan && { recoveryPlan: requiresDowngrade(plan) ? '480p' : plan }),
       sourceQuality: room.status !== 'expired' ? cache.qualityForRoom(id) : undefined,
+      ...(room.status === 'downloading' && downloads.has(id) && { download: downloads.get(id)() }),
       ...(room.status === 'preparing' && progress.has(id) && { processingPercent: progress.get(id) }),
       error: room.error ? new ImportError(room.error).toJSON() : null, mediaUrl: null,
       ...(playbackTerminal && { playbackTerminal }),
@@ -249,7 +253,7 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
     const { setStatus, setMetadata, workRoot } = paired;
     function update(metadata) {
       if (!current || signal.aborted) return;
-      if (['downloading', 'preparing'].includes(metadata.status)) stage(id, metadata.status, metadata.processingPercent);
+      if (['downloading', 'preparing'].includes(metadata.status)) stage(id, metadata);
       else setMetadata.run(metadata.title ?? null, metadata.partTitle ?? null, metadata.coverUrl ?? null, id);
     }
     try {
@@ -288,6 +292,7 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
       setStatus.run('failed', failure, null, id);
     } finally {
       current = false;
+      downloads.delete(id);
       progress.delete(id);
       if (workDir) await rm(workDir, { force: true, recursive: true });
     }

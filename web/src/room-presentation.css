@@ -34,6 +34,11 @@
 .film-card aside { flex: none; margin-left: auto; padding: 0 6px 0 13px; border-left: 1px dashed var(--line); align-self: stretch; display: grid; align-content: center; font-size: 14px; }
 .film-card, .panel time { font-variant-numeric: tabular-nums; }
 .import-progress, .bookmark progress { width: 100%; height: 7px; accent-color: var(--action); }
+.download-progress { display: grid; gap: 6px; font-variant-numeric: tabular-nums; }
+.download-progress > div { display: flex; justify-content: space-between; align-items: baseline; gap: 4px 10px; flex-wrap: wrap; }
+.download-progress strong { color: var(--action); font-size: 17px; }
+.download-progress > div:last-child { color: var(--muted); font-size: 13px; }
+.download-progress > div:last-child span:last-child { margin-left: auto; }
 .bookmark { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 5px; margin-top: 7px; color: var(--muted); font-size: 14px; }
 .bookmark b { color: var(--action); font-size: 16px; }
 .ticket-dialog { border: 0; position: fixed; inset: 0; margin: 0; width: 100%; height: 100%; max-height: none; max-width: none; overflow: auto; overscroll-behavior: contain; }

@@ -564,13 +564,16 @@ test('cold import checks later DASH files for HD before choosing the best SD alt
     if (url.pathname.endsWith('/view')) return Response.json({ code: 0, data: { pages: [{ page: 1, cid: 10, duration: 1 }] } });
     if (url.pathname.endsWith('/playurl')) return Response.json({ code: 0, data:
       url.searchParams.get('fnval') === '1' ? { cid: 10, quality: 32, timelength: 1000, durl: [{ url: base + 'movie' }] } :
-        { cid: 10, dash: { duration: 1, video: ['one', 'two'].map(name => ({ id: 32, width: 852, height: 480,
+        { cid: 10, dash: { duration: 1, video: ['one', 'two'].map(name => ({ id: 32, width: 640, height: 360,
           codecs: 'avc1.42', baseUrl: base + name })), audio: [{ codecs: 'mp4a.40.2', baseUrl: base + 'movie' }] } } });
     return new Response(tracks[url.pathname]);
   } });
   const output = join(dir, 'ready.mp4');
+  const downloads = [];
   await importer({ source: { bvid: 'BV1TDyazeEuY', part: 1 }, workDir: dir, output,
-    update() {}, signal: new AbortController().signal });
+    update(event) { if (event.readDownload) downloads.push(event.readDownload); }, signal: new AbortController().signal });
+  assert.deepEqual(downloads.map(read => read().kind), ['movie', 'video', 'video', 'audio'],
+    'a full response to a probe request counts as a transfer');
   const hashes = path => execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_packets',
     '-show_entries', 'packet=data_hash', '-show_data_hash', 'sha256', '-of', 'compact', path]);
   assert.ok(hashes(output).equals(hashes(join(dir, 'two.mp4'))), 'the later original 720p packets survive');

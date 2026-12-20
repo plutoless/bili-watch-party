@@ -463,6 +463,7 @@ function startRoom(roomPresentation) {
       ...(!viewing && openingScene(room, actions, rtcSelection?.lost)),
       presence: room.presence, part: room.part, coverUrl: room.coverUrl,
       hiddenSeats: state?.hiddenSeats, permissionSeats: state?.permissionSeats,
+      download: status === 'downloading' ? room.download : undefined,
       processingPercent: status === 'preparing' && Number.isInteger(percent) && percent > 0 && percent < 100 ? percent : undefined,
       detail: room.partTitle, status, label: commandLabel ?? preparationLabel, controlLabel: commandLabel,
       sourceQuality: room.sourceQuality ? room.sourceQuality.width + ' × ' + room.sourceQuality.height : undefined,

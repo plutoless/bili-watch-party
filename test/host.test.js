@@ -80,12 +80,16 @@ test('both Room links report only the current processing measurement across retr
   const tokens = [room.managementLink, room.viewingLink].map(roleToken);
   const host = tokens[0];
   await app.status(host, room.id, 'downloading');
-  const snapshot = async (stage, percent) => {
+  const snapshot = async (stage, percent, download) => {
     for (const token of tokens) {
       const view = await app.status(token, room.id, stage);
       assert.equal(view.processingPercent, percent);
+      assert.deepEqual(view.download, download);
     }
   };
+  const download = { kind: 'movie', receivedBytes: 1250000, totalBytes: 5000000, bytesPerSecond: 500000 };
+  calls[0].update({ status: 'downloading', readDownload: () => download });
+  await snapshot('downloading', undefined, download);
   calls[0].update({ status: 'preparing', processingPercent: 42 });
   await snapshot('preparing', 42);
   calls[0].update({ status: 'downloading' });
@@ -97,6 +101,8 @@ test('both Room links report only the current processing measurement across retr
   const { binding } = await opened.json();
   await post(app, url + '/retry', host, { binding, attempt: 1 });
   await app.status(host, room.id, 'downloading');
+  calls[0].update({ status: 'downloading', readDownload: () => download });
+  await snapshot('downloading', undefined);
   calls[1].update({ status: 'preparing' });
   calls[0].update({ status: 'preparing', processingPercent: 87 });
   await snapshot('preparing', undefined);

@@ -17,7 +17,14 @@ type RoomStatus = 'queued' | 'downloading' | 'preparing' | 'publishing' | 'ready
 type TerminalStatus = 'occupied' | 'unauthorized' | 'superseded' | 'missing' | 'ended' | 'ending' |
   'end-unconfirmed' | 'finished' | 'expired' | 'room-expired' | 'playback-failed';
 type Role = 'host' | 'guest';
+type Download = {
+  kind: 'movie' | 'video' | 'audio';
+  receivedBytes: number;
+  totalBytes?: number;
+  bytesPerSecond?: number;
+};
 type RoomCopy = {
+  download?: Download;
   title: string;
   viewingLink?: string;
   detail?: string;
@@ -73,6 +80,26 @@ function roomScene(view: RoomView): Scene | undefined {
   if (view.presence?.host && view.presence.guest) return 'ready';
   if (view.presence?.host) return 'host';
   if (view.presence?.guest) return 'guest';
+}
+
+function byteLabel(bytes: number, digits = 1) {
+  const unit = bytes >= 1_000_000 ? 'MB' : bytes >= 1000 ? 'KB' : 'B';
+  const divisor = unit === 'MB' ? 1_000_000 : unit === 'KB' ? 1000 : 1;
+  return Number((bytes / divisor).toFixed(digits)) + ' ' + unit;
+}
+
+function DownloadProgress({ download }: { download: Download }) {
+  const { kind, receivedBytes, totalBytes, bytesPerSecond } = download;
+  const known = totalBytes !== undefined && totalBytes > 0 && totalBytes >= receivedBytes;
+  const subject = { movie: '影片', video: '视频轨', audio: '音轨' }[kind];
+  return <div className="download-progress">
+    <div><b role="status" id="status" data-status="downloading">服务器正在下载{subject}</b>
+      {known && <strong>{Math.floor(receivedBytes * 100 / totalBytes)}%</strong>}</div>
+    <progress className="import-progress" aria-label="服务器下载进度"
+      max={known ? totalBytes : 1} value={known ? receivedBytes : undefined} />
+    <div><span>{known ? byteLabel(receivedBytes) + ' / ' + byteLabel(totalBytes) : '已下载 ' + byteLabel(receivedBytes)}</span>
+      <span>{bytesPerSecond === undefined ? '测速中…' : byteLabel(bytesPerSecond, 2) + '/s'}</span></div>
+  </div>;
 }
 
 function Seats({ view }: { view: Active }) {
@@ -132,8 +159,10 @@ export function RoomPresentation({ view, videoRef, onAction, receiverFeedback }:
             <Companions scene="audience" />
             <ExitRoom view={active} onAction={onAction} />
           </div> : <Ticket view={active} />}
-          <b id="status" role="status" className={scene === 'rest' && active.status === 'parked' ? 'sr-only' : undefined} data-status={active.status}>{active.label}</b>
-          {view.phase === 'opening' && ['queued','downloading','preparing','publishing'].includes(view.status) &&
+          {view.phase === 'opening' && view.status === 'downloading' && view.download
+            ? <DownloadProgress download={view.download} />
+            : <b id="status" role="status" className={scene === 'rest' && active.status === 'parked' ? 'sr-only' : undefined} data-status={active.status}>{active.label}</b>}
+          {view.phase === 'opening' && !view.download && ['queued','downloading','preparing','publishing'].includes(view.status) &&
             <progress className="import-progress" aria-label="视频准备进度" max={100} value={active.processingPercent} />}
           {active.resumeUntil !== undefined && !cinema &&
             <time dateTime={new Date(active.resumeUntil).toISOString()}>{cutoffFormat.format(active.resumeUntil)} 前可续播</time>}
