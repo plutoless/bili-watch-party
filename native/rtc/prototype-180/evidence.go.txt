@@ -1,0 +1,28 @@
+// Disposable instrumentation for an unconnected local publication.
+package agoraservice
+
+// #include "agora_service.h"
+// #include "agora_audio_track.h"
+// #include "agora_video_track.h"
+import "C"
+
+type ProbeAudio struct{ Q, Sent, Pushed, Dropped, Miss int }
+
+func (c *RtcConnection) ProbePCM() ProbeAudio {
+	h := c.audioTrack.cTrack
+	s := C.agora_local_audio_track_get_stats(h)
+	if s == nil {
+		panic("audio stats")
+	}
+	defer C.agora_local_audio_track_destroy_stats(h, s)
+	return ProbeAudio{int(s.buffered_pcm_data_list_size), int(s.sent_audio_frames), int(s.pushed_audio_frames), int(s.dropped_audio_frames), int(s.missed_audio_frames)}
+}
+func (c *RtcConnection) ProbeEncoded() int {
+	h := c.videoTrack.cTrack
+	s := C.agora_local_video_track_get_statistics(h)
+	if s == nil {
+		panic("video stats")
+	}
+	defer C.agora_local_video_track_destroy_statistics(h, s)
+	return int(s.frames_encoded)
+}
