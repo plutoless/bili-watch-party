@@ -15,7 +15,7 @@ type sdkCalls struct {
 	video, audio func(frame) int
 	disconnect   func() int
 	videoGuard   func(int) sdkVideoGuard
-	pcmState     func(clear bool) (pcmState, bool)
+	pcmState     func() (pcmState, bool)
 }
 
 // Mutable fields are protected by the exact peer's permit mutex.
@@ -189,8 +189,7 @@ func (p *peer) submitNative(f frame, due uint64, admitted *uint64) (uint64, pace
 		if trusted && now >= due && (f.paceEnd != 0 || !f.paceLate(due, now)) {
 			reason = p.nativeAdmissionFailure(owner, f, now)
 		}
-		expired := f.kind == 'V' && p.roomPlayback != nil && p.roomPlayback.pictureExpired
-		late := reason == "" && (expired || f.paceLate(due, now))
+		late := reason == "" && f.paceLate(due, now)
 		entered := reason == "" && !late && owner.enterSendLocked(slot)
 		if entered {
 			p.continuation.enter(f)
@@ -229,7 +228,7 @@ func (p *peer) submitNative(f frame, due uint64, admitted *uint64) (uint64, pace
 	if f.kind == 'A' {
 		push = n.calls.audio
 	}
-	if f.sdkTimestamp == 0 {
+	if f.sdkTimestamp == 0 && f.sourceDueNS == 0 {
 		f.sdkTimestamp = int64(due / 1_000_000)
 	}
 	code, returned := invokeSDK(func() int {

@@ -1,4 +1,4 @@
-// Disposable sender-only experiment for #189. Never calls Connect.
+// Offline production sender measurements. Never calls Connect.
 package main
 
 import (
@@ -85,7 +85,6 @@ func TestOffline(t *testing.T) {
 	close(vid)
 	m.staged[0], m.nextVideo = <-vid, <-vid
 	pictures := make(chan frame)
-	m.coverageChanged = make(chan struct{}, 1)
 	m.video.frames = pictures
 	var out bytes.Buffer
 	peer := reserveWorker(t, m, new(mixer), &out)
@@ -110,7 +109,7 @@ func TestOffline(t *testing.T) {
 			}
 		}
 	}()
-	go bufferRaw(m.ctx, sourceVideo, pictures, readAhead{30, 1000000}, m)
+	go bufferRaw(m.ctx, sourceVideo, pictures, readAhead{30, 1000000})
 	peer.native.calls.audio = func(f frame) int {
 		f.payload = pcm[f.aux/480]
 		audioCalls++

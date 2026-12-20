@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"io"
-	"math"
 	"os"
 	"strconv"
 	"time"
@@ -13,9 +12,7 @@ type rawRoomPlayback struct {
 	ctx             context.Context
 	cancel          context.CancelFunc
 	commands        chan command
-	pictureExpired  bool // guarded by peer.mu until the next picture is dispatched
-	pendingControls int  // guarded by peer.mu, includes an active command
-	pictures        chan func()
+	pendingControls int // guarded by peer.mu, includes an active command
 	wake            chan struct{}
 	done            chan struct{}
 	started         bool      // guarded by peer.mu
@@ -112,8 +109,8 @@ type rawRoomCursor struct {
 	index     int
 	next      frame
 	submitted counts
-	buffer    *roomBuffer
-	pts       int64
+
+	pts int64
 }
 
 func (c *rawRoomCursor) peek() bool {
@@ -135,8 +132,7 @@ func (c *rawRoomCursor) take() (frame, bool) {
 	return f, ok
 }
 
-// The Room clock owns controls and decoder transitions. Buffered playback
-// delegates picture reads and submissions to a single video worker.
+// The Room owns controls and decoder transitions across both senders.
 func (p *peer) playRawRoom(at uint64, origin int64) {
 	r := p.roomPlayback
 	p.mu.Lock()
@@ -148,20 +144,10 @@ func (p *peer) playRawRoom(at uint64, origin int64) {
 	p.mu.Unlock()
 
 	cursor := rawRoomCursor{media: r.source, id: p.native.opening.ID, pts: origin}
-	if p.native.calls.pcmState != nil && cursor.media.authoredPacing {
-		r.pictures = make(chan func(), 1)
-		go r.runPictures()
-	}
 	var prepared *rawMedia
 	preparationClosed := true
 	defer func() {
 		p.endRoomWait()
-		if r.pictures != nil {
-			close(r.pictures)
-			if b := cursor.buffer; b != nil && b.flight != nil {
-				<-b.flight.done
-			}
-		}
 		ctx, cancel := context.WithTimeout(context.Background(), decoderCloseLimit)
 		defer cancel()
 		if prepared != nil {
@@ -181,10 +167,7 @@ func (p *peer) playRawRoom(at uint64, origin int64) {
 			interrupted := false
 			var drained bool
 			if p.native.calls.pcmState != nil && cursor.media.authoredPacing {
-				if cursor.buffer == nil {
-					cursor.buffer = newRoomBuffer(cursor.media)
-				}
-				drained, interrupted = p.playBuffered(&cursor, &at, origin, &lastDue)
+				drained, interrupted = p.playIndependent(&cursor, sourceEpoch{origin, at})
 			} else {
 				drained = p.paceMedia(func(_ int) (frame, bool) {
 					if len(r.commands) != 0 {
@@ -303,38 +286,6 @@ func (p *peer) playRawRoom(at uint64, origin int64) {
 		p.mu.Lock()
 		now, valid = p.roomControlNow(r)
 		applied = applied && valid && expiryRemaining(cmd, now) > 0
-		// Stage a replacement before touching the outgoing audio. If it
-		// cannot commit, the old queue and its stall deadline remain valid.
-		if b := cursor.buffer; b != nil && valid && b.initialized {
-			clearQueue := applied && (cmd.Op == "pause" || prepared != nil && expiryRemaining(cmd, now) > uint64(decoderCloseLimit))
-			p.mu.Unlock()
-			observed := b.observe(p, cursor.media, clearQueue && b.pending > 0)
-			if observed && clearQueue {
-				// Stop the mixer first. A late video return belongs to this cursor.
-				observed = p.waitPicture(&cursor, &lastDue, cmd, now)
-			}
-			if observed && clearQueue && prepared != nil {
-				observed = b.fenceSeek(p, cursor.media, cmd)
-			}
-			p.mu.Lock()
-			now, valid = p.roomControlNow(r)
-			if !observed || clearQueue && (!valid || expiryRemaining(cmd, now) == 0 || prepared != nil && expiryRemaining(cmd, now) <= uint64(decoderCloseLimit)) {
-				if valid {
-					p.reply(cmd, "control-failed", message{"op": cmd.Op, "reason": "pcm-unconfirmed"})
-				}
-				p.mu.Unlock()
-				p.finishRoomPlayback(r, &cursor, false, "pacer-or-sender")
-				return
-			}
-			if playing {
-				v := b.videoPTS(cursor.media, origin)
-				head := min(v, b.audioPTS(cursor.media, origin))
-				if head == math.MaxInt64 {
-					head = max(cursor.media.videoEndPTS, cursor.media.acceptedAudioEnd)
-				}
-				position = max(min(v, cursor.media.acceptedAudioEnd), cursor.controlPosition(head, origin, at, cmd.receivedNS, true))
-			}
-		}
 		if prepared != nil {
 			// An expired request can still discard the candidate and keep the
 			// predecessor. Once predecessor cleanup starts, a timeout is a
@@ -390,15 +341,11 @@ func (p *peer) playRawRoom(at uint64, origin int64) {
 			r.clearWait()
 			switch cmd.Op {
 			case "pause":
+				cursor.media.video.readDeadline = time.Time{}
+				cursor.media.audio.readDeadline = time.Time{}
 				playing = false
 			case "resume":
 				playing = true
-				if cursor.buffer != nil {
-					cursor.buffer.restart = true
-					// Continue from the first unplayed sample. An outstanding
-					// picture may have left expired intervals ahead of the cursor.
-					position = max(position, cursor.media.acceptedAudioEnd)
-				}
 			}
 			fields := message{"op": cmd.Op, "playing": playing, "pts": position,
 				"cursorId": cursor.id, "atNs": strconv.FormatUint(now, 10)}
@@ -436,12 +383,10 @@ func (p *peer) playRawRoom(at uint64, origin int64) {
 		if r.ctx.Err() != nil {
 			return
 		}
-		if !applied && cursor.buffer != nil {
-			// The outgoing PCM and its original deadlines survived refusal.
+		// A rejected control keeps the original file deadlines.
+		if !applied && p.native.calls.pcmState != nil {
 			continue
 		}
-		// The raw PTS stays authored, while the SDK clock keeps advancing across
-		// a pause or seek, including when the source moves backward.
 		at = now
 		if p.native.calls.pcmState == nil {
 			at = max(now, (lastDue/1_000_000+1)*1_000_000)
@@ -585,7 +530,9 @@ type roomWait struct {
 // All changes to the pending wait are serialized with Retire by peer.mu.
 func (r *rawRoomPlayback) clearWait() {
 	if r.wait != nil {
-		r.wait.timer.Stop()
+		if r.wait.timer != nil {
+			r.wait.timer.Stop()
+		}
 		r.wait = nil
 	}
 }
@@ -665,12 +612,7 @@ func (p *peer) watchRoom(due uint64, position int64) bool {
 		w.timer = time.AfterFunc(time.Duration(w.due+roomStallNS-now), tick)
 	}
 	// Never signal ordinary per-frame scheduling jitter as buffering.
-	displayDelay := roomDisplayDelayNS
-	if p.native != nil && p.native.calls.pcmState != nil {
-		// A healthy mixer can consume five blocks between observations.
-		displayDelay += refillNS
-	}
-	w.timer = time.AfterFunc(time.Duration(max(due+displayDelay, p.lastNS)-p.lastNS), tick)
+	w.timer = time.AfterFunc(time.Duration(max(due+roomDisplayDelayNS, p.lastNS)-p.lastNS), tick)
 	return !p.stallExpired(p.lastNS)
 }
 
