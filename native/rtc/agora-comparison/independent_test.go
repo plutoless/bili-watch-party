@@ -20,11 +20,7 @@ func TestIndependentPictureRead(t *testing.T) {
 		p := reserveWorker(t, m, s, &out)
 		go p.playRawRoom(1_000_000_000, 0)
 		time.Sleep(500 * time.Millisecond)
-		synctest.Wait()
-		s.mu.Lock()
-		s.tick()
-		played := len(s.played)
-		s.mu.Unlock()
+		played := playedBlocks(s)
 		go func() {
 			defer close(v)
 			for f := range held {
@@ -45,7 +41,16 @@ func TestIndependentVideoReturn(t *testing.T) {
 		var out bytes.Buffer
 		p := reserveWorker(t, m, s, &out)
 		count := 0
+		p.native.calls.audio = func(f frame) int {
+			if f.sdkTimestamp != 0 {
+				t.Errorf("PCM timestamp %d", f.sdkTimestamp)
+			}
+			return s.push(f)
+		}
 		p.native.calls.video = func(f frame) int {
+			if f.sdkTimestamp != 0 {
+				t.Errorf("video timestamp %d", f.sdkTimestamp)
+			}
 			if f.pts != int64(count)*40000 {
 				t.Errorf("picture %d arrived at source pts %d", count, f.pts)
 			}
@@ -57,11 +62,7 @@ func TestIndependentVideoReturn(t *testing.T) {
 		}
 		go p.playRawRoom(1_000_000_000, 0)
 		time.Sleep(400 * time.Millisecond)
-		synctest.Wait()
-		s.mu.Lock()
-		s.tick()
-		played := len(s.played)
-		s.mu.Unlock()
+		played := playedBlocks(s)
 		<-p.roomPlayback.done
 		if count != 25 || played != 40 || s.peak > 1 {
 			t.Fatalf("video calls %d, audio during hold %d, peak queued %d", count, played, s.peak)
@@ -185,4 +186,43 @@ func TestIndependentControls(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestIndependentPauseInSilence(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := roomFixture(t, 150, 3, 40000, false)
+		gap := make(chan frame, 1)
+		gap <- frame{kind: 'A', pts: 5000000, aux: 240000, payload: make([]byte, 960)}
+		close(gap)
+		m.audio.frames = gap
+		m.videoEndPTS = 6000000
+		var out bytes.Buffer
+		s := new(mixer)
+		p := reserveWorker(t, m, s, &out)
+		start := time.Now()
+		var onset time.Duration
+		p.native.calls.audio = func(f frame) int {
+			if f.pts == 5000000 {
+				onset = time.Since(start)
+			}
+			return s.push(f)
+		}
+		go p.playRawRoom(1_000_000_000, 0)
+		time.Sleep(3010 * time.Millisecond)
+		reserveCommand(p, command{ID: 13, Op: "pause"})
+		time.Sleep(time.Second)
+		reserveCommand(p, command{ID: 14, Op: "resume"})
+		<-p.roomPlayback.done
+		if onset != 6*time.Second || !bytes.Contains(out.Bytes(), []byte(`"pts":3010000`)) {
+			t.Fatalf("gap moved to %v: %s", onset, &out)
+		}
+	})
+}
+
+func playedBlocks(s *mixer) int {
+	synctest.Wait()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.tick()
+	return len(s.played)
 }

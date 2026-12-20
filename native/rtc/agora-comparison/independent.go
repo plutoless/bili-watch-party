@@ -13,11 +13,16 @@ func (p *peer) playIndependent(c *rawRoomCursor, epoch sourceEpoch) (bool, bool)
 	r, m, b := p.roomPlayback, c.media, c.buffer
 	// Count only at cursor boundaries. The two FIFO loops never consult
 	// SDK consumption, queue depth or the other track's position.
+	if !p.watchRoom(epoch.acceptedNS, c.pts) {
+		return false, false
+	}
 	before, ok := p.readPCM(false)
+	p.endRoomWait()
 	if !ok {
 		return false, false
 	}
 	initialBlocks := c.submitted.audio
+	c.next = frame{}
 	ctx, cancel := context.WithCancel(r.ctx)
 	defer cancel()
 	results := make(chan bool, 2)
@@ -50,11 +55,21 @@ func (p *peer) playIndependent(c *rawRoomCursor, epoch sourceEpoch) (bool, bool)
 	if m.failure != nil || r.ctx.Err() != nil {
 		return false, false
 	}
-	if !p.finishFIFOAudio(before, c.submitted.audio-initialBlocks) {
+	if !p.finishFIFOAudio(before, c.submitted.audio-initialBlocks, c.pts) {
 		return false, false
 	}
 	c.pts = max(c.pts, m.acceptedAudioEnd)
-	return m.video.eof && m.audio.eof, len(r.commands) > 0
+	// Let the Room's controlPosition preserve elapsed authored silence,
+	// bounded by the next unsent audio block. Do not replay an elapsed gap.
+	if len(r.commands) > 0 {
+		if b.audio[0].kind == 'A' {
+			c.next = b.audio[0]
+		} else if m.audio.eof {
+			c.next = frame{kind: 'E', pts: max(m.videoEndPTS, c.pts)}
+		}
+		return false, true
+	}
+	return m.video.eof && m.audio.eof, false
 }
 
 // Retain the head across a command. Late frames stay in source order. With
@@ -67,6 +82,8 @@ func (p *peer) sendFIFO(ctx context.Context, c *rawRoomCursor, epoch sourceEpoch
 		if head.kind == 0 {
 			select {
 			case <-ctx.Done():
+				return false
+			case <-time.After(time.Duration(roomStallNS)):
 				return false
 			case f, ok := <-lane.frames:
 				if !ok {
@@ -106,7 +123,26 @@ func (p *peer) sendFIFO(ctx context.Context, c *rawRoomCursor, epoch sourceEpoch
 		}
 		f.paceEnd = math.MaxUint64
 		f.sdkTimestamp = 0
-		_, result := p.submitNative(f, due, &now)
+		// Each track retains the established Room stall cutoff. In particular
+		// progress on the other track cannot mask a blocked SDK call.
+		wait := &roomWait{due: due, position: f.pts, cursorID: c.id}
+		armed := true
+		wait.timer = time.AfterFunc(time.Duration(roomStallNS), func() {
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			if armed {
+				if sample, valid := p.now(); valid {
+					p.expireFIFO(wait, sample)
+				}
+			}
+		})
+		completed, result := p.submitNative(f, due, &now)
+		armed = false
+		wait.timer.Stop()
+		if result == paceSubmitted && p.expireFIFO(wait, completed) {
+			p.mu.Unlock()
+			return false
+		}
 		if result == paceSubmitted {
 			c.submitted.add(f)
 			*head = frame{}
@@ -128,12 +164,17 @@ func (p *peer) sendFIFO(ctx context.Context, c *rawRoomCursor, epoch sourceEpoch
 
 // PushAudioPcmData accepts a block before it is played. Do not acknowledge
 // Pause, replace a cursor or signal EOF until this cursor has drained.
-func (p *peer) finishFIFOAudio(before pcmState, blocks int) bool {
+func (p *peer) finishFIFOAudio(before pcmState, blocks int, position int64) bool {
 	if blocks == 0 {
 		return true
 	}
-	deadline := time.NewTimer(time.Duration(roomStallNS))
-	defer deadline.Stop()
+	p.mu.Lock()
+	now, valid := p.roomControlNow(p.roomPlayback)
+	p.mu.Unlock()
+	if !valid || !p.watchRoom(now, position) {
+		return false
+	}
+	defer p.endRoomWait()
 	for {
 		after, ok := p.readPCM(false)
 		if !ok || after.dropped != before.dropped {
@@ -147,9 +188,21 @@ func (p *peer) finishFIFOAudio(before pcmState, blocks int) bool {
 			return false
 		case <-p.native.owner.stopping:
 			return false
-		case <-deadline.C:
-			return false
 		case <-time.After(time.Second * nativeSamples / 48000):
 		}
 	}
+}
+
+// Called with peer.mu held. Transfer only an expired call to the Room's
+// existing terminal path. The active sender never changes its media clock.
+func (p *peer) expireFIFO(wait *roomWait, now uint64) bool {
+	r := p.roomPlayback
+	if r.terminal || r.ctx.Err() != nil {
+		return true
+	}
+	if now < wait.due || now-wait.due < roomStallNS {
+		return false
+	}
+	r.wait = wait
+	return p.stallExpired(now)
 }

@@ -1,6 +1,6 @@
 # Independent Room sender comparison
 
-This is the offline comparison for [#189](https://github.com/plutoless/bili-watch-party/issues/189). The baseline uses the current Room publisher. The candidate changes one call in a temporary copy of the same publisher. Both run the same Release-authorized playback loop, connection wrapper, Room controls and decoder queues. The harness starts immediately after authorization with synthetic media. The production build never includes the comparison directory.
+This is the offline comparison for [#189](https://github.com/plutoless/bili-watch-party/issues/189). The baseline uses the current Room publisher. The candidate redirects Room playback and disables the timestamp fallback for those workers in a temporary copy of the same publisher. Both run the same Release-authorized playback loop, connection wrapper, Room controls and decoder queues. The harness starts immediately after authorization with synthetic media. The production build never includes the comparison directory.
 
 ## What matches Agora
 

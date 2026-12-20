@@ -20,7 +20,7 @@ tags=agora_native,raw_opening_trial,bili_decoded_production
 for variant in baseline candidate; do
   (cd "$variant"; go test -c -tags "$tags" -o compare.test .)
 done
-(cd candidate && go build -tags "$tags" -o publisher . && ./compare.test -test.run '^TestIndependent' -test.v -test.timeout=60s)
+(cd candidate && go build -tags "$tags" -o publisher . && ./compare.test -test.run '^Test(Independent|AudioContinuityRoom(DualWatch|ReserveBlockedQuery)$)' -test.v -test.timeout=60s)
 for repeat in 1 2 3; do
   for scenario in normal read return; do
     variants=(baseline candidate)
