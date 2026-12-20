@@ -19,12 +19,13 @@ const hash = /^[0-9a-f]{64}$/;
 const bundleDirectory = '/opt/bili-rtc';
 const manifestName = 'runtime.json';
 const nativeVideoManifest = 'a2100950f9f0b365332581d31ed6518a9df853316b7896043a0052da285cb451';
+const fifoPlaybackManifest = 'a5741142a2313906cdb942974a600addd51367dbdcf150ccbf1c97fce8bd92d8';
 const dualPlaybackManifest = '72bcf746c69fd5772595ff5839c475b6c9d593b91ef98c019bf49a7a7b5f681c';
 const reserveManifest = '396e1a2ebdd6a8b75596d3e9994cccf8bd5e3dae661ce3d88e5d7068749c60bd';
 const continuityManifest = 'a44bb0ffa6c6032b47f2babb61ba10d25e6cfeffec4f73786c83e15d8fcb7173';
 const stallManifest = '619701bcbb834c1e5e15cae192ef64f8694930a03bff1cbd9c0cbc2ed7f8ed34';
 const audioGapManifest = '9dba7af04b646b951b42f1e24c2f4481336deac00bac9ff2acc77392c5191857';
-const audioGapManifests = new Set([dualPlaybackManifest, reserveManifest, continuityManifest, stallManifest, audioGapManifest]);
+const audioGapManifests = new Set([fifoPlaybackManifest, dualPlaybackManifest, reserveManifest, continuityManifest, stallManifest, audioGapManifest]);
 const verifiedTailManifests = new Set([
   ...audioGapManifests,
   'c6dd4e4d82a1a60157f8c7931c8d99612436fd4f49dbb2551541ae13ab7fadd3',

@@ -176,12 +176,12 @@ func init() {
 				}
 				ops.calls.disconnect = event(nativeDisconnected)
 				video, audio := ops.calls.video, ops.calls.audio
-				var source bool
 				log := func(f frame, code int, hash string) int {
 					d := message{"kind": "real-local-sdk", "phase": "hold", "track": string(f.kind),
 						"hash": hash, "bytes": len(f.payload), "pts": f.pts, "sample": f.aux,
 						"code": code, "generation": scope.generation, "sdkTimestamp": f.sdkTimestamp}
-					if source {
+					if f.sourceDueNS != 0 {
+						d["dueNs"] = strconv.FormatUint(f.sourceDueNS, 10)
 						d["phase"] = "source"
 						if now, err := diagnosticBoottime(); err == nil {
 							d["atNs"] = strconv.FormatUint(now, 10)
@@ -195,9 +195,6 @@ func init() {
 					return code
 				}
 				ops.calls.video = func(f frame) int {
-					if f.kind == 'V' {
-						source = true
-					}
 					return log(f, video(f), digest(f.payload))
 				}
 				ops.calls.audio = func(f frame) int { return log(f, audio(f), digest(f.payload)) }

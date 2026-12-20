@@ -55,7 +55,6 @@ const runtime = await loadPackagedRtcRuntime(env, {
       let row;
       try { row = JSON.parse(line); } catch { return; }
       if (row.kind === 'raw-source-primed') onPrimed?.();
-      if (row.kind === 'pace-retained' || row.kind === 'pace-delayed') observe?.shifts?.push(row);
       if (!observe || row.kind !== 'real-local-sdk') return;
       if (['N', 'V'].includes(row.track)) {
         assert.equal(row.width, observe.size.width);
@@ -68,6 +67,8 @@ const runtime = await loadPackagedRtcRuntime(env, {
         if (observe.pictures.size === 2 && observe.silence) observe.ready.resolve();
       } else if (row.phase === 'source' && (row.track === 'V' && row.code === 1 ||
           row.track === 'A' && row.code === 0)) {
+        assert.equal(row.sdkTimestamp, 0, 'Agora supplies the capture timestamp');
+        assert.ok(BigInt(row.atNs) >= BigInt(row.dueNs), 'source submitted before its deadline');
         observe.source.add(row.track);
         observe.onSource?.(row);
       }
@@ -106,12 +107,12 @@ async function preparePlayback(mediaPath, startPosition, expected, duration = 1)
     await publication.retire();
   }
 }
-async function withReleasedWitness(mediaPath, duration, { roomId, startPosition = 0, park, onSource, verifiedTailIdentity, terminal, shifts }, check) {
+async function withReleasedWitness(mediaPath, duration, { roomId, startPosition = 0, park, onSource, verifiedTailIdentity, terminal }, check) {
   // An actual Room waits for both receivers. Here the existing witness observes
   // accepted warm and marked hold pictures plus silence before issuing Release.
   const { width, height } = JSON.parse(execFileSync('ffprobe', ['-v', 'error', '-select_streams', 'v:0',
     '-show_entries', 'stream=width,height', '-of', 'json', mediaPath])).streams[0];
-  const observed = witness = { size: { width, height }, ready: Promise.withResolvers(), pictures: new Set(), source: new Set(), onSource, terminal, shifts };
+  const observed = witness = { size: { width, height }, ready: Promise.withResolvers(), pictures: new Set(), source: new Set(), onSource, terminal };
   observed.ready.promise.catch(() => {});
   const publication = media.prepare({ roomId, attempt: startPosition ? 2 : 1, revision: randomUUID(), startPosition,
     source: { path: mediaPath, duration, verifiedTailIdentity }, isCurrent: () => true, onLoss: observed.ready.reject });
@@ -324,7 +325,7 @@ async function checkAudioGaps() {
   const resumed = gapBlocks(movie, gapPosition);
   const firstAfter = resumed.keys().next().value;
   assert.ok(firstAfter > gapPosition * 48000);
-  const before = [], after = [], shifts = [];
+  const before = [], after = [];
   const inside = Promise.withResolvers(), nextAudio = Promise.withResolvers();
   const terminal = Promise.withResolvers();
   let continued;
@@ -349,7 +350,7 @@ async function checkAudioGaps() {
       const onset = await until(nextAudio);
       assert.equal(onset.sample, 4857);
       const remainingMs = onset.pts / 1000 - pause.position * 1000;
-      assert.ok(Math.abs(onset.sdkTimestamp - Number(continued.atNs) / 1e6 - remainingMs) <= 1);
+      assert.ok(Math.abs(Number(BigInt(onset.dueNs) - BigInt(continued.atNs)) / 1e6 - remainingMs) <= 1);
       assert.equal((await publication.controls.execute(op('pause'), () => true)).outcome, 'applied');
       const seek = op('seek');
       const result = await publication.controls.execute(seek, () => true);
@@ -359,7 +360,7 @@ async function checkAudioGaps() {
     });
   assert.equal(saved.position, gapPosition);
   for (const row of before.filter(row => row.track === 'A')) assert.equal(row.hash, first.get(row.sample));
-  await withReleasedWitness(output, duration, { roomId, startPosition: saved.position, shifts, onSource: row => after.push(row) },
+  await withReleasedWitness(output, duration, { roomId, startPosition: saved.position, onSource: row => after.push(row) },
     async publication => {
       assert.equal(publication.openingGapMs, (Math.round(firstAfter * 1e6 / 48000) - gapPosition * 1e6) / 1000);
       assert.equal((await publication.controls.completion).outcome, 'finished');
@@ -374,35 +375,11 @@ async function checkAudioGaps() {
     '-threads:v', '1', '-pix_fmt', 'yuv420p', '-f', 'rawvideo', '-'], { maxBuffer: 2 * 1024 * 1024 });
   assert.equal(pictures[0].pts, 3_360_000);
   assert.equal(pictures[0].hash, createHash('sha256').update(marker).digest('hex'));
-  // Account only for measured missed admissions or slow SDK returns.
-  // Each shift must apply to every subsequent record on both tracks.
-  const delays = new Map();
-  for (const shift of shifts) {
-    const row = after[shift.index - 1];
-    assert.equal(row.track, shift.track);
-    assert.equal(row.pts, shift.pts);
-    const at = BigInt(shift.at), due = BigInt(shift.due);
-    const returned = shift.kind === 'pace-delayed';
-    assert.ok(at >= BigInt(shift.end) || (returned && (at - due >= 40_000_000n ||
-      row.track === 'A' && BigInt(shift.admitted) - due > 2_000_000n)));
-    if (returned) assert.ok(at >= BigInt(row.atNs));
-    else assert.ok(at <= BigInt(row.atNs));
-    const index = shift.index - (returned ? 0 : 1);
-    // PCM already occupied its slot while the synchronous call was in flight.
-    let moved = at - due;
-    if (returned && row.track === 'A') {
-      const admission = BigInt(shift.admitted);
-      assert.ok(admission >= due && admission <= BigInt(row.atNs));
-      const overrun = at - BigInt(shift.end);
-      moved = admission - due > overrun ? admission - due : overrun;
-    }
-    delays.set(index, (delays.get(index) ?? 0n) + moved);
-  }
-  let held = 0n;
-  for (const [index, row] of after.entries()) {
-    if (index) held += delays.get(index) ?? 0n;
-    const elapsed = Math.max(0, row.pts / 1000 - gapPosition * 1000) + Number(held) / 1e6;
-    assert.ok(Math.abs(row.sdkTimestamp - pictures[0].sdkTimestamp - elapsed) <= 1, 'SDK deadline at ' + row.pts);
+  // Both workers use the same file epoch, including after a positioned Resume.
+  const start = BigInt(pictures[0].dueNs);
+  for (const row of after) {
+    const offsetUs = Math.max(0, row.pts - gapPosition * 1e6);
+    assert.equal(BigInt(row.dueNs) - start, BigInt(offsetUs) * 1000n, 'file deadline at ' + row.pts);
   }
   await checkControls(output, duration, { beforePauseUs: 3_500_000, seekPosition: 6, afterSeekUs: 6_750_000 });
   console.log('AAC intervals preserved across positioned Resume through the last partial block');

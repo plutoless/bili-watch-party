@@ -51,6 +51,7 @@ type frame struct {
 	color        *rawColor
 	followingPTS <-chan int64 // Timestamp of the next decoded picture, before its pixel transfer.
 	sdkTimestamp int64
+	sourceDueNS  uint64 // Room file deadline. Agora assigns capture time independently.
 	padding      int    // PCM transport samples after the end of a real fragment.
 	paceEnd      uint64 // Exclusive BOOTTIME end of the decoded source interval, when set.
 }
