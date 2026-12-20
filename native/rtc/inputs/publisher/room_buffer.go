@@ -15,7 +15,7 @@ type pcmState struct {
 
 // Hold exactly the same connection lifetime reservation as a media call.
 // Never block the command loop or stall watchdog on a native query.
-func (p *peer) readPCM(clear bool) (pcmState, bool) {
+func (p *peer) readPCM() (pcmState, bool) {
 	owner := p.native.owner
 	if !owner.reserveSend(&owner.sendSlot) {
 		return pcmState{}, false
@@ -27,7 +27,7 @@ func (p *peer) readPCM(clear bool) (pcmState, bool) {
 	if !entered {
 		return pcmState{}, false
 	}
-	state, ok := p.native.calls.pcmState(clear)
+	state, ok := p.native.calls.pcmState()
 	return state, ok && state.queued >= 0 && owner.available()
 }
 
@@ -41,7 +41,7 @@ func (p *peer) playIndependent(c *rawRoomCursor, epoch sourceEpoch) (bool, bool)
 	if !p.watchPCM(c.pts) {
 		return false, false
 	}
-	before, ok := p.readPCM(false)
+	before, ok := p.readPCM()
 	p.endRoomWait()
 	if !ok {
 		return false, false
@@ -53,6 +53,7 @@ func (p *peer) playIndependent(c *rawRoomCursor, epoch sourceEpoch) (bool, bool)
 	results := make(chan bool, 2)
 	go func() { results <- p.sendFIFO(ctx, c, epoch, &m.video, &m.staged[0], &m.nextVideo) }()
 	go func() { results <- p.sendFIFO(ctx, c, epoch, &m.audio, &m.staged[1], &m.nextAudio) }()
+	failed := false
 	remaining := 2
 	for remaining > 0 {
 		select {
@@ -61,13 +62,16 @@ func (p *peer) playIndependent(c *rawRoomCursor, epoch sourceEpoch) (bool, bool)
 			if ok {
 				continue
 			}
+			failed = true
 		case <-r.wake:
 		case <-p.native.owner.stopping:
 		case <-ctx.Done():
 		}
 		cancel()
 		for ; remaining > 0; remaining-- {
-			<-results
+			if !<-results {
+				failed = true
+			}
 		}
 		break
 	}
@@ -77,7 +81,7 @@ func (p *peer) playIndependent(c *rawRoomCursor, epoch sourceEpoch) (bool, bool)
 	if m.audio.eof && m.audio.err != nil {
 		m.failure = m.audio.err
 	}
-	if m.failure != nil || r.ctx.Err() != nil {
+	if failed || m.failure != nil || r.ctx.Err() != nil {
 		return false, false
 	}
 	if !p.finishFIFOAudio(before, c.submitted.audio-initialBlocks, c.pts) {
@@ -97,6 +101,8 @@ func (p *peer) playIndependent(c *rawRoomCursor, epoch sourceEpoch) (bool, bool)
 	return m.video.eof && m.audio.eof, false
 }
 
+// Return true on clean EOF or a control wake. A failed worker always
+// fails the cursor, even if a command was queued at the same time.
 // Retain the head across a command. Late frames stay in source order. With
 // timestamps of zero, the SDK supplies capture time as in the reference.
 func (p *peer) sendFIFO(ctx context.Context, c *rawRoomCursor, epoch sourceEpoch, lane *rawLane, head, next *frame) bool {
@@ -106,12 +112,20 @@ func (p *peer) sendFIFO(ctx context.Context, c *rawRoomCursor, epoch sourceEpoch
 			*head, *next = *next, frame{}
 		}
 		if head.kind == 0 {
+			if lane.readDeadline.IsZero() {
+				lane.readDeadline = time.Now().Add(time.Duration(roomStallNS))
+			}
+			remaining := time.Until(lane.readDeadline)
+			if remaining <= 0 {
+				return false
+			}
 			select {
 			case <-ctx.Done():
-				return false
-			case <-time.After(time.Duration(roomStallNS)):
+				return true
+			case <-time.After(remaining):
 				return false
 			case f, ok := <-lane.frames:
+				lane.readDeadline = time.Time{}
 				if !ok {
 					lane.eof = true
 					return lane.err == nil
@@ -138,46 +152,15 @@ func (p *peer) sendFIFO(ctx context.Context, c *rawRoomCursor, epoch sourceEpoch
 			select {
 			case <-ctx.Done():
 				timer.Stop()
-				return false
+				return true
 			case <-timer.C:
 			}
 		}
-		p.mu.Lock()
-		if ctx.Err() != nil || p.roomPlayback.pendingControls > 0 {
-			p.mu.Unlock()
-			return false
-		}
-		f.paceEnd = math.MaxUint64
-		f.sourceDueNS = due
-		f.sdkTimestamp = 0
-		// Each track retains the established Room stall cutoff. In particular
-		// progress on the other track cannot mask a blocked SDK call.
-		wait := &roomWait{due: due, position: f.pts, cursorID: c.id}
-		armed := true
-		wait.timer = time.AfterFunc(time.Duration(roomStallNS), func() {
-			p.mu.Lock()
-			defer p.mu.Unlock()
-			if armed {
-				if sample, valid := p.now(); valid {
-					p.expireFIFO(wait, sample)
-				}
-			}
-		})
-		completed, result := p.submitNative(f, due, &now)
-		armed = false
-		wait.timer.Stop()
-		if result == paceSubmitted && p.expireFIFO(wait, completed) {
-			p.mu.Unlock()
-			return false
-		}
-		if result == paceSubmitted {
-			c.submitted.add(f)
-			*head = frame{}
-		}
-		p.mu.Unlock()
+		result := p.submitFIFO(ctx, c, f, due)
 		if result != paceSubmitted {
-			return false
+			return result == paceInterrupted
 		}
+		*head = frame{}
 		if f.kind == 'A' {
 			end, ok := pcmSourceEndPTS(f)
 			if !ok {
@@ -187,6 +170,48 @@ func (p *peer) sendFIFO(ctx context.Context, c *rawRoomCursor, epoch sourceEpoch
 		}
 	}
 	return true
+}
+
+// Keep the existing interruption budget relative to the file deadline. A
+// delayed read consumes part of that budget before the SDK call starts.
+func (p *peer) submitFIFO(ctx context.Context, c *rawRoomCursor, f frame, due uint64) paceResult {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	now, valid := p.roomControlNow(p.roomPlayback)
+	if !valid {
+		return paceStopped
+	}
+	if ctx.Err() != nil || p.roomPlayback.pendingControls > 0 {
+		return paceInterrupted
+	}
+	f.paceEnd = math.MaxUint64
+	f.sourceDueNS = due
+	f.sdkTimestamp = 0
+	// A stalled call cannot confirm its own PTS or progress on the other track.
+	wait := &roomWait{due: due, position: c.pts, cursorID: c.id}
+	if p.expireFIFO(wait, now) {
+		return paceStopped
+	}
+	armed := true
+	wait.timer = time.AfterFunc(time.Duration(roomStallNS-(max(now, due)-due)), func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if armed {
+			if sample, valid := p.now(); valid {
+				p.expireFIFO(wait, sample)
+			}
+		}
+	})
+	completed, result := p.submitNative(f, due, &now)
+	armed = false
+	wait.timer.Stop()
+	if result == paceSubmitted {
+		if p.expireFIFO(wait, completed) {
+			return paceStopped
+		}
+		c.submitted.add(f)
+	}
+	return result
 }
 
 // A refused Seek keeps the source epoch. A new query starts its own wait.
@@ -208,7 +233,7 @@ func (p *peer) finishFIFOAudio(before pcmState, blocks int, position int64) bool
 	}
 	defer p.endRoomWait()
 	for {
-		after, ok := p.readPCM(false)
+		after, ok := p.readPCM()
 		if !ok || after.dropped != before.dropped {
 			return false
 		}

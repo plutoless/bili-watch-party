@@ -341,6 +341,8 @@ func (p *peer) playRawRoom(at uint64, origin int64) {
 			r.clearWait()
 			switch cmd.Op {
 			case "pause":
+				cursor.media.video.readDeadline = time.Time{}
+				cursor.media.audio.readDeadline = time.Time{}
 				playing = false
 			case "resume":
 				playing = true
@@ -528,7 +530,9 @@ type roomWait struct {
 // All changes to the pending wait are serialized with Retire by peer.mu.
 func (r *rawRoomPlayback) clearWait() {
 	if r.wait != nil {
-		r.wait.timer.Stop()
+		if r.wait.timer != nil {
+			r.wait.timer.Stop()
+		}
 		r.wait = nil
 	}
 }

@@ -15,7 +15,7 @@ type sdkCalls struct {
 	video, audio func(frame) int
 	disconnect   func() int
 	videoGuard   func(int) sdkVideoGuard
-	pcmState     func(clear bool) (pcmState, bool)
+	pcmState     func() (pcmState, bool)
 }
 
 // Mutable fields are protected by the exact peer's permit mutex.

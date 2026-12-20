@@ -161,10 +161,11 @@ type rawPartial struct {
 // The producer records termination before closing frames, which publishes
 // err and partial to this cursor. Only the consumer sets eof.
 type rawLane struct {
-	frames  <-chan frame
-	err     error
-	partial *rawPartial
-	eof     bool
+	readDeadline time.Time // Retained across refused controls until the next decoder result.
+	frames       <-chan frame
+	err          error
+	partial      *rawPartial
+	eof          bool
 }
 
 type rawMedia struct {

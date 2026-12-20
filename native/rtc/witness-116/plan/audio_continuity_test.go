@@ -1173,14 +1173,13 @@ func TestAudioContinuityRoomPauseAdmission(t *testing.T) {
 	}
 }
 
-// Consume independently. In the pinned SDK a clear can leave one final
-// block for the mixer. Handing that block back to Continue duplicates it.
+// Consume on the mixer clock independently of the two sender loops.
 type mixer struct {
 	mu            sync.Mutex
 	last          time.Time
 	queue, played []int64
 	sent          uint32
-	clears, peak  int
+	peak          int
 }
 
 func (s *mixer) tick() {
@@ -1202,16 +1201,10 @@ func (s *mixer) push(f frame) int {
 	s.peak = max(s.peak, len(s.queue))
 	return 0
 }
-func (s *mixer) state(clear bool) (pcmState, bool) {
+func (s *mixer) state() (pcmState, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.tick()
-	if clear {
-		s.clears++
-		if len(s.queue) > 1 {
-			s.queue = s.queue[:1]
-		}
-	}
 	return pcmState{sent: s.sent, queued: len(s.queue)}, true
 }
 func reserveWorker(t *testing.T, m *rawMedia, s *mixer, out *bytes.Buffer) *peer {
@@ -1298,13 +1291,13 @@ func TestAudioContinuityRoomRegressionsRemainInvalid(t *testing.T) {
 	}
 }
 
-func TestAudioContinuityRoomReserveBlockedQuery(t *testing.T) {
+func TestAudioContinuityRoomBlockedQuery(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m := roomFixture(t, 2, 40, 200000, false)
 		var out bytes.Buffer
 		s := new(mixer)
 		p := reserveWorker(t, m, s, &out)
-		p.native.calls.pcmState = func(bool) (pcmState, bool) { time.Sleep(9 * time.Second); return pcmState{}, true }
+		p.native.calls.pcmState = func() (pcmState, bool) { time.Sleep(9 * time.Second); return pcmState{}, true }
 		go p.playRawRoom(1_000_000_000, 0)
 		time.Sleep(8 * time.Second)
 		synctest.Wait()
@@ -1413,8 +1406,8 @@ func TestAudioContinuityRoomPauseDuringHandoff(t *testing.T) {
 		var out bytes.Buffer
 		p := reserveWorker(t, m, s, &out)
 		start := time.Now()
-		p.native.calls.pcmState = func(clear bool) (pcmState, bool) {
-			state, ok := s.state(clear)
+		p.native.calls.pcmState = func() (pcmState, bool) {
+			state, ok := s.state()
 			// A mixer tick has dequeued block zero. Its counter advances at 10 ms.
 			if time.Since(start) >= time.Millisecond && state.sent == 0 && state.queued > 0 {
 				state.queued--
@@ -1718,5 +1711,64 @@ func TestAudioContinuityRoomLateRefusal(t *testing.T) {
 		if len(s.played) != 1000 || !bytes.Contains(out.Bytes(), []byte("control-refused")) || !bytes.Contains(out.Bytes(), []byte("finished")) {
 			t.Fatalf("played=%d replies=%s", len(s.played), &out)
 		}
+	})
+}
+
+func TestAudioContinuityRoomRefusalDuringRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := roomFixture(t, 25, 100, 40000, false)
+		m.video.frames = make(chan frame)
+		var out bytes.Buffer
+		p := reserveWorker(t, m, new(mixer), &out)
+		go p.playRawRoom(1_000_000_000, 0)
+		time.Sleep(7 * time.Second)
+		reserveCommand(p, command{ID: 13, Op: "seek"})
+		// The video worker starts reading the third picture after sending the second at 40 ms.
+		time.Sleep(1039 * time.Millisecond)
+		synctest.Wait()
+		p.mu.Lock()
+		early := bytes.Clone(out.Bytes())
+		p.mu.Unlock()
+		if !bytes.Contains(early, []byte("control-refused")) || bytes.Contains(early, []byte("playback-terminal")) {
+			t.Fatalf("early interruption %s", early)
+		}
+		time.Sleep(time.Millisecond)
+		synctest.Wait()
+		if bytes.Count(out.Bytes(), []byte("playback-terminal")) != 1 || !bytes.Contains(out.Bytes(), []byte(`"outcome":"failed"`)) {
+			t.Errorf("missing interruption on original deadline %s", &out)
+		}
+		p.cancelRawPlayback()
+		<-p.roomPlayback.done
+	})
+}
+
+func TestAudioContinuityRoomLatePictureTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := roomFixture(t, 25, 100, 40000, false)
+		held := m.video.frames
+		delayed := make(chan frame, 25)
+		m.video.frames = delayed
+		var out bytes.Buffer
+		p := reserveWorker(t, m, new(mixer), &out)
+		p.native.calls.video = func(f frame) int {
+			if f.pts == 80000 {
+				time.Sleep(9 * time.Second)
+			}
+			return 1
+		}
+		go p.playRawRoom(1_000_000_000, 0)
+		time.Sleep(time.Second)
+		for f := range held {
+			delayed <- f
+		}
+		close(delayed)
+		time.Sleep(7080 * time.Millisecond)
+		synctest.Wait()
+		p.mu.Lock()
+		if !bytes.Contains(out.Bytes(), []byte("playback-terminal")) || !bytes.Contains(out.Bytes(), []byte(`"pts":0`)) {
+			t.Errorf("wrong timeout or unconfirmed recovery position %s", &out)
+		}
+		p.mu.Unlock()
+		<-p.roomPlayback.done
 	})
 }
