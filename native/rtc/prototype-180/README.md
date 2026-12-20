@@ -51,3 +51,18 @@ All 24 dual trials had overlapping audio and video wrapper intervals. No gated t
 | 360 | 500 | dual-follow | 3 | 340 | 520 | 0 | 0 | 0 | 14 | 46 | 506 | 514 | 510 | 0 |
 | 360 | 500 | serial | 3 | 330 | 0 | 180 | 330 | 510 | 0 | 60 | 539 | 811 | 330 | 0 |
 | 360 | 500 | serial-follow | 3 | 330 | 0 | 170 | 10 | 180 | 8 | 52 | 506 | 514 | 330 | -10 |
+
+## Pause and backward Seek while the video result is outstanding
+
+Run `./run.sh /path/to/scratch/sdk "$TOOLCHAIN_IMAGE" controls` from this directory. This comparison uses the same local publication and the Room's native clear operation. It never joins a channel. Every trial prefills 36 PCM blocks starting at 0.5 seconds of source time. A second accepted video result is held by the sender for 300 or 500 ms. The synthetic control closes admission 60 ms into that hold. The Seek case starts at the commit of an already prepared replacement. Preparation and refusal are outside this check.
+
+The **wait** order joins the video task before clearing sound. The **early** order lets the audio owner clear immediately while waiting for the entered picture in parallel. Both close admission under the same lock as entry, wait for the prior work and reconcile the mixer before opening another generation. Pause then continues at the block inferred from the mixer count. Seek starts at source zero. Two explicit stale attempts per trial must be rejected after reopening. Replacement timestamps remain increasing, and the local mixer must advance by twelve new blocks. The delay before Continue and final observation sleeps are test fixtures only.
+
+Three rotated repetitions per operation, delay and order produced 24 trials. The local SDK reported the following changes between the control snapshot and settlement. Times count mixer slots in 10 ms units.
+
+| Order | Trials | Extra mixer advancement, median (range) | Time to clear, median | Time to settle both, median |
+|---|---:|---:|---:|---:|
+| Wait for video first | 12 | 240 ms (230–250) | 341.62 ms | 341.5 ms |
+| Clear audio independently | 12 | 10 ms (10–20) | 0.73 ms | 340.5 ms |
+
+Measured clear time has finer resolution than reported settlement time, which truncates to integer milliseconds. All 48 explicit stale attempts were rejected and all 24 replacements accounted for twelve blocks. Early clear left at most one queued block immediately after the call. No fixed one-block adjustment is safe. The 10 ms median is a sender counter delta. It does not measure perceived stop time or demonstrate sample identity. No test forces a vendor-internal lock, proves flush of a remote decoder, or establishes a safe concurrent SDK release. The native library reported the same ains.so startup warning as in the playback probe.

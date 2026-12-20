@@ -26,3 +26,13 @@ func (c *RtcConnection) ProbeEncoded() int {
 	defer C.agora_local_video_track_destroy_statistics(h, s)
 	return int(s.frames_encoded)
 }
+
+func (c *RtcConnection) ProbeClear() int {
+	if c.audioTrack.ClearSenderBuffer() < 0 {
+		panic("clear")
+	}
+	if c.pcmConsumeStats != nil {
+		c.pcmConsumeStats.reset()
+	}
+	return c.ProbePCM().Q
+}

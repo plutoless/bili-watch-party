@@ -74,6 +74,10 @@ func main() {
 	check(c.PublishVideo())
 	check(c.PublishAudio())
 	time.Sleep(240 * ms)
+	if len(os.Args) > 1 && os.Args[1] == "controls" {
+		controlTrials(c)
+		return
+	}
 	reps := 3
 	if len(os.Args) > 1 {
 		var err error
