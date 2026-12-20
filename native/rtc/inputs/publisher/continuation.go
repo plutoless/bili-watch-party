@@ -22,7 +22,7 @@ type nativeContinuation struct {
 	cmd                                             command
 	sequence, attemptsV, attemptsA                  int
 	lastNS                                          uint64
-	lastV, lastA, pending                           *continuationWrite
+	lastV, lastA, pending, picturePending           *continuationWrite
 	stopped, callback, failed, incomplete, finished bool
 }
 
@@ -51,10 +51,14 @@ func (c *nativeContinuation) sample() string {
 
 func (c *nativeContinuation) emit(stage, reason string, fields message) {
 	c.sequence++
+	pending := c.pending
+	if pending == nil {
+		pending = c.picturePending
+	}
 	row := message{"kind": "native-continuation", "stage": stage, "reason": reason, "nativeSequence": c.sequence,
 		"id":         c.cmd.ID,
 		"generation": c.cmd.Generation, "domain": c.cmd.Domain, "incarnation": c.cmd.Incarnation, "permitId": c.cmd.PermitID,
-		"atNs": c.sample(), "video": c.lastV, "audio": c.lastA, "pending": c.pending}
+		"atNs": c.sample(), "video": c.lastV, "audio": c.lastA, "pending": pending}
 	for key, value := range fields {
 		row[key] = value
 	}
@@ -80,21 +84,30 @@ func (c *nativeContinuation) enter(f frame) {
 		ordinal = &c.attemptsA
 	}
 	*ordinal = *ordinal + 1
-	c.pending = &continuationWrite{Track: string(f.kind), Ordinal: *ordinal, PTS: f.pts, AtNS: c.sample()}
+	pending := c.slot(f.kind)
+	*pending = &continuationWrite{Track: string(f.kind), Ordinal: *ordinal, PTS: f.pts, AtNS: c.sample()}
 }
 
-func (c *nativeContinuation) outcome(code int, accepted, returned, refused bool) {
+func (c *nativeContinuation) slot(track byte) **continuationWrite {
+	if track == 'V' {
+		return &c.picturePending
+	}
+	return &c.pending
+}
+
+func (c *nativeContinuation) outcome(track byte, code int, accepted, returned, refused bool) {
 	if c == nil {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.finished || c.pending == nil {
+	pending := c.slot(track)
+	if c.finished || *pending == nil {
 		return
 	}
-	write := *c.pending
+	write := **pending
 	write.AtNS = c.sample()
-	c.pending = nil
+	*pending = nil
 	if accepted {
 		if write.Track == "V" {
 			c.lastV = &write
@@ -150,7 +163,7 @@ func (c *nativeContinuation) finish(closed bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.finished = true
-	if !closed || c.pending != nil {
+	if !closed || c.pending != nil || c.picturePending != nil {
 		c.incomplete = true
 	}
 	c.emit("seal", "", message{"ownerClosed": closed})

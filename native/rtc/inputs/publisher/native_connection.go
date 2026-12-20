@@ -94,6 +94,11 @@ func (e nativeCloseEvidence) confirmed() bool {
 var errNativeClosing = errors.New("native connection is closing")
 var errNativeConnectionLost = errors.New("owned native connection or track lost")
 
+type sendSlot struct {
+	sendDone    chan struct{}
+	sendEntered bool
+}
+
 // The worker serializes acquisition, setup, disconnect and release. Callback
 // handlers only record evidence. The media reservation keeps a native send
 // exclusive with cleanup without holding either lock across an SDK call.
@@ -106,12 +111,12 @@ type preparedNativeConnection struct {
 	stopErr                  error
 	armed, seen              nativeConnectionEvent
 	prepared, attached, lost bool
-	sendDone                 chan struct{}
-	sendEntered              bool
-	calls                    sdkCalls
-	closeEvidence            nativeCloseEvidence
-	continuation             *nativeContinuation
-	firstStop                *startupStopTrace
+	sendSlot
+	pictureSlot   sendSlot
+	calls         sdkCalls
+	closeEvidence nativeCloseEvidence
+	continuation  *nativeContinuation
+	firstStop     *startupStopTrace
 }
 
 func startNativeConnection(parent context.Context, scope nativeConnectionScope, prepareTimeout, disconnectTimeout time.Duration,
@@ -170,7 +175,7 @@ func (o *preparedNativeConnection) observe(scope nativeConnectionScope, event na
 	event = event.lifecycleEvent()
 	if event == nativeDisconnected && o.armed&nativeDisconnected != 0 {
 		o.seen |= event
-	} else if (o.stopErr == nil || o.sendEntered) && o.armed&nativeConnected != 0 &&
+	} else if (o.stopErr == nil || o.sendEntered || o.pictureSlot.sendEntered) && o.armed&nativeConnected != 0 &&
 		(event == nativeConnectionLost || event == nativeDisconnected) {
 		o.lost = true
 		o.stopLocked(errNativeConnectionLost)
@@ -321,14 +326,14 @@ func (o *preparedNativeConnection) run(ctx context.Context, endPreparation func(
 	}
 	<-o.stopping
 	o.mu.Lock()
-	var sendDone <-chan struct{}
-	if o.sendEntered {
-		sendDone = o.sendDone
-	}
+	// Stop prevents either reservation from entering after this snapshot.
+	sound, picture := o.sendSlot, o.pictureSlot
 	disconnect := o.connectEntered
 	o.mu.Unlock()
-	if sendDone != nil {
-		<-sendDone
+	for _, slot := range []sendSlot{sound, picture} {
+		if slot.sendEntered {
+			<-slot.sendDone
+		}
 	}
 	result := nativeCloseEvidence{released: !acquisitionAttempted, disconnectAttempted: disconnect}
 	if disconnect {
@@ -462,38 +467,38 @@ func (o *preparedNativeConnection) available() bool {
 	return o.prepared && o.stopErr == nil
 }
 
-func (o *preparedNativeConnection) reserveSend() bool {
+func (o *preparedNativeConnection) reserveSend(slot *sendSlot) bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if !o.prepared || o.stopErr != nil || o.sendDone != nil {
+	if !o.prepared || o.stopErr != nil || slot.sendDone != nil {
 		return false
 	}
-	o.sendDone = make(chan struct{})
+	slot.sendDone = make(chan struct{})
 	return true
 }
 
 // Called with the fresh admission sample and both locks held. Release the
 // locks before invoking the SDK, which can call back synchronously.
-func (o *preparedNativeConnection) enterSendLocked() bool {
-	if o.stopErr != nil || o.sendDone == nil || o.sendEntered {
+func (o *preparedNativeConnection) enterSendLocked(slot *sendSlot) bool {
+	if o.stopErr != nil || slot.sendDone == nil || slot.sendEntered {
 		return false
 	}
-	o.sendEntered = true
+	slot.sendEntered = true
 	return true
 }
 
 // The accepted return can qualify only against loss observed through this
 // decision, after the post-call clock sample. Cleanup owns the reservation
 // after this point, while the peer still holds its verdict lock.
-func (o *preparedNativeConnection) finishSend() bool {
+func (o *preparedNativeConnection) finishSend(slot *sendSlot) bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	return o.finishSendLocked()
+	return o.finishSendLocked(slot)
 }
 
-func (o *preparedNativeConnection) finishSendLocked() bool {
-	close(o.sendDone)
-	o.sendDone = nil
-	o.sendEntered = false
+func (o *preparedNativeConnection) finishSendLocked(slot *sendSlot) bool {
+	close(slot.sendDone)
+	slot.sendDone = nil
+	slot.sendEntered = false
 	return o.lost
 }

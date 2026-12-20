@@ -9,6 +9,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -716,19 +718,33 @@ func TestAudioContinuityRoomReadAhead(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		for _, step := range []int64{10_000, 100_000} {
+		for _, tc := range []struct {
+			limit readAhead
+			step  int64
+			want  int
+		}{
+			{readAhead{8, 250000}, 10000, 8},
+			{readAhead{12, 400000}, 33333, 12},
+			{readAhead{18, 600000}, 33333, 18},
+			{readAhead{30, 1000000}, 33333, 30},
+			{readAhead{30, 1000000}, 41667, 25},
+			{readAhead{30, 1000000}, 40000, 26},
+			{readAhead{30, 1000000}, 1100000, 2},
+			{readAhead{100, 1000000}, 10000, 100},
+		} {
+			step := tc.step
 			input, output := make(chan frame), make(chan frame)
 			read := 0
 			go func() {
 				defer close(input)
-				for i := range 30 {
+				for i := range 110 {
 					input <- frame{pts: int64(i) * step}
 					read++
 				}
 			}()
-			go bufferRaw(ctx, input, output, 8, nil)
+			go bufferRaw(ctx, input, output, tc.limit, nil)
 			synctest.Wait()
-			if read != min(8, int((250_000+step-1)/step)+1) {
+			if read != tc.want {
 				t.Fatalf("read %d at step %d", read, step)
 			}
 			n := 0
@@ -738,7 +754,7 @@ func TestAudioContinuityRoomReadAhead(t *testing.T) {
 				}
 				n++
 			}
-			if n != 30 {
+			if n != 110 {
 				t.Fatalf("lost records: %d", n)
 			}
 		}
@@ -1182,7 +1198,7 @@ func TestAudioContinuityRoomReserve(t *testing.T) {
 		p.control = &replies
 		authorizeReserveWorker(t, p)
 		p.playRawRoom(1_000_000_000, 0)
-		if s.blocks != 60 || s.silent != 0 || s.peak > 180*time.Millisecond || fmt.Sprint(pictures) != "[0 200000 400000]" ||
+		if s.blocks != 60 || s.silent != 0 || s.peak != 360*time.Millisecond || fmt.Sprint(pictures) != "[0 200000 400000]" ||
 			time.Since(s.start) != 600*time.Millisecond || !bytes.Contains(replies.Bytes(), []byte(`"outcome":"finished"`)) {
 			t.Fatalf("blocks=%d uncovered=%s peak=%s pictures=%v duration=%s replies=%s", s.blocks, s.silent, s.peak, pictures, time.Since(s.start), &replies)
 		}
@@ -1192,6 +1208,7 @@ func TestAudioContinuityRoomReserve(t *testing.T) {
 // Consume independently. In the pinned SDK a clear can leave one final
 // block for the mixer. Handing that block back to Continue duplicates it.
 type mixer struct {
+	mu            sync.Mutex
 	last          time.Time
 	queue, played []int64
 	sent          uint32
@@ -1207,6 +1224,8 @@ func (s *mixer) tick() {
 	}
 }
 func (s *mixer) push(f frame) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.tick()
 	if len(s.queue) == 0 {
 		s.last = time.Now()
@@ -1216,6 +1235,8 @@ func (s *mixer) push(f frame) int {
 	return 0
 }
 func (s *mixer) state(clear bool) (pcmState, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.tick()
 	if clear {
 		s.clears++
@@ -1278,7 +1299,7 @@ func TestAudioContinuityRoomReservePause(t *testing.T) {
 				reserveCommand(p, command{ID: 14, Op: "resume"})
 				time.Sleep(500 * time.Millisecond)
 				synctest.Wait()
-				if len(s.played) != 40 || s.peak > 18 || !bytes.Contains(out.Bytes(), []byte(`"outcome":"finished"`)) {
+				if len(s.played) != 40 || s.peak > 36 || !bytes.Contains(out.Bytes(), []byte(`"outcome":"finished"`)) {
 					t.Fatalf("played %v peak %d controls %s", s.played, s.peak, &out)
 				}
 				for i, n := range s.played {
@@ -1308,9 +1329,11 @@ func TestAudioContinuityRoomReserveStall(t *testing.T) {
 		reserveCommand(p, command{ID: 13, Op: "seek"})
 		time.Sleep(5999 * time.Millisecond)
 		synctest.Wait()
-		if pictures != 1 || len(s.queue) != 18 || !bytes.Contains(out.Bytes(), []byte(`"event":"control-refused"`)) || bytes.Contains(out.Bytes(), []byte("playback-terminal")) {
+		p.mu.Lock()
+		if pictures != 1 || len(s.queue) != 36 || !bytes.Contains(out.Bytes(), []byte(`"event":"control-refused"`)) || bytes.Contains(out.Bytes(), []byte("playback-terminal")) {
 			t.Errorf("pictures %d queued %d controls %s", pictures, len(s.queue), &out)
 		}
+		p.mu.Unlock()
 		time.Sleep(time.Millisecond)
 		synctest.Wait()
 		if bytes.Count(out.Bytes(), []byte("playback-terminal")) != 1 || !bytes.Contains(out.Bytes(), []byte(`"pts":0`)) {
@@ -1337,7 +1360,7 @@ func TestAudioContinuityRoomReserveWake(t *testing.T) {
 			return s.state(clear)
 		}
 		p.playRawRoom(1_000_000_000, 0)
-		if remaining != 3 || len(s.played) != 60 || s.peak != 18 || time.Since(start) != 600*time.Millisecond || bytes.Count(out.Bytes(), []byte(`"holding":true`)) > 1 {
+		if remaining != 15 || len(s.played) != 60 || s.peak != 30 || time.Since(start) != 600*time.Millisecond || bytes.Count(out.Bytes(), []byte(`"holding":true`)) > 1 {
 			t.Fatalf("remaining %d played %d peak %d duration %v controls %s", remaining, len(s.played), s.peak, time.Since(start), &out)
 		}
 	})
@@ -1355,11 +1378,10 @@ func TestAudioContinuityRoomConcurrentClock(t *testing.T) {
 				defer r.cancel()
 				p := &peer{control: io.Discard, native: &nativePublisher{owner: owner}, roomPlayback: r, outcome: "sent"}
 				defer p.endRoomWait()
-				delay := false
+				var delay atomic.Bool
 				p.clock = func() (clockSample, error) {
 					stamp := base + uint64(time.Since(start))
-					if delay {
-						delay = false
+					if delay.Swap(false) {
 						time.Sleep(45 * time.Millisecond)
 					}
 					return clockSample{ns: stamp}, nil
@@ -1368,7 +1390,7 @@ func TestAudioContinuityRoomConcurrentClock(t *testing.T) {
 					t.Fatal("could not arm timer")
 				}
 				p.mu.Lock()
-				delay = true
+				delay.Store(true)
 				var got uint64
 				var ok bool
 				if admission {
@@ -1407,7 +1429,7 @@ func TestAudioContinuityRoomReserveJitter(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				m := roomFixture(t, 6, 24, 40000, false)
 				decoded := make(chan frame)
-				go bufferRaw(m.ctx, m.video.frames, decoded, 8, m)
+				go bufferRaw(m.ctx, m.video.frames, decoded, readAhead{8, 250_000}, m)
 				m.video.frames = decoded
 				synctest.Wait()
 				var out bytes.Buffer
@@ -1417,12 +1439,18 @@ func TestAudioContinuityRoomReserveJitter(t *testing.T) {
 				pictures := 0
 				var separation int64
 				p.native.calls.video = func(f frame) int {
-					if f.pts != int64(pictures)*40000 {
-						t.Fatal("picture order")
+					expected := int64(pictures) * 40000
+					if mode == "overrun" && pictures == 2 {
+						expected = 200000
+					}
+					if f.pts != expected {
+						t.Errorf("picture order: %d expected %d", f.pts, expected)
 					}
 					pictures++
+					s.mu.Lock()
 					s.tick()
 					delta := int64(len(s.played))*10000 - f.pts
+					s.mu.Unlock()
 					separation = max(separation, delta, -delta)
 					if mode == "video" && f.pts > 0 {
 						time.Sleep(12 * time.Millisecond)
@@ -1443,12 +1471,20 @@ func TestAudioContinuityRoomReserveJitter(t *testing.T) {
 				p.playRawRoom(1_000_000_000, 0)
 				elapsed := time.Since(sink.start)
 				t.Logf("gaps=%d total=%v longest=%v elapsed=%v separation=%d us peak=%d", sink.gaps, sink.silent, sink.longest, elapsed, separation, s.peak)
-				if len(s.played) != 24 || pictures != 6 || s.peak > 18 || !bytes.Contains(out.Bytes(), []byte(`"outcome":"finished"`)) {
+				want := 6
+				if mode == "overrun" {
+					want = 3
+				}
+				if len(s.played) != 24 || pictures != want || s.peak > 36 || !bytes.Contains(out.Bytes(), []byte(`"outcome":"finished"`)) {
 					t.Fatalf("incomplete playback: %s", &out)
 				}
 				if mode == "video" || mode == "audio" {
 					if sink.silent != 0 || elapsed != 240*time.Millisecond || separation > 10000 {
 						t.Error("refill stretched playback")
+					}
+				} else if mode == "overrun" {
+					if sink.silent != 0 || elapsed < 290*time.Millisecond {
+						t.Error("lost final hold or dialogue")
 					}
 				} else if sink.silent == 0 || elapsed < 240*time.Millisecond+sink.silent {
 					t.Error("hidden starvation")
@@ -1509,9 +1545,12 @@ func TestAudioContinuityRoomReserveSeek(t *testing.T) {
 		p.roomPlayback.prepare = func(context.Context, context.Context, *os.File, rawVideoPlan, *rawRecovery) (*rawMedia, error) {
 			return roomFixture(t, 2, 40, 200000, false), nil
 		}
+		var record sync.Mutex
 		last := map[byte]int64{}
 		var order []byte
 		send := func(f frame) int {
+			record.Lock()
+			defer record.Unlock()
 			if f.sdkTimestamp <= last[f.kind] {
 				t.Errorf("backward SDK timestamp on %c", f.kind)
 			}
@@ -1630,21 +1669,458 @@ func TestAudioContinuityRoomReserveBlockedQuery(t *testing.T) {
 func TestAudioContinuityRoomReserveMixerHandoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m := roomFixture(t, 2, 40, 200000, false)
+		m.readyThrough.Store(400000)
 		var out bytes.Buffer
 		s := new(mixer)
 		p := reserveWorker(t, m, s, &out)
 		split := false
 		p.native.calls.pcmState = func(clear bool) (pcmState, bool) {
 			state, ok := s.state(clear)
-			if !split && state.queued == 18 {
+			if !split && state.queued == 36 {
 				split = true
 				state.queued--
 			}
 			return state, ok
 		}
 		p.playRawRoom(1_000_000_000, 0)
-		if !split || len(s.played) != 40 || s.peak != 18 || !bytes.Contains(out.Bytes(), []byte(`"outcome":"finished"`)) {
+		if !split || len(s.played) != 40 || s.peak != 36 || !bytes.Contains(out.Bytes(), []byte(`"outcome":"finished"`)) {
 			t.Fatalf("split %t played %d peak %d replies %s", split, len(s.played), s.peak, &out)
+		}
+	})
+}
+
+// Delay the result of an accepted picture. The independent mixer must
+// receive every sample, including during the call and after recovery.
+func TestAudioContinuityRoomDual(t *testing.T) {
+	for _, delay := range []int{150, 300, 500} {
+		t.Run(fmt.Sprint(delay), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := roomFixture(t, 60, 200, 33333, false)
+				// Use the actual 30 fps cadence, including the fractional microseconds.
+				video := make(chan frame, 58)
+				for i := int64(2); i < 60; i++ {
+					f := <-m.video.frames
+					f.pts = i * 1000000 / 30
+					video <- f
+				}
+				close(video)
+				m.video.frames = video
+				m.readyThrough.Store(2000000)
+				s := new(mixer)
+				var out bytes.Buffer
+				p := reserveWorker(t, m, s, &out)
+				sink := playbackSink{start: time.Now(), t: t}
+				p.native.calls.audio = func(f frame) int { sink.audio(f); return s.push(f) }
+				var pts []int64
+				var times []time.Duration
+				p.native.calls.video = func(f frame) int {
+					pts = append(pts, f.pts)
+					times = append(times, time.Since(sink.start))
+					if f.pts == 500000 || delay == 150 && (f.pts == 1000000 || f.pts == 1500000) {
+						time.Sleep(time.Duration(delay) * time.Millisecond)
+					}
+					return 1
+				}
+				p.playRawRoom(1_000_000_000, 0)
+				if len(s.played) != 200 || sink.silent != 0 || s.peak > 36 || time.Since(sink.start) != 2*time.Second || !bytes.Contains(out.Bytes(), []byte(`"outcome":"finished"`)) {
+					t.Errorf("samples=%d uncovered=%v peak=%d elapsed=%v replies=%s", len(s.played), sink.silent, s.peak, time.Since(sink.start), &out)
+				}
+				returns := 0
+				for i, at := range times {
+					if at < time.Duration(pts[i])*time.Microsecond {
+						t.Errorf("early picture %d at %v", pts[i], at)
+					}
+					if i == 0 || at-times[i-1] < 100*time.Millisecond {
+						continue
+					}
+					returns++
+					played := at.Microseconds() / 10000 * 10000
+					if pts[i] > played || i+1 >= len(times) || pts[i+1] <= played || pts[i+1]-pts[i] > 33334 {
+						t.Fatalf("wrong recovery at %v, played=%d pictures=%v", at, played, pts)
+					}
+					count := 0
+					for _, when := range times[i:] {
+						if when-at < 100*time.Millisecond {
+							count++
+						}
+					}
+					t.Logf("played=%d first=%d at %v next=%d at %v count=%d", played, pts[i], at, pts[i+1], times[i+1], count)
+					if count > 4 {
+						t.Error("recovery burst")
+					}
+				}
+				if returns != 1 && delay != 150 || delay == 150 && returns != 3 {
+					t.Errorf("returns=%d", returns)
+				}
+			})
+		})
+	}
+}
+
+func TestAudioContinuityRoomDualControl(t *testing.T) {
+	for _, op := range []string{"pause", "seek", "refuse", "retire"} {
+		t.Run(op, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := roomFixture(t, 25, 100, 40000, false)
+				m.readyThrough.Store(1000000)
+				s := new(mixer)
+				var out bytes.Buffer
+				p := reserveWorker(t, m, s, &out)
+				p.roomPlayback.cancel()
+				p.roomPlayback = newRawRoomPlayback(context.Background(), m, rawVideoPlan{})
+				defer p.roomPlayback.cancel()
+				p.roomPlayback.prepare = func(context.Context, context.Context, *os.File, rawVideoPlan, *rawRecovery) (*rawMedia, error) {
+					if op == "refuse" {
+						return nil, invalidRaw
+					}
+					return roomFixture(t, 2, 40, 200000, false), nil
+				}
+				entered, release := make(chan struct{}), make(chan struct{})
+				var pictures []int64
+				var stamp int64
+				p.native.calls.video = func(f frame) int {
+					if f.sdkTimestamp <= stamp {
+						t.Errorf("video timestamp regressed")
+					}
+					stamp = f.sdkTimestamp
+					pictures = append(pictures, f.pts)
+					if len(pictures) == 2 {
+						close(entered)
+						<-release
+					}
+					return 1
+				}
+				go p.playRawRoom(1_000_000_000, 0)
+				<-entered
+				time.Sleep(20 * time.Millisecond)
+				if op == "retire" {
+					p.mu.Lock()
+					p.retired = true
+					p.stopNative("retired")
+					p.mu.Unlock()
+					synctest.Wait()
+					select {
+					case <-p.roomPlayback.done:
+						t.Fatal("retired while video entered")
+					default:
+					}
+					close(release)
+					<-p.roomPlayback.done
+					if len(pictures) != 2 || p.native.pictureInFlight || p.native.inFlight {
+						t.Fatal("late send after retirement")
+					}
+					return
+				}
+				zero := int64(0)
+				cmd := command{ID: 13, Op: "seek", PTS: &zero, Sample: &zero}
+				if op == "pause" {
+					cmd.Op = op
+				}
+				reserveCommand(p, cmd)
+				synctest.Wait()
+				p.mu.Lock()
+				if op != "refuse" && (s.clears != 1 || len(s.queue) > 1 || bytes.Contains(out.Bytes(), []byte(`"event":"controlled"`))) {
+					t.Fatalf("control failed to clear before joining picture: clears=%d queue=%d %s", s.clears, len(s.queue), &out)
+				}
+				p.mu.Unlock()
+				time.Sleep(300 * time.Millisecond)
+				close(release)
+				synctest.Wait()
+				if op == "pause" {
+					reserveCommand(p, command{ID: 14, Op: "resume"})
+				}
+				<-p.roomPlayback.done
+				if !bytes.Contains(out.Bytes(), []byte(`"outcome":"finished"`)) {
+					t.Fatalf("terminal %s", &out)
+				}
+				if op == "seek" {
+					if len(pictures) != 4 || pictures[2] != 0 || len(s.played) != 47 {
+						t.Fatalf("stale seek %v %v %s", pictures, s.played, &out)
+					}
+					s.played = s.played[7:]
+				} else if len(s.played) != 100 || op == "refuse" && s.clears != 0 {
+					t.Fatalf("lost dialogue or queue %v %s", s.played, &out)
+				}
+				for i, sample := range s.played {
+					if sample != int64(i)*480 {
+						t.Fatalf("wrong sample %d at %d", sample, i)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestAudioContinuityRoomDualWatch(t *testing.T) {
+	for _, ms := range []int{7999, 8000} {
+		t.Run(fmt.Sprint(ms), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := roomFixture(t, 25, 100, 40000, false)
+				m.readyThrough.Store(1000000)
+				var out bytes.Buffer
+				p := reserveWorker(t, m, new(mixer), &out)
+				p.native.calls.video = func(f frame) int {
+					if f.pts == 40000 {
+						time.Sleep(time.Duration(ms) * time.Millisecond)
+					}
+					return 1
+				}
+				p.playRawRoom(1_000_000_000, 0)
+				if bytes.Count(out.Bytes(), []byte("playback-terminal")) != 1 || bytes.Contains(out.Bytes(), []byte(`"outcome":"finished"`)) != (ms < 8000) {
+					t.Fatalf("cutoff %s", &out)
+				}
+			})
+		})
+	}
+}
+
+func TestAudioContinuityRoomDualCoverage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := roomFixture(t, 25, 100, 40000, false)
+		m.readyThrough.Store(240000)
+		s := new(mixer)
+		var out bytes.Buffer
+		p := reserveWorker(t, m, s, &out)
+		var pictures []int64
+		p.native.calls.video = func(f frame) int {
+			pictures = append(pictures, f.pts)
+			if f.pts == 40000 {
+				time.Sleep(500 * time.Millisecond)
+			}
+			return 1
+		}
+		go p.playRawRoom(1_000_000_000, 0)
+		time.Sleep(450 * time.Millisecond)
+		synctest.Wait()
+		s.mu.Lock()
+		if len(s.played)+len(s.queue) != 24 {
+			t.Errorf("read past coverage: %d", len(s.played)+len(s.queue))
+		}
+		s.mu.Unlock()
+		<-p.roomPlayback.done
+		if len(pictures) < 3 || pictures[2] != 240000 || len(s.played) != 100 {
+			t.Errorf("skipped unheard content: %v %s", pictures, &out)
+		}
+	})
+}
+
+// Block a reservation, before the call is allowed into the SDK. Sample
+// progress must be rechecked after the admission clock returns.
+func TestAudioContinuityRoomDualBeforeEntry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := roomFixture(t, 25, 100, 40000, false)
+		m.readyThrough.Store(1000000)
+		var out bytes.Buffer
+		s := new(mixer)
+		p := reserveWorker(t, m, s, &out)
+		old := p.clock
+		start := time.Now()
+		var held bool
+		owner := p.native.owner
+		p.clock = func() (clockSample, error) {
+			owner.mu.Lock()
+			block := !held && owner.pictureSlot.sendDone != nil && !owner.pictureSlot.sendEntered && time.Since(start) >= 40*time.Millisecond
+			if block {
+				held = true
+			}
+			owner.mu.Unlock()
+			if block {
+				time.Sleep(300 * time.Millisecond)
+			}
+			return old()
+		}
+		var pictures []int64
+		p.native.calls.video = func(f frame) int { pictures = append(pictures, f.pts); return 1 }
+		p.playRawRoom(1_000_000_000, 0)
+		if !held || len(pictures) < 3 || pictures[1] != 320000 || len(s.played) != 100 {
+			t.Fatalf("stale reservation: %v %s", pictures, &out)
+		}
+	})
+}
+
+// The irregular cut at 347 ms must keep its remaining 7 ms. Shifting the
+// second picture by a full nominal frame would incorrectly extend it.
+func TestAudioContinuityRoomDualIntervals(t *testing.T) {
+	for _, stop := range []bool{false, true} {
+		t.Run(fmt.Sprint(stop), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := roomFixture(t, 6, 70, 40000, false)
+				m.readyThrough.Store(700000)
+				src := make(chan frame, 4)
+				for _, pts := range []int64{90000, 130000, 347000, 380000} {
+					f := <-m.video.frames
+					f.pts = pts
+					src <- f
+				}
+				close(src)
+				m.video.frames = src
+				s := new(mixer)
+				var out bytes.Buffer
+				p := reserveWorker(t, m, s, &out)
+				var pictures, when []int64
+				start := time.Now()
+				p.native.calls.video = func(f frame) int {
+					pictures = append(pictures, f.pts)
+					when = append(when, time.Since(start).Microseconds())
+					if f.pts == 40000 {
+						if stop {
+							s.mu.Lock()
+							s.tick()
+							s.last = s.last.Add(300 * time.Millisecond)
+							s.mu.Unlock()
+						}
+						time.Sleep(300 * time.Millisecond)
+					}
+					return 1
+				}
+				p.playRawRoom(1_000_000_000, 0)
+				want := "[0 40000 130000 347000 380000]"
+				if stop {
+					want = "[0 40000 90000 130000 347000 380000]"
+				}
+				if fmt.Sprint(pictures) != want || !stop && (when[2] != 340000 || when[3] != 347000) || len(s.played) != 70 || !bytes.Contains(out.Bytes(), []byte("finished")) {
+					t.Fatalf("order=%v times=%v played=%d %s", pictures, when, len(s.played), &out)
+				}
+			})
+		})
+	}
+}
+
+// A full reserve can bridge one missed refill. Keep the picture clock
+// running throughout and measure the sound gap through the last sample.
+func TestAudioContinuityRoomLateRefill(t *testing.T) {
+	for _, extra := range []int{250, 350} {
+		t.Run(fmt.Sprint(extra), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				m := roomFixture(t, 25, 100, 40000, false)
+				m.readyThrough.Store(1000000)
+				rest := m.audio.frames
+				source := make(chan frame, 34)
+				for range 34 {
+					source <- <-rest
+				}
+				m.audio.frames = source
+				start := time.Now()
+				go func() {
+					time.Sleep(time.Duration(50+extra) * time.Millisecond)
+					for f := range rest {
+						source <- f
+					}
+					close(source)
+				}()
+				s := new(mixer)
+				var out bytes.Buffer
+				p := reserveWorker(t, m, s, &out)
+				sink := playbackSink{start: start, t: t}
+				p.native.calls.audio = func(f frame) int { sink.audio(f); return s.push(f) }
+				p.native.calls.video = func(f frame) int {
+					if extra == 250 && time.Since(start).Microseconds() != f.pts {
+						t.Errorf("picture %d admitted at %v", f.pts, time.Since(start))
+					}
+					return 1
+				}
+				p.playRawRoom(1_000_000_000, 0)
+				want := time.Duration(max(0, 50+extra-360)) * time.Millisecond
+				if sink.silent != want || s.peak != 36 || len(s.played) != 100 || time.Since(start) != time.Second+want {
+					t.Fatalf("gap=%v peak=%v duration=%v %s", sink.silent, s.peak, time.Since(start), &out)
+				}
+			})
+		})
+	}
+}
+
+func TestAudioContinuityRoomLatePause(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := roomFixture(t, 25, 100, 40000, false)
+		m.readyThrough.Store(1000000)
+		s := new(mixer)
+		var out bytes.Buffer
+		p := reserveWorker(t, m, s, &out)
+		start := time.Now()
+		var resumed time.Duration
+		p.native.calls.video = func(f frame) int {
+			if f.pts == 40000 {
+				time.Sleep(400 * time.Millisecond)
+			}
+			return 1
+		}
+		p.native.calls.audio = func(f frame) int {
+			if time.Since(start) >= 500*time.Millisecond && resumed == 0 {
+				resumed = time.Since(start)
+			}
+			return s.push(f)
+		}
+		go p.playRawRoom(1_000_000_000, 0)
+		time.Sleep(340 * time.Millisecond)
+		reserveCommand(p, command{ID: 13, Op: "pause"})
+		time.Sleep(160 * time.Millisecond)
+		reserveCommand(p, command{ID: 14, Op: "resume"})
+		<-p.roomPlayback.done
+		if resumed != 500*time.Millisecond || len(s.played) != 100 {
+			t.Fatalf("Continue sent first audio at %v %s", resumed, &out)
+		}
+	})
+}
+
+func TestAudioContinuityRoomClearDuringHandoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := roomFixture(t, 2, 40, 200000, false)
+		s := new(mixer)
+		var out bytes.Buffer
+		p := reserveWorker(t, m, s, &out)
+		start := time.Now()
+		p.native.calls.pcmState = func(clear bool) (pcmState, bool) {
+			state, ok := s.state(clear)
+			// A mixer tick has dequeued block zero. Its counter advances at 10 ms.
+			if time.Since(start) >= time.Millisecond && state.sent == 0 && state.queued > 0 {
+				state.queued--
+			}
+			return state, ok
+		}
+		go p.playRawRoom(1_000_000_000, 0)
+		time.Sleep(time.Millisecond)
+		reserveCommand(p, command{ID: 13, Op: "pause"})
+		time.Sleep(20 * time.Millisecond)
+		reserveCommand(p, command{ID: 14, Op: "resume"})
+		<-p.roomPlayback.done
+		if len(s.played) != 40 || !bytes.Contains(out.Bytes(), []byte("finished")) {
+			t.Fatalf("unconfirmed audio %v %s", s.played, &out)
+		}
+		for i, n := range s.played {
+			if n != int64(i*480) {
+				t.Fatalf("duplicate %d", n)
+			}
+		}
+	})
+}
+
+// A mixer running a fraction behind the Room clock should cost at most
+// another mixer observation, never a full 50 ms refill or a skipped frame.
+func TestAudioContinuityRoomMixerPhase(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := roomFixture(t, 25, 100, 40000, false)
+		m.readyThrough.Store(1000000)
+		s := new(mixer)
+		var out bytes.Buffer
+		p := reserveWorker(t, m, s, &out)
+		p.native.calls.audio = func(f frame) int {
+			code := s.push(f)
+			if f.aux == 0 {
+				s.last = s.last.Add(12 * time.Millisecond)
+			}
+			return code
+		}
+		var count int
+		start := time.Now()
+		var worst time.Duration
+		p.native.calls.video = func(f frame) int {
+			count++
+			worst = max(worst, time.Since(start)-time.Duration(f.pts)*time.Microsecond)
+			return 1
+		}
+		p.playRawRoom(1_000_000_000, 0)
+		if count != 25 || worst > 20*time.Millisecond || len(s.played) != 100 {
+			t.Fatalf("pictures=%d worst=%v %s", count, worst, &out)
 		}
 	})
 }

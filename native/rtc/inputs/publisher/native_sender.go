@@ -20,19 +20,21 @@ type sdkCalls struct {
 
 // Mutable fields are protected by the exact peer's permit mutex.
 type nativePublisher struct {
-	calls                                  sdkCalls
-	owner                                  *preparedNativeConnection
-	opening                                command
-	openingGapUS                           int64
-	videoAccepted, audioAccepted           bool
-	inFlight, stopping, ambiguous, settled bool
-	disconnectStarted, disconnectOK        bool
-	openingUnqualified                     bool
-	rawPCM                                 bool
+	calls                                                   sdkCalls
+	owner                                                   *preparedNativeConnection
+	opening                                                 command
+	openingGapUS                                            int64
+	videoAccepted, audioAccepted                            bool
+	inFlight, pictureInFlight, stopping, ambiguous, settled bool
+	disconnectStarted, disconnectOK                         bool
+	openingUnqualified                                      bool
+	rawPCM                                                  bool
 	// Raw EOF remains visible on exact retirement, even if diagnostics were
 	// dropped. Residual bytes are retained by this generation until close.
 	rawEOF *nativeRawEOF
 }
+
+func (n *nativePublisher) sending() bool { return n.inFlight || n.pictureInFlight }
 
 func validNativeFrame(f frame) bool {
 	switch f.kind {
@@ -97,7 +99,7 @@ func (p *peer) canStartNative(f frame) bool {
 // The caller holds the peer lock and, when present, the owner lock.
 func (p *peer) nativeAdmissionFailure(owner *preparedNativeConnection, f frame, now uint64) string {
 	n := p.native
-	if n.stopping || p.retired {
+	if n.stopping || p.retired || p.roomPlayback != nil && p.roomPlayback.terminal {
 		return "connection-not-ready"
 	}
 	if !n.settled && now >= p.cutoff {
@@ -117,7 +119,7 @@ func (p *peer) nativeAdmissionFailure(owner *preparedNativeConnection, f frame, 
 // failed owner through the normal authority path before advancing the source.
 func (p *peer) dropExpiredNative(f frame, now uint64) paceResult {
 	n := p.native
-	if n.opening.ID == 0 || n.inFlight {
+	if n.opening.ID == 0 || n.sending() {
 		return paceStopped
 	}
 	if !validNativeFrame(f) {
@@ -145,7 +147,15 @@ func (p *peer) dropExpiredNative(f frame, now uint64) paceResult {
 func (p *peer) submitNative(f frame, due uint64, admitted *uint64) (uint64, paceResult) {
 	now := *admitted
 	n := p.native
-	if n.opening.ID == 0 || n.inFlight || n.stopping || p.retired {
+	flight := &n.inFlight
+	var slot *sendSlot
+	if n.owner != nil {
+		slot = &n.owner.sendSlot
+		if f.kind == 'V' && p.roomPlayback != nil && n.calls.pcmState != nil {
+			slot, flight = &n.owner.pictureSlot, &n.pictureInFlight
+		}
+	}
+	if n.opening.ID == 0 || *flight || n.stopping || p.retired {
 		return 0, paceStopped
 	}
 	if !validNativeFrame(f) || (!n.videoAccepted && !p.canStartNative(f)) {
@@ -154,7 +164,7 @@ func (p *peer) submitNative(f frame, due uint64, admitted *uint64) (uint64, pace
 	}
 	owner := n.owner
 	if owner != nil {
-		if !owner.reserveSend() {
+		if !owner.reserveSend(slot) {
 			p.stopNative("connection-not-ready")
 			return 0, paceStopped
 		}
@@ -163,15 +173,15 @@ func (p *peer) submitNative(f frame, due uint64, admitted *uint64) (uint64, pace
 		// The reservation may have waited across the Room cutoff. Release
 		// the owner lock before stopping the publication.
 		if trusted && p.roomPlayback.overdue(now) {
-			owner.finishSendLocked()
+			owner.finishSendLocked(slot)
 			owner.mu.Unlock()
 			p.stallExpired(now)
 			return 0, paceStopped
 		}
 		// Sampling released the peer lock. A control queued during that
 		// window wins over a reservation that has not entered the SDK.
-		if r := p.roomPlayback; r != nil && len(r.commands) > 0 && !p.retired && !n.stopping && owner.stopErr == nil {
-			owner.finishSendLocked()
+		if r := p.roomPlayback; r != nil && r.pendingControls > 0 && !p.retired && !n.stopping && owner.stopErr == nil {
+			owner.finishSendLocked(slot)
 			owner.mu.Unlock()
 			return now, paceInterrupted
 		}
@@ -179,8 +189,9 @@ func (p *peer) submitNative(f frame, due uint64, admitted *uint64) (uint64, pace
 		if trusted && now >= due && (f.paceEnd != 0 || !f.paceLate(due, now)) {
 			reason = p.nativeAdmissionFailure(owner, f, now)
 		}
-		late := reason == "" && f.paceLate(due, now)
-		entered := reason == "" && !late && owner.enterSendLocked()
+		expired := f.kind == 'V' && p.roomPlayback != nil && p.roomPlayback.pictureExpired
+		late := reason == "" && (expired || f.paceLate(due, now))
+		entered := reason == "" && !late && owner.enterSendLocked(slot)
 		if entered {
 			p.continuation.enter(f)
 			if p.neutral != nil {
@@ -195,7 +206,7 @@ func (p *peer) submitNative(f frame, due uint64, admitted *uint64) (uint64, pace
 			}
 		}
 		if !entered {
-			owner.finishSendLocked()
+			owner.finishSendLocked(slot)
 		}
 		owner.mu.Unlock()
 		if !entered {
@@ -213,7 +224,7 @@ func (p *peer) submitNative(f frame, due uint64, admitted *uint64) (uint64, pace
 		return 0, paceStopped
 	}
 	*admitted = now
-	n.inFlight = true
+	*flight = true
 	push := n.calls.video
 	if f.kind == 'A' {
 		push = n.calls.audio
@@ -235,7 +246,7 @@ func (p *peer) submitNative(f frame, due uint64, admitted *uint64) (uint64, pace
 	}
 	provenGuard := (guard == sdkConnectionGuard && code == -2000) || (guard == sdkNullArgumentGuard && code == -1)
 	refused := returned && (provenGuard || f.kind == 'V' && code == 0 || f.kind == 'A' && code < 0)
-	p.continuation.outcome(code, accepted, returned, refused)
+	p.continuation.outcome(f.kind, code, accepted, returned, refused)
 	if accepted {
 		p.spent = true
 		if f.kind == 'V' {
@@ -254,14 +265,14 @@ func (p *peer) submitNative(f frame, due uint64, admitted *uint64) (uint64, pace
 	switch {
 	case accepted && owner != nil:
 		completed, trusted = p.admissionSample(owner)
-		connectionLost = owner.finishSendLocked()
+		connectionLost = owner.finishSendLocked(slot)
 		owner.mu.Unlock()
 	case accepted:
 		completed, trusted = p.now()
 	case owner != nil:
-		owner.finishSend()
+		owner.finishSend(slot)
 	}
-	n.inFlight = false
+	*flight = false
 	if trusted && p.stallExpired(completed) {
 		return 0, paceStopped
 	}
@@ -328,7 +339,7 @@ func (p *peer) stopNative(reason string) {
 	if n.owner != nil {
 		n.owner.requestStop(errNativeClosing)
 	}
-	if n.inFlight {
+	if n.sending() {
 		return
 	}
 	if !n.settled {
@@ -369,8 +380,8 @@ func (p *peer) retireNative(cmd command) {
 			closed = false
 		}
 	}
-	if n.inFlight || !closed || n.ambiguous || n.openingUnqualified {
-		p.reply(cmd, "unknown", message{"sent": "unknown", "spent": p.spent || n.inFlight,
+	if n.sending() || !closed || n.ambiguous || n.openingUnqualified {
+		p.reply(cmd, "unknown", message{"sent": "unknown", "spent": p.spent || n.sending(),
 			"videoAccepted": n.videoAccepted, "audioAccepted": n.audioAccepted})
 		return
 	}
