@@ -94,13 +94,22 @@ test('both Room links report only the current processing measurement across retr
   await snapshot('preparing', 42);
   calls[0].update({ status: 'downloading' });
   await snapshot('downloading', undefined);
+  const url = '/api/rooms/' + room.id;
+  const initial = await (await post(app, url + '/open', host, {
+    tabId: randomUUID(), pageId: randomUUID(), generation: 1,
+  })).json();
+  const move = { attempt: initial.attempt, turn: initial.popcorn.turn, lane: 0 };
+  assert.equal((await post(app, url + '/popcorn', host, { ...move, binding: initial.binding })).status, 200);
   calls[0].gate.resolve();
   await app.status(host, room.id, 'failed');
-  const url = '/api/rooms/' + room.id;
-  const opened = await post(app, url + '/open', host, { tabId: randomUUID(), pageId: randomUUID(), generation: 1 });
-  const { binding } = await opened.json();
+  const { binding } = initial;
+  assert.equal((await post(app, url + '/popcorn', host, { ...move, binding })).status, 409);
   await post(app, url + '/retry', host, { binding, attempt: 1 });
   await app.status(host, room.id, 'downloading');
+  const retried = await (await post(app, url + '/presence', host, { binding })).json();
+  assert.equal(retried.popcorn.phase, 'idle');
+  assert.notEqual(retried.popcorn.turn, move.turn);
+  assert.equal((await post(app, url + '/popcorn', host, { ...move, binding })).status, 409);
   calls[0].update({ status: 'downloading', readDownload: () => download });
   await snapshot('downloading', undefined);
   calls[1].update({ status: 'preparing' });
@@ -447,11 +456,117 @@ for (const remaining of [0, 1]) {
   });
 }
 
+function popcornMove(r, role, lane, board = r.current[role].popcorn, binding = r.current[role].binding) {
+  return post(r.app, r.url + '/popcorn', r[role], { binding, turn: board.turn, attempt: r.room.attempt, lane });
+}
+
+test('both seats start one popcorn round without confirming playback or changing the Room', async t => {
+  const r = await setupOpening(t);
+  const { host, guest } = r.current;
+  assert.equal(host.popcorn?.phase, 'idle');
+  assert.equal(host.popcorn.turn, guest.popcorn.turn);
+  const responses = await Promise.all([popcornMove(r, 'host', 0), popcornMove(r, 'guest', 1)]);
+  assert.deepEqual(responses.map(response => response.status), [200, 200]);
+  r.advance(900);
+  const seen = await r.observe('guest');
+  assert.equal(seen.popcorn.phase, 'playing');
+  assert.equal(seen.popcorn.elapsed, 900);
+  assert.deepEqual(seen.popcorn.lanes, [0, 1]);
+  assert.deepEqual(seen.playback.seats, { host: 'idle', guest: 'idle' });
+  assert.equal(r.rtcMedia.publications.length, 0);
+  await r.importSource();
+  assert.equal((await r.observe('host')).popcorn, undefined);
+  assert.equal((await popcornMove(r, 'guest', 0)).status, 409);
+});
+
+test('popcorn settles each wave once, floors the score and starts a clean replay only on fresh input', async t => {
+  const r = await setupOpening(t);
+  const play = async (role, lane, board) => {
+    const response = await popcornMove(r, role, lane, board);
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  assert.equal((await r.command('host', 'confirm')).status, 200);
+  let board = await play('host', 0);
+  async function catchWave(host, guest) {
+    const wave = board.waves[0];
+    for (const [index, catchIt] of [host, guest].entries()) {
+      if (catchIt === undefined) continue;
+      const { lane } = wave.items[index];
+      await play(index === 0 ? 'host' : 'guest', catchIt ? lane : 1 - lane);
+    }
+    r.advance(wave.at - board.elapsed);
+    board = (await r.observe('host')).popcorn;
+    assert.equal((await r.observe('guest')).popcorn.points, board.points);
+  }
+  assert.equal(board.waves[0].items[0].kind, 'corn');
+  await catchWave(true);
+  assert.equal(board.points, 1, 'idle guest does not catch');
+  assert.equal(board.waves[0].items[0].kind, 'burn');
+  await catchWave(true);
+  assert.equal(board.points, 0);
+  assert.equal(board.waves[0].items[0].kind, 'gold');
+  await catchWave(true);
+  assert.equal(board.points, 1, 'one gold star');
+  assert.equal(board.pairs, 0);
+  await catchWave(false, true);
+  assert.equal(board.points, 0, 'late guest catches a burnt kernel');
+  while (board.waves[0].items[0].kind !== 'gold') await catchWave(false, false);
+  await catchWave(true, true);
+  assert.equal(board.points, 5);
+  assert.equal(board.pairs, 1);
+  while (board.waves.length) await catchWave(false, false);
+  r.advance(29999 - board.elapsed);
+  assert.equal((await r.observe('guest')).popcorn.phase, 'playing');
+  r.advance(1);
+  const outcome = await r.observe('host');
+  assert.deepEqual(outcome.playback.seats, { host: 'confirmed', guest: 'idle' });
+  const finished = outcome.popcorn;
+  assert.equal(finished.phase, 'finished');
+  assert.equal(finished.points, 5);
+  assert.equal(finished.pairs, 1);
+  assert.equal((await popcornMove(r, 'guest', 1)).status, 409, 'last round cannot start another');
+  const replay = await play('host', 1, finished);
+  assert.deepEqual(replay.lanes, [1, null]);
+  // The guest missed the results screen while the host started a new round.
+  const late = await r.observe('guest');
+  assert.deepEqual(late.popcorn.previous, { points: 5, pairs: 1 });
+  assert.deepEqual(late.playback.seats, { host: 'confirmed', guest: 'idle' });
+  assert.equal(replay.points, 0);
+  assert.equal(replay.pairs, 0);
+  assert.equal(replay.elapsed, 0);
+  await r.importSource();
+});
+
+test('only the current seat can play or sync popcorn, without extending the seat lease', async t => {
+  const r = await setupOpening(t);
+  const first = r.current.host;
+  assert.equal((await popcornMove(r, 'host', 2)).status, 400);
+  assert.equal((await popcornMove(r, 'host', 0, first.popcorn, r.current.guest.binding)).status, 409);
+  const started = await (await popcornMove(r, 'host', 1)).json();
+  const replacement = await r.open('host');
+  assert.equal(replacement.popcorn.turn, started.turn);
+  assert.deepEqual(replacement.popcorn.lanes, [1, null]);
+  assert.equal((await popcornMove(r, 'host', 0, first.popcorn, first.binding)).status, 409);
+  const [, other] = await r.app.create();
+  assert.equal((await post(r.app, '/api/rooms/' + other.id + '/popcorn', r.host, {
+    binding: replacement.binding, turn: started.turn, lane: 0, attempt: 1,
+  })).status, 401);
+  r.advance(7500);
+  const sync = await popcornMove(r, 'host', undefined);
+  assert.equal(sync.status, 200);
+  assert.deepEqual((await sync.json()).lanes, [1, null]);
+  r.advance(500);
+  assert.equal((await popcornMove(r, 'host', 0)).status, 409);
+  await r.importSource();
+});
+
 for (const first of ['host', 'guest']) {
   test('RTC opening records ' + first + ' intent during import and waits for both current receivers', async t => {
     const r = await setupOpening(t);
     const other = first === 'host' ? 'guest' : 'host';
     assert.equal((await r.command(first, 'confirm')).status, 200);
+    assert.equal((await popcornMove(r, other, 1)).status, 200);
     assert.deepEqual((await r.observe(other)).playback.seats, { [first]: 'confirmed', [other]: 'idle' });
     assert.equal((await r.command(other, 'confirm')).status, 200);
     assert.equal(r.rtcMedia.publications.length, 0);

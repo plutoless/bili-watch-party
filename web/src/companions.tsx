@@ -1,4 +1,3 @@
-import { useState } from 'react';
 import together from './art/together.webp';
 import error from './art/error.webp';
 import host from './art/host.webp';
@@ -17,8 +16,7 @@ export function Avatar({ seat }: { seat: 'host' | 'guest' }) {
   return <span className={'face ' + seat}><img src={art[seat]} alt="" /></span>;
 }
 
-export function Companions({ scene, playful = false }: { scene: Scene; playful?: boolean }) {
-  const [toss, setToss] = useState(0);
+export function Companions({ scene }: { scene: Scene }) {
   const solo = scene === 'host' || scene === 'guest';
   return <div className={'companions ' + scene}>
     <div className={solo ? 'slot' : 'cast'} aria-hidden="true">
@@ -29,7 +27,5 @@ export function Companions({ scene, playful = false }: { scene: Scene; playful?:
         <path d="M71 8v12m-6-6h12M14 49v10m-5-5h10" stroke="#ffebc8" strokeWidth="4" />
       </svg>}
     </div>
-    {playful && <button className="snack" onClick={() => setToss(n => n + 1)}>接一颗爆米花</button>}
-    {playful && toss > 0 && <span className="snack-count" role="status">已接住 {toss} 颗</span>}
   </div>;
 }

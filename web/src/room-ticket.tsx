@@ -90,7 +90,7 @@ export function RoomLinks({ view, inviting, children }: { view: Active; inviting
   return <>
     <div className="room-links">
       <button className={inviting ? 'primary' : undefined}
-        onClick={() => setPass('viewing')}>邀请搭档</button>
+        onClick={() => setPass('viewing')}>{view.popcorn && view.presence?.guest ? '观看链接' : '邀请搭档'}</button>
       {children}
       <button onClick={() => setPass('management')}><Lock />保存管理链接</button>
     </div>

@@ -11,12 +11,13 @@ import { configuredAgoraRtc, mediaProcessEnv } from './agora-rtc.js';
 import { createRoomOpening, playbackActions } from './room-opening.js';
 import { createRtcMedia } from './rtc-media.js';
 import { loadPackagedRtcRuntime } from './rtc-runtime.js';
+import { createPopcorn } from './popcorn.js';
 import { rtcConnect } from './rtc-web.js';
 
 const uuid = '[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}';
 const uuidPattern = new RegExp('^' + uuid + '$');
 const isUuid = value => typeof value === 'string' && uuidPattern.test(value);
-const roomRoute = new RegExp('^/api/rooms/(' + uuid + ')(?:/(retry|playback|open|presence))?$');
+const roomRoute = new RegExp('^/api/rooms/(' + uuid + ')(?:/(retry|playback|open|presence|popcorn))?$');
 const pageRoute = new RegExp('^/rooms/' + uuid + '$');
 class HttpError extends Error {
   constructor(status, message) {
@@ -86,20 +87,25 @@ export async function startServer({
   const { presence } = rooms;
   const openings = new Map();
   const playbackNow = now === Date.now ? () => performance.now() : now;
+  const popcorn = createPopcorn(playbackNow);
   let origin = publicOrigin;
 
   async function pairedRoom(req, res, id, action) {
     const access = rooms.access(id, /^Bearer ([\w-]{43})$/.exec(req.headers.authorization)?.[1]);
     if (!access) throw new HttpError(401, '请使用此房间的管理链接或观看链接。');
     const { role } = access;
-    if (action && !['open', 'presence', 'retry'].includes(action) && !(action === 'playback' && rtcMedia)) {
+    if (action && !['open', 'presence', 'retry', 'popcorn'].includes(action) && !(action === 'playback' && rtcMedia)) {
       throw new HttpError(404, '此房间不支持该操作。');
     }
     const body = action ? await readJson(req) : null;
-    const view = (binding, includeReceiver = true) => ({
-      ...rooms.getPaired(id), ...access, presence: presence.view(id),
-      ...(openings.has(id) && { playback: openings.get(id).observe(role, binding, includeReceiver) }),
-    });
+    const view = (binding, includeReceiver = true) => {
+      const current = rooms.getPaired(id);
+      return {
+        ...current, ...access, presence: presence.view(id),
+        ...(binding && presence.current(id, role, binding) && { popcorn: popcorn(current) }),
+        ...(openings.has(id) && { playback: openings.get(id).observe(role, binding, includeReceiver) }),
+      };
+    };
     const room = rooms.getPaired(id);
     if (!room) throw new HttpError(404, '找不到房间。');
     if (!action) {
@@ -144,6 +150,12 @@ export async function startServer({
 
     if (action === 'retry' && role !== 'host') throw new HttpError(403, '只有房主可以重试导入。');
     if (!isUuid(body?.binding)) throw new HttpError(400, '房间席位标识无效。');
+    if (action === 'popcorn') {
+      if (!presence.current(id, role, body.binding)) return send(res, 409);
+      if (body.lane !== undefined && body.lane !== 0 && body.lane !== 1) throw new HttpError(400, '请选择左边或右边。');
+      const result = popcorn(room, role, body);
+      return result ? send(res, 200, result) : send(res, 409);
+    }
     if (action === 'retry' && (!Number.isSafeInteger(body.attempt) || body.attempt < 1)) {
       throw new HttpError(400, '缺少导入次数。请刷新房间后重试。');
     }
