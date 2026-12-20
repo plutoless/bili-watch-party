@@ -5,6 +5,7 @@ import { FilmTitle } from './film-title';
 import { ExitRoom, RoomPlayer } from './room-player';
 import './room-presentation.css';
 import { Avatar, Companions, type Scene } from './companions';
+import { Popcorn, type PopcornPort } from './popcorn';
 import { RoomLinks, Ticket } from './room-ticket';
 
 type Control = 'enabled' | 'disabled';
@@ -24,6 +25,7 @@ type Download = {
   bytesPerSecond?: number;
 };
 type RoomCopy = {
+  popcorn?: PopcornPort;
   download?: Download;
   title: string;
   viewingLink?: string;
@@ -146,8 +148,10 @@ export function RoomPresentation({ view, videoRef, onAction, receiverFeedback }:
       {!cinema && <div className="intro"><h1>{heading}</h1></div>}
       <RoomPlayer view={active} videoRef={videoRef} onAction={onAction} feedback={receiverFeedback} />
       {!cinema && <div className="scene">
-        {scene && <Companions scene={scene}
-          playful={view.phase === 'opening' && view.mood === 'awake' && !actions?.allow && !view.dim} />}
+        {active?.popcorn
+          ? <Popcorn key={active.popcorn.attempt} port={active.popcorn} role={active.role}
+              peer={!!active.presence?.[host ? 'guest' : 'host']} />
+          : scene && <Companions scene={scene} />}
         {view.phase === 'opening' && <Seats view={view} />}
       </div>}
       <div className="panel">

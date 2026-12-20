@@ -70,6 +70,7 @@ test('the split HTTPS frontend shares and transfers Room roles in independent de
     const ticket = host.getByRole('dialog', { name: '一起看这部？' });
     const title = ticket.getByRole('button', { name: /查看完整片名/ });
     await title.click();
+    await host.keyboard.press('ArrowLeft');
     await host.keyboard.press('Escape');
     await host.getByRole('dialog', { name: '完整片名' }).waitFor({ state: 'hidden' });
     assert.equal(await title.evaluate(element => element === document.activeElement, undefined, { timeout: 2000 }), true);
@@ -88,6 +89,22 @@ test('the split HTTPS frontend shares and transfers Room roles in independent de
       kind: 'movie', receivedBytes: 84840000, totalBytes: 202000000, bytesPerSecond: 2350000,
     }) });
     await bothSee('42%');
+    const game = page => page.getByRole('region', { name: '双猫接爆米花' });
+    assert.equal(await game(host).count(), 1);
+    await bothSee('点左或右，接爆米花');
+    await host.getByRole('button', { name: '观看链接', exact: true }).waitFor();
+    await guest.getByRole('button', { name: '向右接' }).click();
+    await game(host).getByText('搭档正在玩，点左或右加入').waitFor();
+    await host.keyboard.press('ArrowLeft');
+    await game(guest).getByText('两人一起接').waitFor();
+    await game(host).getByRole('button', { name: '收起' }).click();
+    assert.equal(await game(guest).isVisible(), true);
+    await host.getByRole('button', { name: '展开接爆米花' }).click();
+    await game(host).getByText('两人一起接').waitFor();
+    assert.ok(host.url() === manager && guest.url() === viewer);
+    for (const page of [host, guest]) {
+      assert.equal(await page.getByText('待确认', { exact: true }).count(), 2);
+    }
     await bothSee('2.35 MB/s');
     await bothSee('84.8 MB / 202 MB');
     for (const page of [host, guest]) {
@@ -108,6 +125,7 @@ test('the split HTTPS frontend shares and transfers Room roles in independent de
     await bothSee('正在处理视频 · 42%');
     finish.resolve();
     await bothSee('视频已就绪');
+    for (const page of [host, guest]) assert.equal(await game(page).count(), 0);
     await bothSee('1280 × 720');
     for (const [owner, link, role] of [[host, manager, '房主'], [guest, viewer, '搭档']]) {
       const second = await owner.context().newPage();

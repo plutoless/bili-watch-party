@@ -27,7 +27,7 @@ const statusLabels = {
   superseded: '此席位已在另一个页面打开。',
 };
 
-async function requestHeaders(path, body, headers) {
+async function requestHeaders(path, body, headers, signal) {
   try {
     const deadline = AbortSignal.timeout(12_000);
     return await fetch(apiOrigin + path, {
@@ -38,7 +38,7 @@ async function requestHeaders(path, body, headers) {
       ...(body !== undefined && {
         method: 'POST', body: JSON.stringify(body),
       }),
-      signal: deadline,
+      signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
     });
   } catch {
     throw new Error('暂时无法连接服务，请检查网络后重试。');
@@ -156,6 +156,11 @@ function startRoom(roomPresentation) {
   const headers = { Authorization: 'Bearer ' + (location.hash?.slice(1) ?? ''), 'Content-Type': 'application/json' };
   const claim = { tabId: crypto.randomUUID(), pageId: crypto.randomUUID(), generation: 1 };
   const request = async (path, body) => readResponse(await requestHeaders(path, body, headers));
+
+  // A game request must never hold up a Room poll or a playback action.
+  async function playPopcorn(input, signal) {
+    return readResponse(await requestHeaders(roomPath + '/popcorn', { binding, ...input }, headers, signal));
+  }
 
   function pairedTerminal(state, room, seatRole) {
     rtcState = visibilityReport = clickedPermission = undefined;
@@ -461,6 +466,10 @@ function startRoom(roomPresentation) {
       phase: viewing ? 'viewing' : parkingPhase ?? 'opening',
       role: room.role, viewingLink: room.viewingLink, title: room.title || room.bvid + ' · P' + room.part,
       ...(!viewing && openingScene(room, actions, rtcSelection?.lost)),
+      popcorn: room.popcorn && (!state || state.phase === 'waiting') && !roomViewError && !room.error &&
+        !state?.error && !state?.unsupportedSource && !['cleanup', 'unavailable'].includes(state?.failure) &&
+        !state?.permissionSeats?.length && !state?.permissionPublication && !actions.allow && !rtcSelection?.lost
+        ? { board: room.popcorn, attempt: room.attempt, play: playPopcorn } : undefined,
       presence: room.presence, part: room.part, coverUrl: room.coverUrl,
       hiddenSeats: state?.hiddenSeats, permissionSeats: state?.permissionSeats,
       download: status === 'downloading' ? room.download : undefined,

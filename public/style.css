@@ -57,13 +57,11 @@ button:disabled, button[aria-disabled=true] { opacity: .6; cursor: default; }
 .primary, .outline, .danger { display: flex; align-items: center; justify-content: center; text-decoration: none; width: 100%; min-height: 52px; padding: 9px 16px; font-size: 17px; font-weight: 650; border: 2px solid var(--edge); border-radius: 32px; }
 .primary, .danger { box-shadow: 0 3px var(--edge); }
 .primary:active, .source-row button:active { transform: translateY(2px); }
-.secondary, .back, .snack { min-height: 44px; color: var(--action); font-weight: 650; }
+.secondary, .back { min-height: 44px; color: var(--action); font-weight: 650; }
 .back { display: inline-grid; place-items: center; font-size: 14px; }
 .scene, .composition > .companions, .pass-art { grid-area: 1/2/3; justify-self: center; min-width: 0; width: min(100%,90svh); }
 .companions { position: relative; text-align: center; }
 .cast img { display: block; aspect-ratio: 4/3; width: 100%; object-fit: contain; }
-.snack, .snack-count { font-size: 13px; }
-.snack-count { margin-left: 8px; }
 @media (max-width:1050px) {
   .composition { padding-inline: 0; }
   .source-row { padding-left: 12px; gap: 5px; }
