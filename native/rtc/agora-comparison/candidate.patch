@@ -1,0 +1,5 @@
+--- a/raw_room_playback.go
++++ b/raw_room_playback.go
+@@ -187 +187 @@
+-				drained, interrupted = p.playBuffered(&cursor, &at, origin, &lastDue)
++				drained, interrupted = p.playIndependent(&cursor, sourceEpoch{origin, at})
