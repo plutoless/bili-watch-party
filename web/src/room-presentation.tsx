@@ -1,10 +1,10 @@
 import { type ReactNode, type Ref } from 'react';
 import { Button } from './components/ui/button';
 import { WatchHeader } from './watch-header';
-import { formatRoomTime as clockTime } from '../../public/app.js';
+import { FilmTitle } from './film-title';
 import { ExitRoom, RoomPlayer } from './room-player';
 import './room-presentation.css';
-import { Companions, type Mood } from './companions';
+import { Avatar, Companions, type Scene } from './companions';
 import { RoomLinks, Ticket } from './room-ticket';
 
 type Control = 'enabled' | 'disabled';
@@ -24,7 +24,7 @@ type RoomCopy = {
   coverUrl?: string;
   part?: number;
   heading?: string;
-  mood?: Mood;
+  mood?: 'awake' | 'sleep' | 'puzzled';
   dim?: boolean;
   presence?: Record<Role, boolean>;
   hiddenSeats?: Role[];
@@ -65,13 +65,27 @@ const terminalTitles: Record<TerminalStatus, string> = {
 };
 
 type Active = Extract<RoomView, { actions: object }>;
+function roomScene(view: RoomView): Scene | undefined {
+  if (view.phase === 'loading' || view.phase === 'viewing') return;
+  if (view.phase === 'terminal') return ['finished', 'ended', 'ending'].includes(view.status) ? 'bye' : 'error';
+  if (view.mood === 'puzzled' || view.interrupted && view.phase === 'parked') return 'error';
+  if (view.phase === 'parked' || view.phase === 'parking') return 'rest';
+  if (view.presence?.host && view.presence.guest) return 'ready';
+  if (view.presence?.host) return 'host';
+  if (view.presence?.guest) return 'guest';
+}
+
 function Seats({ view }: { view: Active }) {
   return <dl className="seats" aria-label="两人准备状态">
     {(['host', 'guest'] as const).map(seat => {
       const state = view.seats?.[seat];
-      const label = view.hiddenSeats?.includes(seat) ? '在后台' : view.permissionSeats?.includes(seat) ? '待授权'
-        : !view.presence?.[seat] ? '待入座' : state === 'ready' ? '播放器就绪' : state === 'confirmed' ? '已准备' : '待确认';
-      return <div key={seat}><dt><i className={'face ' + seat} />{seat === 'host' ? '房主' : '搭档'}</dt><dd>{label}</dd></div>;
+      const unavailable = !view.presence?.[seat] ? '待入座' : view.hiddenSeats?.includes(seat) ? '在后台'
+        : view.permissionSeats?.includes(seat) ? '待授权' : undefined;
+      const prepared = !unavailable && (state === 'ready' || state === 'confirmed');
+      const label = unavailable ?? (state === 'ready' ? '播放器就绪' : state === 'confirmed' ? '已准备' : '待确认');
+      return <div key={seat}><dt><Avatar seat={seat} />{seat === 'host' ? '房主' : '搭档'}</dt>
+        <dd className={prepared ? 'prepared' : undefined}>{prepared && <span aria-hidden="true">✓ </span>}{label}</dd>
+      </div>;
     })}
   </dl>;
 }
@@ -92,32 +106,37 @@ export function RoomPresentation({ view, videoRef, onAction, receiverFeedback }:
       disabled={availability === 'disabled'} onClick={() => onAction(id)}>{text}</Button>;
   }
   const cinema = view.phase === 'viewing';
-  const complete = terminal?.status === 'finished';
-  const mood = active?.mood ?? (terminal?.status === 'ended' ? 'sleep' : terminal && !complete ? 'puzzled' : 'awake');
+  const scene = roomScene(view);
+  const inviting = scene === 'host' && host && Boolean(active?.viewingLink) && !active?.dim && !actions?.allow;
+  const confirm = action('confirm', active?.openingLabel ?? (host ? '开始一起看' : '加入观看'), actions?.confirm, inviting);
   const heading = active?.heading ?? (terminal ? terminalTitles[terminal.status] : '找座位中…');
-  const theme = cinema || active?.dim ? ' dark' : mood === 'puzzled' && active ? ' peach' : '';
-  return <section className={'room-presentation lobby' + theme + (cinema ? ' cinema' : '')} aria-label="碰头放映厅">
+  const theme = cinema || active?.dim ? ' dark' : scene === 'error' ? ' peach' : scene === 'guest' ? ' lilac' : '';
+  return <section className={'room-presentation lobby' + theme + (cinema ? ' cinema' : '')} aria-label="双人放映厅">
     <WatchHeader href="/">
-      <span id="room-role">{role && <i className={'face ' + role} />}{host ? '房主' : role ? '搭档' : terminal ? '访客' : ''}</span>
+      <span id="room-role">{role && <Avatar seat={role} />}{host ? '房主' : role ? '搭档' : terminal ? '访客' : ''}</span>
     </WatchHeader>
     <div className="composition">
       {!cinema && <div className="intro"><h1>{heading}</h1></div>}
       <RoomPlayer view={active} videoRef={videoRef} onAction={onAction} feedback={receiverFeedback} />
-      <div className="scene">
-        <Companions presence={active?.presence} mood={mood} complete={complete}
-          playful={view.phase === 'opening' && mood === 'awake' && !actions?.allow && !active?.dim} />
+      {!cinema && <div className="scene">
+        {scene && <Companions scene={scene}
+          playful={view.phase === 'opening' && view.mood === 'awake' && !actions?.allow && !view.dim} />}
         {view.phase === 'opening' && <Seats view={view} />}
-      </div>
+      </div>}
       <div className="panel">
         {active ? <>
-          {cinema ? <div className="film-detail"><h1 id="title">{active.title}</h1>
-            <p>{[active.part && 'P' + active.part, active.detail, active.sourceQuality].filter(Boolean).join(' · ')}</p></div> :
-            <Ticket view={active} />}
-          <b id="status" role="status" data-status={active.status}>{active.label}</b>
+          {cinema ? <div className="film-detail">
+            <div><FilmTitle id="title" title={active.title} heading />
+              <p>{[active.part && 'P' + active.part, active.detail, active.sourceQuality].filter(Boolean).join(' · ')}</p>
+            </div>
+            <Companions scene="audience" />
+            <ExitRoom view={active} onAction={onAction} />
+          </div> : <Ticket view={active} />}
+          <b id="status" role="status" className={scene === 'rest' && active.status === 'parked' ? 'sr-only' : undefined} data-status={active.status}>{active.label}</b>
           {view.phase === 'opening' && ['queued','downloading','preparing','publishing'].includes(view.status) &&
             <progress className="import-progress" aria-label="视频准备进度" max={100} value={active.processingPercent} />}
-          {active.savedPosition !== undefined && <div className="bookmark">{active.interrupted ? (active.savedPosition === 0 ? '从片头开始' : '续播起点') : '上次看到'} <b>{clockTime(active.savedPosition)}</b>
-            {active.resumeUntil !== undefined && <time dateTime={new Date(active.resumeUntil).toISOString()}>{cutoffFormat.format(active.resumeUntil)} 前可续播</time>}</div>}
+          {active.resumeUntil !== undefined && !cinema &&
+            <time dateTime={new Date(active.resumeUntil).toISOString()}>{cutoffFormat.format(active.resumeUntil)} 前可续播</time>}
           <p id="presence-status" role="status">{receiverFeedback ?? active.feedback}</p>
         </> : <>
           <p id="title" className="kicker">{terminal?.title ?? '观影房间'}</p>
@@ -129,20 +148,20 @@ export function RoomPresentation({ view, videoRef, onAction, receiverFeedback }:
           {active && <>
             {action('allow', '允许播放', actions?.allow)}
             {action('renewAudience', '重试本端播放授权', actions?.renewAudience)}
-            {action('confirm', active.openingLabel ?? (host ? '开始一起看' : '加入观看'), actions?.confirm)}
+            {!inviting && confirm}
             {host && <>
-              {action('resume', active.openingLabel ?? '继续播放', actions?.resume)}
+              {action('resume', active.openingLabel ?? '发起续播', actions?.resume)}
               {action('repair', active.repairLabel ?? '处理后再试', actions?.repair)}
               {action('repair-480p', '转为 480p 后重试', actions?.['repair-480p'])}
               {actions?.['end-interruption'] && <ExitRoom view={active} onAction={onAction} />}
               {action('retry', '重试导入', actions?.retry)}
               {action('renew', '重试播放授权', actions?.renew)}
               {action('cancel', '取消开播', actions?.cancel, true)}
-              <RoomLinks view={active} />
+              <RoomLinks view={active} inviting={inviting}>{inviting && confirm}</RoomLinks>
             </>}
           </>}
           {terminal?.status === 'occupied' && action('takeover', '在这台设备继续', 'enabled')}
-          {!cinema && (host || terminal) && <a className="back" href="/">返回首页</a>}
+          {terminal && <a className={scene === 'bye' ? 'primary' : 'back'} href="/">返回首页</a>}
         </footer>
       </div>
     </div>

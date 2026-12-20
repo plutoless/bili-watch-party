@@ -230,14 +230,14 @@ export async function startServer({
     }
 
     const asset = path === '/' || path === '/pair' || pageRoute.test(path) ? '/index.html' : path;
-    const isAsset = /^\/assets\/[\w-]+\.(?:js|css|webp)$/.test(asset);
+    const isAsset = /^\/assets\/[\w-]+\.(?:js|css|webp|woff2)$/.test(asset);
     if (method === 'GET' && (asset === '/index.html' || asset === '/style.css' || isAsset)) {
       const file = await readFile(new URL('../dist-local' + asset, import.meta.url)).catch(error => {
         if (error.code === 'ENOENT') throw new HttpError(404, '找不到这个页面。');
         throw error;
       });
       const type = asset.endsWith('.js') ? 'text/javascript' : asset.endsWith('.css') ? 'text/css' : 'text/html';
-      res.writeHead(200, { 'Content-Type': asset.endsWith('.webp') ? 'image/webp' : type + '; charset=utf-8' }).end(file);
+      res.writeHead(200, { 'Content-Type': asset.endsWith('.woff2') ? 'font/woff2' : asset.endsWith('.webp') ? 'image/webp' : type + '; charset=utf-8' }).end(file);
       return;
     }
     throw new HttpError(404, '找不到这个页面。');

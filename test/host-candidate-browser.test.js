@@ -69,6 +69,11 @@ test('host candidate keeps the public split HTTPS homepage and Room handoff in d
     await indexPage.goto(webOrigin + '/index.html');
     await indexPage.waitForFunction(() => document.querySelector('.companions img')?.naturalWidth > 0);
     assert.equal(await indexPage.evaluate(() => document.getAnimations().length), 0);
+    assert.ok(await indexPage.getByRole('heading').evaluate(async heading => {
+      const font = getComputedStyle(heading);
+      const faces = await document.fonts.load(font.fontSize + ' ' + font.fontFamily, heading.textContent);
+      return faces.some(face => face.status === 'loaded');
+    }), 'the rounded Chinese heading font loads under the production policy');
     await indexPage.keyboard.press('Tab');
     assert.ok(await indexPage.getByLabel('粘贴 B 站视频链接').evaluate(el => el === document.activeElement && el.matches(':focus-visible')));
     for (const participant of [page, indexPage]) {

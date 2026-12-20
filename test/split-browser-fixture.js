@@ -37,8 +37,8 @@ export async function startSplitFixture(directory, releaseSha) {
     const asset = path === '/' || path === '/pair' || /^\/rooms\/[a-f0-9-]+$/.test(path)
       ? '/index.html' : path;
     let type = Object.hasOwn(assets, asset) ? assets[asset] : undefined;
-    if (/^\/assets\/[\w-]+\.(js|css|webp)$/.test(asset)) {
-      type = asset.endsWith('.webp') ? 'image/webp' : asset.endsWith('.js') ? 'text/javascript' : 'text/css';
+    if (/^\/assets\/[\w-]+\.(js|css|webp|woff2)$/.test(asset)) {
+      type = asset.endsWith('.woff2') ? 'font/woff2' : asset.endsWith('.webp') ? 'image/webp' : asset.endsWith('.js') ? 'text/javascript' : 'text/css';
     }
     if (!type) return res.writeHead(404).end();
     const data = await readFile(join(webOutput, 'dist', asset)).catch(error => {

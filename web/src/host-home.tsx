@@ -26,6 +26,7 @@ function readDraft(): ViewingRequest | null {
 export function HostHome() {
   const [draft, setDraft] = useState(readDraft);
   const [source, setSource] = useState(draft?.url ?? '');
+  const input = useRef<HTMLInputElement>(null);
   const [invalid, setInvalid] = useState(false);
   const [error, setError] = useState('');
   const creation = useMutation({ mutationFn: createRoom, networkMode: 'always' });
@@ -59,6 +60,7 @@ export function HostHome() {
       handingOffRoom.current = false;
       const status = statusOf(error);
       setInvalid(status === 400);
+      input.current?.focus();
       if (status === 400 || status === 409) saveDraft(null);
       if (status === 404 || status === 405) {
         setError('当前服务器版本不支持搭档观影。链接已保留，请在服务恢复后重试。');
@@ -77,15 +79,15 @@ export function HostHome() {
     location.assign(managementLink);
   }
 
-  return <section id="home" className="lobby home">
+  return <section id="home" className={'lobby home' + (error ? ' peach' : '')}>
     <WatchHeader />
     <div className="composition">
       <div className="intro"><h1>{creationLocked ? '正在开房间…' : error ? invalid ? '再看下链接？' : '没连上服务。' : <>坐一起，<br />看个片<em>！</em></>}</h1></div>
-      <Companions hero mood={error ? 'puzzled' : 'awake'} />
+      <Companions scene={error ? 'error' : 'together'} />
       <form id="source-form" className="panel" onSubmit={submit}>
         <label className="sr-only" htmlFor="source">粘贴 B 站视频链接</label>
-        <div className="source-row"><span aria-hidden="true">↗</span>
-          <Input id="source" aria-describedby="source-error" aria-invalid={Boolean(error)} type="url" inputMode="url" autoCapitalize="off" spellCheck={false}
+        <div className="source-row"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m9 15 6-6M7 11l-2 2a4 4 0 0 0 6 6l2-2M17 13l2-2a4 4 0 0 0-6-6l-2 2" /></svg>
+          <Input ref={input} id="source" aria-describedby="source-error" aria-invalid={Boolean(error)} type="url" inputMode="url" autoCapitalize="off" spellCheck={false}
             required maxLength={2048} placeholder="粘贴 B 站视频链接" readOnly={creationLocked}
             onInvalid={() => { setInvalid(true); setError('请粘贴完整的 B 站视频链接。'); }}
             value={source} onChange={event => {
@@ -95,7 +97,7 @@ export function HostHome() {
             }} />
           <Button type="submit" aria-label="新建观影" disabled={creationLocked}>{creationLocked ? '建房中…' : '开个房间 →'}</Button></div>
         <p id="source-error" className="error" role="alert">{error}</p>
-        <p role="status" className="hint">{creationLocked ? '链接已收到，正在给你们留座。' : '粘贴一条 B 站视频链接，邀请搭档一起看。'}</p>
+        <p role="status" className="hint" hidden={Boolean(error)}>{creationLocked ? '链接已收到，正在给你们留座。' : '把观看链接发给搭档，两个人就能一起看了。'}</p>
       </form>
     </div>
   </section>;

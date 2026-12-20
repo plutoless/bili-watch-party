@@ -14,7 +14,7 @@ const statusLabels = {
   publishing: '正在发布视频',
   'media-expired': '视频资源已过期',
   failed: '导入失败',
-  ended: '房间已结束。',
+  ended: '房主已结束这场放映。',
   ending: '正在结束房间…',
   'end-unconfirmed': '房间已关闭访问，尚无法确认播放器已停止。',
   finished: '已播完。',
@@ -67,7 +67,7 @@ function formatRoomTime(seconds) {
 }
 
 function openingLabel(room) {
-  if (Number.isFinite(room.playback.savedPosition)) return room.recoveryPlan && room.playback.savedPosition === 0 ? '从 00:00 开始' : '从 ' + formatRoomTime(room.playback.savedPosition) + ' 继续';
+  if (Number.isFinite(room.playback.savedPosition)) return '确认续播';
   return (room.playback.error?.retryable || room.playback.failure === 'unavailable') ? '重试播放器' : room.role === 'host' ? '开始一起看' : '加入观看';
 }
 
@@ -96,7 +96,7 @@ function openingScene(room, actions, lost) {
   if (state?.error || state?.unsupportedSource || state?.failure === 'unavailable') {
     return cue(Number.isFinite(state.savedPosition) ? '进度还在。' : host ? '没能开场。' : '暂时没连上。', 'puzzled', Number.isFinite(state.savedPosition));
   }
-  if (state?.phase === 'parked') return cue(host ? '上次看到这。' : '座位还在。', 'sleep', true);
+  if (state?.phase === 'parked') return cue(room.recoveryPlan ? '播放中断了。' : '下次接着看', 'sleep', true);
   if (state?.hiddenSeats?.includes(other)) return cue(host ? '等搭档回来。' : '等房主回来。');
   if (actions.allow || state?.permissionSeats?.includes(room.role)) return cue('点一下，开声！');
   if (state?.permissionSeats?.includes(other)) return cue(host ? '等搭档点一下。' : '等房主点一下。');
@@ -113,7 +113,7 @@ function openingScene(room, actions, lost) {
     return Number.isFinite(state.savedPosition) ? cue('等你一起继续。', 'awake', true) : cue(host ? '等你入座。' : '我坐好啦！');
   }
   if (Number.isFinite(state?.savedPosition)) return cue('从这儿接着看。', 'awake', true);
-  return cue(host ? room.presence?.guest ? '片子准备好啦！' : '给你留个座！' : '给你留了座！');
+  return cue(room.presence?.[other] ? '两个人，刚刚好' : host ? '给搭档留了座' : '等房主入座');
 }
 
 function canResume(room) {
@@ -334,7 +334,7 @@ function startRoom(roomPresentation) {
   function roomFeedback(room) {
     const host = room.role === 'host';
     const otherRole = host ? 'guest' : 'host';
-    const other = host ? '访客' : '房主';
+    const other = host ? '搭档' : '房主';
     const state = room.playback;
     if (state?.audienceFailures?.length) {
       return state.audienceFailures.includes(room.role) ? '本端播放授权更新失败，正在重试。' : other + '的播放授权更新失败，正在重试。';
@@ -351,7 +351,8 @@ function startRoom(roomPresentation) {
       }
       if (room.repair === 'retry') return host ? '上次处理暂时未能完成。原片和进度已保留，可手动重试。' : '原片和进度已保留，等待房主重试。';
       if (room.repair === 'failed') return '这份片源无法修复，请房主选择其他视频。';
-      if (room.recoveryPlan === 'original' && state?.phase === 'parked') return '播放已中断，原片已保留。等待房主发起续播。';
+      if (room.recoveryPlan === 'original' && state?.phase === 'parked') return host
+        ? '播放已中断，原片已保留。发起续播后需双方确认。' : '播放已中断，等待房主发起续播，双方确认后继续。';
     }
     if (room.repair === 'checking') return '正在检查保留的视频能否修复。';
     if (room.repair === 'offered') return host
@@ -369,7 +370,8 @@ function startRoom(roomPresentation) {
     if (phase === 'parking') return failure === 'cleanup' ? '无法确认播放器已关闭或进度已保存。' : '正在等待播放器确认停止位置。';
     if (phase === 'parked') {
       const saved = '已保存进度 ' + formatRoomTime(state.savedPosition);
-      return host ? saved + '。' : saved + '，等待房主继续。';
+      if (!host) return '等待房主发起续播，双方确认后从上次的位置继续。';
+      return canResume(room) ? '发起续播后，双方确认才能一起看。' : saved + '。';
     }
     const local = seats[room.role];
     const peer = seats[otherRole];
@@ -395,10 +397,12 @@ function startRoom(roomPresentation) {
       : lastHidden ? '返回此页面后将继续准备开播。'
       : phase === 'releasing' ? '两端已就绪，正在开播…'
       : needsGesture ? '浏览器需要你允许播放。'
-      : local === 'idle' && peer !== 'idle' ? other + '已准备。' + (host ? '点开始一起看' : '点加入观看') +
+      : local === 'idle' && peer !== 'idle' ? other + '已准备。点「' + openingLabel(room) + '」' +
         (Number.isFinite(state.savedPosition) ? '，从 ' + formatRoomTime(state.savedPosition) + ' 继续。' : '，两端就绪后一起开播。')
+      : local === 'idle' && Number.isFinite(state.savedPosition) ? '请确认续播，双方确认后从 ' + formatRoomTime(state.savedPosition) + ' 继续。'
       : local === 'idle' ? (host ? '两端都准备好后，从片头一起播放。' : '点加入观看，等房主准备好后一起开播。')
       : !room.presence[otherRole] ? '等待' + other + '进入。'
+      : peer === 'idle' && Number.isFinite(state.savedPosition) ? '等待' + other + '确认续播。'
       : peer === 'idle' ? '等待' + other + (host ? '加入观看。' : '开始一起看。')
       : room.status !== 'ready' ? '等待视频导入完成。'
       : local === 'ready' ? '等待' + other + '的播放器就绪。' : '正在准备本端播放器…';
@@ -469,7 +473,7 @@ function startRoom(roomPresentation) {
       savedPosition: state?.savedPosition, resumeUntil: state?.resumeUntil, interrupted: Boolean(room.recoveryPlan),
       repairLabel: room.repair === 'retry' ? '重新处理' : '处理后再试',
       seats: state?.seats, actions,
-      openingLabel: actions.confirm || actions.resume ? openingLabel(room) : undefined,
+      openingLabel: actions.resume ? '发起续播' : actions.confirm ? openingLabel(room) : undefined,
       hasVideo: Boolean(rtcSelection?.connection && !rtcSelection.lost),
     });
   }

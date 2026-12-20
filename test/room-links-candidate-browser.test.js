@@ -37,7 +37,7 @@ test('the split HTTPS frontend shares and transfers Room roles in independent de
       dataDir: join(directory, 'data'), port: 0, webOrigin, publicOrigin: apiOrigin,
       importVideo: Object.assign(async ({ output, update }) => {
         reportStage = update;
-        update({ title: 'Synthetic film' });
+        update({ title: 'Synthetic film ' + 'BehindTheScenes'.repeat(6) });
         await finish.promise;
         await writeFile(output, 'Synthetic protected media');
         return 24;
@@ -67,6 +67,12 @@ test('the split HTTPS frontend shares and transfers Room roles in independent de
     assert.ok(manager !== viewer);
     await host.evaluate(() => { window.denyClipboard = true; });
     await host.getByRole('button', { name: '邀请搭档' }).click();
+    const ticket = host.getByRole('dialog', { name: '一起看这部？' });
+    const title = ticket.getByRole('button', { name: /查看完整片名/ });
+    await title.click();
+    await host.keyboard.press('Escape');
+    await host.getByRole('dialog', { name: '完整片名' }).waitFor({ state: 'hidden' });
+    assert.equal(await title.evaluate(element => element === document.activeElement, undefined, { timeout: 2000 }), true);
     await host.getByRole('button', { name: '复制观看链接' }).click();
     const manual = host.getByRole('textbox', { name: '观看链接' });
     assert.ok(await manual.inputValue() === viewer, 'manual share contains only the Viewing link');

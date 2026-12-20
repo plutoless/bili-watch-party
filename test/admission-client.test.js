@@ -473,12 +473,17 @@ test('parked Room shows the saved time and requires an explicit host Resume', as
   await host.reply(0, { ...room, role: 'host', binding, playback: { ...playback, canResume: true } });
   await guest.reply(0, { ...room, role: 'guest', binding: randomUUID(), playback });
   assert.equal(guest.view.actions.confirm === undefined, true);
-  assert.match(guest.view.feedback, /1:07.*等待房主继续/);
-  assert.equal(host.view.openingLabel, '从 01:07 继续');
+  assert.match(guest.view.feedback, /等待房主发起续播.*双方确认/);
+  assert.equal(host.view.heading, '下次接着看');
+  assert.match(host.view.feedback, /双方确认/);
+  assert.equal(host.view.savedPosition, 67);
+  assert.equal(host.view.openingLabel, '发起续播');
   await guest.tick();
   await guest.reply(1, { ...room, role: 'guest', playback: { ...playback, phase: 'waiting',
     seats: { host: 'confirmed', guest: 'idle' } } });
   assert.match(guest.view.feedback, /房主已准备.*01:07/);
+  assert.equal(guest.view.openingLabel, '确认续播');
+  assert.ok(guest.view.feedback.includes(guest.view.openingLabel));
   assert.equal(host.requests.length, 1);
   host.act('resume');
   assert.deepEqual(JSON.parse(host.requests[1].options.body), { binding, action: 'resume', revision: playback.revision });
@@ -549,7 +554,7 @@ test('candidate Room Resume uses the current parked revision and authorizes only
   await host.tick();
   await host.reply(3, { ...room, playback: { ...parked, canResume: true } });
   assert.equal(views.at(-1).phase, 'parked');
-  assert.equal(views.at(-1).openingLabel, '从 01:07 继续');
+  assert.equal(views.at(-1).openingLabel, '发起续播');
   assert.equal(views.at(-1).actions.confirm, undefined);
   host.act('resume');
   assert.deepEqual(primed, [video]);
@@ -585,7 +590,8 @@ test('candidate guest sees the parked position and stops polling at Room expiry'
     phase: 'parked', revision: randomUUID(), seats: { host: 'idle', guest: 'idle' }, savedPosition: 67,
   } });
   assert.equal(views.at(-1).phase, 'parked');
-  assert.equal(views.at(-1).feedback, '已保存进度 01:07，等待房主继续。');
+  assert.equal(views.at(-1).savedPosition, 67);
+  assert.match(views.at(-1).feedback, /等待房主发起续播/);
   assert.equal(views.at(-1).actions.resume, undefined);
   assert.equal(views.at(-1).actions.confirm, undefined);
   page.act('resume');
@@ -863,7 +869,7 @@ test('the peer sees who must allow playback and a retired receiver can request r
     const page = roomPage({ createRtcReceiver: () => ({ prime: async () => {} }) });
     await page.reply(0, { id: 'synthetic', role, status: 'ready', attempt: 1, binding: randomUUID(), presence: { host: true, guest: true },
       playback: { ...playback, ...(role === 'guest' && { permissionPublication: id }) } });
-    if (role === 'host') assert.match(page.view.feedback, /等待访客允许播放/);
+    if (role === 'host') assert.match(page.view.feedback, /等待搭档允许播放/);
     else {
       assert.equal(page.view.actions.allow, 'enabled');
       page.act('allow');
