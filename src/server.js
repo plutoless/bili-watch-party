@@ -72,6 +72,7 @@ export async function startServer({
   releaseSha,
   importVideo = createImporter(),
   rtcMedia,
+  hostPoll,
   privateStore,
   probeLegacy,
   scheduleRoomDeadline,
@@ -160,6 +161,16 @@ export async function startServer({
       throw new HttpError(400, '缺少导入次数。请刷新房间后重试。');
     }
     if (!presence.owns(id, role, body.binding)) return send(res, 409, view());
+    // Only the isolated prototype injects a host exchange. Never serialize it in a Room view.
+    if (hostPoll && action === 'playback' && body.action === 'trial-poll') {
+      if (role !== 'host') return send(res, 403);
+      const { binding, attempt, lease, reply } = body;
+      const current = () => presence.current(id, role, binding) && rooms.getPaired(id)?.attempt === attempt;
+      if (!isUuid(lease) || !current()) return send(res, 409);
+      const response = await hostPoll({ roomId: id, binding, attempt, lease, reply, current, register: body.register === true });
+      if (!response || !current()) return send(res, 409);
+      return send(res, 200, response);
+    }
     if (action === 'playback' && playbackActions.includes(body.action)) {
       if (body.action === 'end' && role !== 'host') throw new HttpError(403, '只有房主可以结束房间。');
       if (![body.commandId, body.publication, body.controlRevision].every(isUuid) ||

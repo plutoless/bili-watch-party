@@ -1,0 +1,116 @@
+// One browser media clock feeds both tracks. No speaker connection and no local preview.
+export async function loadSource(file, sdk, lost) {
+  const player = document.createElement('video');
+  player.playsInline = true;
+  player.preload = 'auto';
+  const url = URL.createObjectURL(file);
+  const loaded = new Promise((resolve, reject) => {
+    player.onloadeddata = resolve;
+    player.onerror = () => reject(Error('Cannot decode input'));
+  });
+  player.src = url;
+  await loaded;
+  if (player.duration < 106 || !player.videoWidth) throw Error('Incomplete input');
+  const surface = document.createElement('canvas');
+  surface.width = player.videoWidth;
+  surface.height = player.videoHeight;
+  const draw = surface.getContext('2d', { alpha: false });
+  const audio = new AudioContext({ sampleRate: 48000 });
+  const stream = audio.createMediaStreamDestination();
+  const gate = audio.createGain();
+  gate.gain.value = 0;
+  const input = audio.createMediaElementSource(player);
+  input.connect(gate).connect(stream);
+  const video = surface.captureStream(30);
+  const client = sdk.createClient({ mode: 'live', codec: 'h264' });
+  const tracks = [];
+  let closed = false, active = false, frame, joined = false, joining;
+  function check() { if (closed) throw Error('Retired source'); }
+  const fail = () => { if (!closed) lost(); };
+  client.on('connection-state-change', state => {
+    if (joined && state !== 'CONNECTED') fail();
+  });
+  client.on('token-privilege-did-expire', fail);
+  player.onerror = player.onended = fail;
+  const neutral = setInterval(() => {
+    draw.fillRect(0, 0, surface.width, surface.height);
+  }, 40);
+  function present() {
+    if (!active || closed) return;
+    draw.drawImage(player, 0, 0);
+    frame = player.requestVideoFrameCallback(present);
+  }
+  function pause() {
+    active = false;
+    gate.gain.value = 0;
+    player.pause();
+    player.cancelVideoFrameCallback(frame);
+  }
+  return {
+    prime() {
+      const running = audio.resume();
+      const primed = player.play();
+      player.pause();
+      return Promise.all([running, primed.catch(e => { if (e.name !== 'AbortError') throw e; })]);
+    },
+    get position() { return player.currentTime; },
+    async publish({ app, channel, uid, token }) {
+      check();
+      const audioTrack = sdk.createCustomAudioTrack({ mediaStreamTrack: stream.stream.getAudioTracks()[0],
+        encoderConfig: 'music_standard' });
+      tracks.push(audioTrack);
+      tracks.push(sdk.createCustomVideoTrack({ mediaStreamTrack: video.getVideoTracks()[0],
+        encoderConfig: '720p_2' }));
+      await client.setClientRole('host');
+      check();
+      joining = client.join(app, channel, token, uid);
+      if (await joining !== uid) throw Error('Publisher join failed');
+      joined = true;
+      check();
+      await client.publish(tracks);
+      check();
+      if (audio.state !== 'running' || tracks.some(t => t.getMediaStreamTrack().readyState !== 'live')) {
+        throw Error('Tracks unavailable');
+      }
+    },
+    renew: token => client.renewToken(token),
+    async play() {
+      check();
+      clearInterval(neutral);
+      await player.play();
+      check();
+      active = true;
+      gate.gain.value = 1;
+      present();
+    },
+    pause,
+    async seek(target) {
+      check();
+      await new Promise((resolve, reject) => {
+        player.onseeked = () => {
+          player.onseeked = null;
+          if (closed || player.readyState < 2) reject(Error('Seek unavailable'));
+          else resolve();
+        };
+        player.currentTime = target;
+      });
+      check();
+      draw.drawImage(player, 0, 0);
+    },
+    async close() {
+      closed = true;
+      clearInterval(neutral);
+      pause();
+      player.removeAttribute('src');
+      player.load();
+      URL.revokeObjectURL(url);
+      for (const track of tracks) { track.stop(); track.close(); }
+      for (const track of [...video.getTracks(), ...stream.stream.getTracks()]) track.stop();
+      input.disconnect();
+      gate.disconnect();
+      await audio.close();
+      await joining?.catch(() => {});
+      await client.leave();
+    },
+  };
+}
