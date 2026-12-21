@@ -191,10 +191,41 @@ func TestComparison193(t *testing.T) {
 	if !neutral.handoff(fmt.Sprint(sample.ns + uint64(10*time.Second))) {
 		t.Fatal("neutral failed")
 	}
+	// Arm E compares the decoded control against an audio master clock.
+	// Only the existing continuous 48 kHz source from zero is supported.
+	// Never use the PCM count as a PTS across seeks or authored gaps.
+	audioClock := os.Getenv("ARM") == "E"
+	stall := !live && os.Getenv("STALL_PCM") == "yes"
 	base := c.ProbePCM()
+	if audioClock || stall {
+		fmt.Printf("AB audio-clock=%t stall=%t initialQueue=%d\n", audioClock, stall, base.Q)
+	}
 	var video, audio, refused atomic.Int64
 	start := time.Now()
 	p.native.calls.video = func(f frame) int {
+		if audioClock || stall {
+			// FIFO acceptance does not imply playback. Subtract neutral audio
+			// still queued at the handoff, just like finishFIFOAudio.
+			s := c.ProbePCM()
+			progress := func() int64 {
+				return int64(max(0, s.Sent-base.Sent-base.Q)) * 10_000
+			}
+			for audioClock && progress() < f.pts {
+				select {
+				case <-p.roomPlayback.ctx.Done():
+					return 0
+				case <-time.After(time.Duration(min(int64(10_000), f.pts-progress())) * time.Microsecond):
+				}
+				s = c.ProbePCM()
+			}
+			if s.Dropped != base.Dropped {
+				refused.Add(1)
+				return 0
+			}
+			if n := video.Load() + 1; !live || n%24 == 0 {
+				fmt.Printf("AB clock %d %d %d %d\n", n, time.Since(start).Microseconds(), f.pts, progress())
+			}
+		}
 		n := video.Add(1)
 		t0 := time.Since(start)
 		rc := pub.calls.video(f)
@@ -208,6 +239,9 @@ func TestComparison193(t *testing.T) {
 	}
 	p.native.calls.audio = func(f frame) int {
 		n := audio.Add(1)
+		if stall && n == 201 {
+			time.Sleep(time.Until(start.Add(5 * time.Second)))
+		}
 		t0 := time.Since(start)
 		rc := pub.calls.audio(f)
 		if rc != 0 {
@@ -227,6 +261,12 @@ func TestComparison193(t *testing.T) {
 	fmt.Printf("AB begin %d queue=%d\n", time.Now().UnixMilli(), base.Q)
 	p.playRawRoom(clk.ns, 0)
 	fmt.Printf("AB done video=%d audio=%d refusals=%d ms=%d\n", video.Load(), audio.Load(), refused.Load(), time.Since(start).Milliseconds())
+	if !live && (audioClock || stall) {
+		end := c.ProbePCM()
+		if end.Q != 0 || end.Dropped != base.Dropped || int64(end.Sent-base.Sent-base.Q) != audio.Load() {
+			t.Fatal("incomplete PCM drain")
+		}
+	}
 	if refused.Load() != 0 || (!live && (video.Load() != 144 || audio.Load() < 599 || !bytes.Contains(out.Bytes(), []byte(`"outcome":"finished"`)))) || live && (audio.Load() < 10400 || video.Load() < 2496) {
 		t.Fatal("incomplete")
 	}
