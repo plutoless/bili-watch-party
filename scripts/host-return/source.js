@@ -1,5 +1,5 @@
 // One browser media clock feeds both tracks. No speaker connection and no local preview.
-export async function loadSource(file, sdk, lost) {
+export async function loadSource(file, sdk, lost, onNaturalEnd) {
   const player = document.createElement('video');
   player.playsInline = true;
   player.preload = 'auto';
@@ -31,13 +31,22 @@ export async function loadSource(file, sdk, lost) {
     if (joined && state !== 'CONNECTED') fail();
   });
   client.on('token-privilege-did-expire', fail);
-  player.onerror = player.onended = fail;
+  player.onerror = fail;
   const neutral = setInterval(() => {
     draw.fillRect(0, 0, surface.width, surface.height);
   }, 40);
   let observationEnded = false, cutoff;
+  // In the controls case the file itself ends. Keep the RTC tracks alive
+  // for observation and never turn source EOF into a Room completion receipt.
+  player.onended = () => {
+    if (closed) return;
+    if (!onNaturalEnd) return fail();
+    active = false;
+    observationEnded = true;
+    onNaturalEnd(player.currentTime);
+  };
   function checkCutoff() {
-    if (!active || closed) return;
+    if (!active || closed || onNaturalEnd) return;
     const remaining = 106 - player.currentTime;
     if (remaining > 0) {
       cutoff = setTimeout(checkCutoff, Math.ceil(remaining * 1000));
@@ -48,7 +57,7 @@ export async function loadSource(file, sdk, lost) {
   }
   function present() {
     if (!active || closed) return;
-    if (player.currentTime >= 106) return checkCutoff();
+    if (!onNaturalEnd && player.currentTime >= 106) return checkCutoff();
     draw.drawImage(player, 0, 0);
     frame = player.requestVideoFrameCallback(present);
   }

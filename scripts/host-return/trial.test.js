@@ -1,3 +1,4 @@
+import { sendControl } from './control.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { randomUUID } from 'node:crypto';
@@ -284,4 +285,23 @@ test('trial grants are short, channel-bound and restrict publishing to audio/vid
     assert.equal(String(service.__uid), String(rtc.uid));
     assert.deepEqual(Object.keys(service.__privileges), rtc.uid === 171 ? ['1','2','3'] : ['1']);
   }
+});
+
+
+test('Pause and Continue use the current Room revision, not a local audience element', async () => {
+  const sent = [];
+  const post = async (path, body) => {
+    sent.push([path, body]);
+    if (path === 'presence') return { playback: { phase: 'playing', publication: id, control: { revision: binding } } };
+    return { playback: { phase: 'playing', publication: id, control: { pending: 'pause' } } };
+  };
+  await sendControl(post, id, 'pause');
+  assert.equal(sent[1][0], 'playback');
+  assert.equal(sent[1][1].action, 'pause');
+  assert.equal(sent[1][1].controlRevision, binding);
+  assert.equal(sent[1][1].publication, id);
+  assert.ok(sent[1][1].commandId);
+  await assert.rejects(sendControl(post, randomUUID(), 'pause'));
+  await assert.rejects(sendControl(post, id, 'play'));
+  assert.equal(sent.filter(([route]) => route === 'playback').length, 1);
 });

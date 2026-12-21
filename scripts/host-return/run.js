@@ -9,8 +9,10 @@ import { startServer } from '../../src/server.js';
 import { createRtcMedia } from '../../src/rtc-media.js';
 import { createHostTrial } from './exchange.js';
 
-const [source, destination, signer] = process.argv.slice(2);
+const [source, destination, signer, scenario] = process.argv.slice(2);
 if (!source || !destination || !signer) throw Error('Expected input, private output directory and trusted signer');
+const controls = scenario === 'controls';
+if (scenario && !controls) throw Error('Unknown case');
 process.umask(0o077);
 const signEnv = { ...process.env };
 for (const name of Object.keys(process.env)) {
@@ -37,7 +39,7 @@ const data = await readFile(source);
 const digest = Array.from(createHash('sha256').update(data).digest()).join();
 const duration = Number(spawnSync('ffprobe', ['-v', 'error', '-show_entries', 'format=duration',
   '-of', 'csv=p=0', resolve(source)], { encoding: 'utf8' }).stdout);
-if (!Number.isFinite(duration) || duration < 108) throw Error('Insufficient input');
+if (!Number.isFinite(duration) || (controls ? duration < 106 || duration > 107 : duration < 108)) throw Error('Insufficient input');
 await mkdir(destination, { mode: 0o700 });
 const dataDir = await mkdtemp(join(tmpdir(), 'bwp-host-trial-'));
 const pages = [], browsers = [];
@@ -56,11 +58,11 @@ async function browse(link, i) {
       return route.fulfill({ status: 200, body: 'ok' });
     }
     if (pathname.startsWith('/rooms/')) return route.fulfill({
-      contentType: 'text/html', body: '<!doctype html><meta charset="utf-8"><button>Watch</button>' +
+      contentType: 'text/html', body: '<!doctype html><meta charset="utf-8"><button id="watch">Watch</button>' +
         '<input hidden type="file"><video muted autoplay playsinline width="960" height="540"></video>' +
         '<script type="module" src="/page.js"></script>',
     });
-    if (['/receiver.js','/page.js','/source.js','/host.js','/seat.js'].includes(pathname)) {
+    if (['/receiver.js','/page.js','/source.js','/host.js','/seat.js','/control.js'].includes(pathname)) {
       return route.fulfill({ contentType: 'application/javascript',
         path: join(dir, pathname === '/receiver.js' ? '../../public/rtc-receiver.js' : pathname.slice(1)) });
     }
@@ -69,7 +71,7 @@ async function browse(link, i) {
   page.on('pageerror', error => console.log('Page exception', i, error.name));
   await page.goto(origin + link);
   if (i === 0) await page.setInputFiles('input', resolve(source));
-  await page.evaluate(args => window.setup(...args), ['/assets/' + sdk, i === 0 ? digest : undefined]);
+  await page.evaluate(args => window.setup(...args), ['/assets/' + sdk, i === 0 ? digest : undefined, controls]);
   console.log('Ready to confirm', i, browser.version());
 }
 async function run() {
@@ -95,7 +97,7 @@ async function run() {
   await browse(room.managementLink, 0);
   await browse(room.viewingLink, 1);
   const begin = Date.now();
-  await Promise.all(pages.map(page => page.click('button')));
+  await Promise.all(pages.map(page => page.click('#watch')));
   await Promise.all(pages.map(page => page.waitForFunction(() => window.trial.failure ||
     window.trial.stage === 'ready', null, { timeout: 11000 })));
   const state = () => Promise.all(pages.map(page => page.evaluate(() => window.inspectPlayback())));
@@ -106,19 +108,32 @@ async function run() {
   console.log('Ready submitted', Date.now() - begin);
   const start = Date.now();
   const observations = [];
-  while (Date.now() - start < 115000) {
-    await sleep(1000);
+  let pauseClick, resumed = false;
+  while (Date.now() - start < 120000) {
+    const previous = observations.at(-1)?.[1][0].position ?? 0;
+    await sleep(controls && previous >= 83 && !resumed ? 50 : 1000);
     const pair = await state();
     observations.push([Date.now() - start, pair]);
     if (observations.length % 10 === 1) console.log('Received', observations.length,
       pair.map(row => [row.stage, row.frames, row.audioBlocks, row.position]));
     if (pair.some(row => row.failure)) throw Error('Interrupted');
+    if (controls && !pauseClick && pair[0].position >= 84.5) {
+      await pages[1].click('#pause');
+      pauseClick = Date.now();
+      console.log('Guest paused', pair[0].position);
+    } else if (pauseClick && !resumed && Date.now() - pauseClick >= 4000) {
+      if (pair.some(row => row.stage !== 'paused')) throw Error('Pause not acknowledged');
+      await pages[0].click('#play');
+      resumed = true;
+      console.log('Host continued', pair[0].position);
+    }
     if (pair[0].observationEnded) break;
   }
   await writeFile(join(destination, 'observations.json'), JSON.stringify(observations));
   if (!observations.at(-1)[1][0].observationEnded) throw Error('Incomplete');
   // Continue measuring the returns after closing the source gates. This does not prove drain.
-  await sleep(2000);
+  if (controls && !resumed) throw Error('Controls not exercised');
+  await sleep(controls ? 4000 : 2000);
 }
 
 try {

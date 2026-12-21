@@ -1,6 +1,7 @@
 // Served only inside the launcher's two ephemeral browser contexts.
 import { createRtcReceiver } from '/receiver.js';
 import { hostPublisher } from './host.js';
+import { sendControl } from './control.js';
 import { watchSeat } from './seat.js';
 import { loadSource } from './source.js';
 
@@ -12,6 +13,11 @@ const path = '/api' + location.pathname;
 history.replaceState(null, '', location.pathname);
 const status = window.trial = { stage: 'opening' };
 let binding, attempt, revision, output, host, receiver, seat, lastCommand;
+const events = window.__sync.controls = [];
+function mark(event, position = output?.position) {
+  events.push({ event, at: performance.now(), wall: Date.now(), position });
+}
+let selectedPublication;
 let opening = true, ending = false, timer;
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -45,7 +51,9 @@ async function pump() {
     lastCommand = command;
     status.publisher = command.kind;
     try {
+      mark(command.kind + '-received');
       reply = await host.handle(command);
+      mark(command.kind + '-applied');
     } catch (error) {
       status.reason = /^[A-Z_]{2,48}$/.test(error.code) ? error.code : error.name;
       fail(command.kind);
@@ -73,6 +81,7 @@ async function confirm() {
     void seat.detach();
   } });
   document.addEventListener('visibilitychange', () => { if (document.hidden) void seat.hidden(); });
+  selectedPublication = view.playback.publication;
   await seat.connect(view);
   window.backup = true;
   window.capStart(window.nativeSound, video);
@@ -98,7 +107,7 @@ window.inspectPlayback = () => ({
   videoCount: document.querySelectorAll('video').length, frames: window.__sync.v.length,
   audioBlocks: window.__sync.a.length, routing: window.inspectSource(),
 });
-window.setup = async (bundle, digest) => {
+window.setup = async (bundle, digest, controls) => {
   const { AgoraRTC } = await import(bundle);
   AgoraRTC.disableLogUpload();
   AgoraRTC.setLogLevel(4);
@@ -109,7 +118,11 @@ window.setup = async (bundle, digest) => {
   timer = setInterval(async () => {
     try {
       const view = await post('presence', {});
-      if (view.playback.phase === 'playing') { opening = false; status.stage = 'playing'; }
+      if (['playing', 'paused'].includes(view.playback.phase)) {
+        opening = false;
+        status.stage = view.playback.phase;
+        if (view.playback.control?.failure) fail('control receipt');
+      }
       else if (!opening || view.playback.error || view.playback.failure) fail('interruption');
     } catch { fail('presence'); }
   }, 1500);
@@ -119,11 +132,27 @@ window.setup = async (bundle, digest) => {
     const file = document.querySelector('input').files[0];
     const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', await file.arrayBuffer()));
     if (hash.join() !== digest) throw Error('Input mismatch');
-    output = await loadSource(file, AgoraRTC, () => fail('source'));
+    output = await loadSource(file, AgoraRTC, () => fail('source'),
+      controls ? position => mark('source-ended', position) : undefined);
     host = hostPublisher(output);
     if ((await poll({ register: true })).kind !== 'registered') throw Error('Host registration failed');
   }
+  if (controls) {
+    const action = room.role === 'guest' ? 'pause' : 'play';
+    const button = document.createElement('button');
+    button.id = action;
+    button.textContent = action;
+    button.onclick = async () => {
+      button.disabled = true;
+      mark(action + '-click');
+      try {
+        await sendControl(post, selectedPublication, action);
+        mark(action + '-accepted');
+      } catch { fail('control'); }
+    };
+    document.body.prepend(button);
+  }
   window.addEventListener('pagehide', () => void window.cleanup(), { once: true });
-  document.querySelector('button').onclick = () => confirm().catch(() => fail(status.stage));
+  document.querySelector('#watch').onclick = () => confirm().catch(() => fail(status.stage));
   status.stage = 'primed';
 };
