@@ -472,6 +472,11 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
       clearParkedRoom.run(id);
       if (clearInterruption.run(id).changes) cache.resetRepair(id);
     }),
+    verifiedBackup(id, attempt) {
+      const room = getPaired(id);
+      if (room?.status === 'ready' && room.attempt === attempt && !room.playbackTerminal &&
+          paired.find.get(id).firstPlaybackUntil > now()) return cache.verifiedBackup(id);
+    },
     pairedSource(id, attempt) {
       const eligible = room => room?.status === 'ready' && room.attempt === attempt && !room.playbackTerminal;
       const room = getPaired(id);

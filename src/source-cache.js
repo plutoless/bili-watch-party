@@ -459,6 +459,14 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
       };
       qualityReads.set(entry.id, read().catch(() => {}).finally(() => qualityReads.delete(entry.id)));
     },
+    verifiedBackup(id) {
+      const ref = forRoom.get(id);
+      if (!ref || !store || stop.signal.aborted) return;
+      const entry = get.get(ref.sourceId);
+      if (!entry || entry.deleting || entry.destination !== store.identity || entry.backup !== 'verified') return;
+      const path = verifiedPath(entry);
+      if (path) return { path, key: objectKey(entry) };
+    },
     sourceForRoom(id) {
       const ref = forRoom.get(id);
       if (stop.signal.aborted || !ref) return;

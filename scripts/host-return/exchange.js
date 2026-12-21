@@ -1,12 +1,12 @@
 // Single-use isolated prototype. Never grant a successor page the old publication.
 import { randomUUID } from 'node:crypto';
 
-export function createHostTrial({ grant, audience, expiresAt, renew, now = Date.now, timeout = 10000 }) {
+export function createHostTrial({ grant, audience, expiresAt, renew, signSource, now = Date.now, timeout = 10000 }) {
   if (new Set([grant, ...audience].map(g => g.uid)).size !== audience.length + 1 ||
       audience.some(g => g.publisher !== grant.uid || g.channel !== grant.channel || g.app !== grant.app)) {
     throw Error('Invalid audience grants');
   }
-  let page, session, waiting, pending, heartbeat, seq = 0, retired = false;
+  let selected, page, session, waiting, pending, heartbeat, seq = 0, retired = false;
   const shutdown = Promise.withResolvers();
   let closed = false;
   const current = () => !retired && page?.current() && now() < expiresAt;
@@ -43,12 +43,22 @@ export function createHostTrial({ grant, audience, expiresAt, renew, now = Date.
     answer(message);
     return pending.promise;
   }
-  async function poll({ roomId, attempt, binding, lease, current: owns, register, reply }) {
+  async function poll({ roomId, attempt, binding, lease, current: owns, register, verifiedBackup, reply }) {
     if (retired || !owns() || !binding || !lease) return null;
     page ??= { roomId, attempt, binding, lease, current: owns };
     if (page.roomId !== roomId || page.attempt !== attempt || page.binding !== binding || page.lease !== lease) return null;
     if (!current()) { lost(); return null; }
-    if (register) return session ? null : { kind: 'registered' };
+    if (register) {
+      if (session) return null;
+      if (!signSource) return { kind: 'registered' };
+      const backup = verifiedBackup();
+      if (!backup || selected) return null;
+      const sourceUrl = await signSource(backup.key);
+      if (session || selected || !current() || verifiedBackup()?.key !== backup.key ||
+          URL.parse(sourceUrl)?.protocol !== 'https:') return null;
+      selected = backup;
+      return { kind: 'registered', sourceUrl };
+    }
     if (reply) {
       if (reply.publication !== session?.generation || reply.lease !== lease || reply.seq !== seq) return null;
       if (reply.kind === 'lost' || reply.kind === 'source-ended' || reply.kind === 'failed') {
@@ -70,6 +80,7 @@ export function createHostTrial({ grant, audience, expiresAt, renew, now = Date.
   }
   function prepare(scope, signal, authority) {
     if (session || !current() || page.roomId !== scope.roomId || page.attempt !== scope.attempt ||
+        signSource && (!selected || selected.path !== authority.source) ||
         authority.startPosition || signal.aborted) throw Error('No current trial page');
     session = { ...authority, generation: scope.generation };
     signal.addEventListener('abort', stop, { once: true });

@@ -248,7 +248,7 @@
   let player;
   const original = AudioNode.prototype.connect;
   AudioNode.prototype.connect = function (to, ...args) {
-    if (this instanceof MediaElementAudioSourceNode && this.mediaElement.src.startsWith('blob:')) player = this;
+    if (this instanceof MediaElementAudioSourceNode && /^(blob:|https:)/.test(this.mediaElement.src)) player = this;
     if (!edges.has(this)) edges.set(this, new Set());
     edges.get(this).add(to);
     return original.call(this, to, ...args);

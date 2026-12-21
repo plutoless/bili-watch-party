@@ -5,14 +5,30 @@ export async function loadSource(file, sdk, lost, onNaturalEnd) {
   const player = document.createElement('video');
   player.playsInline = true;
   player.preload = 'auto';
-  const url = URL.createObjectURL(file);
+  const remote = typeof file === 'string';
+  if (remote) {
+    if (URL.parse(file)?.protocol !== 'https:') throw Error('Expected HTTPS media');
+    player.crossOrigin = 'anonymous';
+  }
+  const url = remote ? file : URL.createObjectURL(file);
   const loaded = new Promise((resolve, reject) => {
     player.onloadeddata = resolve;
     player.onerror = () => reject(Error('Cannot decode input'));
   });
   player.src = url;
-  await loaded;
-  if (player.duration < 106 || !player.videoWidth) throw Error('Incomplete input');
+  function unload() {
+    player.onerror = null;
+    player.removeAttribute('src');
+    player.load();
+    if (!remote) URL.revokeObjectURL(url);
+  }
+  try {
+    await loaded;
+    if (!Number.isFinite(player.duration) || player.duration < 106 || !player.videoWidth) throw Error('Incomplete input');
+  } catch (error) {
+    unload();
+    throw error;
+  }
   const surface = document.createElement('canvas');
   surface.width = player.videoWidth;
   surface.height = player.videoHeight;
@@ -132,9 +148,7 @@ export async function loadSource(file, sdk, lost, onNaturalEnd) {
       lifetime.abort();
       clearInterval(neutral);
       pause();
-      player.removeAttribute('src');
-      player.load();
-      URL.revokeObjectURL(url);
+      unload();
       for (const track of tracks) { track.stop(); track.close(); }
       for (const track of [...video.getTracks(), ...stream.stream.getTracks()]) track.stop();
       input.disconnect();

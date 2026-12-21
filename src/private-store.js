@@ -2,7 +2,7 @@ import { createReadStream } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { DeleteObjectCommand, GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 
-export function configuredPrivateStore(env) {
+export function configuredPrivateStore(env, signRead) {
   const {
     PRIVATE_SOURCE_S3_ENDPOINT: endpoint, PRIVATE_SOURCE_S3_BUCKET: bucket,
     PRIVATE_SOURCE_S3_REGION: region, PRIVATE_SOURCE_S3_ACCESS_KEY_ID: accessKeyId,
@@ -45,6 +45,7 @@ export function configuredPrivateStore(env) {
         return false;
       } finally { body.destroy(); }
     },
+    ...(signRead && { signSource: key => signRead(client, new GetObjectCommand(object(key))) }),
     async get(key, signal) {
       return (await send(new GetObjectCommand(object(key)), signal)).Body;
     },

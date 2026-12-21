@@ -129,13 +129,17 @@ window.setup = async (bundle, digest, controls) => {
   window.monitored = { video, audio };
   receiver = createRtcReceiver({ loadSdk: () => AgoraRTC, audio });
   if (room.role === 'host') {
-    const file = document.querySelector('input').files[0];
-    const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', await file.arrayBuffer()));
-    if (hash.join() !== digest) throw Error('Input mismatch');
-    output = await loadSource(file, AgoraRTC, () => fail('source'),
+    const registration = await poll({ register: true });
+    if (registration.kind !== 'registered') throw Error('Host registration failed');
+    let input = registration.sourceUrl;
+    if (digest) {
+      input = document.querySelector('input').files[0];
+      const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', await input.arrayBuffer()));
+      if (hash.join() !== digest) throw Error('Input mismatch');
+    } else if (!input) throw Error('Missing remote source');
+    output = await loadSource(input, AgoraRTC, () => fail('source'),
       controls ? position => mark('source-ended', position) : undefined);
     host = hostPublisher(output);
-    if ((await poll({ register: true })).kind !== 'registered') throw Error('Host registration failed');
   }
   if (controls) {
     const action = room.role === 'guest' ? 'pause' : 'play';

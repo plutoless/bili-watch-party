@@ -167,7 +167,8 @@ export async function startServer({
       const { binding, attempt, lease, reply } = body;
       const current = () => presence.current(id, role, binding) && rooms.getPaired(id)?.attempt === attempt;
       if (!isUuid(lease) || !current()) return send(res, 409);
-      const response = await hostPoll({ roomId: id, binding, attempt, lease, reply, current, register: body.register === true });
+      const response = await hostPoll({ roomId: id, binding, attempt, lease, reply, current,
+        register: body.register === true, verifiedBackup: () => rooms.verifiedBackup(id, attempt) });
       if (!response || !current()) return send(res, 409);
       return send(res, 200, response);
     }

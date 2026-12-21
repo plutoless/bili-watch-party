@@ -8,12 +8,21 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { startServer } from '../../src/server.js';
 import { createRtcMedia } from '../../src/rtc-media.js';
 import { createHostTrial } from './exchange.js';
+import { trialStore } from './trial-store.js';
 
 const [source, destination, signer, scenario] = process.argv.slice(2);
 if (!source || !destination || !signer) throw Error('Expected input, private output directory and trusted signer');
 const controls = scenario === 'controls';
 if (scenario && !controls) throw Error('Unknown case');
 process.umask(0o077);
+const remote = /^https?:/.test(source);
+if (remote && controls) throw Error('Controls require the original trimmed fixture');
+// Stable loopback origin for the isolated bucket's CORS allowlist.
+const port = remote ? 38445 : 0;
+const privateStore = remote ? trialStore(process.env) : undefined;
+for (const key of Object.keys(process.env)) {
+  if (/^(TRIAL_S3_|PRIVATE_SOURCE_S3_|AWS_)/.test(key)) delete process.env[key];
+}
 const signEnv = { ...process.env };
 for (const name of Object.keys(process.env)) {
   if (/^STILLFAIL_|PASSWORD|CERTIFICATE|SECRET|TOKEN/.test(name)) delete process.env[name];
@@ -35,11 +44,11 @@ const dir = import.meta.dirname;
 const assets = join(dir, '../../dist-local/assets');
 const sdk = (await readdir(assets)).find(file => /^room-rtc-.*\.js$/.test(file));
 if (!sdk) throw Error('Build the local bundle first');
-const data = await readFile(source);
-const digest = Array.from(createHash('sha256').update(data).digest()).join();
-const duration = Number(spawnSync('ffprobe', ['-v', 'error', '-show_entries', 'format=duration',
+const data = remote ? undefined : await readFile(source);
+const digest = remote ? undefined : Array.from(createHash('sha256').update(data).digest()).join();
+const duration = remote ? undefined : Number(spawnSync('ffprobe', ['-v', 'error', '-show_entries', 'format=duration',
   '-of', 'csv=p=0', resolve(source)], { encoding: 'utf8' }).stdout);
-if (!Number.isFinite(duration) || (controls ? duration < 106 || duration > 107 : duration < 108)) throw Error('Insufficient input');
+if (!remote && (!Number.isFinite(duration) || (controls ? duration < 106 || duration > 107 : duration < 108))) throw Error('Insufficient input');
 await mkdir(destination, { mode: 0o700 });
 const dataDir = await mkdtemp(join(tmpdir(), 'bwp-host-trial-'));
 const pages = [], browsers = [];
@@ -58,8 +67,8 @@ async function browse(link, i) {
       return route.fulfill({ status: 200, body: 'ok' });
     }
     if (pathname.startsWith('/rooms/')) return route.fulfill({
-      contentType: 'text/html', body: '<!doctype html><meta charset="utf-8"><button id="watch">Watch</button>' +
-        '<input hidden type="file"><video muted autoplay playsinline width="960" height="540"></video>' +
+      contentType: 'text/html', headers: { 'Referrer-Policy': 'no-referrer' }, body: '<!doctype html><meta charset="utf-8"><button id="watch">Watch</button>' +
+        (remote ? '' : '<input hidden type="file">') + '<video muted autoplay playsinline width="960" height="540"></video>' +
         '<script type="module" src="/page.js"></script>',
     });
     if (['/receiver.js','/page.js','/source.js','/host.js','/seat.js','/control.js','/position.js'].includes(pathname)) {
@@ -70,18 +79,14 @@ async function browse(link, i) {
   });
   page.on('pageerror', error => console.log('Page exception', i, error.name));
   await page.goto(origin + link);
-  if (i === 0) await page.setInputFiles('input', resolve(source));
+  if (i === 0 && !remote) await page.setInputFiles('input', resolve(source));
   await page.evaluate(args => window.setup(...args), ['/assets/' + sdk, i === 0 ? digest : undefined, controls]);
   console.log('Ready to confirm', i, browser.version());
 }
 async function run() {
-  publisher = createHostTrial({ ...sign(), renew() {
-    const result = sign();
-    return { token: result.grant.token, expiresAt: result.expiresAt };
-  } });
-  app = await startServer({ dataDir, port: 0, hostPoll: publisher.poll,
-    rtcMedia: createRtcMedia({ clockNow: Date.now }, { publisher }),
-    importVideo: async ({ output, update }) => {
+  app = await startServer({ dataDir, port, privateStore, hostPoll: request => publisher?.poll(request),
+    rtcMedia: createRtcMedia({ clockNow: Date.now }, { publisher: { prepare: (...args) => publisher.prepare(...args) } }),
+    importVideo: remote ? undefined : async ({ output, update }) => {
       update({ title: 'Isolated host return' });
       await writeFile(output, data);
       return duration;
@@ -90,10 +95,31 @@ async function run() {
   const { origin } = app;
   const created = await fetch(origin + '/api/rooms', {
     method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ requestId: randomUUID(), url: 'https://www.bilibili.com/video/BV1TDyazeEuY' }),
+    body: JSON.stringify({ requestId: randomUUID(), url: remote ? source : 'https://www.bilibili.com/video/BV1TDyazeEuY' }),
   });
   if (created.status !== 201) throw Error('Creation failed');
   const room = await created.json();
+  if (remote) {
+    // Import and verify before the short RTC credentials or opening window start.
+    const deadline = Date.now() + 30 * 60_000;
+    const token = room.managementLink.split('#')[1];
+    while (true) {
+      const response = await fetch(origin + '/api/rooms/' + room.id, {
+        headers: { Authorization: 'Bearer ' + token },
+      });
+      const view = await response.json();
+      if (!response.ok || ['failed', 'expired'].includes(view.status) || Date.now() > deadline) {
+        throw Error('Import unavailable');
+      }
+      if (view.status === 'ready') break;
+      await sleep(500);
+    }
+    await app.cleanSources();
+  }
+  publisher = createHostTrial({ ...sign(), signSource: privateStore?.signSource, renew() {
+    const result = sign();
+    return { token: result.grant.token, expiresAt: result.expiresAt };
+  } });
   await browse(room.managementLink, 0);
   await browse(room.viewingLink, 1);
   const begin = Date.now();
