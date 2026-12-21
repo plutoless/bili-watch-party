@@ -49,10 +49,10 @@ async function pump() {
     if (command.kind === 'idle') continue;
     if (command.lease !== lease) throw Error('Wrong host');
     lastCommand = command;
-    status.publisher = command.kind;
     try {
       mark(command.kind + '-received');
       reply = await host.handle(command);
+      status.publisher = command.kind;
       mark(command.kind + '-applied');
     } catch (error) {
       status.reason = /^[A-Z_]{2,48}$/.test(error.code) ? error.code : error.name;

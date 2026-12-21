@@ -1,3 +1,5 @@
+import { positionPlayer } from './position.js';
+
 // One browser media clock feeds both tracks. No speaker connection and no local preview.
 export async function loadSource(file, sdk, lost, onNaturalEnd) {
   const player = document.createElement('video');
@@ -35,6 +37,8 @@ export async function loadSource(file, sdk, lost, onNaturalEnd) {
   const neutral = setInterval(() => {
     draw.fillRect(0, 0, surface.width, surface.height);
   }, 40);
+  const lifetime = new AbortController();
+  let resetRequired = false;
   let observationEnded = false, cutoff;
   // In the controls case the file itself ends. Keep the RTC tracks alive
   // for observation and never turn source EOF into a Room completion receipt.
@@ -62,6 +66,7 @@ export async function loadSource(file, sdk, lost, onNaturalEnd) {
     frame = player.requestVideoFrameCallback(present);
   }
   function pause() {
+    if (active) resetRequired = true;
     clearTimeout(cutoff);
     active = false;
     gate.gain.value = 0;
@@ -101,6 +106,11 @@ export async function loadSource(file, sdk, lost, onNaturalEnd) {
       check();
       if (observationEnded || player.currentTime >= 106) throw Error('Observation complete');
       clearInterval(neutral);
+      if (resetRequired) {
+        await positionPlayer(player, player.currentTime, true, lifetime.signal);
+        check();
+        resetRequired = false;
+      }
       await player.play();
       check();
       active = true;
@@ -112,19 +122,14 @@ export async function loadSource(file, sdk, lost, onNaturalEnd) {
     pause,
     async seek(target) {
       check();
-      await new Promise((resolve, reject) => {
-        player.onseeked = () => {
-          player.onseeked = null;
-          if (closed || player.readyState < 2) reject(Error('Seek unavailable'));
-          else resolve();
-        };
-        player.currentTime = target;
-      });
+      await positionPlayer(player, target, resetRequired, lifetime.signal);
+      resetRequired = false;
       check();
       draw.drawImage(player, 0, 0);
     },
     async close() {
       closed = true;
+      lifetime.abort();
       clearInterval(neutral);
       pause();
       player.removeAttribute('src');

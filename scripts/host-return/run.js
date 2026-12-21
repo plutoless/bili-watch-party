@@ -62,7 +62,7 @@ async function browse(link, i) {
         '<input hidden type="file"><video muted autoplay playsinline width="960" height="540"></video>' +
         '<script type="module" src="/page.js"></script>',
     });
-    if (['/receiver.js','/page.js','/source.js','/host.js','/seat.js','/control.js'].includes(pathname)) {
+    if (['/receiver.js','/page.js','/source.js','/host.js','/seat.js','/control.js','/position.js'].includes(pathname)) {
       return route.fulfill({ contentType: 'application/javascript',
         path: join(dir, pathname === '/receiver.js' ? '../../public/rtc-receiver.js' : pathname.slice(1)) });
     }
@@ -108,10 +108,10 @@ async function run() {
   console.log('Ready submitted', Date.now() - begin);
   const start = Date.now();
   const observations = [];
-  let pauseClick, resumed = false;
+  let pauseClick, pausedSince, continueClicked = false;
   while (Date.now() - start < 120000) {
     const previous = observations.at(-1)?.[1][0].position ?? 0;
-    await sleep(controls && previous >= 83 && !resumed ? 50 : 1000);
+    await sleep(controls && previous >= 83 && !continueClicked ? 50 : 1000);
     const pair = await state();
     observations.push([Date.now() - start, pair]);
     if (observations.length % 10 === 1) console.log('Received', observations.length,
@@ -121,10 +121,13 @@ async function run() {
       await pages[1].click('#pause');
       pauseClick = Date.now();
       console.log('Guest paused', pair[0].position);
-    } else if (pauseClick && !resumed && Date.now() - pauseClick >= 4000) {
+    } else if (pauseClick && !continueClicked) {
+      if (pair[0].publisher === 'pause') pausedSince ??= Date.now();
+      if (Date.now() - pauseClick > 7000) throw Error('Missing Pause receipt');
+      if (!pausedSince || Date.now() - pausedSince < 4000) continue;
       if (pair.some(row => row.stage !== 'paused')) throw Error('Pause not acknowledged');
       await pages[0].click('#play');
-      resumed = true;
+      continueClicked = true;
       console.log('Host continued', pair[0].position);
     }
     if (pair[0].observationEnded) break;
@@ -132,8 +135,13 @@ async function run() {
   await writeFile(join(destination, 'observations.json'), JSON.stringify(observations));
   if (!observations.at(-1)[1][0].observationEnded) throw Error('Incomplete');
   // Continue measuring the returns after closing the source gates. This does not prove drain.
-  if (controls && !resumed) throw Error('Controls not exercised');
+  if (controls && !continueClicked) throw Error('Controls not exercised');
   await sleep(controls ? 4000 : 2000);
+  const tail = await state();
+  await writeFile(join(destination, 'tail.json'), JSON.stringify(tail));
+  if (tail.some(row => row.failure || !row.remoteAudio || !row.remotePicture)) {
+    throw Error('Receiver interrupted during tail observation');
+  }
 }
 
 try {

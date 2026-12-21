@@ -1,3 +1,4 @@
+import { positionPlayer } from './position.js';
 import { sendControl } from './control.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -287,13 +288,13 @@ test('trial grants are short, channel-bound and restrict publishing to audio/vid
   }
 });
 
-
 test('Pause and Continue use the current Room revision, not a local audience element', async () => {
   const sent = [];
+  let phase = 'playing', revision = binding;
   const post = async (path, body) => {
     sent.push([path, body]);
-    if (path === 'presence') return { playback: { phase: 'playing', publication: id, control: { revision: binding } } };
-    return { playback: { phase: 'playing', publication: id, control: { pending: 'pause' } } };
+    if (path === 'presence') return { playback: { phase, publication: id, control: { revision } } };
+    return { playback: { phase, publication: id, control: { pending: body.action } } };
   };
   await sendControl(post, id, 'pause');
   assert.equal(sent[1][0], 'playback');
@@ -304,4 +305,43 @@ test('Pause and Continue use the current Room revision, not a local audience ele
   await assert.rejects(sendControl(post, randomUUID(), 'pause'));
   await assert.rejects(sendControl(post, id, 'play'));
   assert.equal(sent.filter(([route]) => route === 'playback').length, 1);
+  phase = 'paused';
+  revision = randomUUID();
+  await sendControl(post, id, 'play');
+  assert.equal(sent.at(-1)[1].controlRevision, revision);
+  assert.equal(sent.at(-1)[1].action, 'play');
+  assert.notEqual(sent.at(-1)[1].commandId, sent[1][1].commandId);
+});
+
+test('resume reloads the current file before seeking back to the held position', async () => {
+  const lifetime = new AbortController();
+  const actions = [];
+  class Player extends EventTarget {
+    readyState = 0;
+    load() { actions.push('load'); }
+    set currentTime(value) {
+      actions.push(value);
+      this.readyState = 2;
+      this.dispatchEvent(new Event('seeked'));
+    }
+  }
+  const player = new Player();
+  const pending = positionPlayer(player, 84.575, true, lifetime.signal);
+  assert.deepEqual(actions, ['load']);
+  player.dispatchEvent(new Event('loadeddata'));
+  await pending;
+  await positionPlayer(player, 82, false, lifetime.signal);
+  assert.deepEqual(actions, ['load', 84.575, 82]);
+});
+
+test('retiring a paused source cancels reload without applying a late seek', async () => {
+  const lifetime = new AbortController();
+  const player = new EventTarget();
+  player.load = () => {};
+  const pending = positionPlayer(player, 84.575, true, lifetime.signal);
+  lifetime.abort();
+  await assert.rejects(pending, /Source no longer available/);
+  player.dispatchEvent(new Event('loadeddata'));
+  await Promise.resolve();
+  assert.equal(player.currentTime, undefined);
 });

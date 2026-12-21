@@ -6,7 +6,7 @@ The publisher uses a separate live client, the file player's own clock, a canvas
 
 ## Offline
 
-Run `node --test scripts/host-return/trial.test.js` with the repository dependencies installed. This tests the private exchange, control receipts and seat behavior without joining a channel. The script uses a disposable Room and fake credentials. The scripted live path only exercises continuous playback and teardown. Reconnection, paused seeks, renewal and retirement are not live-qualified.
+Run `node --test scripts/host-return/trial.test.js` with the repository dependencies installed. This tests the private exchange, control receipts and seat behavior without joining a channel. The script uses a disposable Room and fake credentials. The live launcher has separate continuous playback and controls scenarios. Reconnection, paused seeks, renewal and retirement are not live-qualified.
 
 ## Reproduce only with project-owner approval
 
@@ -25,3 +25,16 @@ npm run build:web:local && node scripts/host-return/run.js "$CLIP" "$PRIVATE_RES
 With NumPy and SciPy, run `python3 scripts/host-return/measure.py "$PRIVATE_RESULTS" "$REFERENCE"`. REFERENCE is the retained private arm E JSON for the same input. Its v field holds base64 8×5 grayscale frames at 24 Hz. Its a field holds 10 ms energy and first-difference energy pairs in tenths of a decibel. Use the original reference on all arms. Positive lead means picture ahead of sound. Missing matches do not imply zero error. Use all frames from 1–104 s for gap counts, independently of the match filter.
 
 The signed offset is the difference between matching audio and picture delays. A growing delay common to both tracks disappears in that subtraction. Inspect each track against the source separately and compare receiver deceleration and acceleration counters. Compare speech timing across seats only with the same machine clock. The decision, matched windows and limitations are in #194. Do not promote this experiment or change the Room lifecycle on a single result.
+
+
+## Pause, Continue and natural EOF
+
+For the separately approved controls scenario append `controls` to the launcher arguments. Use the same authorized input stream-copied from zero with `-t 106 -c copy` (106–107 s container duration). The guest pauses near 84.5 s. The host continues after four seconds of held source position. Keep both receivers running for at least four seconds after the local file ends. This is an observation window only. Keep the publisher alive until cleanup. Do not infer delivery from source EOF or from an attached track.
+
+To replay saved evidence offline with FFmpeg and NumPy, run
+`python3 scripts/host-return/controls.py "$PRIVATE_RESULTS" "$CLIP"`.
+The script measures the last and first audible 10 ms blocks above −45 dBFS and the picture callbacks around the hold. It compares 16-band spectral features and 8×5 frame brightness against the original clip. The windows are specific to this capture. Check scene changes and the matching scores before interpreting a lead. The long intentional pause is excluded from the continuous-playback comparison. Never use the continuous analysis across a pause.
+
+To isolate the source, substitute an in-memory client for join and publish, retaining the Web SDK custom track constructors. Read the audio track into a silent 48 kHz Web Audio tap and the video track into a muted element. Start at 80 s, pause at 84.55 s, hold for about four seconds, then continue through EOF. Compare matching sound near 83, 86, 91 and 105.78 s to the expected PCM sample positions relative to each play promise. The change across the hold isolates repeated audio. The absolute offsets include local capture latency. This component check cannot establish receiver sync.
+
+The candidate reloads the same local file on resume with the audio gate closed, waits for the saved position and then plays. It retains the canvas, audio destination, published tracks and connection. A seek while paused performs the reset once. Retirement aborts pending positioning. No clock correction is applied.
