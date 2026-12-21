@@ -14,6 +14,11 @@ done
 ffmpeg -nostdin -y -v error -i aac4.mp4 -c:v copy -ar 48000 -ac 1 -c:a aac mono.mp4
 ffmpeg -nostdin -y -v error -i aac4.mp4 -c:v copy -ar 48000 -ac 1 -c:a libopus -frame_duration 20 opus.mp4
 unset LIVE
+if [[ ${ARM:-C} == D && ${NEUTRAL:-yes} == yes ]]; then
+  export NEUTRAL=yes
+  ffmpeg -y -v error -f lavfi -i color=c=black:s=1280x720:r=30 -frames:v 1 -c:v libx264 \
+    -threads 1 -pix_fmt yuv420p -preset ultrafast -tune zerolatency -f h264 hold.264
+fi
 for source in aac6.mp4 aac4.mp4 mono.mp4 opus.mp4; do
  label=$(basename "$source" .mp4)
  echo "Input $label"

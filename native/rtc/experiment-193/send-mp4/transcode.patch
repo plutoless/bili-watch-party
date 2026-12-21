@@ -1,0 +1,41 @@
+--- a/send_mp4.go
++++ b/send_mp4.go
+@@ -79,5 +79 @@
+-	publishConfig.VideoPublishType = agoraservice.VideoPublishTypeEncodedImage
+-
+-	publishConfig.VideoEncodedImageSenderOptions.CcMode = agoraservice.VideoSendCcEnabled
+-	publishConfig.VideoEncodedImageSenderOptions.CodecType = agoraservice.VideoCodecTypeH264
+-	publishConfig.VideoEncodedImageSenderOptions.TargetBitrate = 5000
++	publishConfig.VideoPublishType = agoraservice.VideoPublishTypeYuv
+@@ -97,0 +94,5 @@
++    encoder := agoraservice.NewVideoEncoderConfiguration()
++    encoder.Width, encoder.Height, encoder.Framerate = 1280, 720, 24
++    encoder.Bitrate, encoder.MinBitrate = 1250, -1
++    encoder.DegradePreference = agoraservice.DegradeMaintainFramerate
++    if con.SetVideoEncoderConfiguration(encoder) != 0 { panic("encoder configuration refused") }
+@@ -101 +102 @@
+-    fmt.Printf("AB begin %d path=send_mp4\n", time.Now().UnixMilli())
++    fmt.Printf("AB begin %d path=send_mp4+PushVideoEncodedDataForTranscode\n", time.Now().UnixMilli())
+@@ -181 +182,2 @@
+-			ret := con.PushVideoEncodedData(data, &agoraservice.EncodedVideoFrameInfo{
++			// The asynchronous SDK worker retains its input beyond free_packet.
++			ret := con.PushVideoEncodedDataForTranscode(C.GoBytes(unsafe.Pointer(cPkt.pkt.data), cPkt.pkt.size), &agoraservice.EncodedVideoFrameInfo{
+--- a/adapter.go
++++ b/adapter.go
+@@ -34 +34 @@
+-	if !live {
++	if !live && os.Getenv("NEUTRAL") != "yes" {
+@@ -42 +42,3 @@
+-	go func() { msg, e := input.ReadString('\n'); goSignal <- e == nil && msg == "GO\n" }()
++	if live {
++		go func() { msg, e := input.ReadString('\n'); goSignal <- e == nil && msg == "GO\n" }()
++	}
+@@ -48 +50 @@
+-	for n := 0; ; n++ {
++	for n := 0; live || n < 10; n++ {
+@@ -61 +63 @@
+-			if n%10 == 0 && c.PushVideoEncodedData(black, &rtc.EncodedVideoFrameInfo{CodecType: rtc.VideoCodecTypeH264, Width: 1280, Height: 720, FrameType: rtc.VideoFrameTypeKeyFrame}) != 1 {
++			if n%10 == 0 && c.PushVideoEncodedDataForTranscode(black, &rtc.EncodedVideoFrameInfo{CodecType: rtc.VideoCodecTypeH264, Width: 1280, Height: 720, FrameType: rtc.VideoFrameTypeKeyFrame}) != 0 {
+@@ -104 +106 @@
+-	if rc != 1 {
++	if rc != 0 {

@@ -14,4 +14,12 @@ git apply --unidiff-zero --whitespace=nowarn "$here/sample.patch"
 cp "$here/adapter.go.txt" adapter.go
 cp "$here/../../recipe/publisher.go.mod" go.mod
 export LD_LIBRARY_PATH=/input/sdk/agora_sdk CGO_ENABLED=1 CC=gcc-12 GOTOOLCHAIN=local GOPROXY=off GOCACHE=/build/cache
-go build -ldflags='-s -w' -o mp4 .
+case "${ARM:-C}" in
+  C) tags= ;;
+  D)
+    git apply --unidiff-zero "$here/transcode.patch"
+    tags=avcodec
+    ;;
+  *) echo "Expected ARM=C or ARM=D" >&2; exit 1 ;;
+esac
+go build -tags "$tags" -ldflags='-s -w' -o mp4 .
