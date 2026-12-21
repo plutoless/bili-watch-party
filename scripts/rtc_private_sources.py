@@ -1,10 +1,12 @@
 """Private source settings for the managed App. Only Compose reads deployment values."""
 import json
 import os
+import re
 import subprocess
 
 from rtc_pair_recovery import private
 
+RETIRED_BUCKET = "PRIVATE_SOURCE_RETIRED_R2_BUCKET"
 PREFIX = "PRIVATE_SOURCE_S3_"
 REQUIRED = tuple(PREFIX + field for field in ("ENDPOINT", "BUCKET", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY"))
 KEYS = (*REQUIRED, PREFIX + "REGION")
@@ -17,7 +19,7 @@ class PrivateSourceConfigError(ValueError):
 def requested_settings(config, docker):
     # Compose parses its own private env file, preserving quoting and escaping for snapshot replay.
     private(config / "compose.env", 0o600)
-    model = {"services": {"app": {"image": "scratch", "environment": list(KEYS)}}}
+    model = {"services": {"app": {"image": "scratch", "environment": [*KEYS, RETIRED_BUCKET]}}}
     result = subprocess.run([*docker, "compose", "--project-name", "private-source-settings", "--env-file",
                              str(config / "compose.env"), "-f", "-", "config", "--format", "json"],
                             input=json.dumps(model).encode(), capture_output=True, cwd=config,
@@ -26,11 +28,34 @@ def requested_settings(config, docker):
         raise PrivateSourceConfigError()
     env = json.loads(result.stdout)["services"]["app"]["environment"]
     settings = {key: env[key] for key in KEYS if env.get(key) is not None}
+    if env.get(RETIRED_BUCKET) is not None:
+        if settings or not env[RETIRED_BUCKET]:
+            raise PrivateSourceConfigError()
+        return {RETIRED_BUCKET: env[RETIRED_BUCKET]}
     if settings:
         if not all(settings.get(key) for key in REQUIRED):
             raise PrivateSourceConfigError()
         settings[PREFIX + "REGION"] = settings.get(PREFIX + "REGION") or "auto"
     return settings
+
+
+def apply_settings(env, settings):
+    if RETIRED_BUCKET not in settings:
+        env.update(settings)
+        return
+
+    # A one-time operator attestation. Never infer privacy from matching names.
+    bucket = settings[RETIRED_BUCKET]
+    account = env.get("R2_ACCOUNT_ID") or ""
+    if (not bucket or bucket != env.get("R2_BUCKET") or not re.fullmatch(r"[0-9a-f]{32}", account)
+            or not all(re.fullmatch(r"\S+", env.get(k) or "") for k in ("R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"))
+            or any(env.get(key) for key in KEYS)):
+        raise PrivateSourceConfigError()
+    env[PREFIX + "ENDPOINT"] = f"https://{account}.r2.cloudflarestorage.com"
+    env[PREFIX + "REGION"] = "auto"
+    for field in ("BUCKET", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY"):
+        env[PREFIX + field] = env.pop("R2_" + field)
+    del env["R2_ACCOUNT_ID"]
 
 
 def configured_mode(docker, image, effective):

@@ -7,11 +7,13 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from unittest import TestCase
 from unittest.mock import MagicMock, Mock, patch
 
 scripts = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(scripts))
 from rtc_candidate_snapshot import candidate_render
+from rtc_private_sources import PrivateSourceConfigError, requested_settings
 import rtc_pair_recovery as pair
 import rtc_pair_transport as transport
 spec = importlib.util.spec_from_file_location("writer", scripts / "write-rtc-successor.py")
@@ -78,6 +80,54 @@ with TemporaryDirectory() as tmp:
             _, _, retained = candidate_render(root, root, cache, ["docker"], "4"*64, {"nonce":"4"*64}, private_sources={})
         assert retained["privateSourceMode"] == "private-s3"
         assert json.loads(Path(retained["path"]).read_bytes())["services"]["app"]["environment"] == saved["services"]["app"]["environment"]
+
+        # The operator retired the old public domain and its blanket expiry rule.
+        retired = "PRIVATE_SOURCE_RETIRED_R2_BUCKET"
+        legacy = {"R2_ACCOUNT_ID":"a"*32, "R2_BUCKET":"public-fixture",
+                  "R2_ACCESS_KEY_ID":"synthetic-id", "R2_SECRET_ACCESS_KEY":"fixture$$secret"}
+        def request(inputs):
+            def compose(args, **kwargs):
+                keys = json.loads(kwargs["input"])["services"]["app"]["environment"]
+                values = {k: inputs.get(k) for k in keys}
+                return subprocess.CompletedProcess(args, 0, json.dumps({"services":{"app":{"environment":values}}}))
+            with patch("rtc_private_sources.subprocess.run", side_effect=compose):
+                return requested_settings(root, ["docker"])
+
+        def migrate(settings, source, nonce):
+            before = json.loads(Path(local["path"]).read_bytes())
+            before["services"]["app"]["environment"].update(source)
+            with patch.object(pair.ComposePair, "render_snapshot", return_value=(["compose","-f","previous"], before)):
+                return candidate_render(root, root, cache, ["docker"], nonce*64, {"nonce":nonce*64}, private_sources=settings)[2]
+
+        (root/"compose.env").touch(mode=0o600)
+        migration = request({retired:"public-fixture"})
+        moved = migrate(migration, legacy, "5")
+        assert moved["privateSourceMode"] == "private-s3"
+        moved_app = json.loads(Path(moved["path"]).read_bytes())["services"]["app"]["environment"]
+        assert moved_app["PRIVATE_SOURCE_S3_ENDPOINT"] == "https://" + "a"*32 + ".r2.cloudflarestorage.com"
+        assert moved_app["PRIVATE_SOURCE_S3_BUCKET"] == "public-fixture"
+        assert moved_app["PRIVATE_SOURCE_S3_ACCESS_KEY_ID"] == "synthetic-id"
+        assert moved_app["PRIVATE_SOURCE_S3_SECRET_ACCESS_KEY"] == "fixture$$secret"
+        assert retired not in moved_app and not legacy.keys() & moved_app.keys()
+
+        # A normal release retains the new binding without repeating the request.
+        with patch.object(pair.ComposePair, "render_snapshot",
+                          return_value=(["compose","-f","previous"], json.loads(Path(moved["path"]).read_bytes()))):
+            kept = candidate_render(root, root, cache, ["docker"], "6"*64, {"nonce":"6"*64}, private_sources=request({}))[2]
+        assert kept["privateSourceMode"] == "private-s3"
+        assert json.loads(Path(kept["path"]).read_bytes())["services"]["app"]["environment"] == moved_app
+
+        rejects = TestCase().assertRaises
+        for other in ({"R2_BUCKET":"other"}, {"R2_ACCOUNT_ID":"invalid"}, {"R2_ACCESS_KEY_ID":""},
+                      {"R2_SECRET_ACCESS_KEY":""}, {"R2_ACCESS_KEY_ID":" "},
+                      {"R2_SECRET_ACCESS_KEY":"fixture-secret "}, private):
+            rejects(PrivateSourceConfigError, migrate, migration, legacy | other, "7")
+        for inputs in ({retired:""}, {retired:"public-fixture", **private}):
+            rejects(PrivateSourceConfigError, request, inputs)
+        # Matching names alone cannot retire a public bucket.
+        dual_use = request(private | {"PRIVATE_SOURCE_S3_BUCKET":"public-fixture"})
+        rejects(PrivateSourceConfigError, migrate, dual_use, legacy, "8")
+
 site=pair.VercelPair("prj_fixture","team_fixture","https://fixture.invalid","fixture-token")
 prior_web=dict(id="dpl_prior",release="1"*40,origin=site.origin,project=site.project)
 candidate=dict(prior_web,id="dpl_candidate",release=head)
