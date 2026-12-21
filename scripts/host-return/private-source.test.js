@@ -1,3 +1,4 @@
+import { trialStore } from './trial-store.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -82,7 +83,6 @@ test('a replacement host invalidates a signing reply still in flight', async t =
 });
 
 test('the trial uses an expiring GET for one object and leaves Range selectable', async () => {
-  const { trialStore } = await import('./trial-store.js');
   const store = trialStore({
     TRIAL_S3_ENDPOINT: 'https://s3.example.test', TRIAL_S3_BUCKET: 'isolated',
     TRIAL_S3_ACCESS_KEY_ID: 'fixture', TRIAL_S3_SECRET_ACCESS_KEY: 'fixture-secret',
@@ -98,4 +98,26 @@ test('the trial uses an expiring GET for one object and leaves Range selectable'
     assert.ok(!url.href.includes('fixture-secret'));
     await assert.rejects(async () => store.signSource('unrelated.mp4'));
   } finally { store.close(); }
+});
+
+test('a different local generation cannot prepare after the private read was issued', async () => {
+  const publisher = createHostTrial({
+    grant: { uid: 1 }, audience: [], expiresAt: Date.now() + 300000,
+    signSource: async () => 'https://s3.example.test/isolated/movie.mp4?temporary=test',
+  });
+  const roomId = randomUUID(), attempt = 1;
+  const registration = await publisher.poll({
+    roomId, attempt, binding: randomUUID(), lease: randomUUID(), register: true, current: () => true,
+    verifiedBackup: () => ({ key: 'selected', path: 'first.mp4' }),
+  });
+  assert.equal(registration.kind, 'registered');
+  assert.throws(() => publisher.prepare({ roomId, attempt, generation: randomUUID() },
+    new AbortController().signal, { source: 'other.mp4' }), /No current trial page/);
+  publisher.browserClosed();
+});
+
+test('trial source signing never falls back to production storage', () => {
+  const env = { PRIVATE_SOURCE_S3_BUCKET: 'production' };
+  assert.throws(() => trialStore(env), /Separate trial bucket/);
+  assert.throws(() => trialStore({ ...env, TRIAL_S3_BUCKET: 'production' }), /Separate trial bucket/);
 });

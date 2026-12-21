@@ -11,11 +11,12 @@ export async function loadSource(file, sdk, lost, onNaturalEnd) {
     player.crossOrigin = 'anonymous';
   }
   const url = remote ? file : URL.createObjectURL(file);
+  let loadTimeout;
   const loaded = new Promise((resolve, reject) => {
+    if (remote) loadTimeout = setTimeout(() => reject(Error('Remote input timed out')), 30000);
     player.onloadeddata = resolve;
     player.onerror = () => reject(Error('Cannot decode input'));
   });
-  player.src = url;
   function unload() {
     player.onerror = null;
     player.removeAttribute('src');
@@ -23,11 +24,15 @@ export async function loadSource(file, sdk, lost, onNaturalEnd) {
     if (!remote) URL.revokeObjectURL(url);
   }
   try {
+    player.src = url;
     await loaded;
     if (!Number.isFinite(player.duration) || player.duration < 106 || !player.videoWidth) throw Error('Incomplete input');
   } catch (error) {
     unload();
     throw error;
+  } finally {
+    clearTimeout(loadTimeout);
+    player.onloadeddata = null;
   }
   const surface = document.createElement('canvas');
   surface.width = player.videoWidth;

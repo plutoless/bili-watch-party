@@ -44,11 +44,23 @@ const dir = import.meta.dirname;
 const assets = join(dir, '../../dist-local/assets');
 const sdk = (await readdir(assets)).find(file => /^room-rtc-.*\.js$/.test(file));
 if (!sdk) throw Error('Build the local bundle first');
-const data = remote ? undefined : await readFile(source);
-const digest = remote ? undefined : Array.from(createHash('sha256').update(data).digest()).join();
-const duration = remote ? undefined : Number(spawnSync('ffprobe', ['-v', 'error', '-show_entries', 'format=duration',
-  '-of', 'csv=p=0', resolve(source)], { encoding: 'utf8' }).stdout);
-if (!remote && (!Number.isFinite(duration) || (controls ? duration < 106 || duration > 107 : duration < 108))) throw Error('Insufficient input');
+async function localFixture() {
+  const data = await readFile(source);
+  const duration = Number(spawnSync('ffprobe', ['-v', 'error', '-show_entries', 'format=duration',
+    '-of', 'csv=p=0', resolve(source)], { encoding: 'utf8' }).stdout);
+  if (!Number.isFinite(duration) || (controls ? duration < 106 || duration > 107 : duration < 108)) {
+    throw Error('Insufficient input');
+  }
+  return {
+    digest: Array.from(createHash('sha256').update(data).digest()).join(),
+    async importVideo({ output, update }) {
+      update({ title: 'Isolated host return' });
+      await writeFile(output, data);
+      return duration;
+    },
+  };
+}
+const { digest, importVideo } = remote ? {} : await localFixture();
 await mkdir(destination, { mode: 0o700 });
 const dataDir = await mkdtemp(join(tmpdir(), 'bwp-host-trial-'));
 const pages = [], browsers = [];
@@ -86,11 +98,7 @@ async function browse(link, i) {
 async function run() {
   app = await startServer({ dataDir, port, privateStore, hostPoll: request => publisher?.poll(request),
     rtcMedia: createRtcMedia({ clockNow: Date.now }, { publisher: { prepare: (...args) => publisher.prepare(...args) } }),
-    importVideo: remote ? undefined : async ({ output, update }) => {
-      update({ title: 'Isolated host return' });
-      await writeFile(output, data);
-      return duration;
-    },
+    importVideo,
   });
   const { origin } = app;
   const created = await fetch(origin + '/api/rooms', {

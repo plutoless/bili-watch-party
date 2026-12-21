@@ -237,6 +237,11 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
     };
   }
 
+  function sourceEligible(id, attempt) {
+    const room = getPaired(id);
+    return room?.status === 'ready' && room.attempt === attempt && !room.playbackTerminal;
+  }
+
   function markReady(id, entry) {
     transaction(db, () => {
       cache.attach(id, entry);
@@ -473,17 +478,15 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
       if (clearInterruption.run(id).changes) cache.resetRepair(id);
     }),
     verifiedBackup(id, attempt) {
-      const room = getPaired(id);
-      if (room?.status === 'ready' && room.attempt === attempt && !room.playbackTerminal &&
-          paired.find.get(id).firstPlaybackUntil > now()) return cache.verifiedBackup(id);
+      if (sourceEligible(id, attempt) && paired.find.get(id).firstPlaybackUntil > now()) {
+        return cache.verifiedBackup(id);
+      }
     },
     pairedSource(id, attempt) {
-      const eligible = room => room?.status === 'ready' && room.attempt === attempt && !room.playbackTerminal;
-      const room = getPaired(id);
-      if (!eligible(room)) return;
+      if (!sourceEligible(id, attempt)) return;
       const source = cache.sourceForRoom(id);
       if (!source?.then) return source;
-      return source.then(resolved => eligible(getPaired(id)) ? resolved : undefined);
+      return source.then(resolved => sourceEligible(id, attempt) ? resolved : undefined);
     },
     submit({ bvid, part }, requestId) {
       const existing = findCreation.get(requestId);
