@@ -5,7 +5,7 @@ import json
 from rtc_pair_recovery import ComposePair, NONCE_LABEL, digest, private, require
 from rtc_pair_transport import private_record
 from rtc_trial_receipt import write_private_bytes
-from rtc_private_sources import configured_mode
+from rtc_private_sources import apply_settings, configured_mode
 
 
 def candidate_render(directory, records, cache, docker, nonce, intent, *, private_sources=None):
@@ -34,7 +34,7 @@ def candidate_render(directory, records, cache, docker, nonce, intent, *, privat
         dependency = caddy.setdefault("depends_on", {}).setdefault("app", {})
         dependency.update(condition="service_healthy", required=True)
     if private_sources:
-        app["environment"].update(private_sources)
+        apply_settings(app["environment"], private_sources)
     app["image"] = ref
     app["environment"]["BILI_RTC_RUNTIME_SHA256"] = published["manifestSha256"]
     if "RELEASE_SHA" in app["environment"]:
