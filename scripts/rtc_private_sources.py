@@ -48,7 +48,7 @@ def apply_settings(env, settings):
     bucket = settings[RETIRED_BUCKET]
     account = env.get("R2_ACCOUNT_ID") or ""
     if (not bucket or bucket != env.get("R2_BUCKET") or not re.fullmatch(r"[0-9a-f]{32}", account)
-            or not env.get("R2_ACCESS_KEY_ID") or not env.get("R2_SECRET_ACCESS_KEY")
+            or not all(re.fullmatch(r"\S+", env.get(k) or "") for k in ("R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"))
             or any(env.get(key) for key in KEYS)):
         raise PrivateSourceConfigError()
     env[PREFIX + "ENDPOINT"] = f"https://{account}.r2.cloudflarestorage.com"

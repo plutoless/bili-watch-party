@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from unittest import TestCase
 from unittest.mock import MagicMock, Mock, patch
 
 scripts = Path(__file__).resolve().parents[1] / "scripts"
@@ -116,27 +117,16 @@ with TemporaryDirectory() as tmp:
         assert kept["privateSourceMode"] == "private-s3"
         assert json.loads(Path(kept["path"]).read_bytes())["services"]["app"]["environment"] == moved_app
 
+        rejects = TestCase().assertRaises
         for other in ({"R2_BUCKET":"other"}, {"R2_ACCOUNT_ID":"invalid"}, {"R2_ACCESS_KEY_ID":""},
-                      {"R2_SECRET_ACCESS_KEY":""}, private):
-            try:
-                migrate(migration, legacy | other, "7")
-            except PrivateSourceConfigError:
-                pass
-            else:
-                raise AssertionError("Unverified or conflicting migration accepted")
+                      {"R2_SECRET_ACCESS_KEY":""}, {"R2_ACCESS_KEY_ID":" "},
+                      {"R2_SECRET_ACCESS_KEY":"fixture-secret "}, private):
+            rejects(PrivateSourceConfigError, migrate, migration, legacy | other, "7")
         for inputs in ({retired:""}, {retired:"public-fixture", **private}):
-            try:
-                request(inputs)
-            except PrivateSourceConfigError:
-                pass
-            else:
-                raise AssertionError("Ambiguous retirement request accepted")
-        try:
-            migrate(request(private | {"PRIVATE_SOURCE_S3_BUCKET":"public-fixture"}), legacy, "8")
-        except PrivateSourceConfigError:
-            pass
-        else:
-            raise AssertionError("Matching names alone cannot retire a public bucket")
+            rejects(PrivateSourceConfigError, request, inputs)
+        # Matching names alone cannot retire a public bucket.
+        dual_use = request(private | {"PRIVATE_SOURCE_S3_BUCKET":"public-fixture"})
+        rejects(PrivateSourceConfigError, migrate, dual_use, legacy, "8")
 
 site=pair.VercelPair("prj_fixture","team_fixture","https://fixture.invalid","fixture-token")
 prior_web=dict(id="dpl_prior",release="1"*40,origin=site.origin,project=site.project)
