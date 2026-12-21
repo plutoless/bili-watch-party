@@ -20,3 +20,5 @@ This diagnostic tests whether waiting for the local PCM sender can prevent a per
 After running the disconnected preparation above, run `bash /rtc/experiment-193/clock-check.sh` in the same builder. It holds the 201st audio block until second five in both arms. A should reproduce a multi-second picture lead. E should complete all 144 picture calls without submitting ahead of the local audio counter. Each checks for a clean terminal state and a complete PCM drain. The hold is disabled in live runs.
 
 The counter measures local transmission, not playback on a receiver. Waiting for that counter makes the submission bound structural. It does not bound encoder, network or receiver delay. Only continuous 48 kHz mono audio from zero is supported. Authored gaps, early audio EOF, controls, interruption budgets and recovery would require separate validation. This test-only hook cannot be selected by production Rooms.
+
+For per-call timing, task states and an independent wakeup trace, see the [disconnected diagnostics](trace/README.md).
