@@ -1,5 +1,12 @@
 import { positionPlayer } from './position.js';
 
+export function createSourceVideoTrack(sdk, mediaStreamTrack) {
+  // Web SDK 4.24.2 reads the 720p_2 fields directly for custom tracks.
+  return sdk.createCustomVideoTrack({
+    mediaStreamTrack, width: 1280, height: 720, frameRate: 30, bitrateMin: 120, bitrateMax: 2000,
+  });
+}
+
 // One browser media clock feeds both tracks. No speaker connection and no local preview.
 export async function loadSource(file, sdk, lost, onNaturalEnd) {
   const player = document.createElement('video');
@@ -108,8 +115,7 @@ export async function loadSource(file, sdk, lost, onNaturalEnd) {
       const audioTrack = sdk.createCustomAudioTrack({ mediaStreamTrack: stream.stream.getAudioTracks()[0],
         encoderConfig: 'music_standard' });
       tracks.push(audioTrack);
-      tracks.push(sdk.createCustomVideoTrack({ mediaStreamTrack: video.getVideoTracks()[0],
-        encoderConfig: '720p_2' }));
+      tracks.push(createSourceVideoTrack(sdk, video.getVideoTracks()[0]));
       await client.setClientRole('host');
       check();
       joining = client.join(app, channel, token, uid);

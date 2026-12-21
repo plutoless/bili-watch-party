@@ -72,13 +72,14 @@
 })();
 
 (() => {
-  const out = (window.__sync = { v: [], a: [], stats: [], ev: [], errs: [] }),
+  const out = (window.__sync = { v: [], a: [], stats: [], outboundVideo: [], ev: [], errs: [] }),
     now = () => Math.round(performance.now()),
     pcs = [];
   out.columns = {
     v: 'callbackMs expectedDisplayMs mediaSeconds luma8x5 presentedFrames rtpTimestamp captureMs receiveMs',
     a: 'callbackMs contextMs playbackMs energyTenthsDb differenceTenthsDb',
     stats: 'timeMs videoSeconds audioSeconds contextState inbound audioPaused videoPaused muted width height',
+    outboundVideo: 'timeMs width height framesEncoded bytesSent qualityLimitationReason statsTimestampMs',
     inbound:
       'kind bytesReceived jitterBufferDelaySeconds emittedCount framesDecoded framesDropped totalAudioEnergy packetsLost estimatedPlayoutTimestampMs jitterSeconds concealedSamples totalSamplesReceived packetsReceived insertedSamplesForDeceleration removedSamplesForAcceleration jitterBufferTargetDelaySeconds lastPacketReceivedTimestampMs silentConcealedSamples',
   };
@@ -197,13 +198,17 @@
     }
   }
   setInterval(async () => {
-    if (!au && !vid) return;
     const rows = [];
     for (const pc of pcs)
       try {
         if (pc.connectionState === 'closed') continue;
         const stats = await pc.getStats();
         stats.forEach((s) => {
+          if (s.type === 'outbound-rtp' && (s.kind || s.mediaType) === 'video') {
+            out.outboundVideo.push([
+              now(), s.frameWidth, s.frameHeight, s.framesEncoded, s.bytesSent, s.qualityLimitationReason, s.timestamp,
+            ]);
+          }
           if (s.type === 'inbound-rtp')
             rows.push([
               s.kind || s.mediaType,
@@ -227,6 +232,7 @@
             ]);
         });
       } catch {}
+    if (!au && !vid) return;
     out.stats.push([
       now(),
       vid?.currentTime,

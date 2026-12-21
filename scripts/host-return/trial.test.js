@@ -1,4 +1,5 @@
 import { positionPlayer } from './position.js';
+import { createSourceVideoTrack } from './source.js';
 import { sendControl } from './control.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -13,6 +14,17 @@ import { join } from 'node:path';
 import { watchSeat } from './seat.js';
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
+
+test('the custom video track receives the Web SDK 720p_2 fields directly', () => {
+  const input = { kind: 'video' };
+  const track = createSourceVideoTrack({
+    createCustomVideoTrack({ mediaStreamTrack, width, height, frameRate, bitrateMin, bitrateMax }) {
+      assert.equal(mediaStreamTrack, input);
+      return { width, height, frameRate, bitrateMin, bitrateMax };
+    },
+  }, input);
+  assert.deepEqual(track, { width: 1280, height: 720, frameRate: 30, bitrateMin: 120, bitrateMax: 2000 });
+});
 
 const id = randomUUID(), binding = randomUUID(), lease = randomUUID();
 const source = { path: import.meta.filename, duration: 111 };

@@ -22,6 +22,10 @@ npm run build:web:local && node scripts/host-return/run.js "$CLIP" "$PRIVATE_RES
 
 ## Replay without a channel
 
+The custom publisher requests the bundled Web SDK 4.24.2 `720p_2` profile through the [custom track fields](https://api-ref.agora.io/en/video-sdk/web/4.x/interfaces/customvideotrackinitconfig.html) (1280×720, 30 fps, 120–2000 Kbps). Actual resolution and bitrate can vary. In particular, WebKit may ignore the bitrate floor.
+
+Compare the host's `outboundVideo` samples with both receivers' `stats` dimensions using `timeMs` relative to each trace's `go`. The isolated publisher sends one video stream. Estimate Kbps as eight times the change in bytes sent divided by the change in `statsTimestampMs`. Skip missing fields, repeated or decreasing timestamps and decreasing counters. The recording canvas is always 1280×720, even when the return is smaller.
+
 With NumPy and SciPy, run `python3 scripts/host-return/measure.py "$PRIVATE_RESULTS" "$REFERENCE"`. REFERENCE is the retained private arm E JSON for the same input. Its v field holds base64 8×5 grayscale frames at 24 Hz. Its a field holds 10 ms energy and first-difference energy pairs in tenths of a decibel. Use the original reference on all arms. Positive lead means picture ahead of sound. Missing matches do not imply zero error. Use all frames from 1–104 s for gap counts, independently of the match filter.
 
 The signed offset is the difference between matching audio and picture delays. A growing delay common to both tracks disappears in that subtraction. Inspect each track against the source separately and compare receiver deceleration and acceleration counters. Compare speech timing across seats only with the same machine clock. The decision, matched windows and limitations are in #194. Do not promote this experiment or change the Room lifecycle on a single result.
