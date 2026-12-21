@@ -27,8 +27,11 @@ files private. Only relative audio call times are extracted for replay.
   There is no Room clock, control handling, live delivery or receiver here.
 - CALL fields are lane, source PTS, earliest release, actual start, return
   (all microseconds relative to the run), result, queue depth, sent count
-  excluding neutral audio and dropped blocks. Queue and drop columns apply
+  excluding neutral audio, dropped blocks and the time the input was ready.
+  Queue and drop columns apply
   only to audio. The script samples block one and every tenth block to match
   Go. The last sample precedes the final drain. Require process success and
   a PASS footer, which checks all calls and complete audio consumption.
   These counters cannot measure receiver lip sync or spontaneous host stalls.
+
+See the [matched sender check](matched/README.md) for unforced runs with a common decoder.

@@ -29,7 +29,7 @@ long long us(Clock::duration d) { return duration_cast<microseconds>(d).count();
 
 struct Call {
     long long pts, due, begin, end;
-    int code, queue, sent, dropped;
+    int code, queue, sent, dropped; long long ready;
 };
 
 void run(base::IAgoraService* service, const std::string& mode) {
@@ -103,6 +103,8 @@ void run(base::IAgoraService* service, const std::string& mode) {
     std::this_thread::sleep_until(warm+1100ms);
     auto baseStats=at->GetStats();
     auto offset=static_cast<long long>(baseStats.sent_audio_frames)+baseStats.buffered_pcm_data_list_size;
+    timespec origin{};
+    require(clock_gettime(CLOCK_BOOTTIME,&origin)==0,"clock");
     const auto start=Clock::now();
     auto elapsed=[&]{return us(Clock::now()-start);};
     auto progress=[&]{return std::max(0LL,at->GetStats().sent_audio_frames-offset);};
@@ -117,6 +119,7 @@ void run(base::IAgoraService* service, const std::string& mode) {
                 audioOK=false;
                 break;
             }
+            row.ready=elapsed();
             // The recorded arrivals are earliest allowed times, including any burst.
             // Optional comparison: when the following block is already due, move
             // the remaining PCM timeline forward instead of sending both at once.
@@ -137,6 +140,7 @@ void run(base::IAgoraService* service, const std::string& mode) {
             auto& row=video[i];
             row.pts=row.due=i*1000000/24;
             if (!yuv.read(reinterpret_cast<char*>(bytes.data()),bytes.size())) {videoOK=false; break;}
+            row.ready=elapsed();
             std::this_thread::sleep_until(start+microseconds(row.due));
             // Match control E for continuous, gapless input from PTS zero.
             while ((row.sent=progress())*10000LL < row.pts) {
@@ -159,10 +163,11 @@ void run(base::IAgoraService* service, const std::string& mode) {
     user->unpublishAudio(at);
     vt->setEnabled(false);
     at->setEnabled(false);
+    printf("ORIGIN,%lld\n",origin.tv_sec*1000000LL+origin.tv_nsec/1000);
     for (auto rows: {&audio,&video})
         for (const auto& r: *rows)
-            printf("CALL,%c,%lld,%lld,%lld,%lld,%d,%d,%d,%d\n",rows==&audio?'a':'v',
-                   r.pts,r.due,r.begin,r.end,r.code,r.queue,r.sent,r.dropped);
+            printf("CALL,%c,%lld,%lld,%lld,%lld,%d,%d,%d,%d,%lld\n",rows==&audio?'a':'v',
+                   r.pts,r.due,r.begin,r.end,r.code,r.queue,r.sent,r.dropped,r.ready);
     require(audioOK && videoOK && end.buffered_pcm_data_list_size==0 &&
             end.dropped_audio_frames==baseStats.dropped_audio_frames &&
             end.sent_audio_frames-offset==static_cast<long long>(audio.size()),"incomplete calls/drain");

@@ -1,0 +1,134 @@
+// Disconnected Go control matching the C++ sender's long mode.
+package main
+
+import (
+	"fmt"
+	rtc "github.com/AgoraIO-Extensions/Agora-Golang-Server-SDK/v2/go_sdk/rtc"
+	"io"
+	"os"
+	"syscall"
+	"time"
+	"unsafe"
+)
+
+type call struct{ pts, begin, end, queue, sent, dropped, ready int64 }
+
+func require(ok bool) {
+	if !ok {
+		panic("incomplete matched run")
+	}
+}
+func main() {
+	cfg := rtc.NewAgoraServiceConfig()
+	cfg.AppId = "00000000000000000000000000000000"
+	cfg.EnableVideo = true
+	cfg.IdleMode = false
+	cfg.AudioScenario = rtc.AudioScenarioDefault
+	require(rtc.Initialize(cfg) == 0)
+	defer rtc.Release()
+	pcm, err := os.Open("long.pcm")
+	require(err == nil)
+	defer pcm.Close()
+	yuv, err := os.Open("long.i420")
+	require(err == nil)
+	defer yuv.Close()
+	pc := rtc.NewRtcConPublishConfig()
+	pc.AudioScenario, pc.AudioProfile = rtc.AudioScenarioDefault, rtc.AudioProfileMusicStandard
+	pc.IsPublishAudio, pc.IsPublishVideo = true, true
+	pc.AudioPublishType, pc.VideoPublishType = rtc.AudioPublishTypePcm, rtc.VideoPublishTypeYuv
+	c := rtc.NewRtcConnection(&rtc.RtcConnectionConfig{ClientRole: rtc.ClientRoleBroadcaster, ChannelProfile: rtc.ChannelProfileLiveBroadcasting}, pc)
+	require(c != nil)
+	defer c.Release()
+	require(c.SetVideoEncoderConfiguration(&rtc.VideoEncoderConfiguration{CodecType: rtc.VideoCodecTypeH264, Width: 1280, Height: 720, Framerate: 30, Bitrate: -1, MinBitrate: -1, DegradePreference: rtc.DegradeDisabled}) == 0)
+	require(c.PublishVideo() == 0 && c.PublishAudio() == 0)
+	time.Sleep(250 * time.Millisecond)
+	audio := make([]call, 5000)
+	video := make([]call, 1200)
+	block := make([]byte, 960)
+	frame := &rtc.ExternalVideoFrame{Type: rtc.VideoBufferRawData, Format: rtc.VideoPixelI420, Buffer: make([]byte, 1280*720*3/2), Stride: 1280, Height: 720}
+	for i := range frame.Buffer {
+		if i < 1280*720 {
+			frame.Buffer[i] = 16
+		} else {
+			frame.Buffer[i] = 128
+		}
+	}
+	warm := time.Now()
+	for i := 0; i < 110; i++ {
+		time.Sleep(time.Until(warm.Add(time.Duration(i) * 10 * time.Millisecond)))
+		require(c.PushAudioPcmData(block, 48000, 1, 0) == 0)
+		if i%10 == 0 {
+			require(c.PushVideoFrame(frame) == 0)
+		}
+	}
+	time.Sleep(time.Until(warm.Add(1100 * time.Millisecond)))
+	base := c.ProbePCM()
+	offset := base.Sent + base.Q
+	progress := func() int64 { return int64(max(0, c.ProbePCM().Sent-offset)) }
+	var ts syscall.Timespec
+	_, _, errno := syscall.Syscall(syscall.SYS_CLOCK_GETTIME, 7, uintptr(unsafe.Pointer(&ts)), 0)
+	start := time.Now()
+	require(errno == 0)
+	elapsed := func() int64 { return time.Since(start).Microseconds() }
+	wait := func(pts int64) { time.Sleep(time.Until(start.Add(time.Duration(pts) * time.Microsecond))) }
+	done := make(chan bool, 2)
+	go func() {
+		for i := range audio {
+			r := &audio[i]
+			r.pts = int64(i) * 10000
+			_, err := io.ReadFull(pcm, block)
+			require(err == nil)
+			r.ready = elapsed()
+			wait(r.pts)
+			r.begin = elapsed()
+			code := c.PushAudioPcmData(block, 48000, 1, 0)
+			r.end = elapsed()
+			require(code == 0)
+			s := c.ProbePCM()
+			r.sent = int64(s.Sent - offset)
+			r.queue = int64(s.Q)
+			r.dropped = int64(s.Dropped - base.Dropped)
+			require(r.dropped == 0)
+		}
+		done <- true
+	}()
+	go func() {
+		for i := range video {
+			r := &video[i]
+			r.pts = int64(i) * 1000000 / 24
+			_, err := io.ReadFull(yuv, frame.Buffer)
+			require(err == nil)
+			r.ready = elapsed()
+			wait(r.pts)
+			for {
+				r.sent = progress()
+				remaining := r.pts - r.sent*10000
+				if remaining <= 0 {
+					break
+				}
+				require(elapsed() < 56000000)
+				time.Sleep(time.Duration(min(10000, remaining)) * time.Microsecond)
+			}
+			r.begin = elapsed()
+			code := c.PushVideoFrame(frame)
+			r.end = elapsed()
+			require(code == 0)
+		}
+		done <- true
+	}()
+	<-done
+	<-done
+	for progress() < 5000 && elapsed() < 56000000 {
+		time.Sleep(5 * time.Millisecond)
+	}
+	end := c.ProbePCM()
+	duration := elapsed()
+	require(end.Q == 0 && end.Dropped == base.Dropped && end.Sent-offset == 5000)
+	fmt.Printf("ORIGIN,%d\n", ts.Nano()/1000)
+	for i, rows := range [][]call{audio, video} {
+		for _, r := range rows {
+			fmt.Printf("CALL,%c,%d,%d,%d,%d,0,%d,%d,%d,%d\n", "av"[i], r.pts, r.pts, r.begin, r.end, r.queue, r.sent, r.dropped, r.ready)
+		}
+	}
+	fmt.Printf("PASS,long,5000,1200,%d\n", duration)
+}
