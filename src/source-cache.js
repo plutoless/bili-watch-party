@@ -7,7 +7,7 @@ import { ImportError } from './importer.js';
 import { openingSourceIdentity } from './opening-native.js';
 import { Writable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { resumeDeadline, resumeWindowMs } from './room-opening.js';
+import { resumeWindowMs } from './room-opening.js';
 
 // Hash the bytes actually read. A HEAD response, ETag, or successful PUT alone
 // cannot establish that the publisher could restore this entire MP4.
@@ -70,6 +70,10 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
   for (const column of ['prepared', 'prepared_25', 'prepared_native_video', 'prepared_large_opening', 'prepared_audio_gaps', 'verified_audio_tail']) {
     if (!columns.includes(column)) db.exec(`ALTER TABLE private_sources ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`);
   }
+  if (!columns.includes('firstVerifiedAt')) db.exec('ALTER TABLE private_sources ADD COLUMN firstVerifiedAt INTEGER');
+  // Old unplayed backups have no upload date. Anchor them once, even after a downgrade.
+  db.prepare(`UPDATE private_sources SET firstVerifiedAt = ?
+    WHERE backup = 'verified' AND deleting = 0 AND firstVerifiedAt IS NULL AND latestEnd IS NULL`).run(now());
   if (!columns.includes('coverUrl')) db.exec('ALTER TABLE private_sources ADD COLUMN coverUrl TEXT');
   if (!columns.includes('shortEdge')) db.exec('ALTER TABLE private_sources ADD COLUMN shortEdge INTEGER');
   for (const column of ['width', 'height']) {
@@ -86,7 +90,7 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
   if (supportsAudioGaps) profiles.push('prepared_audio_gaps');
   const preparedColumn = profiles.at(-1);
   const preparedValue = profiles.length > 1 ? `max(${profiles.join(',')})` : preparedColumn;
-  const sourceFields = `id,bvid,part,title,partTitle,coverUrl,duration,size,digest,latestEnd,destination,backup,deleting,shortEdge,width,height,repairRoomId,
+  const sourceFields = `id,bvid,part,title,partTitle,coverUrl,duration,size,digest,latestEnd,firstVerifiedAt,destination,backup,deleting,shortEdge,width,height,repairRoomId,
     verified_audio_tail AS verifiedAudioTail,
     CASE WHEN verified_audio_tail = 1 THEN ${supportsAudioTail ? 1 : 0} ELSE ${preparedValue} END AS prepared`;
   const markPrepared = db.prepare(`UPDATE private_sources SET ${preparedColumn} = 1 WHERE id = ?`);
@@ -129,7 +133,13 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
   function needsFile(entry, reuseAt = null) {
     return Boolean(clients.get({ sourceId: entry.id, reuseAt, parkedAfter: now() - resumeWindowMs }));
   }
-  const withinRetention = entry => entry.latestEnd !== null && now() < resumeDeadline(entry.latestEnd);
+  function withinRetention(entry) {
+    if (store && entry.destination === store.identity && entry.backup === 'verified') {
+      const since = entry.latestEnd ?? entry.firstVerifiedAt;
+      return since !== null && now() < since + 7 * day;
+    }
+    return entry.latestEnd !== null && now() < entry.latestEnd + day;
+  }
   const busy = entry => upgrades.has(entry.id) || restorations.has(entry.id) || [...acquisitions.values()].includes(entry.id) ||
     needsFile(entry) || pending.get(entry.bvid, entry.part);
   const ended = db.prepare(`
@@ -142,7 +152,9 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
   const entries = db.prepare('SELECT * FROM private_sources ORDER BY rowid');
   const get = db.prepare(`SELECT ${sourceFields} FROM private_sources WHERE id = ?`);
   const bindStore = db.prepare('UPDATE private_sources SET destination = ? WHERE id = ?');
-  const backupState = db.prepare('UPDATE private_sources SET backup = ? WHERE id = ?');
+  const markRepair = db.prepare("UPDATE private_sources SET backup = 'repair' WHERE id = ?");
+  const markVerified = db.prepare(`UPDATE private_sources SET backup = 'verified',
+    firstVerifiedAt = coalesce(firstVerifiedAt, ?) WHERE id = ?`);
   const retiring = db.prepare('UPDATE private_sources SET deleting = 1 WHERE id = ?');
   const forget = db.prepare('DELETE FROM private_sources WHERE id = ?');
 
@@ -162,8 +174,9 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
   }
 
   // A crash can interrupt the rename/attachment after the generation is
-  // journaled. Reap empty reservations or age the completed orphan once.
+  // journaled. Detached backups already age from their first verification.
   for (const entry of db.prepare(`SELECT s.* FROM private_sources s WHERE latestEnd IS NULL
+    AND firstVerifiedAt IS NULL
     AND NOT EXISTS (SELECT 1 FROM room_sources r WHERE r.sourceId = s.id)`).all()) {
     if (!entry.destination && !existsSync(mediaPath(entry.id))) forget.run(entry.id);
     else db.prepare('UPDATE private_sources SET latestEnd = ? WHERE id = ?').run(now(), entry.id);
@@ -246,10 +259,10 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
         bindStore.run(store.identity, entry.id);
         const wrote = await store.put(objectKey(entry), path, signal, { repair: entry.backup === 'repair' });
         // A successful PUT establishes ownership even when its read-back fails.
-        if (wrote !== false) backupState.run('repair', entry.id);
+        if (wrote !== false) markRepair.run(entry.id);
         await verifyRemote(entry, signal);
         verified = true;
-        backupState.run('verified', entry.id);
+        markVerified.run(now(), entry.id);
       }
       if (busy(entry)) return;
       if (existsSync(path)) {
@@ -258,7 +271,7 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
           catch (error) {
             // This generation was verified before. Repair from matching local
             // bytes on a subsequent pass; keep them through this failed check.
-            backupState.run('repair', entry.id);
+            markRepair.run(entry.id);
             throw error;
           }
         }
