@@ -39,7 +39,9 @@ Each Room has 24 hours from video readiness to start its first playback, includi
 
 The role-link upgrade retires earlier Rooms, Pairings and enrollment credentials. Create a new Room and share its viewing link. Historical source references, reader holds and closure evidence remain subject to the existing cleanup rules.
 
-Cleanup runs at startup and every minute. On local-only installations, a never-played MP4 can be removed when its last waiting Room expires. Watched files remain for 24 hours after the latest viewing end for that BV and part. Pending imports, readers, active and resumable Rooms, and unconfirmed publisher closures protect the file. With private storage configured, the server checks the backup's length and SHA-256 before releasing local media. A verified backup remains reusable through the retention window. Room URLs and results survive file removal.
+Cleanup runs at startup and every minute. On local-only installations, a never-played MP4 can be removed when its last waiting Room expires. Watched local-only files remain for 24 hours after the latest viewing end for that BV and part. Pending imports, readers, active and resumable Rooms, and unconfirmed publisher closures protect the file. With private storage configured, the server checks the backup's length and SHA-256 before releasing local media. Room URLs and results survive file removal.
+
+**Private S3 backups remain reusable for seven days (168 hours) after the latest viewing end for the same BV and part.** A later viewing end restarts that period. For an unplayed video, the seven days start at the first successful backup verification. Older unplayed backups with no recorded verification date get a one-time start at upgrade. Restarts and repeated verification do not extend retention. Cleanup waits for outstanding Room and reader protections. Do not expire objects by upload age in the bucket. The cache period does not extend either Room deadline or grant viewer access to the MP4.
 
 ## Single-host HTTPS on Linux
 

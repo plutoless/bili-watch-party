@@ -14,6 +14,7 @@ import { openRooms } from '../src/rooms.js';
 
 const monday = Date.parse('2026-12-14T20:00:00Z');
 const day = 86_400_000;
+const week = 7 * day;
 const video = { bvid: 'BV1TDyazeEuY', part: 1 };
 async function fixture(t, { localOnly = false, prepareCached, repairTiming, verifyTail = () => false, supportsAudioTail = false, media = part => 'prepared part ' + part } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'private-sources-'));
@@ -470,6 +471,9 @@ test('switching to local-only reclaims eligible bytes and keeps the private dele
   assert.equal(f.objects.size, 1);
   await f.restart(undefined, { localOnly: false });
   await f.rooms.cleanSources();
+  assert.equal(f.objects.size, 1);
+  f.setTime(monday + week);
+  await f.rooms.cleanSources();
   assert.equal(f.objects.size, 0);
 });
 
@@ -586,7 +590,7 @@ test('local cleanup reclaims never-played bytes as soon as the last waiting Room
   assert.equal(f.imports, 2);
 });
 
-test('verified private backup restores a new Room and expires 24 hours from the latest viewing end', async t => {
+test('verified private backup restores a new Room and expires seven days from the latest viewing end', async t => {
   const f = await fixture(t);
   const first = f.submit();
   const path = await f.ready(first);
@@ -630,10 +634,10 @@ test('verified private backup restores a new Room and expires 24 hours from the 
   f.setTime(monday + day);
   await f.rooms.cleanSources();
   assert.ok(f.objects.has(key));
-  f.setTime(tuesday + day - 1);
+  f.setTime(tuesday + week - 1);
   await f.rooms.cleanSources();
   assert.ok(f.objects.has(key));
-  f.setTime(tuesday + day);
+  f.setTime(tuesday + week);
   await f.rooms.cleanSources();
   await f.rooms.cleanSources();
   assert.deepEqual([...f.objects.keys()], ['historical/unrelated.mp4']);
@@ -684,6 +688,9 @@ test('a parked Room pins its source until the original deadline and a pending re
   f.rooms.releaseSource(id, reader);
   await f.rooms.cleanSources();
   await assert.rejects(readFile(path), { code: 'ENOENT' });
+  assert.equal(f.objects.size, 1);
+  f.setTime(monday + week);
+  await f.rooms.cleanSources();
   assert.equal(f.objects.size, 0);
 });
 
@@ -719,7 +726,7 @@ test('a committed remote deletion cannot consume a successor, including after an
   await f.rooms.cleanSources();
   const [oldKey] = f.objects.keys();
   f.rooms.savePairedTerminal(first, 'finished');
-  f.setTime(monday + day);
+  f.setTime(monday + week);
   const entered = Promise.withResolvers(), resume = Promise.withResolvers();
   f.store.remove = async key => {
     assert.equal(key, oldKey);
@@ -904,10 +911,90 @@ test('the latest end for a BV and part also protects an earlier backup after a f
   await f.rooms.cleanSources();
   assert.ok(f.objects.has(oldKey), 'another active Room still needs the same BV and part');
   f.rooms.savePairedTerminal(next, 'ended');
-  f.setTime(monday + 2 * day - 1);
+  f.setTime(monday + day + week - 1);
   await f.rooms.cleanSources();
   assert.equal(f.objects.size, 2);
-  f.setTime(monday + 2 * day);
+  f.setTime(monday + day + week);
   await f.rooms.cleanSources();
   assert.equal(f.objects.size, 0);
+});
+
+test('a fresh Room restores a six-day-old backup and extends only that part from its latest end', async t => {
+  const f = await fixture(t);
+  const first = f.submit(), other = f.submit({ ...video, part: 2 });
+  await f.ready(first);
+  await f.ready(other);
+  await f.rooms.cleanSources();
+  for (const id of [first, other]) f.rooms.savePairedTerminal(id, 'ended');
+  await f.rooms.cleanSources();
+  f.setTime(monday + 6 * day);
+  await f.restart();
+  const next = f.submit();
+  assert.equal(await readFile(await f.ready(next), 'utf8'), 'prepared part 1');
+  assert.equal(f.imports, 2);
+  f.rooms.savePairedTerminal(next, 'finished');
+  f.setTime(monday + week);
+  await f.rooms.cleanSources();
+  assert.equal(f.objects.size, 1);
+  assert.equal([...f.objects.values()][0].toString(), 'prepared part 1');
+  f.setTime(monday + 6 * day + week);
+  await f.rooms.cleanSources();
+  assert.equal(f.objects.size, 0);
+});
+
+test('never-played backups outlive waiting Rooms and expire one week from first verification', async t => {
+  const f = await fixture(t);
+  const id = f.submit();
+  const path = await f.ready(id);
+  await f.rooms.cleanSources();
+  f.setTime(monday + day);
+  await f.rooms.cleanSources();
+  assert.equal(f.rooms.getPaired(id).status, 'expired');
+  await assert.rejects(readFile(path), { code: 'ENOENT' });
+  assert.equal(f.objects.size, 1);
+  f.setTime(monday + week - 1);
+  await f.restart();
+  await f.rooms.cleanSources();
+  assert.equal(f.objects.size, 1);
+  f.setTime(monday + week);
+  await f.rooms.cleanSources();
+  assert.equal(f.objects.size, 0);
+});
+
+test('an unplayed S3 backup from before the upgrade receives one deadline across restarts', async t => {
+  const f = await fixture(t);
+  await f.ready(f.submit());
+  await f.rooms.cleanSources();
+  f.setTime(monday + day);
+  await f.restart(() => {
+    const db = new DatabaseSync(join(f.root, 'rooms.sqlite'));
+    try { db.exec('ALTER TABLE private_sources DROP COLUMN firstVerifiedAt'); }
+    finally { db.close(); }
+  });
+  await f.rooms.cleanSources();
+  assert.equal(f.objects.size, 1);
+  f.setTime(monday + day + week - 1);
+  await f.restart();
+  await f.rooms.cleanSources();
+  assert.equal(f.objects.size, 1);
+  f.setTime(monday + day + week);
+  await f.rooms.cleanSources();
+  assert.equal(f.objects.size, 0);
+});
+
+test('a held reader protects a backup past seven days without renewing retention', async t => {
+  const f = await fixture(t);
+  const id = f.submit();
+  const path = await f.ready(id);
+  await f.rooms.cleanSources();
+  const reader = f.rooms.holdSource(id);
+  f.rooms.savePairedTerminal(id, 'ended');
+  f.setTime(monday + week);
+  await f.rooms.cleanSources();
+  assert.equal(f.objects.size, 1);
+  assert.equal(await readFile(path, 'utf8'), 'prepared part 1');
+  f.rooms.releaseSource(id, reader);
+  await f.rooms.cleanSources();
+  assert.equal(f.objects.size, 0);
+  await assert.rejects(readFile(path), { code: 'ENOENT' });
 });
