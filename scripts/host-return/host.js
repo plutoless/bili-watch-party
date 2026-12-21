@@ -20,9 +20,10 @@ export function hostPublisher(output) {
     if (kind === 'seek' || kind === 'pause') output.pause();
     if (kind === 'seek') await output.seek(command.target);
     if (closing) throw Error('Retired source');
+    const position = output.position;
     const playing = kind === 'play' || kind === 'seek' && command.playing;
     if (playing) await output.play();
-    return { ...key, kind: 'applied', commandId, position: output.position, playing };
+    return { ...key, kind: 'applied', commandId, position, playing };
   }
   return {
     async handle(command) {

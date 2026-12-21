@@ -3,6 +3,14 @@ import test from 'node:test';
 import { randomUUID } from 'node:crypto';
 import { createRtcMedia } from '../../src/rtc-media.js';
 import { createHostTrial } from './exchange.js';
+import { hostPublisher } from './host.js';
+import { startServer } from '../../src/server.js';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { watchSeat } from './seat.js';
+import { spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 
 const id = randomUUID(), binding = randomUUID(), lease = randomUUID();
 const source = { path: import.meta.filename, duration: 111 };
@@ -99,7 +107,6 @@ test('replacement of a host page interrupts both seats, receiver replacement alo
   assert.equal(pub.verify('guest', g, g.proof), false);
 });
 
-import { hostPublisher } from './host.js';
 test('neutral publish, retry, pause and paused seek leave one sender and no local preview', async () => {
   const events = [];
   const sender = hostPublisher({
@@ -127,11 +134,6 @@ test('neutral publish, retry, pause and paused seek leave one sender and no loca
   assert.deepEqual(events, ['neutral','play','pause','pause',24,'close']);
   await assert.rejects(sender.handle(command(5,'play')));
 });
-
-import { startServer } from '../../src/server.js';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 
 test('the private poll checks the Management link, current page and import attempt', async t => {
   const dataDir = await mkdtemp(join(tmpdir(), 'trial-'));
@@ -188,4 +190,98 @@ test('registration, release and renewal respect a single publisher lease', async
   assert.equal(await ok, true);
   await renew();
   assert.equal(failed.code, 'rtc-service');
+});
+
+test('a lost source interrupts an outstanding idle poll without confirming retirement', async t => {
+  const { first, pub, reply, losses } = trial(t);
+  const next = reply(await first, { kind: 'prepared' });
+  await pub.prepared;
+  const ok = pub.release(() => true, () => true);
+  const release = await next;
+  const idle = reply(release, { kind: 'started' });
+  await ok;
+  await reply(release, { kind: 'lost' });
+  assert.equal(losses(), 1);
+  assert.equal(await idle, null);
+  assert.equal(pub.resourcesClosed(), false);
+});
+
+test('silent disappearance during playback revokes the publisher even with a current host seat', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { first, pub, reply, losses } = trial(t);
+  const next = reply(await first, { kind: 'prepared' });
+  await pub.prepared;
+  const ok = pub.release(() => true, () => true);
+  const release = await next;
+  const idle = reply(release, { kind: 'started' });
+  await ok;
+  t.mock.timers.tick(1000);
+  await idle;
+  t.mock.timers.tick(8000);
+  assert.equal(losses(), 1);
+  assert.throws(() => pub.bind('guest', () => true));
+});
+
+test('wrong seek position or command identity cannot confirm a new timeline', async t => {
+  const { first, pub, reply } = trial(t);
+  const next = reply(await first, { kind: 'prepared' });
+  await pub.prepared;
+  const ok = pub.release(() => true, () => true);
+  const operation = { roomId: id, publication: pub.id, commandId: randomUUID(), action: 'seek', position: 35, playing: false };
+  const seek = reply(await next, { kind: 'started' });
+  await ok;
+  const applied = pub.controls.execute(operation, () => true);
+  void reply(await seek, { kind: 'applied', commandId: operation.commandId, position: 5, playing: false });
+  assert.equal((await applied).outcome, 'unconfirmed');
+});
+
+test('receiver-only loss replaces H without closing P, while readiness loss withdraws the proof', async () => {
+  let callbacks, detached = 0, interrupted = 0;
+  const requests = [];
+  const receiver = { attach(options) {
+    callbacks = options;
+    return { tracksReady: Promise.resolve(), authorize: async () => options.binding.proof,
+      detach: () => detached++, tracksPresent: () => true };
+  } };
+  const view = proof => ({ id, attempt: 1, playback: { publication: id, revision: id, receiver: { proof } } });
+  let opening = true;
+  const seat = watchSeat({ receiver, video: {}, opening: () => opening,
+    post: async (action, body) => { requests.push(body); return view('second'); },
+    interrupted: () => interrupted++ });
+  await seat.connect(view('first'));
+  await seat.ready();
+  opening = false;
+  await callbacks.onLoss();
+  assert.equal(detached, 1);
+  assert.equal(callbacks.binding.proof, 'second');
+  assert.equal(interrupted, 0);
+  assert.deepEqual(requests.map(r => r.action), ['ready', 'lost']);
+  opening = true;
+  await seat.ready();
+  await callbacks.onInterruption();
+  assert.equal(requests.at(-1).action, 'media-pending');
+  assert.equal(requests.at(-1).proof, 'second');
+  assert.equal(interrupted, 1);
+  await assert.rejects(seat.ready());
+});
+
+test('trial grants are short, channel-bound and restrict publishing to audio/video on P', () => {
+  const { AccessToken2 } = createRequire(import.meta.url)('agora-token/src/AccessToken2');
+  const channel = 'bwp-trial-' + 'a'.repeat(32);
+  const result = spawnSync(process.execPath, [join(import.meta.dirname, 'sign.cjs')], {
+    encoding: 'utf8', input: JSON.stringify({ channel, uid: 171 }),
+    env: { AGORA_APP_ID: 'a'.repeat(32), AGORA_APP_CERTIFICATE: 'b'.repeat(32) },
+  });
+  assert.equal(result.status, 0);
+  const { grant, audience } = JSON.parse(result.stdout);
+  for (const rtc of [grant, ...audience]) {
+    const decoded = new AccessToken2();
+    assert.ok(decoded.from_string(rtc.token));
+    assert.equal(decoded.expire, 300);
+    assert.equal(decoded.services.length, 1);
+    const [service] = decoded.services;
+    assert.equal(String(service.__channel_name), channel);
+    assert.equal(String(service.__uid), String(rtc.uid));
+    assert.deepEqual(Object.keys(service.__privileges), rtc.uid === 171 ? ['1','2','3'] : ['1']);
+  }
 });

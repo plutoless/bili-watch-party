@@ -1,0 +1,27 @@
+# Host return experiment (#194)
+
+Disposable experiment for one Room. No application switch, cache endpoint, or production deployment. A private loopback server uses the normal Room authentication, admission, opening deadline, Ready proofs and RTC Media adapter. The launcher substitutes a small WebKit test page at each Room link. Only the host gets a local file input. The server admits a private copy of the same bytes. Both pages use the repository receiver and local Web SDK bundle.
+
+The publisher uses a separate live client, the file player's own clock, a canvas and a Web Audio stream destination. The hidden source is detached from the DOM. The gain gate has no connection to the audio device. Black frames and silence travel over the same tracks before release. Only the two audience clients play the return. Page failure interrupts the trial. Browser exit is the launcher's independent cleanup boundary. Neither source EOF nor a stop message establishes delivery.
+
+## Offline
+
+Run `node --test scripts/host-return/trial.test.js` with the repository dependencies installed. This tests the private exchange, control receipts and seat behavior without joining a channel. The script uses a disposable Room and fake credentials. The scripted live path only exercises continuous playback and teardown. Reconnection, paused seeks, renewal and retirement are not live-qualified.
+
+## Reproduce only with project-owner approval
+
+Every provider run needs an approved scenario. Use the same authorized source, two desktop WebKit processes on one machine, and an unused private output directory outside the checkout. Install the Playwright WebKit build matching the lockfile. Put ffprobe on PATH. From the repository root run
+
+```sh
+npm run build:web:local && node scripts/host-return/run.js "$CLIP" "$PRIVATE_RESULTS" "$SIGNER"
+```
+
+- CLIP is the original H.264/AAC MP4 from zero, stream-copied with a small end margin (at least 108 s). Never use a browser recording. The observation ends at source time 106 s. The current runner gates the source there and continues to collect receiver output for two seconds. This interval does not prove drain.
+- SIGNER is an absolute path to a trusted executable which takes a JSON channel and numeric publisher UID on stdin and returns only the JSON grant bundle on stdout. Run `sign.cjs` in an isolated trusted signing environment with the existing server-side Agora credentials and agora-token dependency. Never put the signing certificate on the viewing machine, in browser contexts, command arguments or logs. The signer grants join only to receivers and join plus audio/video publish to P, for five minutes. Use a fresh channel. The prototype accepts no network requests to sign arbitrary channels.
+- PRIVATE_RESULTS contains sensitive recordings and receiver traces. Keep these and the reference features outside Git. Each seat has its own monotonic time origin, Ready submission time, expected display callbacks, receive PCM and RTP counters. The recorder also collects the original MP4. Use the captured PCM clock for analysis. A capture cannot establish physical speaker or display timing. A failed run is evidence, not a reason to retry automatically.
+
+## Replay without a channel
+
+With NumPy and SciPy, run `python3 scripts/host-return/measure.py "$PRIVATE_RESULTS" "$REFERENCE"`. REFERENCE is the retained private arm E JSON for the same input. Its v field holds base64 8×5 grayscale frames at 24 Hz. Its a field holds 10 ms energy and first-difference energy pairs in tenths of a decibel. Use the original reference on all arms. Positive lead means picture ahead of sound. Missing matches do not imply zero error. Use all frames from 1–104 s for gap counts, independently of the match filter.
+
+The signed offset is the difference between matching audio and picture delays. A growing delay common to both tracks disappears in that subtraction. Inspect each track against the source separately and compare receiver deceleration and acceleration counters. Compare speech timing across seats only with the same machine clock. The decision, matched windows and limitations are in #194. Do not promote this experiment or change the Room lifecycle on a single result.

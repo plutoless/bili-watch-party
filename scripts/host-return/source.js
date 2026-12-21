@@ -35,12 +35,25 @@ export async function loadSource(file, sdk, lost) {
   const neutral = setInterval(() => {
     draw.fillRect(0, 0, surface.width, surface.height);
   }, 40);
+  let observationEnded = false, cutoff;
+  function checkCutoff() {
+    if (!active || closed) return;
+    const remaining = 106 - player.currentTime;
+    if (remaining > 0) {
+      cutoff = setTimeout(checkCutoff, Math.ceil(remaining * 1000));
+      return;
+    }
+    pause();
+    observationEnded = true;
+  }
   function present() {
     if (!active || closed) return;
+    if (player.currentTime >= 106) return checkCutoff();
     draw.drawImage(player, 0, 0);
     frame = player.requestVideoFrameCallback(present);
   }
   function pause() {
+    clearTimeout(cutoff);
     active = false;
     gate.gain.value = 0;
     player.pause();
@@ -53,6 +66,7 @@ export async function loadSource(file, sdk, lost) {
       player.pause();
       return Promise.all([running, primed.catch(e => { if (e.name !== 'AbortError') throw e; })]);
     },
+    get observationEnded() { return observationEnded; },
     get position() { return player.currentTime; },
     async publish({ app, channel, uid, token }) {
       check();
@@ -76,10 +90,13 @@ export async function loadSource(file, sdk, lost) {
     renew: token => client.renewToken(token),
     async play() {
       check();
+      if (observationEnded || player.currentTime >= 106) throw Error('Observation complete');
       clearInterval(neutral);
       await player.play();
       check();
       active = true;
+      checkCutoff();
+      if (observationEnded) return;
       gate.gain.value = 1;
       present();
     },

@@ -1,6 +1,7 @@
 // Served only inside the launcher's two ephemeral browser contexts.
 import { createRtcReceiver } from '/receiver.js';
 import { hostPublisher } from './host.js';
+import { watchSeat } from './seat.js';
 import { loadSource } from './source.js';
 
 const video = document.querySelector('video');
@@ -10,7 +11,7 @@ const token = location.hash.slice(1);
 const path = '/api' + location.pathname;
 history.replaceState(null, '', location.pathname);
 const status = window.trial = { stage: 'opening' };
-let binding, attempt, revision, output, host, receiver, connection, proof, publication;
+let binding, attempt, revision, output, host, receiver, seat, lastCommand;
 let opening = true, ending = false, timer;
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -24,24 +25,31 @@ async function post(action, fields) {
 }
 const poll = fields => post('playback', { action: 'trial-poll', attempt, lease, ...fields });
 function fail(where) {
-  if (ending || status.failure) return;
+  if (ending || status.publisherLost) return;
   status.failure = where;
+  status.publisherLost = true;
+  void seat?.detach();
+  if (host && lastCommand) {
+    const { seq, publication } = lastCommand;
+    void poll({ reply: { kind: 'lost', lease, seq, publication } }).catch(() => {});
+  }
   void host?.close().catch(() => {});
 }
 async function pump() {
   let reply;
-  while (!ending && !status.failure) {
+  while (!ending && !status.publisherLost) {
     const command = await poll({ reply });
     reply = undefined;
     if (command.kind === 'idle') continue;
     if (command.lease !== lease) throw Error('Wrong host');
+    lastCommand = command;
     status.publisher = command.kind;
     try {
       reply = await host.handle(command);
     } catch (error) {
       status.reason = /^[A-Z_]{2,48}$/.test(error.code) ? error.code : error.name;
       fail(command.kind);
-      await poll({ reply: { lease, seq: command.seq, publication: command.publication, kind: 'failed' } });
+      return;
     }
   }
 }
@@ -59,37 +67,33 @@ async function confirm() {
     await delay(45);
     view = await post('presence', {});
   }
-  const selected = view.playback.receiver;
-  publication = view.playback.publication;
   status.stage = 'subscribing';
-  connection = receiver.attach({
-    binding: selected, scope: { roomId: view.id, attempt, epoch: revision, version: 0, generation: publication },
-    video, opening: () => opening, onLoss: () => fail('receiver'),
-    onInterruption: () => { status.interruptions = (status.interruptions ?? 0) + 1; },
-  });
-  await connection.tracksReady;
-  status.stage = 'authorizing';
-  proof = await connection.authorize({ gesture: false });
+  seat = watchSeat({ receiver, video, post, opening: () => opening, interrupted: reason => {
+    status.failure = reason;
+    void seat.detach();
+  } });
+  document.addEventListener('visibilitychange', () => { if (document.hidden) void seat.hidden(); });
+  await seat.connect(view);
   window.backup = true;
   window.capStart(window.nativeSound, video);
   status.stage = 'ready';
 }
 window.releaseSeat = async () => {
-  if (status.stage !== 'ready' || !connection.tracksPresent() || document.hidden) throw Error('Not ready');
+  if (status.stage !== 'ready' || document.hidden) throw Error('Not ready');
   window.__sync.go = performance.now();
   window.__sync.origin = performance.timeOrigin;
   window.__sync.wall = Date.now();
-  await post('playback', { action: 'ready', revision, proof, publication });
+  await seat.ready();
   status.stage = 'released';
 };
 window.cleanup = async () => {
   ending = true;
   clearInterval(timer);
-  await connection?.detach();
+  await seat?.detach();
   await host?.close();
 };
 window.inspectPlayback = () => ({
-  ...status, position: output?.position, remoteAudio: !audio.muted && !audio.paused && !!audio.srcObject,
+  ...status, position: output?.position, observationEnded: output?.observationEnded, remoteAudio: !audio.muted && !audio.paused && !!audio.srcObject,
   remotePicture: !video.paused && video.videoWidth > 0 && !!video.srcObject,
   videoCount: document.querySelectorAll('video').length, frames: window.__sync.v.length,
   audioBlocks: window.__sync.a.length, routing: window.inspectSource(),

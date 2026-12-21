@@ -60,7 +60,7 @@ async function browse(link, i) {
         '<input hidden type="file"><video muted autoplay playsinline width="960" height="540"></video>' +
         '<script type="module" src="/page.js"></script>',
     });
-    if (['/receiver.js','/page.js','/source.js','/host.js'].includes(pathname)) {
+    if (['/receiver.js','/page.js','/source.js','/host.js','/seat.js'].includes(pathname)) {
       return route.fulfill({ contentType: 'application/javascript',
         path: join(dir, pathname === '/receiver.js' ? '../../public/rtc-receiver.js' : pathname.slice(1)) });
     }
@@ -113,10 +113,12 @@ async function run() {
     if (observations.length % 10 === 1) console.log('Received', observations.length,
       pair.map(row => [row.stage, row.frames, row.audioBlocks, row.position]));
     if (pair.some(row => row.failure)) throw Error('Interrupted');
-    if (pair[0].position >= 106) break;
+    if (pair[0].observationEnded) break;
   }
   await writeFile(join(destination, 'observations.json'), JSON.stringify(observations));
-  if (observations.at(-1)[1][0].position < 106) throw Error('Incomplete');
+  if (!observations.at(-1)[1][0].observationEnded) throw Error('Incomplete');
+  // Continue measuring the returns after closing the source gates. This does not prove drain.
+  await sleep(2000);
 }
 
 try {
