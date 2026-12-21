@@ -174,8 +174,9 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
   }
 
   // A crash can interrupt the rename/attachment after the generation is
-  // journaled. Reap empty reservations or age the completed orphan once.
+  // journaled. Detached backups already age from their first verification.
   for (const entry of db.prepare(`SELECT s.* FROM private_sources s WHERE latestEnd IS NULL
+    AND firstVerifiedAt IS NULL
     AND NOT EXISTS (SELECT 1 FROM room_sources r WHERE r.sourceId = s.id)`).all()) {
     if (!entry.destination && !existsSync(mediaPath(entry.id))) forget.run(entry.id);
     else db.prepare('UPDATE private_sources SET latestEnd = ? WHERE id = ?').run(now(), entry.id);

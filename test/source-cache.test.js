@@ -707,11 +707,12 @@ test('a Room acquiring during verification keeps the local file and delays remot
     await resume.promise;
     return get(key);
   };
+  f.setTime(monday + week - 1);
   const sweeping = f.rooms.cleanSources();
   await entered.promise;
   const next = f.submit();
   assert.equal(await f.ready(next), path);
-  f.setTime(monday + day);
+  f.setTime(monday + week);
   resume.resolve();
   await sweeping;
   assert.equal(await readFile(path, 'utf8'), 'prepared part 1');
@@ -902,19 +903,19 @@ test('the latest end for a BV and part also protects an earlier backup after a f
   const [oldKey] = f.objects.keys();
   const get = f.store.get;
   f.store.get = async key => key === oldKey ? Readable.from(['incomplete']) : get(key);
-  f.setTime(monday + day / 2);
+  f.setTime(monday + week - day / 2);
   const next = f.submit();
   await f.ready(next);
   f.store.get = get;
   assert.equal(f.imports, 2);
-  f.setTime(monday + day);
+  f.setTime(monday + week);
   await f.rooms.cleanSources();
   assert.ok(f.objects.has(oldKey), 'another active Room still needs the same BV and part');
   f.rooms.savePairedTerminal(next, 'ended');
-  f.setTime(monday + day + week - 1);
+  f.setTime(monday + 2 * week - 1);
   await f.rooms.cleanSources();
   assert.equal(f.objects.size, 2);
-  f.setTime(monday + day + week);
+  f.setTime(monday + 2 * week);
   await f.rooms.cleanSources();
   assert.equal(f.objects.size, 0);
 });
@@ -942,6 +943,38 @@ test('a fresh Room restores a six-day-old backup and extends only that part from
   assert.equal(f.objects.size, 0);
 });
 
+test('restart keeps the original verification deadline after a repair detaches the last Room', async t => {
+  const f = await fixture(t, { async repairTiming(_path, output) {
+    await writeFile(output, 'corrected file');
+    return 30;
+  } });
+  const id = f.submit();
+  const path = await f.ready(id);
+  await f.rooms.cleanSources();
+  const [original] = f.objects.keys();
+  f.setTime(monday + day / 2);
+  await f.rooms.offerRepair(id, path);
+  assert.equal(f.rooms.startRepair(id), true);
+  assert.notEqual(await f.ready(id), path);
+  await f.rooms.cleanSources();
+  assert.equal(f.objects.size, 2);
+  await f.restart();
+  f.setTime(monday + week);
+  await f.rooms.cleanSources();
+  assert.equal(f.objects.has(original), false);
+  assert.equal(f.objects.size, 1);
+});
+
+async function assertExpiresAcrossRestart(f, deadline) {
+  f.setTime(deadline - 1);
+  await f.restart();
+  await f.rooms.cleanSources();
+  assert.equal(f.objects.size, 1);
+  f.setTime(deadline);
+  await f.rooms.cleanSources();
+  assert.equal(f.objects.size, 0);
+}
+
 test('never-played backups outlive waiting Rooms and expire one week from first verification', async t => {
   const f = await fixture(t);
   const id = f.submit();
@@ -952,13 +985,7 @@ test('never-played backups outlive waiting Rooms and expire one week from first 
   assert.equal(f.rooms.getPaired(id).status, 'expired');
   await assert.rejects(readFile(path), { code: 'ENOENT' });
   assert.equal(f.objects.size, 1);
-  f.setTime(monday + week - 1);
-  await f.restart();
-  await f.rooms.cleanSources();
-  assert.equal(f.objects.size, 1);
-  f.setTime(monday + week);
-  await f.rooms.cleanSources();
-  assert.equal(f.objects.size, 0);
+  await assertExpiresAcrossRestart(f, monday + week);
 });
 
 test('an unplayed S3 backup from before the upgrade receives one deadline across restarts', async t => {
@@ -973,13 +1000,7 @@ test('an unplayed S3 backup from before the upgrade receives one deadline across
   });
   await f.rooms.cleanSources();
   assert.equal(f.objects.size, 1);
-  f.setTime(monday + day + week - 1);
-  await f.restart();
-  await f.rooms.cleanSources();
-  assert.equal(f.objects.size, 1);
-  f.setTime(monday + day + week);
-  await f.rooms.cleanSources();
-  assert.equal(f.objects.size, 0);
+  await assertExpiresAcrossRestart(f, monday + day + week);
 });
 
 test('a held reader protects a backup past seven days without renewing retention', async t => {
