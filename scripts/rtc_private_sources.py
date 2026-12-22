@@ -6,6 +6,8 @@ import subprocess
 
 from rtc_pair_recovery import private
 
+MAC_KEY = "MAC_PUBLISHER_KEY"
+MAC_KEY_FORMAT = re.compile(r"[A-Za-z0-9_-]{43,128}")
 RETIRED_BUCKET = "PRIVATE_SOURCE_RETIRED_R2_BUCKET"
 PREFIX = "PRIVATE_SOURCE_S3_"
 REQUIRED = tuple(PREFIX + field for field in ("ENDPOINT", "BUCKET", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY"))
@@ -19,7 +21,7 @@ class PrivateSourceConfigError(ValueError):
 def requested_settings(config, docker):
     # Compose parses its own private env file, preserving quoting and escaping for snapshot replay.
     private(config / "compose.env", 0o600)
-    model = {"services": {"app": {"image": "scratch", "environment": [*KEYS, RETIRED_BUCKET]}}}
+    model = {"services": {"app": {"image": "scratch", "environment": [*KEYS, RETIRED_BUCKET, MAC_KEY]}}}
     result = subprocess.run([*docker, "compose", "--project-name", "private-source-settings", "--env-file",
                              str(config / "compose.env"), "-f", "-", "config", "--format", "json"],
                             input=json.dumps(model).encode(), capture_output=True, cwd=config,
@@ -28,6 +30,10 @@ def requested_settings(config, docker):
         raise PrivateSourceConfigError()
     env = json.loads(result.stdout)["services"]["app"]["environment"]
     settings = {key: env[key] for key in KEYS if env.get(key) is not None}
+    if env.get(MAC_KEY) is not None:
+        if settings or env.get(RETIRED_BUCKET) is not None or not MAC_KEY_FORMAT.fullmatch(env[MAC_KEY]):
+            raise PrivateSourceConfigError()
+        return {MAC_KEY: env[MAC_KEY]}
     if env.get(RETIRED_BUCKET) is not None:
         if settings or not env[RETIRED_BUCKET]:
             raise PrivateSourceConfigError()
@@ -40,6 +46,13 @@ def requested_settings(config, docker):
 
 
 def apply_settings(env, settings):
+    if MAC_KEY in settings:
+        for key in (*KEYS, "R2_ACCOUNT_ID", "R2_BUCKET", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"):
+            env.pop(key, None)
+        env[MAC_KEY] = settings[MAC_KEY]
+        return
+    if MAC_KEY in env and settings:
+        raise PrivateSourceConfigError()
     if RETIRED_BUCKET not in settings:
         env.update(settings)
         return
@@ -59,6 +72,10 @@ def apply_settings(env, settings):
 
 
 def configured_mode(docker, image, effective):
+    if MAC_KEY in effective:
+        if not MAC_KEY_FORMAT.fullmatch(effective[MAC_KEY]) or any(effective.get(k) for k in KEYS):
+            raise PrivateSourceConfigError()
+        return "mac-direct"
     if not any(effective.get(key) for key in KEYS):
         return "local-only"
     # Run the candidate's actual configuration check offline. It needs only credential presence.
