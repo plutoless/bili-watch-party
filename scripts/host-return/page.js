@@ -3,6 +3,7 @@ import { createRtcReceiver } from '/receiver.js';
 import { hostPublisher } from './host.js';
 import { sendControl } from './control.js';
 import { watchSeat } from './seat.js';
+import { bufferStatus } from './position.js';
 import { loadSource } from './source.js';
 
 const video = document.querySelector('video');
@@ -14,8 +15,14 @@ history.replaceState(null, '', location.pathname);
 const status = window.trial = { stage: 'opening' };
 let binding, attempt, revision, output, host, receiver, seat, lastCommand;
 const events = window.__sync.controls = [];
-function mark(event, position = output?.position) {
-  events.push({ event, at: performance.now(), wall: Date.now(), position });
+function mark(event, position = output?.position, target) {
+  const entry = { event, at: performance.now(), wall: Date.now(), position };
+  if (event === 'seek-received' || event === 'play-received') {
+    entry.target = event === 'seek-received' ? target : position;
+    entry.buffered = output.buffered;
+    entry.bufferStatus = bufferStatus(entry.buffered, entry.target);
+  }
+  events.push(entry);
 }
 let selectedPublication;
 let opening = true, ending = false, timer;
@@ -50,7 +57,7 @@ async function pump() {
     if (command.lease !== lease) throw Error('Wrong host');
     lastCommand = command;
     try {
-      mark(command.kind + '-received');
+      mark(command.kind + '-received', output.position, command.target);
       reply = await host.handle(command);
       status.publisher = command.kind;
       mark(command.kind + '-applied');

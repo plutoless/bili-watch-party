@@ -22,7 +22,7 @@ npm run build:web:local && node scripts/host-return/run.js "$CLIP" "$PRIVATE_RES
 
 ## Replay without a channel
 
-The custom publisher requests the bundled Web SDK 4.24.2 `720p_2` profile through the [custom track fields](https://api-ref.agora.io/en/video-sdk/web/4.x/interfaces/customvideotrackinitconfig.html) (1280×720, 30 fps, 120–2000 Kbps). Actual resolution and bitrate can vary. In particular, WebKit may ignore the bitrate floor.
+The custom publisher requests the bundled Web SDK 4.24.2 `720p_2` profile with the detail optimization mode through the [custom track fields](https://api-ref.agora.io/en/video-sdk/web/4.x/interfaces/customvideotrackinitconfig.html) (1280×720, 30 fps, 120–2000 Kbps). Actual resolution and bitrate can vary. In particular, WebKit may ignore the bitrate floor.
 
 Compare the host's `outboundVideo` samples with both receivers' `stats` dimensions using `timeMs` relative to each trace's `go`. The isolated publisher sends one video stream. Estimate Kbps as eight times the change in bytes sent divided by the change in `statsTimestampMs`. Skip missing fields, repeated or decreasing timestamps and decreasing counters. The recording canvas is always 1280×720, even when the return is smaller.
 
@@ -41,7 +41,11 @@ The script measures the last and first audible 10 ms blocks above −45 dBFS and
 
 To isolate the source, substitute an in-memory client for join and publish, retaining the Web SDK custom track constructors. Read the audio track into a silent 48 kHz Web Audio tap and the video track into a muted element. Start at 80 s, pause at 84.55 s, hold for about four seconds, then continue through EOF. Compare matching sound near 83, 86, 91 and 105.78 s to the expected PCM sample positions relative to each play promise. The change across the hold isolates repeated audio. The absolute offsets include local capture latency. This component check cannot establish receiver sync.
 
-The candidate reloads the same local file on resume with the audio gate closed, waits for the saved position and then plays. It retains the canvas, audio destination, published tracks and connection. A seek while paused performs the reset once. Retirement aborts pending positioning. No clock correction is applied.
+### Buffered controls (#200)
+
+Pause closes the audio gate and mutes the hidden source element. Closing the gate alone allowed old dialogue through after restarting WebKit. For a buffered Continue, unmute and play from the held position. For a buffered Seek, position the muted source before playing. Keep it muted for a paused Seek. The player, canvas, audio destination, published tracks and connection stay in place. If the first destination after Pause is outside all buffered intervals, retain the previous reload and positioning path. Retirement aborts pending positioning. No clock correction is applied.
+
+Capture the host control events and inspect every buffered interval at command receipt. Only count a destination inside a half-open interval as buffered. Repeat the offline source check with the local HTTPS Range fixture, a stub RTC client and the comparison SDK. Pause near 30 seconds for four seconds, Continue, then Seek from 60 to 80 seconds and capture through the end of the fixture. Check the first audio samples against both the previous and selected scene, check later speech and the last words, and report when consecutive pictures arrive. Count new source requests separately. The component check does not qualify RTC return timing or signed URL expiry.
 
 ## Private S3 input experiment (#195)
 

@@ -1,6 +1,19 @@
-// WebKit can replay buffered dialogue after pause. Reset only the local
-// decoder. The file URL, destination, canvas and two RTC tracks stay stable.
-export async function positionPlayer(player, target, reload, signal) {
+export function bufferedRanges(player) {
+  const ranges = player.buffered;
+  if (!ranges) return undefined;
+  return Array.from({ length: ranges.length }, (_, i) => [ranges.start(i), ranges.end(i)]);
+}
+
+export function bufferStatus(ranges, target) {
+  if (!ranges || !Number.isFinite(target)) return 'unknown';
+  return ranges.some(([start, end]) => start <= target && target < end) ? 'buffered' : 'unbuffered';
+}
+
+export async function positionPlayer(player, target, reset, signal) {
+  signal.throwIfAborted();
+  const canReuseBuffer = reset && player.muted && bufferStatus(bufferedRanges(player), target) === 'buffered';
+  if (canReuseBuffer && player.currentTime === target && player.readyState >= 2) return;
+  const reload = reset && !canReuseBuffer;
   function waitFor(type, start) {
     signal.throwIfAborted();
     return new Promise((resolve, reject) => {

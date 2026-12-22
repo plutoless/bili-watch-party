@@ -1,4 +1,4 @@
-import { positionPlayer } from './position.js';
+import { bufferStatus, positionPlayer } from './position.js';
 import { createSourceVideoTrack } from './source.js';
 import { sendControl } from './control.js';
 import assert from 'node:assert/strict';
@@ -18,7 +18,8 @@ import { createRequire } from 'node:module';
 test('the custom video track receives the Web SDK 720p_2 fields directly', () => {
   const input = { kind: 'video' };
   const track = createSourceVideoTrack({
-    createCustomVideoTrack({ mediaStreamTrack, width, height, frameRate, bitrateMin, bitrateMax }) {
+    createCustomVideoTrack({ mediaStreamTrack, optimizationMode, width, height, frameRate, bitrateMin, bitrateMax }) {
+      assert.equal(optimizationMode, 'detail');
       assert.equal(mediaStreamTrack, input);
       return { width, height, frameRate, bitrateMin, bitrateMax };
     },
@@ -325,7 +326,7 @@ test('Pause and Continue use the current Room revision, not a local audience ele
   assert.notEqual(sent.at(-1)[1].commandId, sent[1][1].commandId);
 });
 
-test('resume reloads the current file before seeking back to the held position', async () => {
+test('Continue without a muted buffer reloads before returning to the held position', async () => {
   const lifetime = new AbortController();
   const actions = [];
   class Player extends EventTarget {
@@ -356,4 +357,40 @@ test('retiring a paused source cancels reload without applying a late seek', asy
   player.dispatchEvent(new Event('loadeddata'));
   await Promise.resolve();
   assert.equal(player.currentTime, undefined);
+});
+
+test('a buffered Continue preserves the held position without reopening the source', async () => {
+  const player = Object.assign(new EventTarget(), {
+    muted: true, readyState: 4, currentTime: 30,
+    buffered: { length: 1, start: () => 0, end: () => 90 },
+    load() { throw Error('A new request would discard buffered media'); },
+  });
+  await positionPlayer(player, 30, true, new AbortController().signal);
+  assert.equal(player.currentTime, 30);
+});
+
+test('a buffered Seek reuses a later range but a gap or exact end needs a reset', async () => {
+  class Player extends EventTarget {
+    muted = true;
+    loads = 0;
+    readyState = 4;
+    buffered = { length: 2, start: i => [0, 75][i], end: i => [35, 90][i] };
+    load() { this.loads++; this.dispatchEvent(new Event('loadeddata')); }
+    set currentTime(value) { this.position = value; this.dispatchEvent(new Event('seeked')); }
+    get currentTime() { return this.position ?? 30; }
+  }
+  for (const [target, loads] of [[80, 0], [75, 0], [35, 1], [60, 1], [90, 1]]) {
+    const player = new Player();
+    await positionPlayer(player, target, true, new AbortController().signal);
+    assert.equal(player.currentTime, target);
+    assert.equal(player.loads, loads);
+  }
+});
+
+test('control evidence distinguishes missing ranges from a known buffer miss', () => {
+  assert.equal(bufferStatus(undefined, 80), 'unknown');
+  assert.equal(bufferStatus([], 80), 'unbuffered');
+  assert.equal(bufferStatus([[0, 35], [75, 90]], 80), 'buffered');
+  assert.equal(bufferStatus([[0, 35], [75, 90]], 60), 'unbuffered');
+  assert.equal(bufferStatus([[0, 90]], undefined), 'unknown');
 });

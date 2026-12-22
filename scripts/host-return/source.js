@@ -1,9 +1,9 @@
-import { positionPlayer } from './position.js';
+import { bufferedRanges, positionPlayer } from './position.js';
 
 export function createSourceVideoTrack(sdk, mediaStreamTrack) {
   // Web SDK 4.24.2 reads the 720p_2 fields directly for custom tracks.
   return sdk.createCustomVideoTrack({
-    mediaStreamTrack, width: 1280, height: 720, frameRate: 30, bitrateMin: 120, bitrateMax: 2000,
+    mediaStreamTrack, optimizationMode: 'detail', width: 1280, height: 720, frameRate: 30, bitrateMin: 120, bitrateMax: 2000,
   });
 }
 
@@ -99,6 +99,8 @@ export async function loadSource(file, sdk, lost, onNaturalEnd) {
     active = false;
     gate.gain.value = 0;
     player.pause();
+    // Closing the Web Audio gate alone leaves stale dialogue in WebKit.
+    player.muted = true;
     player.cancelVideoFrameCallback(frame);
   }
   return {
@@ -109,6 +111,7 @@ export async function loadSource(file, sdk, lost, onNaturalEnd) {
       return Promise.all([running, primed.catch(e => { if (e.name !== 'AbortError') throw e; })]);
     },
     get observationEnded() { return observationEnded; },
+    get buffered() { return bufferedRanges(player); },
     get position() { return player.currentTime; },
     async publish({ app, channel, uid, token }) {
       check();
@@ -138,6 +141,7 @@ export async function loadSource(file, sdk, lost, onNaturalEnd) {
         check();
         resetRequired = false;
       }
+      player.muted = false;
       await player.play();
       check();
       active = true;
