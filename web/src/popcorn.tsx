@@ -25,7 +25,8 @@ export type PopcornPort = {
 };
 
 function useRound({ attempt, board, play }: PopcornPort) {
-  const [collapsed, setCollapsed] = useState(false);
+  const [collapsed, setCollapsed] = useState(() =>
+    window.matchMedia('(orientation: portrait) and (max-width: 760px)').matches);
   const [response, setResponse] = useState<Board>();
   const [pending, setPending] = useState<{ turn: string; lane: Lane }>();
   const [offline, setOffline] = useState(false);
@@ -169,7 +170,9 @@ export function Popcorn({ port, role, peer }: { port: PopcornPort; role: 'host' 
   const score = last?.scores[self];
   const feedback = last?.pair ? '双星 +5' : score === 1 ? '+1' : score === -2 ? '−2' : '';
   if (collapsed) return <div className="folded">
-    <img src={art[self]} alt="" /><button onClick={() => collapse(false)}>展开接爆米花</button>
+    <img src={art[self]} alt="" /><button aria-label="展开接爆米花" onClick={() => collapse(false)}>
+      <Bucket />{active && peer && lanes[1 - self] !== null ? <span className="playing">搭档正在玩</span> : '接爆米花'}
+    </button>
   </div>;
   return <section className="popcorn" aria-label="双猫接爆米花">
     <div className="pc-head">

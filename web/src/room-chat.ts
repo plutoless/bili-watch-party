@@ -21,7 +21,7 @@ export function useChat(port: ConversationPort) {
   const cursor = useRef<number | undefined>(undefined);
   const history = useRef<Message[]>([]);
   const session = useRef<AbortController | null>(null);
-  const timeout = useRef<number | undefined>(undefined);
+  const timeouts = useRef(new Set<number>());
 
   async function exchange(fields: { before?: number; clientId?: string; text?: string } = {}) {
     const request = session.current;
@@ -50,8 +50,12 @@ export function useChat(port: ConversationPort) {
       if (!initial && after !== undefined && arrivals.length && live) {
         setRecent(old => [...old, ...arrivals].slice(-3));
         setUnread(true);
-        clearTimeout(timeout.current);
-        timeout.current = window.setTimeout(() => setRecent([]), 5400);
+        const through = arrivals.at(-1)!.id;
+        const timer = window.setTimeout(() => {
+          timeouts.current.delete(timer);
+          setRecent(old => old.filter(m => m.id > through));
+        }, 5400);
+        timeouts.current.add(timer);
       }
       if (page.newer) void exchange();
     } catch {
@@ -71,6 +75,7 @@ export function useChat(port: ConversationPort) {
   useEffect(() => { poll.current = exchange; });
   useEffect(() => {
     const request = session.current = new AbortController();
+    const pending = timeouts.current;
     let timer: number;
     async function refresh() {
       await poll.current();
@@ -80,7 +85,8 @@ export function useChat(port: ConversationPort) {
     return () => {
       request.abort();
       clearTimeout(timer);
-      clearTimeout(timeout.current);
+      for (const timeout of pending) clearTimeout(timeout);
+      pending.clear();
     };
   }, [port]);
   return { messages, older, failed, offline, recent, unread, setUnread,

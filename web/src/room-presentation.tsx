@@ -8,6 +8,7 @@ import { Avatar, Companions, type Scene } from './companions';
 import { Popcorn, type PopcornPort } from './popcorn';
 import { RoomLinks, Ticket } from './room-ticket';
 import { Conversation, type ConversationPort } from './conversation';
+import './night.css';
 
 type Control = 'enabled' | 'disabled';
 type OpeningActions = { confirm?: Control; allow?: Control };
@@ -145,13 +146,16 @@ export function RoomPresentation({ view, videoRef, onAction, receiverFeedback }:
       disabled={availability === 'disabled'} onClick={() => onAction(id)}>{text}</Button>;
   }
   const cinema = view.phase === 'viewing';
+  const opening = view.phase === 'opening' && !view.interrupted && view.savedPosition === undefined &&
+    view.status !== 'failed' && view.status !== 'media-expired';
   const scene = roomScene(view);
   const inviting = scene === 'host' && host && Boolean(active?.viewingLink) && !active?.dim && !actions?.allow;
   const confirm = action('confirm', active?.openingLabel ?? (host ? '开始一起看' : '加入观看'), actions?.confirm, inviting);
   const heading = active?.heading ?? (terminal ? terminalTitles[terminal.status] : '找座位中…');
   const theme = cinema || active?.dim ? ' dark' : scene === 'error' ? ' peach' : scene === 'guest' ? ' lilac' : '';
-  return <section ref={room} className={'room-presentation lobby' + theme + (cinema ? ' cinema' : '')} aria-label="双人放映厅">
+  return <section ref={room} className={'room-presentation lobby' + theme + (cinema ? ' cinema' : opening ? ' opening' : '')} aria-label="双人放映厅">
     <WatchHeader href="/">
+      {cinema && host && <RoomLinks view={view} inviting={false} />}
       <span id="room-role">{role && <Avatar seat={role} />}{host ? '房主' : role ? '搭档' : terminal ? '访客' : ''}</span>
     </WatchHeader>
     <div className="composition">
@@ -166,18 +170,20 @@ export function RoomPresentation({ view, videoRef, onAction, receiverFeedback }:
       </div>}
       <div className="panel">
         {active ? <>
-          {cinema ? <div className="film-detail">
-            <div><FilmTitle id="title" title={active.title} heading />
-              <p>{[active.part && 'P' + active.part, active.detail, active.sourceQuality].filter(Boolean).join(' · ')}</p>
-            </div>
-            <Companions scene="audience" />
-            <ExitRoom view={active} onAction={onAction} />
-          </div> : <Ticket view={active} />}
-          {view.phase === 'opening' && view.status === 'downloading' && view.download
-            ? <DownloadProgress download={view.download} />
-            : <b id="status" role="status" className={scene === 'rest' && active.status === 'parked' ? 'sr-only' : undefined} data-status={active.status}>{active.label}</b>}
-          {view.phase === 'opening' && !view.download && ['queued','downloading','preparing','publishing'].includes(view.status) &&
-            <progress className="import-progress" aria-label="视频准备进度" max={100} value={active.processingPercent} />}
+          <div className="film-summary">
+            {cinema ? <div className="film-detail">
+              <div><FilmTitle id="title" title={active.title} heading />
+                <p>{[active.part && 'P' + active.part, active.detail, active.sourceQuality].filter(Boolean).join(' · ')}</p>
+              </div>
+              <Companions scene="audience" />
+              <ExitRoom view={active} onAction={onAction} />
+            </div> : <Ticket view={active} />}
+            {view.phase === 'opening' && view.status === 'downloading' && view.download
+              ? <DownloadProgress download={view.download} />
+              : <b id="status" role="status" className={scene === 'rest' && active.status === 'parked' ? 'sr-only' : undefined} data-status={active.status}>{active.label}</b>}
+            {view.phase === 'opening' && !view.download && ['queued','downloading','preparing','publishing'].includes(view.status) &&
+              <progress className="import-progress" aria-label="视频准备进度" max={100} value={active.processingPercent} />}
+          </div>
           {active.resumeUntil !== undefined && !cinema &&
             <time dateTime={new Date(active.resumeUntil).toISOString()}>{cutoffFormat.format(active.resumeUntil)} 前可续播</time>}
           <p id="presence-status" role="status">{receiverFeedback ?? active.feedback}</p>
@@ -200,7 +206,7 @@ export function RoomPresentation({ view, videoRef, onAction, receiverFeedback }:
               {action('retry', '重试导入', actions?.retry)}
               {action('renew', '重试播放授权', actions?.renew)}
               {action('cancel', '取消开播', actions?.cancel, true)}
-              <RoomLinks view={active} inviting={inviting}>{inviting && confirm}</RoomLinks>
+              {!cinema && <RoomLinks view={active} inviting={inviting}>{inviting && confirm}</RoomLinks>}
             </>}
           </>}
           {terminal?.status === 'occupied' && action('takeover', '在这台设备继续', 'enabled')}

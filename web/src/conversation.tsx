@@ -2,6 +2,9 @@ import { type RefObject, useEffect, useLayoutEffect, useRef, useState } from 're
 import { createPortal } from 'react-dom';
 import { createSharing, type SharingState } from '../../public/live-sharing.js';
 import { useChat, type ConversationPort } from './room-chat';
+import { DeviceIcon } from './device-icon';
+import { MicrophoneLevel } from './microphone-level';
+import { Avatar } from './companions';
 import './conversation.css';
 
 export type { ConversationPort };
@@ -62,8 +65,10 @@ function Sound({ track, port }: { track?: MediaStreamTrack; port: ConversationPo
   }, [track]);
   return <>
     <audio ref={audio} aria-label="搭档声音" />
-    {blocked && <button onClick={() => void audio.current?.play().then(() => setBlocked(false)).catch(() => {})}>播放人声</button>}
-    <button aria-expanded={mix} onClick={() => setMix(!mix)}>音量</button>
+    {blocked && <button className="play-voice" onClick={() => void audio.current?.play().then(() => setBlocked(false)).catch(() => {})}>播放人声</button>}
+    <button className="volume" aria-expanded={mix} title="音量" aria-label="音量" onClick={() => setMix(!mix)}>
+      <DeviceIcon name="volume" />
+    </button>
     <div className="mixer" hidden={!mix}>
       <label>电影<input type="range" min="0" max="100" defaultValue="100"
         onChange={e => port.filmVolume(e.target.valueAsNumber / 100)} /></label>
@@ -110,6 +115,8 @@ export function Conversation({ room, full, port, role, viewing }: {
   const follow = useRef(true);
   const peer = role === 'host' ? '搭档' : '房主';
   const { open } = layout;
+  const pending = state.pending.audio ? '正在申请麦克风权限' : state.pending.video ? '正在申请镜头权限' : '';
+  const notice = state.status || (state.remote.audio ? peer + '已开麦' : '');
   const latest = chat.messages.at(-1)?.id;
   const { setUnread } = chat;
   useLayoutEffect(() => {
@@ -124,53 +131,62 @@ export function Conversation({ room, full, port, role, viewing }: {
     void chat.send({ text: draft.trim(), clientId: crypto.randomUUID() });
     setDraft('');
   }
-  const line = (m: typeof chat.messages[number]) => <p key={m.id} className={m.role === role ? 'mine' : 'theirs'}>
-    <b>{m.role === role ? '我' : peer}</b><span>{m.text}</span></p>;
-  return <aside className={'conversation' + (open ? '' : ' chat-folded') + (state.video || state.remote.video ? '' : ' no-video')} aria-label="房间聊天">
-    {(state.remote.video || state.video) && <div className="cameras">
-      {state.remote.video && <Camera key="partner" track={state.remote.video} label={peer} />}
-      {state.video && <Camera key="self" track={state.video} label="我" />}
-    </div>}
-    <div className="chat-tools">
+  const line = (m: typeof chat.messages[number], compact = false) => <p key={m.id} className={m.role === role ? 'mine' : 'theirs'}>
+    {!compact && <Avatar seat={m.role} />}<b>{m.role === role ? '我' : peer}</b><span>{m.text}</span></p>;
+  return <>
+    <div className="chat-tools" role="group" aria-label="音视频控制">
       {(['audio','video'] as const).map(kind => {
         const label = kind === 'audio' ? '麦克风' : '镜头';
-        return <button key={kind} aria-pressed={Boolean(state[kind])} onClick={() => void toggle(kind)}>
-          {state.pending[kind] ? '取消' : state[kind] ? '关' : '开'}{label}</button>;
+        const action = (state.pending[kind] ? '取消' : state[kind] ? '关' : '开') + label;
+        return <button key={kind} className={kind} aria-busy={Boolean(state.pending[kind])} aria-pressed={Boolean(state[kind])} aria-label={action}
+          title={action} onClick={() => void toggle(kind)}>
+          <DeviceIcon name={kind} off={!state[kind]} /><span>{action}</span>
+        </button>;
       })}
+      {state.audio && <MicrophoneLevel track={state.audio} />}
       <Sound track={state.remote.audio} port={port} />
-      {viewing && <button aria-expanded={open} className="chat-switch" onClick={layout.toggle}>
-        {open ? '收起聊天' : '聊天'}{!open && chat.unread && <i aria-label="有新消息" />}</button>}
-      {(state.error || state.status || state.remote.audio) && <small role="status">
-        {state.error || (state.remote.audio ? peer + '已开麦' : state.status)}</small>}
+      {viewing && !open && <button aria-expanded={false} aria-label="聊天" title="聊天" className="chat-switch" onClick={layout.toggle}>
+        <DeviceIcon name="chat" />{chat.unread && <i aria-label="有新消息" />}</button>}
+      {(state.error || pending) && <p className="device-alert" role="status">{state.error || pending}</p>}
+      <small role="status">{notice}</small>
     </div>
-    <div className="chat-body" hidden={!open}>
-      <header>房间聊天 <small>{chat.offline ? '正在重连…' : '散场后清空'}</small></header>
-      <div className="chat-log" ref={log} role="log" onScroll={e => {
-        const el = e.currentTarget;
-        follow.current = el.scrollHeight - el.clientHeight - el.scrollTop < 30;
-      }}>
-        {chat.older && <button onClick={async () => {
-          const el = log.current!;
-          const previous = el.scrollHeight;
-          await chat.previous();
-          requestAnimationFrame(() => { el.scrollTop += el.scrollHeight - previous; });
-        }}>查看更早的消息</button>}
-        {!chat.messages.length && !chat.failed.length && <div className="chat-empty">发条消息吧，搭档回来也能看到。</div>}
-        {chat.messages.map(line)}
-        {chat.failed.map(m => <p key={m.clientId}><span>{m.text}</span>
-          <button onClick={() => void chat.send(m)}>发送失败，重试</button></p>)}
+    <aside className={'conversation' + (open ? '' : ' chat-folded') + (state.video || state.remote.video ? '' : ' no-video')} aria-label="房间聊天">
+      {(state.remote.video || state.video) && <div className="cameras">
+        {state.remote.video && <Camera key="partner" track={state.remote.video} label={peer} />}
+        {state.video && <Camera key="self" track={state.video} label="我" />}
+      </div>}
+      <div className="chat-body" hidden={!open}>
+        <header><DeviceIcon name="chat" />房间聊天 <small>{chat.offline ? '正在重连…' : '散场后清空'}</small>
+          {viewing && open && <button className="chat-switch" aria-label="收起聊天" title="收起聊天" aria-expanded onClick={layout.toggle}>
+            <DeviceIcon name="collapse" /></button>}
+        </header>
+        <div className="chat-log" ref={log} role="log" onScroll={e => {
+          const el = e.currentTarget;
+          follow.current = el.scrollHeight - el.clientHeight - el.scrollTop < 30;
+        }}>
+          {chat.older && <button onClick={async () => {
+            const el = log.current!;
+            const previous = el.scrollHeight;
+            await chat.previous();
+            requestAnimationFrame(() => { el.scrollTop += el.scrollHeight - previous; });
+          }}>查看更早的消息</button>}
+          {!chat.messages.length && !chat.failed.length && <div className="chat-empty">发条消息吧，搭档回来也能看到。</div>}
+          {chat.messages.map(m => line(m))}
+          {chat.failed.map(m => <p key={m.clientId}><span>{m.text}</span>
+            <button onClick={() => void chat.send(m)}>发送失败，重试</button></p>)}
+        </div>
+        <form onSubmit={e => { e.preventDefault(); submit(); }}>
+          <input aria-label="房间消息" autoComplete="off" enterKeyHint="send" maxLength={500} placeholder="说点什么…" value={draft}
+            onChange={e => setDraft(e.target.value)} onCompositionStart={() => { composing.current = true; }}
+            onCompositionEnd={() => { composing.current = false; }} onKeyDown={e => {
+              e.stopPropagation();
+              if (e.key === 'Enter' && (e.nativeEvent.isComposing || composing.current || e.keyCode === 229)) e.preventDefault();
+            }} />
+          <button aria-label="发送" disabled={!draft.trim()}><DeviceIcon name="send" /></button>
+        </form>
       </div>
-      <form onSubmit={e => { e.preventDefault(); submit(); }}>
-        <input aria-label="房间消息" autoComplete="off" enterKeyHint="send" maxLength={500} placeholder="说点什么…" value={draft}
-          onChange={e => setDraft(e.target.value)} onCompositionStart={() => { composing.current = true; }}
-          onCompositionEnd={() => { composing.current = false; }} onKeyDown={e => {
-            e.stopPropagation();
-            if (e.key === 'Enter' && (e.nativeEvent.isComposing || composing.current || e.keyCode === 229)) e.preventDefault();
-          }} />
-        <button disabled={!draft.trim()}>发送</button>
-      </form>
-    </div>
-    {!open && layout.player && chat.recent.length > 0 && createPortal(
-      <div className="live-lines" key={latest}>{chat.recent.map(line)}</div>, layout.player)}
-  </aside>;
+      {!open && layout.player && chat.recent.length > 0 && createPortal(
+        <div className="live-lines">{chat.recent.map(m => line(m, true))}</div>, layout.player)}
+    </aside>
+  </>;
 }
