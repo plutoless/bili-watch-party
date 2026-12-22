@@ -24,7 +24,7 @@ function readerPath({ launchReader, readerExecutable }) {
 }
 
 export function mediaProcessEnv(env = process.env) {
-  const { AGORA_APP_ID, AGORA_APP_CERTIFICATE, PRIVATE_SOURCE_S3_ACCESS_KEY_ID, PRIVATE_SOURCE_S3_SECRET_ACCESS_KEY, ...rest } = env;
+  const { MAC_PUBLISHER_KEY, AGORA_APP_ID, AGORA_APP_CERTIFICATE, PRIVATE_SOURCE_S3_ACCESS_KEY_ID, PRIVATE_SOURCE_S3_SECRET_ACCESS_KEY, ...rest } = env;
   return rest;
 }
 
@@ -47,11 +47,11 @@ export function configuredAgoraRtc(env, runtime, { wallNow = Date.now } = {}) {
   const clockNow = () => runtime.clockNow();
   return {
     clockNow, supportsDuration: runtime.supportsDuration,
-    acquirePublisher({ scope, generation, duration, isCurrent, audienceReason }) {
-      const transport = runtime.acquirePublisher({ scope, generation, duration, isCurrent });
+    acquirePublisher({ scope, generation, duration, isCurrent, audienceReason, remote = false }) {
+      const transport = remote ? { renewableAccess: true } : runtime.acquirePublisher({ scope, generation, duration, isCurrent });
       const { width, height } = transport?.publisherVideo ?? {};
-      if (typeof transport?.launchPublisher !== 'function' ||
-          ![width, height].every(value => Number.isSafeInteger(value) && value > 0)) {
+      if (!remote && (typeof transport?.launchPublisher !== 'function' ||
+          ![width, height].every(value => Number.isSafeInteger(value) && value > 0))) {
         throw new Error('Invalid owned RTC publisher transport');
       }
       const readerExecutable = readerPath(transport);
@@ -129,7 +129,23 @@ export function configuredAgoraRtc(env, runtime, { wallNow = Date.now } = {}) {
             return Math.max(0, Math.min(publisherDeadline.monotonic - clockNow(),
               Math.floor(publisherDeadline.wall / 1000) * 1000 - wallNow()));
           },
-          async renewPublisher(signal) {
+          ...(remote && {
+            publisherGrant() {
+              if (publisherTaken) throw new Error('Publisher grant already issued');
+              publisherTaken = true;
+              return { appId: app, channel, uid: String(publisher), token: issue(publisher, true) };
+            },
+          }),
+          async renewPublisher(signal, deliver) {
+            if (remote) {
+              signal.throwIfAborted();
+              if (!publisherTaken || !times(wallNow(), clockNow())) throw new Error('Expired publisher');
+              const next = {};
+              const accepted = await deliver(issue(publisher, true, undefined, next));
+              if (accepted !== true || !isCurrent() || signal.aborted) throw new Error('Renewal unconfirmed');
+              publisherDeadline = next.value;
+              return;
+            }
             signal.throwIfAborted();
             if (!renewalPipe || !isCurrent() || !times(wallNow(), clockNow())) throw new Error('RTC renewal unavailable');
             // An unacknowledged write may have reached the SDK. Wait on its own

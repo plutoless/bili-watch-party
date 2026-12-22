@@ -16,7 +16,7 @@ const monday = Date.parse('2026-12-14T20:00:00Z');
 const day = 86_400_000;
 const week = 7 * day;
 const video = { bvid: 'BV1TDyazeEuY', part: 1 };
-async function fixture(t, { localOnly = false, prepareCached, repairTiming, verifyTail = () => false, supportsAudioTail = false, media = part => 'prepared part ' + part } = {}) {
+async function fixture(t, { localOnly = false, prepareCached, repairTiming, diagnoseInterruption, verifyTail = () => false, supportsAudioTail = false, media = part => 'prepared part ' + part } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'private-sources-'));
   const objects = new Map();
   const gets = [];
@@ -40,6 +40,7 @@ async function fixture(t, { localOnly = false, prepareCached, repairTiming, veri
       return 30;
     };
     importVideo.repairTiming = repairTiming;
+    importVideo.diagnoseInterruption = diagnoseInterruption;
     importVideo.canRepairTiming = async () => true;
     importVideo.prepareCached = prepareCached;
     importVideo.supportsAudioTail = supportsAudioTail;
@@ -1018,4 +1019,21 @@ test('a held reader protects a backup past seven days without renewing retention
   await f.rooms.cleanSources();
   assert.equal(f.objects.size, 0);
   await assert.rejects(readFile(path), { code: 'ENOENT' });
+});
+
+test('Legacy decoder diagnosis retains its private backup fallback after local eviction', async t => {
+  const checked = Promise.withResolvers();
+  const f = await fixture(t, { async diagnoseInterruption(path) {
+    checked.resolve(await readFile(path, 'utf8'));
+    return 'original';
+  } });
+  const id = f.submit();
+  const path = await f.ready(id);
+  await f.rooms.cleanSources();
+  const ref = { sourceId: [...f.objects.keys()][0].split('/').at(-1).slice(0,-4) };
+  await rm(path);
+  f.rooms.interruptPlayback(id, ref, 10, monday, true);
+  for (let i = 0; i < 100 && f.rooms.getPaired(id).repair === 'checking'; i++) await delay(5);
+  assert.equal(f.rooms.getPaired(id).recoveryPlan, 'original');
+  assert.equal(await checked.promise, 'prepared part 1');
 });

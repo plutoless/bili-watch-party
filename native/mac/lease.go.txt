@@ -1,0 +1,101 @@
+package main
+
+import (
+	"bufio"
+	"os"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+)
+
+// The supervisor forwards only fresh authority replies. Check again at send
+// entry so a suspended VM cannot send before the watchdog gets scheduled.
+var macUntil, macBootUntil atomic.Int64
+
+func macCurrent() bool {
+	if os.Getenv("BILI_MAC_LEASE") == "" {
+		return true
+	}
+	ns, err := diagnosticBoottime()
+	wall, boot := time.Now().UnixMilli(), int64(ns/1_000_000)
+	return err == nil && wall < macUntil.Load() && boot < macBootUntil.Load() &&
+		wall >= macUntil.Load()-6000 && boot >= macBootUntil.Load()-6000
+}
+func init() {
+	if os.Getenv("BILI_MAC_LEASE") == "" {
+		return
+	}
+	input := os.NewFile(11, "lease")
+	lines := bufio.NewScanner(input)
+	read := func() {
+		if !lines.Scan() {
+			os.Exit(72)
+		}
+		if macUntil.Load() > 0 && !macCurrent() {
+			os.Exit(72)
+		}
+		fields := strings.Fields(lines.Text())
+		if len(fields) != 2 {
+			os.Exit(72)
+		}
+		boot, err := strconv.ParseInt(fields[1], 10, 64)
+		if err != nil {
+			os.Exit(72)
+		}
+		macBootUntil.Store(boot)
+		deadline, err := strconv.ParseInt(fields[0], 10, 64)
+		if err != nil || deadline > time.Now().UnixMilli()+6000 {
+			os.Exit(72)
+		}
+		macUntil.Store(deadline)
+		if !macCurrent() {
+			os.Exit(72)
+		}
+	}
+	read()
+	go func() {
+		for {
+			read()
+		}
+	}()
+	go func() {
+		for range time.Tick(100 * time.Millisecond) {
+			if !macCurrent() {
+				os.Exit(72)
+			}
+		}
+	}()
+}
+
+// A checkpoint advances only when the SDK has consumed every block up to
+// that marker. Never infer playback from elapsed wall time or submitted PTS.
+type macProgress struct {
+	before   pcmState
+	blocks   int
+	position int64
+}
+
+func (p *peer) macCheckpoint(c *rawRoomCursor, progress *macProgress, end int64) {
+	if os.Getenv("BILI_MAC_LEASE") == "" {
+		return
+	}
+	progress.blocks++
+	if progress.blocks%100 != 0 {
+		return
+	}
+	state, ok := p.readPCM()
+	if !ok || state.dropped != progress.before.dropped {
+		return
+	}
+	if progress.position > 0 && int(state.sent-progress.before.sent) >= progress.before.queued+progress.blocks-100 {
+		p.mu.Lock()
+		if at, valid := p.now(); valid {
+			if p.reply(p.native.opening, "playback-checkpoint", message{"cursorId": c.id, "pts": progress.position, "atNs": strconv.FormatUint(at, 10)}) != nil {
+				p.closeRoomReplies()
+			}
+		}
+		p.mu.Unlock()
+	}
+	progress.position = end
+}

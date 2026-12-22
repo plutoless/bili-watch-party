@@ -9,6 +9,7 @@ import { configuredPrivateStore } from './private-store.js';
 import { openRooms } from './rooms.js';
 import { configuredAgoraRtc, mediaProcessEnv } from './agora-rtc.js';
 import { createRoomOpening, playbackActions } from './room-opening.js';
+import { createMacPublisher } from './mac/bridge.js';
 import { createRtcMedia } from './rtc-media.js';
 import { loadPackagedRtcRuntime } from './rtc-runtime.js';
 import { createPopcorn } from './popcorn.js';
@@ -116,7 +117,7 @@ export async function startServer({
     function opening() {
       if (rtcMedia && !openings.has(id)) {
         openings.set(id, createRoomOpening(id, {
-          media: rtcMedia, room: () => rooms.getPaired(id), source: attempt => rooms.pairedSource(id, attempt),
+          media: rtcMedia, room: () => rooms.getPaired(id), source: attempt => rtcMedia.stage ? rooms.macSource(id, attempt) : rooms.pairedSource(id, attempt),
           offerRepair: path => rooms.offerRepair(id, path), startRepair: downgrade => rooms.startRepair(id, downgrade),
           interruptPlayback: (...args) => rooms.interruptPlayback(id, ...args),
           seatCurrent: (role, binding) => presence.current(id, role, binding),
@@ -273,6 +274,7 @@ export async function startServer({
       send(res, 500, { error: { message: '服务暂时不可用，请稍后再试。' } });
     });
   });
+  rtcMedia?.attach?.(server);
   try {
     await new Promise((resolve, reject) => {
       server.once('error', reject);
@@ -290,14 +292,17 @@ export async function startServer({
     localOrigin,
     cleanSources: rooms.cleanSources,
     close() {
-      shutdown ??= new Promise(resolve => {
-        server.close(resolve);
-        server.closeAllConnections();
-      }).then(async () => {
+      shutdown ??= (async () => {
+        const drained = new Promise(resolve => {
+          server.close(resolve);
+          server.closeAllConnections();
+        });
         const closed = await Promise.all([...openings.values()].map(opening => opening.close()));
+        rtcMedia?.close?.();
+        await drained;
         if (closed.includes(false)) throw new Error('RTC reader or publisher cleanup remains unconfirmed');
         await rooms.close();
-      }).catch(error => {
+      })().catch(error => {
         shutdown = undefined;
         throw error;
       });
@@ -310,6 +315,9 @@ export async function startService(env) {
   const runtime = await loadPackagedRtcRuntime(env, { serviceStartup: true });
   try {
     const agora = configuredAgoraRtc(env, runtime);
+    const privateStore = env.MAC_PUBLISHER_KEY === undefined ? configuredPrivateStore(env) : undefined;
+    const publisher = env.MAC_PUBLISHER_KEY === undefined ? undefined :
+      createMacPublisher({ agora, key: env.MAC_PUBLISHER_KEY });
     const importTools = { ffmpeg: env.FFMPEG_PATH, ffprobe: env.FFPROBE_PATH, env: mediaProcessEnv(env) };
     const app = await startServer({
       dataDir: env.DATA_DIR,
@@ -317,10 +325,10 @@ export async function startService(env) {
       publicOrigin: env.PUBLIC_ORIGIN,
       webOrigin: env.WEB_ORIGIN,
       releaseSha: env.RELEASE_SHA,
-      importVideo: createImporter({ ...importTools, runtime }),
-      privateStore: configuredPrivateStore(env),
+      importVideo: publisher?.importer ?? createImporter({ ...importTools, runtime }),
+      privateStore,
       probeLegacy: (path, duration, signal) => probeLegacySource(path, duration, signal, importTools),
-      rtcMedia: agora && createRtcMedia(agora),
+      rtcMedia: agora && createRtcMedia(agora, { publisher }),
     });
     return { async close() { await app.close(); await runtime?.close(); } };
   } catch (error) {

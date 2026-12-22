@@ -1,0 +1,5 @@
+# Add to the VPS service only at the approved all-Room cutover.
+services:
+  app:
+    environment:
+      MAC_PUBLISHER_KEY: ${MAC_PUBLISHER_KEY:?Provide the shared Mac publisher key}

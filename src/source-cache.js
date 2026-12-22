@@ -1,3 +1,4 @@
+import { openMacCatalog } from './mac/catalog.js';
 import { downloadProgress } from './download-progress.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream, existsSync, renameSync, rmSync } from 'node:fs';
@@ -32,7 +33,8 @@ const sourceIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const objectKey = entry => `bwp/private-sources/v1/${entry.bvid}/${entry.part}/${entry.id}.mp4`;
 const matches = (actual, entry) => actual.size === entry.size && actual.digest === entry.digest;
 
-export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLegacy, { prepareCached, supports25Fps, nativeVideo, inspectShortEdge, inspectDimensions, largeOpening, supportsAudioTail, supportsAudioGaps }) {
+export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLegacy, importer) {
+  const { prepareCached, supports25Fps, nativeVideo, inspectShortEdge, inspectDimensions, largeOpening, supportsAudioTail, supportsAudioGaps } = importer;
   const localIdentities = new Map();
   const localReads = new Map();
   const restorations = new Map();
@@ -429,7 +431,20 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     }
     return fallback;
   }
+  const mac = importer.macDirect && openMacCatalog(db, importer, {
+    candidateParts: ({ bvid, part }) => candidates.all(bvid, part),
+    entry: id => get.get(id),
+    inUse: entry => needsFile(entry, now()),
+    discardUnused(entry) {
+      if (needsFile(entry, now()) || pending.get(entry.bvid, entry.part)) return false;
+      forget.run(entry.id);
+      return true;
+    },
+    checkedSD,
+    recordSD: ({ bvid, part }) => saveCheck.run(bvid, part, now()),
+  }, now);
   return {
+    mac,
     clean,
     async close() {
       stop.abort();
@@ -439,7 +454,7 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     repairState: id => repair.get(id)?.state,
     offerRepair(id, path) {
       const ref = forRoom.get(id);
-      if (ref && path && verifiedPath(get.get(ref.sourceId)) === path) offer.run(id, ref.sourceId);
+      if (ref && path && (path.sourceId === ref.sourceId || verifiedPath(get.get(ref.sourceId)) === path)) offer.run(id, ref.sourceId);
     },
     resetRepair: id => resetRepair.run(id),
     reofferRepair: id => reofferRepair.run(id),
@@ -448,8 +463,10 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     async repairInput(id, signal) {
       const sourceId = repair.get(id)?.sourceId;
       if (!sourceId || forRoom.get(id)?.sourceId !== sourceId) return;
+      if (mac) return mac.source(id, sourceId);
       const entry = get.get(sourceId);
-      if (await localMatch(entry, signal)) return verifiedPath(entry);
+      const available = await localMatch(entry, signal).catch(() => false) || await restore(entry);
+      if (available && !signal.aborted && forRoom.get(id)?.sourceId === sourceId) return verifiedPath(entry);
     },
     completeRepair(id, entry) {
       // Caller owns the transaction. Switch only this Room, after validation.

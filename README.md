@@ -43,6 +43,10 @@ Cleanup runs at startup and every minute. On local-only installations, a never-p
 
 **Private S3 backups remain reusable for seven days (168 hours) after the latest viewing end for the same BV and part.** A later viewing end restarts that period. For an unplayed video, the seven days start at the first successful backup verification. Older unplayed backups with no recorded verification date get a one-time start at upgrade. Restarts and repeated verification do not extend retention. Cleanup waits for outstanding Room and reader protections. Do not expire objects by upload age in the bucket. The cache period does not extend either Room deadline or grant viewer access to the MP4.
 
+## Mac publisher
+
+The [Linux ARM64 publisher](native/mac/README.md) runs on Apple Silicon in Docker. After its separate cutover, the Mac downloads and processes public Bilibili videos for all Rooms and caches them on a private Docker volume for seven days. This route requires no R2 configuration. When enabled, Rooms wait for the Mac and never switch to a VPS or browser publisher.
+
 ## Single-host HTTPS on Linux
 
 1. Install Docker Engine and Compose v2 on a Linux host with access to Bilibili. Point the domain at the host and allow TCP ports 80 and 443. Verify IPv6 connectivity on both ports before publishing an AAAA record.

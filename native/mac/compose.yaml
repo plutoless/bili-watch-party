@@ -1,0 +1,14 @@
+# Local Docker host only. Start explicitly after the approved cutover.
+services:
+  publisher:
+    image: bwp-mac:local
+    platform: linux/arm64
+    init: true
+    environment:
+      MAC_PUBLISHER_URL: ${MAC_PUBLISHER_URL:?Provide the WSS control URL}
+      MAC_PUBLISHER_KEY: ${MAC_PUBLISHER_KEY:?Provide the shared Mac publisher key}
+    volumes:
+      - films:/var/lib/bwp-mac
+volumes:
+  films:
+    name: bwp-mac-films

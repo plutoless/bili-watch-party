@@ -19,12 +19,13 @@ export function createRtcMedia(agora, {
   const clock = agora.clockNow;
 
   return {
-    supportsDuration: agora.supportsDuration,
+    supportsDuration: agora.supportsDuration, stage: publisher.stage, attach: publisher.attach, close: publisher.close,
     prepare({ roomId, attempt, revision, source, startPosition = 0, remainingMs = openingWindowMs, isCurrent, onLoss, onStage }) {
       const expiresAt = clock() + Math.min(openingWindowMs, Math.ceil(remainingMs));
       const generation = randomUUID();
       const scope = Object.freeze({ roomId, attempt, generation, epoch: revision, version: 0 });
-      const identity = openingSourceIdentity(source.path);
+      const ticket = publisher.stage && source.ticket;
+      const identity = ticket ? ticket.digest : openingSourceIdentity(source.path);
       if (!identity || source.verifiedTailIdentity && source.verifiedTailIdentity !== identity) throw new Error('The private RTC source is unavailable');
 
       const stop = new AbortController();
@@ -33,7 +34,7 @@ export function createRtcMedia(agora, {
       let cancelDeadline;
       function authorityReason(seatCurrent, sample) {
         if (stop.signal.aborted || !isCurrent() || seatCurrent && !seatCurrent()) return 'rtc-stale-authority';
-        if (!released && openingSourceIdentity(source.path) !== identity) return 'rtc-source-changed';
+        if (!released && (ticket ? !ticket.current() : openingSourceIdentity(source.path) !== identity)) return 'rtc-source-changed';
         const { now, credentialsCurrent } = sample();
         if (!credentialsCurrent) return 'rtc-credentials-expired';
         if (!released && now >= expiresAt) {
@@ -57,7 +58,7 @@ export function createRtcMedia(agora, {
         }, Math.max(0, expiresAt - clock()));
       };
       const native = publisher.prepare(scope, stop.signal, {
-        source: source.path, identity, verifiedAudioTail: Boolean(source.verifiedTailIdentity), duration: source.duration, startPosition, isCurrent: current, onLoss: lost, onStage,
+        ticket, source: source.path, identity, verifiedAudioTail: ticket ? source.verifiedAudioTail : Boolean(source.verifiedTailIdentity), duration: source.duration, startPosition, isCurrent: current, onLoss: lost, onStage,
         audienceReason(seatCurrent, sample) {
           if (typeof seatCurrent !== 'function') return 'rtc-stale-authority';
           return authorityReason(seatCurrent, sample);

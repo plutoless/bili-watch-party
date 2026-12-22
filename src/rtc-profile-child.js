@@ -96,7 +96,7 @@ if (isMainThread) {
       return incompatibleDecodedSource(artifacts, profile, source) ||
         (error?.code === 'unsupported-source' ? 'unsupported-source' : null);
     }
-    if (profile.name === 'decoded-source-x64' && decodedSourceContract(artifacts, profile)?.nativeVideo &&
+    if ((profile.name === 'decoded-source-x64' || profile.name === 'decoded-source-arm64' && profile.renewableAccess) && decodedSourceContract(artifacts, profile)?.nativeVideo &&
         id && /^[a-f0-9]{64}$/.test(id.id)) return id;
     if (typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id)) return null;
     // Retain the ARM64 opening-audio qualification for previously sealed bundles.

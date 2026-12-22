@@ -77,6 +77,7 @@ function openingScene(room, actions, lost) {
   const other = host ? 'guest' : 'host';
   const state = room.playback;
   const cue = (heading, mood = 'awake', dim = false) => ({ heading, mood, dim });
+  if (room.macOffline) return cue('等放映机上线。', 'sleep');
   if (room.recoveryPlan) {
     if (room.repair === 'complete' && state?.phase === 'parked') return cue('片源修好了。', 'awake', true);
     if (room.repair === 'checking') return cue('正在检查片源。');
@@ -103,6 +104,7 @@ function openingScene(room, actions, lost) {
   if (lost || state?.reconnecting) return cue('正在重新连接。');
   if (state?.failure === 'cancelled') return cue('先等等。');
   if (state?.failure === 'seat-changed') return cue('重新碰个头。');
+  if (state?.macWait) return cue(state.macWait.state === 'offline' ? '等放映机上线。' : '正在备片…');
   if (state?.phase === 'releasing') return cue('灯灭了，靠近点。', 'awake', true);
   if (room.status === 'queued') return cue('排上队了。', 'sleep');
   if (room.status === 'downloading') return cue('正在下载…');
@@ -341,6 +343,7 @@ function startRoom(roomPresentation) {
     const otherRole = host ? 'guest' : 'host';
     const other = host ? '搭档' : '房主';
     const state = room.playback;
+    if (room.macOffline) return 'Mac 放映机离线，连接后会自动继续准备。';
     if (state?.audienceFailures?.length) {
       return state.audienceFailures.includes(room.role) ? '本端播放授权更新失败，正在重试。' : other + '的播放授权更新失败，正在重试。';
     }
@@ -393,6 +396,10 @@ function startRoom(roomPresentation) {
       : state.hiddenSeats?.includes(otherRole) ? '等待对方回到前台（' + other + '）。'
       : state.permissionSeats?.includes(room.role) ? '浏览器需要你允许播放。'
       : state.permissionSeats?.includes(otherRole) ? '等待' + other + '允许播放。'
+      : state.macWait?.state === 'offline' ? 'Mac 放映机离线，连接后会自动准备开播。'
+      : state.macWait?.state === 'closing' ? '正在关闭上一次放映…'
+      : state.macWait?.state === 'restoring' ? 'Mac 放映机正在重新下载影片…'
+      : state.macWait?.state === 'fetching' ? 'Mac 放映机正在校验影片…'
       : state.reconnecting ? '正在重新连接…'
       : retiring ? (failure === 'cleanup' ? '无法确认播放器已关闭。' : '正在关闭播放器…')
       : failure === 'cancelled' ? '已取消开播。'
@@ -451,14 +458,17 @@ function startRoom(roomPresentation) {
     const viewing = rtcActive(state);
     const repairing = room.recoveryPlan && ['checking', 'offered', 'processing', 'retry', 'failed'].includes(room.repair);
     const parkingPhase = !repairing && ['parking', 'parked'].includes(state?.phase) ? state.phase : undefined;
-    const status = viewing ? state.phase : parkingPhase ?? (room.error?.code === 'media-expired' ? 'media-expired' : room.status);
+    const restoring = state?.macWait?.state === 'restoring';
+    const status = viewing ? state.phase : restoring ? 'downloading' : parkingPhase ?? (room.error?.code === 'media-expired' ? 'media-expired' : room.status);
     const actions = roomActions(room);
     const uncertain = state?.control?.failure === 'unconfirmed';
     const applying = state?.control?.pending || pendingRoomAction?.sharedControl;
     const commandLabel = uncertain ? '操作结果未确认' : applying ? '操作待确认' : undefined;
-    const percent = room.processingPercent;
+    const percent = state?.macWait?.processingPercent ?? room.processingPercent;
     const preparationLabel = status === 'preparing' && Number.isInteger(percent) && percent > 0 && percent < 100
       ? statusLabels.preparing + ' · ' + percent + '%'
+      : room.macOffline ? '等待 Mac 上线'
+      : state?.macWait?.processingPercent ? 'Mac 正在处理视频 · ' + percent + '%'
       : room.status === 'queued' && room.repair === 'processing' ? '等待处理视频'
       : room.repair === 'checking' ? '正在检查片源' : room.repair === 'retry' ? '等待房主重试修复'
       : room.repair === 'offered' ? '视频需要处理' : room.repair === 'failed' ? '视频处理失败' : statusLabels[status];
@@ -472,7 +482,7 @@ function startRoom(roomPresentation) {
         ? { board: room.popcorn, attempt: room.attempt, play: playPopcorn } : undefined,
       presence: room.presence, part: room.part, coverUrl: room.coverUrl,
       hiddenSeats: state?.hiddenSeats, permissionSeats: state?.permissionSeats,
-      download: status === 'downloading' ? room.download : undefined,
+      download: restoring ? state.macWait.download : status === 'downloading' ? room.download : undefined,
       processingPercent: status === 'preparing' && Number.isInteger(percent) && percent > 0 && percent < 100 ? percent : undefined,
       detail: room.partTitle, status, label: commandLabel ?? preparationLabel, controlLabel: commandLabel,
       sourceQuality: room.sourceQuality ? room.sourceQuality.width + ' × ' + room.sourceQuality.height : undefined,
