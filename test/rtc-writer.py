@@ -118,6 +118,22 @@ with TemporaryDirectory() as tmp:
         assert json.loads(Path(kept["path"]).read_bytes())["services"]["app"]["environment"] == moved_app
 
         rejects = TestCase().assertRaises
+        mac = {"MAC_PUBLISHER_KEY": "k"*43}
+        direct = migrate(request(mac), moved_app, "a")
+        assert direct["privateSourceMode"] == "mac-direct"
+        services = json.loads(Path(direct["path"]).read_bytes())["services"]
+        direct_env = services["app"]["environment"]
+        assert direct_env["MAC_PUBLISHER_KEY"] == mac["MAC_PUBLISHER_KEY"]
+        assert not any(k.startswith("PRIVATE_SOURCE_S3_") for k in direct_env)
+        from_legacy = migrate(request(mac), legacy, "c")
+        assert not legacy.keys() & json.loads(Path(from_legacy["path"]).read_bytes())["services"]["app"]["environment"].keys()
+        rejects(PrivateSourceConfigError, migrate, private, direct_env, "d")
+        assert "MAC_PUBLISHER_KEY" not in services["caddy"].get("environment", {})
+        assert migrate(request({}), direct_env, "b")["privateSourceMode"] == "mac-direct"
+        for invalid in ({"MAC_PUBLISHER_KEY": ""}, {"MAC_PUBLISHER_KEY": "x"*42},
+                        {"MAC_PUBLISHER_KEY": "!"*43}, mac | private, mac | {retired:"public-fixture"}):
+            with rejects(PrivateSourceConfigError):
+                request(invalid)
         for other in ({"R2_BUCKET":"other"}, {"R2_ACCOUNT_ID":"invalid"}, {"R2_ACCESS_KEY_ID":""},
                       {"R2_SECRET_ACCESS_KEY":""}, {"R2_ACCESS_KEY_ID":" "},
                       {"R2_SECRET_ACCESS_KEY":"fixture-secret "}, private):

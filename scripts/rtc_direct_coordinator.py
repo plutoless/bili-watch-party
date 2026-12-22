@@ -81,7 +81,7 @@ def prepare(env, approval, head, tree, web, current, *, key, pins):
                     fields = {"generation", "verb", "digest"}
                     if owner_release:
                         fields.add("privateSourceMode")
-                        require(reply.get("privateSourceMode") in ("local-only", "private-s3"), "Invalid private source mode")
+                        require(reply.get("privateSourceMode") in ("local-only", "private-s3", "mac-direct"), "Invalid private source mode")
                     require(set(reply) == fields and re.fullmatch("[0-9a-f]{64}",reply["digest"]),
                             "Invalid direct plan")
                     ssh.stdin.close()
