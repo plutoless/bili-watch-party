@@ -1,0 +1,12 @@
+--- publisher/room_buffer.go
++++ publisher/room_buffer.go
+@@ -54,2 +54,2 @@
+-	go func() { results <- p.sendFIFO(ctx, c, epoch, &m.video, &m.staged[0], &m.nextVideo) }()
+-	go func() { results <- p.sendFIFO(ctx, c, epoch, &m.audio, &m.staged[1], &m.nextAudio) }()
++	go func() { results <- p.sendFIFO(ctx, c, epoch, nil, &m.video, &m.staged[0], &m.nextVideo) }()
++	go func() { results <- p.sendFIFO(ctx, c, epoch, &macProgress{before: before}, &m.audio, &m.staged[1], &m.nextAudio) }()
+@@ -108 +108 @@
+-func (p *peer) sendFIFO(ctx context.Context, c *rawRoomCursor, epoch sourceEpoch, lane *rawLane, head, next *frame) bool {
++func (p *peer) sendFIFO(ctx context.Context, c *rawRoomCursor, epoch sourceEpoch, progress *macProgress, lane *rawLane, head, next *frame) bool {
+@@ -169,0 +170 @@
++			p.macCheckpoint(c, progress, end)

@@ -35,9 +35,11 @@ export function createRoomOpening(id, {
   let unsupportedAttempt;
   let seats = {};
   let visibility = {};
-  let preparation;
+  let preparation, staging;
   let permission = {};
   function endPreparation() {
+    staging?.stop.abort();
+    staging = undefined;
     preparation?.cancel?.();
     preparation = undefined;
   }
@@ -154,6 +156,8 @@ export function createRoomOpening(id, {
       if (usableStop(result)) {
         saveParked(result.position, result.stoppedAt);
         parked = { position: result.position, stoppedAt: result.stoppedAt };
+      } else if (media.stage && interruptPlayback) {
+        interrupt(opening, controls(opening)?.checkpoint?.());
       } else {
         terminate('failed');
       }
@@ -216,7 +220,7 @@ export function createRoomOpening(id, {
     }
     if (released() && controls(opening)) {
       error = playbackError(reason);
-      return interrupt(opening);
+      return interrupt(opening, controls(opening)?.checkpoint?.());
     }
     if (timeout && Object.keys(permission).length) {
       endPreparation();
@@ -267,7 +271,7 @@ export function createRoomOpening(id, {
       if (obsolete.length && !unsupportedSource()) error = undefined;
       attempt = current?.attempt;
       retireOpening(obsolete.length ? 'seat-changed' : undefined);
-    } else if (phase !== 'waiting' && current?.status !== 'ready') {
+    } else if ((staging || phase !== 'waiting') && current?.status !== 'ready') {
       if (active?.dispatched) return publicationFailed(active);
       endPreparation();
       retireOpening();
@@ -283,9 +287,42 @@ export function createRoomOpening(id, {
     error = { code: 'opening-timeout', message: '等待播放连接恢复超时。', retryable: true };
   }
 
-  function prepare() {
+  function prepare(staged) {
     if (terminal || room()?.repair === 'offered' || room()?.status !== 'ready' || parked && (!resuming || expired()) || phase !== 'waiting' || unsupportedAttempt === attempt || error || failure === 'unavailable' ||
         !bothCurrent() || roles.some(role => permission[role] || visibility[role]?.hidden)) return;
+    if (media.stage && !staged) {
+      if (staging || retiring) return;
+      const job = staging = { stop: new AbortController() };
+      job.hold = holdSource?.();
+      const release = () => {
+        if (job.hold) releaseSource(job.hold);
+        job.hold = undefined;
+      };
+      job.stop.signal.addEventListener('abort', release, { once: true });
+      const failed = () => {
+        if (staging !== job) return;
+        endPreparation();
+        failure = 'unavailable';
+        error = { code: 'mac-preparation', message: '放映机取片失败，请房主重试。', retryable: true };
+      };
+      try {
+        void media.stage({ roomId: id, attempt, revision, signal: job.stop.signal,
+          source: () => source(attempt), changed: status => { if (staging === job) job.status = status; },
+        }).then(result => {
+          if (job !== staging) return;
+          refresh();
+          if (job !== staging) return;
+          if (!bothCurrent() || expired() || room()?.status !== 'ready' || terminal) return endPreparation();
+          staging = undefined;
+          try { prepare(result); }
+          finally {
+            release();
+            if (!active?.publication) job.stop.abort();
+          }
+        }, failed);
+      } catch { failed(); }
+      return;
+    }
     if (!preparation) {
       const budget = preparation = { until: monotonic() + openingWindowMs, retried: false };
       budget.cancel = schedule(() => expirePreparation(budget), openingWindowMs);
@@ -315,7 +352,7 @@ export function createRoomOpening(id, {
       }
       if (monotonic() >= preparation.until) return lost('window');
       if (!admitted) return lost();
-      opening.sourcePath = admitted.path;
+      opening.sourcePath = admitted.reference ?? admitted.path;
       opening.sourceHold = holdSource?.();
       opening.publication = media.prepare({ roomId: id, attempt, revision, source: admitted, startPosition, remainingMs: preparation.until - monotonic(), isCurrent: current,
         onStage: stage => { if (active === opening && phase !== 'releasing' && !released()) opening.stage = stage; },
@@ -327,7 +364,7 @@ export function createRoomOpening(id, {
       }, lost);
     }
     try {
-      const admitted = source(attempt);
+      const admitted = staged ?? source(attempt);
       if (admitted?.then) void admitted.then(publish).catch(lost);
       else publish(admitted);
     } catch (error) { lost(error); }
@@ -412,6 +449,7 @@ export function createRoomOpening(id, {
     const parkedPhase = room()?.status === 'expired' ? 'expired' : parkedRoomPhase();
     return {
       ...(error && { error }),
+      ...(staging?.status && { macWait: staging.status }),
       ...(active?.audienceFailures.size && { error: playbackError({ code: 'rtc-service' }),
         audienceFailures: [...active.audienceFailures], canRetryAudience: Boolean(owns && active.audienceFailures.has(role)) }),
       ...(active?.publication?.renewalFailed && { error: playbackError({ code: 'rtc-service' }),
@@ -589,7 +627,7 @@ export function createRoomOpening(id, {
         if (sequence === visibility[role]?.sequence) return hidden === visibility[role].hidden;
         // A newer Visible can overtake Hidden on the network. Retire the
         // old generation so both receivers must prove readiness again.
-        if (preparation) {
+        if (preparation || staging) {
           endPreparation();
           retireOpening();
         }

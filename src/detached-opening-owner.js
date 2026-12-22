@@ -102,6 +102,12 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
         !Number.isSafeInteger(reply.pts) || reply.pts < 0) return;
     const at = clockReceipt(reply.atNs);
     if (reply.atNs !== undefined && (at === undefined || at < cursor.at || !receiptTimeIsCurrent(at))) return;
+    if (reply.event === 'playback-checkpoint') {
+      if (at !== undefined && at > cursor.at && at > (cursor.checkpoint?.at ?? 0n)) {
+        cursor.checkpoint = { at, pts: reply.pts };
+      }
+      return;
+    }
     if (reply.event === 'playback-clock') {
       if (revoked || exited || at === undefined || typeof reply.holding !== 'boolean' ||
           at <= cursor.at || at <= (cursor.display?.at ?? 0n)) return;
@@ -175,7 +181,7 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
       return;
     }
     if (!reply || !Number.isSafeInteger(reply.id)) return;
-    if (['playback-terminal', 'playback-clock'].includes(reply.event)) return receivePlayback(reply);
+    if (['playback-terminal', 'playback-clock', 'playback-checkpoint'].includes(reply.event)) return receivePlayback(reply);
     // A spent permit vetoes silence even if delivery remains unknown and the wait has expired.
     if (reply.id === releaseId && reply.generation === generation && reply.incarnation === incarnation &&
         reply.domain === domain && reply.permitId === permit?.permitId &&
@@ -444,6 +450,9 @@ function createOpeningAdapter(child, { generation, sample, domain, sourceIsLive,
     },
     ...(playbackReceipts && { playback: {
       completion: completion.promise,
+      checkpoint() {
+        if (cursor?.committed && cursor.checkpoint) return cursor.checkpoint.pts / 1e6;
+      },
       displayPosition() {
         const display = cursor?.display;
         if (!display || !cursor.committed || revoked || exited || terminal) return;

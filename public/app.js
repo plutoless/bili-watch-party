@@ -103,6 +103,7 @@ function openingScene(room, actions, lost) {
   if (lost || state?.reconnecting) return cue('正在重新连接。');
   if (state?.failure === 'cancelled') return cue('先等等。');
   if (state?.failure === 'seat-changed') return cue('重新碰个头。');
+  if (state?.macWait) return cue(state.macWait.state === 'offline' ? '等放映机上线。' : '正在备片…');
   if (state?.phase === 'releasing') return cue('灯灭了，靠近点。', 'awake', true);
   if (room.status === 'queued') return cue('排上队了。', 'sleep');
   if (room.status === 'downloading') return cue('正在下载…');
@@ -393,6 +394,11 @@ function startRoom(roomPresentation) {
       : state.hiddenSeats?.includes(otherRole) ? '等待对方回到前台（' + other + '）。'
       : state.permissionSeats?.includes(room.role) ? '浏览器需要你允许播放。'
       : state.permissionSeats?.includes(otherRole) ? '等待' + other + '允许播放。'
+      : state.macWait?.state === 'offline' ? 'Mac 放映机离线，连接后会自动准备开播。'
+      : state.macWait?.state === 'backup' ? '正在备份和校验影片…'
+      : state.macWait?.state === 'closing' ? '正在关闭上一次放映…'
+      : state.macWait?.state === 'fetching' ? 'Mac 放映机正在取片' +
+        (state.macWait.total ? ' ' + Math.floor(100 * state.macWait.bytes / state.macWait.total) + '%' : '…')
       : state.reconnecting ? '正在重新连接…'
       : retiring ? (failure === 'cleanup' ? '无法确认播放器已关闭。' : '正在关闭播放器…')
       : failure === 'cancelled' ? '已取消开播。'

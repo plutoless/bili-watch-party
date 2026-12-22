@@ -397,6 +397,10 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
 
   for (const room of paired.queued.all()) schedule(room);
   void cleanSources();
+  function eligibleSource(id, attempt) {
+    const room = getPaired(id);
+    return room?.status === 'ready' && room.attempt === attempt && !room.playbackTerminal;
+  }
   const sweep = setInterval(cleanSources, 60_000).unref();
   return {
     cleanSources,
@@ -405,7 +409,8 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
       if (!importVideo.canRepairTiming || !importVideo.repairTiming || !repairable(id) || cache.repairState(id)) return;
       if (checkingRepair.has(id)) return checkingRepair.get(id);
       const checking = async () => {
-        if (await importVideo.canRepairTiming(path, stop.signal) && !stop.signal.aborted && repairable(id)) {
+        const local = path?.sourceId ? await cache.exactInput(id, path.sourceId, stop.signal) : path;
+        if (local && await importVideo.canRepairTiming(local, stop.signal) && !stop.signal.aborted && repairable(id)) {
           cache.offerRepair(id, path);
         }
       };
@@ -472,13 +477,14 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
       clearParkedRoom.run(id);
       if (clearInterruption.run(id).changes) cache.resetRepair(id);
     }),
+    macSource(id, attempt) {
+      if (eligibleSource(id, attempt)) return cache.macSource(id);
+    },
     pairedSource(id, attempt) {
-      const eligible = room => room?.status === 'ready' && room.attempt === attempt && !room.playbackTerminal;
-      const room = getPaired(id);
-      if (!eligible(room)) return;
+      if (!eligibleSource(id, attempt)) return;
       const source = cache.sourceForRoom(id);
       if (!source?.then) return source;
-      return source.then(resolved => eligible(getPaired(id)) ? resolved : undefined);
+      return source.then(resolved => eligibleSource(id, attempt) ? resolved : undefined);
     },
     submit({ bvid, part }, requestId) {
       const existing = findCreation.get(requestId);

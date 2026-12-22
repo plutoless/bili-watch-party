@@ -1,4 +1,5 @@
 import { createReadStream } from 'node:fs';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { stat } from 'node:fs/promises';
 import { DeleteObjectCommand, GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 
@@ -45,6 +46,7 @@ export function configuredPrivateStore(env) {
         return false;
       } finally { body.destroy(); }
     },
+    signRead: key => getSignedUrl(client, new GetObjectCommand(object(key)), { expiresIn: 240 }),
     async get(key, signal) {
       return (await send(new GetObjectCommand(object(key)), signal)).Body;
     },

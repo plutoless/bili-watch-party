@@ -25,7 +25,8 @@ const reserveManifest = '396e1a2ebdd6a8b75596d3e9994cccf8bd5e3dae661ce3d88e5d706
 const continuityManifest = 'a44bb0ffa6c6032b47f2babb61ba10d25e6cfeffec4f73786c83e15d8fcb7173';
 const stallManifest = '619701bcbb834c1e5e15cae192ef64f8694930a03bff1cbd9c0cbc2ed7f8ed34';
 const audioGapManifest = '9dba7af04b646b951b42f1e24c2f4481336deac00bac9ff2acc77392c5191857';
-const audioGapManifests = new Set([fifoPlaybackManifest, dualPlaybackManifest, reserveManifest, continuityManifest, stallManifest, audioGapManifest]);
+export const macManifest = '6a31087806df5f758626402937e9edeb2fa8ca0e28b01399605618d0e2fff39b';
+const audioGapManifests = new Set([macManifest, fifoPlaybackManifest, dualPlaybackManifest, reserveManifest, continuityManifest, stallManifest, audioGapManifest]);
 const verifiedTailManifests = new Set([
   ...audioGapManifests,
   'c6dd4e4d82a1a60157f8c7931c8d99612436fd4f49dbb2551541ae13ab7fadd3',
@@ -109,7 +110,8 @@ export async function loadPackagedRtcRuntime(env, {
     const manifestDigest = createHash('sha256').update(bytes).digest('hex');
     if (manifestDigest !== env.BILI_RTC_RUNTIME_SHA256) throw new Error();
     const { version, target, files, profile } = JSON.parse(bytes);
-    const renewable = profile?.renewableAccess === true && profile.name === 'decoded-source-x64' &&
+    const mac = manifestDigest === macManifest && arch === 'arm64' && profile?.name === 'decoded-source-arm64';
+    const renewable = profile?.renewableAccess === true && (mac || profile.name === 'decoded-source-x64') &&
       profile.publisherInput === 'decoded-fd' && profile.roomPlaybackControls === true && profile.maxDurationMs === undefined;
     if (version !== 1 || platform !== 'linux' || target?.platform !== platform || target.arch !== arch ||
         typeof target.abi !== 'string' || !/^[\w.-]{1,120}$/.test(target.abi) ||
@@ -203,7 +205,7 @@ export async function loadPackagedRtcRuntime(env, {
           get publisherVideo() { return prepared?.video ?? defaultVideo; }, readerExecutable: artifacts.reader,
           readerLibraryDirectory: snapshot,
           async classifyReaderFailure(input) {
-            if (closing || profileJob || profile.name !== 'decoded-source-x64' || !isCurrent()) return;
+            if (closing || profileJob || !mac && profile.name !== 'decoded-source-x64' || !isCurrent()) return;
             try {
               profileJob = startRtcProfile({ input, artifacts, profile, classifyOnly: true });
               await profileJob.result;
@@ -251,13 +253,14 @@ export async function loadPackagedRtcRuntime(env, {
               cwd: snapshot,
               env: {
                 LD_LIBRARY_PATH: snapshot, BILI_NATIVE_STARTUP: JSON.stringify(request.startup), BILI_SAME_TRACK_NEUTRAL: '1',
+                ...(mac && { BILI_MAC_LEASE: '1' }),
                 ...(renewable && { BILI_RENEW_FD: '10' }),
                 ...(exact.video.endPTS && { BILI_RAW_VIDEO_END: String(exact.video.endPTS) }),
                 ...(exact.video.displayEndPTS && { BILI_RAW_DISPLAY_END: String(exact.video.displayEndPTS) }),
                 ...(exact.target && { BILI_RAW_RECOVERY: JSON.stringify(exact.target) }),
               },
               stdio: ['pipe', 'ignore', 'ignore', 'pipe', 'pipe', 'pipe', 'pipe', fd, 'pipe',
-                ...(rawOpening ? [sourceFd] : []), ...(renewable ? ['pipe'] : [])],
+                ...(rawOpening ? [sourceFd] : []), ...(renewable ? ['pipe'] : []), ...(mac ? ['pipe'] : [])],
             });
           },
         };

@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "scripts": {
     "pretest": "npm run build:web:local",
-    "test": "node --test test/host.test.js test/public-bv.test.js test/progressive-tail.test.js test/track-download.test.js test/source-cache.test.js test/admission-client.test.js test/rtc-receiver.test.js test/rtc-timing.test.js",
+    "test": "node --test test/host.test.js test/public-bv.test.js test/progressive-tail.test.js test/track-download.test.js test/source-cache.test.js test/admission-client.test.js test/rtc-receiver.test.js test/rtc-timing.test.js test/mac-publisher.test.js",
     "start": "node src/server.js",
     "build:web": "node scripts/build-web.js",
     "lint:web": "eslint web/src --max-warnings=0",
@@ -47,6 +47,8 @@
   "private": true,
   "dependencies": {
     "@aws-sdk/client-s3": "3.1175.0",
-    "agora-token": "2.0.7"
+    "@aws-sdk/s3-request-presigner": "3.1175.0",
+    "agora-token": "2.0.7",
+    "ws": "8.23.1"
   }
 }
