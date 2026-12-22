@@ -1,7 +1,6 @@
 import { once } from 'node:events';
 import { join } from 'node:path';
 import { createRtcPublisher } from '../rtc-publisher.js';
-import { openingSourceIdentity } from '../opening-native.js';
 import { withPublisherInput } from '../publisher-input.js';
 
 export function nativeJob(runtime, root, job) {
@@ -34,7 +33,7 @@ export function nativeJob(runtime, root, job) {
   const neutral = Promise.withResolvers();
   const native = publisher.prepare(scope, signal, {
     source: path,
-    identity: openingSourceIdentity(path),
+    identity: job.identity,
     verifiedAudioTail,
     duration,
     startPosition,

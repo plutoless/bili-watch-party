@@ -58,37 +58,6 @@ test('Waiting for the Mac does not spend the receiver deadline or launch a local
   assert.equal(a.view().macWait, undefined);
 });
 
-test('Mac staging keeps private media local, checks bytes and removes a rejected file', async (t) => {
-  const { stageMovie } = await import('../src/mac/stage.js');
-  const { mkdtemp, readFile, readdir, rm } = await import('node:fs/promises');
-  const { tmpdir } = await import('node:os');
-  const root = await mkdtemp(tmpdir() + '/mac-stage-');
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const url = 'https://storage.invalid/bucket/bwp/private-sources/v1/BV0000000000/1/file.mp4?auth=test';
-  const input = {
-    root,
-    origin: 'https://storage.invalid',
-    signal: new AbortController().signal,
-    read: async () => url,
-    size: 3,
-    digest: 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
-    fetch: async () => new Response('abc'),
-  };
-  await assert.rejects(stageMovie({ ...input, digest: '0'.repeat(64) }));
-  await assert.rejects(stageMovie({ ...input, size: 2 }));
-  await assert.rejects(stageMovie({ ...input, origin: 'https://other.invalid' }));
-  assert.deepEqual(await readdir(root), []);
-  let reads = 0;
-  const file = await stageMovie({
-    ...input,
-    fetch: async () => (++reads === 1 ? new Response(null, { status: 403 }) : new Response('abc')),
-  });
-  assert.equal(await readFile(file.path, 'utf8'), 'abc');
-  assert.equal(reads, 2);
-  await file.close();
-  assert.deepEqual(await readdir(root), []);
-});
-
 test('The Mac connection correlates out-of-order replies and rejects unanswered calls on loss', async () => {
   const { connection } = await import('../src/mac/wire.js');
   const sent = [];
@@ -125,11 +94,11 @@ test('A paused or retired does not block B seeking, playing or keeping its own f
       };
     },
   };
-  const publisher = createMacPublisher({ agora, key: 'a'.repeat(48), store: { signRead: (key) => key } });
+  const publisher = createMacPublisher({ agora, key: 'a'.repeat(48) });
   const media = createRtcMedia(agora, { publisher });
   const worker = workerSession({
-    async stage({ read }) {
-      const path = await read();
+    async stage({ reference }) {
+      const path = reference.sourceId;
       live.add(path);
       return { path, close: async () => live.delete(path) };
     },
@@ -167,7 +136,7 @@ test('A paused or retired does not block B seeking, playing or keeping its own f
       revision: 'r',
       signal: stop.signal,
       changed() {},
-      source: () => ({ key: roomId, size: 8, digest: 'a'.repeat(64), duration: 120 }),
+      source: () => ({ reference: { sourceId: roomId }, size: 8, digest: 'a'.repeat(64), duration: 120 }),
     };
     const source = await media.stage(input);
     const pub = media.prepare({ ...input, source, isCurrent: () => true, onLoss: assert.fail });
@@ -235,24 +204,12 @@ test('Cancel while staging cannot revive a Room from a delayed Mac receipt', asy
 
 test('Mac access stays private, uses real short-lived grants and never launches a VPS transport', async () => {
   const { configuredAgoraRtc, mediaProcessEnv } = await import('../src/agora-rtc.js');
-  const { configuredPrivateStore } = await import('../src/private-store.js');
   const env = {
     BILI_RTC_RUNTIME: 'owned',
     AGORA_APP_ID: '1'.repeat(32),
     AGORA_APP_CERTIFICATE: '2'.repeat(32),
     MAC_PUBLISHER_KEY: 'x'.repeat(48),
-    PRIVATE_SOURCE_S3_ENDPOINT: 'https://storage.invalid',
-    PRIVATE_SOURCE_S3_BUCKET: 'private-films',
-    PRIVATE_SOURCE_S3_ACCESS_KEY_ID: 'test',
-    PRIVATE_SOURCE_S3_SECRET_ACCESS_KEY: 'fixture',
   };
-  const store = configuredPrivateStore(env);
-  const key = 'bwp/private-sources/v1/BV0123456789/1/01234567-1234-1234-1234-123456789012.mp4';
-  const url = new URL(await store.signRead(key));
-  assert.equal(url.pathname, '/private-films/' + key);
-  assert.equal(url.searchParams.get('X-Amz-Expires'), '240');
-  assert.throws(() => store.signRead('../other'));
-  store.close();
   assert.equal(mediaProcessEnv(env).MAC_PUBLISHER_KEY, undefined);
   const agora = configuredAgoraRtc(env, { clockNow: () => 1, acquirePublisher: assert.fail });
   const signer = agora.acquirePublisher({ remote: true, isCurrent: () => true });
@@ -269,7 +226,7 @@ test('Mac gateway authenticates a single outbound worker and fences a stale sock
   const { createMacPublisher } = await import('../src/mac/bridge.js');
   const { macManifest } = await import('../src/rtc-runtime.js');
   const key = 'a'.repeat(43);
-  const publisher = createMacPublisher({ agora: { clockNow: Date.now }, store: { signRead() {} }, key });
+  const publisher = createMacPublisher({ agora: { clockNow: Date.now }, key });
   const http = createServer();
   publisher.attach(http);
   t.after(() => {
@@ -278,17 +235,18 @@ test('Mac gateway authenticates a single outbound worker and fences a stale sock
   });
   http.listen(0, '127.0.0.1');
   await once(http, 'listening');
-  async function connect(value) {
+  async function connect(value, direct = true) {
     const ws = new WebSocket('ws://127.0.0.1:' + http.address().port + '/api/mac-publisher');
     await once(ws, 'open');
     const response = Promise.race([
       once(ws, 'message').then(([event]) => JSON.parse(event.data)),
       once(ws, 'close').then(() => false),
     ]);
-    ws.send(JSON.stringify({ key: value, runtime: macManifest }));
+    ws.send(JSON.stringify({ key: value, runtime: macManifest, direct }));
     return { ws, response: await response };
   }
   assert.equal((await connect('b'.repeat(43))).response, false);
+  assert.equal((await connect(key, false)).response, false);
   const a = await connect(key);
   assert.equal(a.response.accepted, true);
   assert.equal((await connect(key)).response, false);
@@ -494,4 +452,28 @@ test('The original Resume deadline continues to run while the Mac is offline', a
   now = 86400000;
   assert.equal(view().phase, 'expired');
   assert.equal(signal.aborted, true);
+});
+
+test('Corrupt Mac bytes stop a confirmed opening before any native prepare or release', async (t) => {
+  const { openFilms } = await import('../src/mac/films.js');
+  const { mkdtemp, rm, writeFile } = await import('node:fs/promises');
+  const { tmpdir } = await import('node:os');
+  const { randomUUID } = await import('node:crypto');
+  const { join } = await import('node:path');
+  const root = await mkdtemp(join(tmpdir(), 'corrupt-film-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const films = await openFilms(root, assert.fail);
+  const sourceId = randomUUID();
+  await writeFile(join(root, sourceId + '.mp4'), 'bad');
+  let starts = 0;
+  const a = opening(t, {
+    stage: ({ signal }) => films.stage({ reference: { sourceId }, size: 3, digest: '0'.repeat(64), signal }),
+    prepare() {
+      starts++;
+      throw new Error('Unexpected publish');
+    },
+  });
+  for (let i = 0; i < 100 && !a.view().error; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(a.view().error.code, 'mac-preparation');
+  assert.equal(starts, 0);
 });

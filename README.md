@@ -45,7 +45,7 @@ Cleanup runs at startup and every minute. On local-only installations, a never-p
 
 ## Mac publisher
 
-The [Linux ARM64 publisher](native/mac/README.md) runs on Apple Silicon in Docker. Its separate cutover applies to all Rooms and requires private storage. When enabled, Rooms wait for the Mac and never switch to a VPS or browser publisher.
+The [Linux ARM64 publisher](native/mac/README.md) runs on Apple Silicon in Docker. After its separate cutover, the Mac downloads and processes public Bilibili videos for all Rooms and caches them on a private Docker volume for seven days. This route requires no R2 configuration. When enabled, Rooms wait for the Mac and never switch to a VPS or browser publisher.
 
 ## Single-host HTTPS on Linux
 

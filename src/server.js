@@ -315,9 +315,9 @@ export async function startService(env) {
   const runtime = await loadPackagedRtcRuntime(env, { serviceStartup: true });
   try {
     const agora = configuredAgoraRtc(env, runtime);
-    const privateStore = configuredPrivateStore(env);
+    const privateStore = env.MAC_PUBLISHER_KEY === undefined ? configuredPrivateStore(env) : undefined;
     const publisher = env.MAC_PUBLISHER_KEY === undefined ? undefined :
-      createMacPublisher({ agora, key: env.MAC_PUBLISHER_KEY, store: privateStore });
+      createMacPublisher({ agora, key: env.MAC_PUBLISHER_KEY });
     const importTools = { ffmpeg: env.FFMPEG_PATH, ffprobe: env.FFPROBE_PATH, env: mediaProcessEnv(env) };
     const app = await startServer({
       dataDir: env.DATA_DIR,
@@ -325,7 +325,7 @@ export async function startService(env) {
       publicOrigin: env.PUBLIC_ORIGIN,
       webOrigin: env.WEB_ORIGIN,
       releaseSha: env.RELEASE_SHA,
-      importVideo: createImporter({ ...importTools, runtime }),
+      importVideo: publisher?.importer ?? createImporter({ ...importTools, runtime }),
       privateStore,
       probeLegacy: (path, duration, signal) => probeLegacySource(path, duration, signal, importTools),
       rtcMedia: agora && createRtcMedia(agora, { publisher }),

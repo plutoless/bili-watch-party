@@ -78,12 +78,10 @@ export function workerSession({ call, stage, prepare, clock, receipts = new Map(
             });
         }, 2000);
         job.file = await stage({
-          size: data.size,
-          digest: data.digest,
+          ...data,
           signal: stop.signal,
-          read: () => call(id, 'read'),
-          progress: (bytes) => {
-            void call(id, 'progress', bytes).catch(job.loss);
+          progress: (data) => {
+            void call(id, 'progress', data).catch(job.loss);
           },
         });
         check(job.current());
@@ -106,6 +104,7 @@ export function workerSession({ call, stage, prepare, clock, receipts = new Map(
       job.native = prepare({
         ...data,
         path: job.file.path,
+        identity: job.file.identity,
         signal: job.stop.signal,
         onStage: (step) => {
           void call(id, 'opening', step).catch(job.loss);

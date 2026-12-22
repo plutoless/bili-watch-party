@@ -1021,21 +1021,7 @@ test('a held reader protects a backup past seven days without renewing retention
   await assert.rejects(readFile(path), { code: 'ENOENT' });
 });
 
-test('Mac staging references only the verified private generation even without a local copy', async t => {
-  const f = await fixture(t);
-  const id = f.submit();
-  const path = await f.ready(id);
-  await f.rooms.cleanSources();
-  await rm(path);
-  const entry = f.rooms.macSource(id, 1);
-  assert.equal(entry.key, [...f.objects.keys()][0]);
-  assert.equal(entry.size, f.objects.get(entry.key).length);
-  assert.match(entry.digest, /^[a-f0-9]{64}$/);
-  assert.equal(f.rooms.macSource(id, 2), undefined);
-  assert.equal(entry.path, undefined);
-});
-
-test('Decoder diagnosis restores only the verified generation staged on the Mac', async t => {
+test('Legacy decoder diagnosis retains its private backup fallback after local eviction', async t => {
   const checked = Promise.withResolvers();
   const f = await fixture(t, { async diagnoseInterruption(path) {
     checked.resolve(await readFile(path, 'utf8'));
@@ -1044,24 +1030,10 @@ test('Decoder diagnosis restores only the verified generation staged on the Mac'
   const id = f.submit();
   const path = await f.ready(id);
   await f.rooms.cleanSources();
+  const ref = { sourceId: [...f.objects.keys()][0].split('/').at(-1).slice(0,-4) };
   await rm(path);
-  const source = f.rooms.macSource(id, 1);
-  f.rooms.interruptPlayback(id, source.reference, 10, monday, true);
+  f.rooms.interruptPlayback(id, ref, 10, monday, true);
   for (let i = 0; i < 100 && f.rooms.getPaired(id).repair === 'checking'; i++) await delay(5);
-  assert.equal(f.rooms.getPaired(id).recoveryPlan,'original');
+  assert.equal(f.rooms.getPaired(id).recoveryPlan, 'original');
   assert.equal(await checked.promise, 'prepared part 1');
-});
-
-test('Mac source reports a failed backup and retries the same generation', async t => {
-  const f = await fixture(t);
-  const put = f.store.put;
-  f.store.put = async () => { throw new Error('offline'); };
-  const id = f.submit();
-  await f.ready(id);
-  await f.rooms.cleanSources();
-  assert.equal(f.rooms.macSource(id,1),undefined);
-  f.store.put = put;
-  assert.deepEqual(f.rooms.macSource(id,1),{pending:true});
-  await f.rooms.cleanSources();
-  assert.equal(f.rooms.macSource(id,1).key,[...f.objects.keys()][0]);
 });

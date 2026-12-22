@@ -21,6 +21,7 @@ WORKDIR /opt/worker
 COPY package.json ./
 COPY src src
 RUN chmod -R a+rX /opt/worker && chmod 555 /opt/bili-rtc
+RUN install -d -o node -g node -m 700 /var/lib/bwp-mac
 USER node
 ENTRYPOINT ["node","src/mac/worker.js"]
 COPY --chmod=444 mac/check-reader.mjs fixture.sh ./

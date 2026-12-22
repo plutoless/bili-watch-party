@@ -2,23 +2,27 @@ import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { WebSocketServer } from 'ws';
 import { macManifest } from '../rtc-runtime.js';
+import { remoteImporter, macDownload } from './importer.js';
 import { connection } from './wire.js';
 
 function requireCurrent(ok) {
   if (!ok) throw new Error('Inactive Mac publication');
 }
 
-export function createMacPublisher({ agora, key, store }) {
-  if (!agora || !store?.signRead || !/^[A-Za-z0-9_-]{43,128}$/.test(key))
-    throw new Error('Incomplete Mac configuration');
+export function createMacPublisher({ agora, key }) {
+  if (!agora || !/^[A-Za-z0-9_-]{43,128}$/.test(key)) throw new Error('Incomplete Mac configuration');
   const rooms = new Map();
   let session, server;
   const now = agora.clockNow;
+  const importer = remoteImporter(() => session);
 
   function connect(send) {
     requireCurrent(!session);
     const jobs = new Map();
     const wire = connection(send, (id, op, data) => {
+      requireCurrent(session?.wire === wire);
+      if (op === 'film-progress') return importer.progress(id, data);
+      if (op === 'discard') return importer.discard?.(id);
       const job = jobs.get(id);
       requireCurrent(job && !job.closed && session?.wire === wire);
       if (op === 'lease') {
@@ -34,12 +38,14 @@ export function createMacPublisher({ agora, key, store }) {
         job.watch.unref();
         return true;
       }
-      if (op === 'read') {
-        requireCurrent(!job.stopping && !job.taken && job.current());
-        return store.signRead(job.source.key);
-      }
-      if (op === 'progress' && Number.isSafeInteger(data) && data >= 0 && data <= job.source.size) {
-        job.changed({ state: 'fetching', bytes: data, total: job.source.size });
+      if (op === 'progress' && job.current() && !job.taken) {
+        if (data.status === 'downloading')
+          job.changed({ state: 'restoring', download: macDownload(data.download) });
+        if (data.status === 'preparing')
+          job.changed({
+            state: 'fetching',
+            processingPercent: Number.isInteger(data.processingPercent) ? data.processingPercent : undefined,
+          });
       }
       if (op === 'opening' && ['receiver-readiness', 'rtc-warmup'].includes(data)) job.onStage?.(data);
       if (op === 'lost' && !job.stopping) job.lost?.(data);
@@ -93,6 +99,7 @@ export function createMacPublisher({ agora, key, store }) {
             if (link) return void link.receive(msg).catch(() => ws.terminate());
             if (
               msg?.runtime !== macManifest ||
+              msg.direct !== true ||
               typeof msg.key !== 'string' ||
               !timingSafeEqual(Buffer.from(key), Buffer.from(msg.key))
             )
@@ -115,8 +122,8 @@ export function createMacPublisher({ agora, key, store }) {
       signal.throwIfAborted();
       const entry = source();
       requireCurrent(entry);
-      if (!session || entry.pending || rooms.has(roomId)) {
-        changed({ state: !session ? 'offline' : entry.pending ? 'backup' : 'closing' });
+      if (!session || rooms.has(roomId)) {
+        changed({ state: !session ? 'offline' : 'closing' });
         await delay(500, undefined, { signal });
         continue;
       }
@@ -141,7 +148,11 @@ export function createMacPublisher({ agora, key, store }) {
             return false;
           if (job.released) return true;
           const check = source();
-          return check?.key === entry.key && check.digest === entry.digest && check.size === entry.size;
+          return (
+            check?.reference?.sourceId === entry.reference.sourceId &&
+            check.digest === entry.digest &&
+            check.size === entry.size
+          );
         },
         call: (op, data, wait) => active.wire.call(id, op, data, wait),
       };
@@ -193,7 +204,11 @@ export function createMacPublisher({ agora, key, store }) {
       signal.addEventListener('abort', cancel, { once: true });
       changed({ state: 'fetching' });
       try {
-        const ready = await job.call('stage', { size: entry.size, digest: entry.digest }, 0);
+        const ready = await job.call(
+          'stage',
+          { reference: entry.reference, source: entry.source, size: entry.size, digest: entry.digest },
+          0,
+        );
         requireCurrent(ready === true && job.current());
         job.take = () => {
           requireCurrent(job.current() && !job.taken);
@@ -327,6 +342,7 @@ export function createMacPublisher({ agora, key, store }) {
     };
   }
   return {
+    importer,
     stage,
     prepare,
     connect,

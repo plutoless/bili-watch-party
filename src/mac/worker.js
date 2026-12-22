@@ -5,12 +5,12 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { loadPackagedRtcRuntime, macManifest } from '../rtc-runtime.js';
 import { connection } from './wire.js';
 import { workerSession } from './session.js';
-import { stageMovie } from './stage.js';
+import { openFilms } from './films.js';
+import { createImporter } from '../importer.js';
 import { nativeJob } from './native.js';
 
 async function run(runtime, root) {
   const url = URL.parse(process.env.MAC_PUBLISHER_URL);
-  const origin = process.env.MAC_STORAGE_ORIGIN;
   const key = process.env.MAC_PUBLISHER_KEY;
   delete process.env.MAC_PUBLISHER_KEY;
   if (
@@ -20,12 +20,11 @@ async function run(runtime, root) {
     url.search ||
     url.hash ||
     url.pathname !== '/api/mac-publisher' ||
-    !/^[A-Za-z0-9_-]{43,128}$/.test(key) ||
-    URL.parse(origin)?.protocol !== 'https:' ||
-    URL.parse(origin).origin !== origin
+    !/^[A-Za-z0-9_-]{43,128}$/.test(key)
   ) {
     throw new Error('Invalid publisher configuration');
   }
+  const films = await openFilms('/var/lib/bwp-mac', createImporter({ runtime, env: { PATH: process.env.PATH } }));
   const receipts = new Map(),
     draining = new Set();
   let stopping = false,
@@ -44,15 +43,30 @@ async function run(runtime, root) {
       receipts,
       clock: runtime.clockNow,
       call: (...args) => wire.call(...args),
-      stage: (input) => stageMovie({ ...input, root, origin }),
+      stage: films.stage,
       prepare: (job) => nativeJob(runtime, root, job),
     });
-    const wire = connection(send, worker.handle);
+    const imports = films.session((...args) => wire.call(...args));
+    const wire = connection(send, (id, op, data) =>
+      (op === 'film' || op === 'cancel-film' ? imports : worker).handle(id, op, data),
+    );
+    let cleaning, timer;
+    function sweep() {
+      if (cleaning) return;
+      cleaning = films
+        .sweep((id) => wire.call(id, 'discard'))
+        .catch(() => {
+          if (ws.readyState === WebSocket.OPEN) console.warn('Local film cleanup deferred');
+        })
+        .finally(() => {
+          cleaning = undefined;
+        });
+    }
     let accepted = false;
     const timeout = setTimeout(() => ws.close(), 10000);
     ws.onclose = () => closed.resolve();
     ws.onerror = () => closed.resolve();
-    ws.onopen = () => send({ key, runtime: macManifest });
+    ws.onopen = () => send({ key, runtime: macManifest, direct: true });
     ws.onmessage = (event) => {
       try {
         if (typeof event.data !== 'string' || event.data.length > 16384) return ws.close();
@@ -61,6 +75,8 @@ async function run(runtime, root) {
           if (message?.accepted !== true) return ws.close();
           clearTimeout(timeout);
           accepted = true;
+          sweep();
+          timer = setInterval(sweep, 60000);
           console.log('Mac publisher connected', macManifest);
           return;
         }
@@ -72,7 +88,9 @@ async function run(runtime, root) {
     await closed.promise;
     clearTimeout(timeout);
     ws.close();
+    clearInterval(timer);
     wire.close();
+    imports.close();
     const cleanup = worker.close();
     draining.add(cleanup);
     void cleanup.finally(() => draining.delete(cleanup));

@@ -1,3 +1,4 @@
+import { openMacCatalog } from './mac/catalog.js';
 import { downloadProgress } from './download-progress.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream, existsSync, renameSync, rmSync } from 'node:fs';
@@ -32,7 +33,8 @@ const sourceIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const objectKey = entry => `bwp/private-sources/v1/${entry.bvid}/${entry.part}/${entry.id}.mp4`;
 const matches = (actual, entry) => actual.size === entry.size && actual.digest === entry.digest;
 
-export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLegacy, { prepareCached, supports25Fps, nativeVideo, inspectShortEdge, inspectDimensions, largeOpening, supportsAudioTail, supportsAudioGaps }) {
+export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLegacy, importer) {
+  const { prepareCached, supports25Fps, nativeVideo, inspectShortEdge, inspectDimensions, largeOpening, supportsAudioTail, supportsAudioGaps } = importer;
   const localIdentities = new Map();
   const localReads = new Map();
   const restorations = new Map();
@@ -292,30 +294,6 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     forget.run(entry.id);
   }
 
-  // A Room requesting a backup need not wait behind the background sweep.
-  const maintaining = new Map();
-  const failedBackups = new Set();
-  function maintainOnce(entry) {
-    if (maintaining.has(entry.id)) return maintaining.get(entry.id);
-    const task = maintain(entry, stop.signal).catch(() => {
-      if (!stop.signal.aborted) console.warn('Private source maintenance deferred; will retry.');
-    }).finally(() => {
-      maintaining.delete(entry.id);
-      const result = get.get(entry.id);
-      if (result && !result.deleting && result.backup !== 'verified') failedBackups.add(entry.id);
-      else failedBackups.delete(entry.id);
-    });
-    maintaining.set(entry.id, task);
-    return task;
-  }
-
-  async function exactInput(id, sourceId, signal) {
-    if (!sourceId || forRoom.get(id)?.sourceId !== sourceId) return;
-    const entry = get.get(sourceId);
-    const available = await localMatch(entry, signal).catch(() => false) || await restore(entry);
-    if (available && !signal.aborted && forRoom.get(id)?.sourceId === sourceId) return verifiedPath(entry);
-  }
-
   let running;
   let again = false;
   const stop = new AbortController();
@@ -333,7 +311,7 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
           if (stop.signal.aborted) return;
           if (!sourceIdPattern.test(entry.id)) continue;
           try {
-            if (store) await maintainOnce(entry);
+            if (store) await maintain(entry, stop.signal);
             else reclaimLocal(entry);
           } catch {
             if (!stop.signal.aborted) console.warn('Private source maintenance deferred; will retry.');
@@ -453,26 +431,43 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
     }
     return fallback;
   }
+  const mac = importer.macDirect && openMacCatalog(db, importer, {
+    candidateParts: ({ bvid, part }) => candidates.all(bvid, part),
+    entry: id => get.get(id),
+    inUse: entry => needsFile(entry, now()),
+    discardUnused(entry) {
+      if (needsFile(entry, now()) || pending.get(entry.bvid, entry.part)) return false;
+      forget.run(entry.id);
+      return true;
+    },
+    checkedSD,
+    recordSD: ({ bvid, part }) => saveCheck.run(bvid, part, now()),
+  }, now);
   return {
+    mac,
     clean,
     async close() {
       stop.abort();
-      await Promise.allSettled([running, ...maintaining.values(), ...acquisitions.keys(), ...Array.from(restorations.values(), r => r.transfer), ...upgrades.values(), ...qualityReads.values()]);
+      await Promise.allSettled([running, ...acquisitions.keys(), ...Array.from(restorations.values(), r => r.transfer), ...upgrades.values(), ...qualityReads.values()]);
       store?.close?.();
     },
     repairState: id => repair.get(id)?.state,
     offerRepair(id, path) {
       const ref = forRoom.get(id);
-      if (ref && path && (path.sourceId === ref.sourceId || verifiedPath(get.get(ref.sourceId)) === path)) {
-        offer.run(id, ref.sourceId);
-      }
+      if (ref && path && (path.sourceId === ref.sourceId || verifiedPath(get.get(ref.sourceId)) === path)) offer.run(id, ref.sourceId);
     },
     resetRepair: id => resetRepair.run(id),
     reofferRepair: id => reofferRepair.run(id),
     claimRepair: (id, retry) => Boolean(startRepair.run(id).changes || retry && retryRepair.run(id).changes),
     failRepair: id => failRepair.run(id),
-    exactInput,
-    repairInput: (id, signal) => exactInput(id, repair.get(id)?.sourceId, signal),
+    async repairInput(id, signal) {
+      const sourceId = repair.get(id)?.sourceId;
+      if (!sourceId || forRoom.get(id)?.sourceId !== sourceId) return;
+      if (mac) return mac.source(id, sourceId);
+      const entry = get.get(sourceId);
+      const available = await localMatch(entry, signal).catch(() => false) || await restore(entry);
+      if (available && !signal.aborted && forRoom.get(id)?.sourceId === sourceId) return verifiedPath(entry);
+    },
     completeRepair(id, entry) {
       // Caller owns the transaction. Switch only this Room, after validation.
       const { sourceId } = repair.get(id);
@@ -493,21 +488,6 @@ export function openSourceCache(db, { mediaPath, workRoot }, now, store, probeLe
         if (verifiedPath(entry)) dimensions.run(width, height, Math.min(width, height), entry.id);
       };
       qualityReads.set(entry.id, read().catch(() => {}).finally(() => qualityReads.delete(entry.id)));
-    },
-    macSource(id) {
-      const ref = forRoom.get(id);
-      const entry = ref && get.get(ref.sourceId);
-      if (!store || stop.signal.aborted || !entry || entry.deleting ||
-          entry.destination && entry.destination !== store.identity) return;
-      if (entry.backup !== 'verified') {
-        if (failedBackups.delete(entry.id)) return;
-        void maintainOnce(entry);
-        return { pending: true };
-      }
-      if (entry.destination !== store.identity || !entry.prepared || !entry.digest ||
-          entry.verifiedAudioTail && !supportsAudioTail) return;
-      return { reference: { sourceId: entry.id }, key: objectKey(entry), digest: entry.digest, size: entry.size, duration: entry.duration,
-        verifiedAudioTail: Boolean(entry.verifiedAudioTail), path: verifiedPath(entry) };
     },
     sourceForRoom(id) {
       const ref = forRoom.get(id);

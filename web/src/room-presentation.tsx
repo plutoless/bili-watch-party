@@ -19,6 +19,7 @@ type TerminalStatus = 'occupied' | 'unauthorized' | 'superseded' | 'missing' | '
   'end-unconfirmed' | 'finished' | 'expired' | 'room-expired' | 'playback-failed';
 type Role = 'host' | 'guest';
 type Download = {
+  mac?: boolean;
   kind: 'movie' | 'video' | 'audio';
   receivedBytes: number;
   totalBytes?: number;
@@ -95,9 +96,9 @@ function DownloadProgress({ download }: { download: Download }) {
   const known = totalBytes !== undefined && totalBytes > 0 && totalBytes >= receivedBytes;
   const subject = { movie: '影片', video: '视频轨', audio: '音轨' }[kind];
   return <div className="download-progress">
-    <div><b role="status" id="status" data-status="downloading">服务器正在下载{subject}</b>
+    <div><b role="status" id="status" data-status="downloading">{download.mac ? 'Mac' : '服务器'}正在下载{subject}</b>
       {known && <strong>{Math.floor(receivedBytes * 100 / totalBytes)}%</strong>}</div>
-    <progress className="import-progress" aria-label="服务器下载进度"
+    <progress className="import-progress" aria-label={download.mac ? 'Mac 下载进度' : '服务器下载进度'}
       max={known ? totalBytes : 1} value={known ? receivedBytes : undefined} />
     <div><span>{known ? byteLabel(receivedBytes) + ' / ' + byteLabel(totalBytes) : '已下载 ' + byteLabel(receivedBytes)}</span>
       <span>{bytesPerSecond === undefined ? '测速中…' : byteLabel(bytesPerSecond, 2) + '/s'}</span></div>

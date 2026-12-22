@@ -34,13 +34,15 @@ function transaction(db, change) {
   }
 }
 
-function openImportQueue(db, dataDir) {
+function openImportQueue(db, dataDir, macDirect) {
   const workRoot = join(dataDir, 'paired', 'work');
   const mediaRoot = join(dataDir, 'paired', 'media');
   const mediaPath = id => join(mediaRoot, id + '.mp4');
-  rmSync(workRoot, { recursive: true, force: true });
-  mkdirSync(workRoot, { recursive: true, mode: 0o700 });
-  mkdirSync(mediaRoot, { recursive: true, mode: 0o700 });
+  if (!macDirect) {
+    rmSync(workRoot, { recursive: true, force: true });
+    mkdirSync(workRoot, { recursive: true, mode: 0o700 });
+    mkdirSync(mediaRoot, { recursive: true, mode: 0o700 });
+  }
   db.exec(`
     UPDATE paired_rooms SET status = 'failed', error = 'interrupted'
     WHERE status IN ('downloading', 'preparing')
@@ -80,7 +82,7 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
   let links;
   let presence;
   let paired;
-  let cache;
+  let cache, mac;
   try {
     // A second server must not recover or process the same local queue.
     lock.exec('BEGIN IMMEDIATE');
@@ -121,8 +123,9 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
         db.exec('ALTER TABLE paired_rooms ADD COLUMN coverUrl TEXT');
       }
       migrateFirstPlayback(db);
-      paired = openImportQueue(db, dataDir);
-      cache = openSourceCache(db, paired, now, privateStore, probeLegacy, importVideo);
+      paired = openImportQueue(db, dataDir, importVideo.macDirect);
+      cache = openSourceCache(db, paired, now, importVideo.macDirect ? undefined : privateStore, probeLegacy, importVideo);
+      mac = cache.mac;
       if (!db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'room_links'").get()) {
         // Old rows remain solely as source-retention and publisher-closure evidence.
         // Only Rooms with a new link row can be visited. Never restart a legacy import.
@@ -138,7 +141,7 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
       links = db.prepare('SELECT manager, viewer FROM room_links WHERE roomId = ?');
     });
     for (const { id } of db.prepare("SELECT id FROM paired_rooms WHERE error = 'interrupted'").all()) {
-      rmSync(paired.mediaPath(id), { force: true });
+      if (!mac) rmSync(paired.mediaPath(id), { force: true });
     }
   } catch (error) {
     db?.close();
@@ -182,11 +185,12 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
     WHERE status = 'ready' AND firstPlaybackUntil <= ?`);
   function cleanSources() {
     expireDue.run(now());
-    return cache.clean();
+    return mac ? Promise.resolve() : cache.clean();
   }
   const stop = new AbortController();
   let localLookups = Promise.resolve();
   let imports = Promise.resolve();
+  const macTasks = new Set();
 
   const progress = new Map();
   const downloads = new Map();
@@ -227,7 +231,8 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
     const terminal = pairedTerminal.get(id);
     const playbackTerminal = terminal?.outcome;
     return {
-      ...room, ...(repair && { repair }), ...(plan && { recoveryPlan: requiresDowngrade(plan) ? '480p' : plan }),
+      ...room, ...(mac && (room.status === 'queued' || ['processing', 'checking'].includes(repair)) && importVideo.offline() && { macOffline: true }),
+      ...(repair && { repair }), ...(plan && { recoveryPlan: requiresDowngrade(plan) ? '480p' : plan }),
       sourceQuality: room.status !== 'expired' ? cache.qualityForRoom(id) : undefined,
       ...(room.status === 'downloading' && downloads.has(id) && { download: downloads.get(id)() }),
       ...(room.status === 'preparing' && progress.has(id) && { processingPercent: progress.get(id) }),
@@ -253,10 +258,15 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
     const { setStatus, setMetadata, workRoot } = paired;
     function update(metadata) {
       if (!current || signal.aborted) return;
-      if (['downloading', 'preparing'].includes(metadata.status)) stage(id, metadata);
+      if (['queued', 'downloading', 'preparing'].includes(metadata.status)) stage(id, metadata);
       else setMetadata.run(metadata.title ?? null, metadata.partTitle ?? null, metadata.coverUrl ?? null, id);
     }
     try {
+      if (mac) {
+        const entry = await mac.load(room, signal, update);
+        signal.throwIfAborted();
+        return markReady(id, entry);
+      }
       workDir = await mkdtemp(join(workRoot, 'import-'));
       const output = join(workDir, 'ready.mp4');
       let entry = await cache.find(room, signal, { update });
@@ -318,20 +328,24 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
       const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(budget)]);
       const path = await cache.repairInput(id, signal);
       if (!path) throw new Error('Retained repair input unavailable');
-      workDir = await mkdtemp(join(paired.workRoot, 'repair-'));
-      const output = join(workDir, 'candidate.mp4');
       const update = ({ processingPercent }) => {
         if (!signal.aborted && cache.repairState(id) === 'processing') reportProcessing(id, processingPercent);
       };
-      const duration = recovery
-        ? await importVideo.repairPlayback(path, output, room.duration, signal, update, recovery.plan)
-        : await importVideo.repairTiming(path, output, room.duration, signal, update, () => repairable(id));
-      if (!repairable(id)) throw new Error('Expired Room repair');
-      const entry = await cache.install(room, output, duration, signal, false, id);
+      let entry;
+      if (mac) entry = await mac.repair(room, path, recovery?.plan, signal, update);
+      else {
+        workDir = await mkdtemp(join(paired.workRoot, 'repair-'));
+        const output = join(workDir, 'candidate.mp4');
+        const duration = recovery
+          ? await importVideo.repairPlayback(path, output, room.duration, signal, update, recovery.plan)
+          : await importVideo.repairTiming(path, output, room.duration, signal, update, () => repairable(id));
+        if (!repairable(id)) throw new Error('Expired Room repair');
+        entry = await cache.install(room, output, duration, signal, false, id);
+      }
       transaction(db, () => {
         if (!repairable(id)) throw new Error('Expired Room repair');
         cache.completeRepair(id, entry);
-        paired.setStatus.run('ready', null, duration, id);
+        paired.setStatus.run('ready', null, entry.duration, id);
       });
     } catch (error) {
       const recovery = interruption.get(id);
@@ -374,8 +388,14 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
     console.error('无法保存导入状态或清理临时文件。请检查数据目录。');
   }
 
+  function trackMac(task) {
+    macTasks.add(task);
+    void task.catch(reportJobError).finally(() => macTasks.delete(task));
+  }
+
   function schedule(room) {
     const { signal } = stop;
+    if (mac) return trackMac(process(room, signal));
     // Keep local verification bounded independently of restore, conversion and import.
     localLookups = localLookups.then(async () => {
       if (signal.aborted) return;
@@ -406,10 +426,10 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
     cleanSources,
     claimPlaybackDispatch: id => Boolean(claimPlaybackDispatch.run(id, now()).changes),
     offerRepair(id, path) {
-      if (!importVideo.canRepairTiming || !importVideo.repairTiming || !repairable(id) || cache.repairState(id)) return;
+      if (!importVideo.canRepairTiming || (!mac && !importVideo.repairTiming) || !repairable(id) || cache.repairState(id)) return;
       if (checkingRepair.has(id)) return checkingRepair.get(id);
       const checking = async () => {
-        const local = path?.sourceId ? await cache.exactInput(id, path.sourceId, stop.signal) : path;
+        const local = mac ? mac.source(id, path?.sourceId) : path;
         if (local && await importVideo.canRepairTiming(local, stop.signal) && !stop.signal.aborted && repairable(id)) {
           cache.offerRepair(id, path);
         }
@@ -444,7 +464,8 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
             !downgrade && !['audio', 'picture', 'color'].includes(recovery.plan)) return false;
       } else if (downgrade) return false;
       if (!cache.claimRepair(id, Boolean(recovery))) return false;
-      imports = imports.then(() => processRepair(id)).catch(reportJobError);
+      if (mac) trackMac(processRepair(id));
+      else imports = imports.then(() => processRepair(id)).catch(reportJobError);
       return true;
     },
     holdSource: cache.hold,
@@ -478,7 +499,7 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
       if (clearInterruption.run(id).changes) cache.resetRepair(id);
     }),
     macSource(id, attempt) {
-      if (eligibleSource(id, attempt)) return cache.macSource(id);
+      if (eligibleSource(id, attempt)) return mac?.source(id);
     },
     pairedSource(id, attempt) {
       if (!eligibleSource(id, attempt)) return;
@@ -510,7 +531,7 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
     async close() {
       stop.abort();
       clearInterval(sweep);
-      await Promise.all([cache.close(), localLookups, imports, ...checkingRepair.values()]);
+      await Promise.all([cache.close(), localLookups, imports, ...macTasks, ...checkingRepair.values()]);
       db.close();
       lock.close();
     },
