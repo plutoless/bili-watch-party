@@ -61,6 +61,7 @@ test('the split HTTPS frontend shares and transfers Room roles in independent de
     await host.addInitScript(() => Object.defineProperty(navigator, 'clipboard', {
       value: { writeText: async value => { if (window.denyClipboard) throw new Error(); window.copied = value; } },
     }));
+    await host.setViewportSize({ width: 390, height: 844 });
     await host.goto(webOrigin);
     await host.getByLabel('粘贴 B 站视频链接').fill(source);
     await host.getByRole('button', { name: '新建观影' }).click();
@@ -73,6 +74,11 @@ test('the split HTTPS frontend shares and transfers Room roles in independent de
     };
     const manager = await copy('保存管理链接');
     const viewer = await copy('邀请搭档');
+    const soloGame = host.getByRole('button', { name: '展开接爆米花' });
+    await soloGame.waitFor();
+    if (process.env.ROOM_SNAPSHOTS) await host.screenshot({ path: join(process.env.ROOM_SNAPSHOTS, 'night-host.png') });
+    await soloGame.click();
+    await host.setViewportSize(options.viewport);
     assert.ok(manager === host.url());
     assert.ok(manager !== viewer);
     await host.evaluate(() => { window.denyClipboard = true; });
@@ -98,6 +104,7 @@ test('the split HTTPS frontend shares and transfers Room roles in independent de
     await composer(host).press('Enter');
     await host.getByText('一起看 🍿', { exact: true }).waitFor();
     await host.locator('.brand').focus();
+    await guest.setViewportSize({ width: 390, height: 844 });
     await guest.goto(viewer);
     await guest.getByText('一起看 🍿', { exact: true }).waitFor();
     await composer(guest).fill('到了 🎬');
@@ -113,12 +120,23 @@ test('the split HTTPS frontend shares and transfers Room roles in independent de
     await bothSee('42%');
     const game = page => page.getByRole('region', { name: '双猫接爆米花' });
     assert.equal(await game(host).count(), 1);
-    await bothSee('点左或右，接爆米花');
+    const expand = guest.getByRole('button', { name: '展开接爆米花' });
+    assert.equal(await expand.count(), 1, 'portrait starts with the game collapsed');
+    await host.getByText('点左或右，接爆米花').waitFor();
+    await host.getByRole('button', { name: '向左接' }).click();
+    await expand.filter({ hasText: '搭档正在玩' }).waitFor();
+    assert.equal(await game(guest).count(), 0);
+    if (process.env.ROOM_SNAPSHOTS) await guest.screenshot({ path: join(process.env.ROOM_SNAPSHOTS, 'night-import.png') });
+    await expand.click();
     await host.getByRole('button', { name: '观看链接', exact: true }).waitFor();
+    await game(guest).getByText('搭档正在玩，点左或右加入').waitFor();
     await guest.getByRole('button', { name: '向右接' }).click();
-    await game(host).getByText('搭档正在玩，点左或右加入').waitFor();
-    await host.keyboard.press('ArrowLeft');
+    await host.keyboard.press('ArrowRight');
     await game(guest).getByText('两人一起接').waitFor();
+    await game(guest).getByRole('button', { name: '收起' }).click();
+    await expand.filter({ hasText: '搭档正在玩' }).waitFor();
+    assert.equal(await game(host).isVisible(), true);
+    await expand.click();
     await game(host).getByRole('button', { name: '收起' }).click();
     assert.equal(await game(guest).isVisible(), true);
     await host.getByRole('button', { name: '展开接爆米花' }).click();
@@ -127,6 +145,7 @@ test('the split HTTPS frontend shares and transfers Room roles in independent de
     for (const page of [host, guest]) {
       assert.equal(await page.getByText('待确认', { exact: true }).count(), 2);
     }
+    await guest.setViewportSize({ width: 1280, height: 800 });
     await bothSee('2.35 MB/s');
     await bothSee('84.8 MB / 202 MB');
     for (const page of [host, guest]) {

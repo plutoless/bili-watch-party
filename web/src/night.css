@@ -1,0 +1,96 @@
+.film-summary { display: contents; }
+.folded button { display: inline-flex; align-items: center; gap: 5px; }
+.folded .tub { width: 20px; }
+
+@media (orientation: portrait) and (max-width: 760px) {
+  .room-presentation.opening:has(.conversation) {
+    --ink: #faf8ff; --muted: #bcbcc9; --base: #14151e; --action: #ffe19b; --button-text: #302235;
+    --paper: #242531; --line: #ffffff20; --green: #9deaca; --edge: #151520;
+    --pad: clamp(12px,5vw,24px);
+    position: relative; isolation: isolate; background: var(--base); padding-inline: var(--pad);
+    display: grid; overflow-y: auto; gap: 0 10px;
+    grid-template: clamp(200px,31svh,310px) 84px auto auto auto auto auto minmax(164px,1fr) / minmax(0,1fr) 152px;
+  }
+  .opening:has(.conversation) > .composition, .opening > .composition > :is(.scene,.panel),
+  .opening > .conversation, .opening .room-links { display: contents; }
+  .opening > .composition > .intro, .opening .scene > .companions, .opening .folded img { display: none; }
+  .opening:has(.conversation) > .viewing-banner {
+    grid-area: 1/1/2/-1; align-self: start; margin-top: max(8px,env(safe-area-inset-top)); z-index: 1;
+  }
+  .opening .brand { color: white; font-size: 20px; }
+  .opening .brand svg { width: 29px; }
+  .opening #room-role { font-size: 12px; gap: 4px; }
+  .opening #room-role .face { width: 26px; height: 26px; }
+  .opening .folded { grid-area: 1/1/2/-1; place-self: start end; z-index: 2; margin: max(11px,env(safe-area-inset-top)) 72px 0 0; }
+  .opening .folded button, .opening .room-links button:first-child, .opening .room-links button:last-child {
+    color: white; min-height: 38px; width: auto; padding: 0 11px; font-size: 13px; border: 1px solid #ffffff40;
+    background: #121224a6; box-shadow: none; border-radius: 24px;
+  }
+  .opening:has(.room-links) #room-role { display: none; }
+  .opening .room-links button:last-child, .opening .room-links button:first-child {
+    position: absolute; top: max(11px,env(safe-area-inset-top)); z-index: 2; right: var(--pad);
+  }
+  .opening .room-links button:last-child { font-size: 0; gap: 0; width: 38px; justify-content: center; }
+  .opening .room-links button:first-child { right: calc(var(--pad) + 44px); }
+  .opening:has(.room-links) .folded { margin-right: 135px; }
+  .opening:has(.room-links) .folded button { padding-inline: 8px; }
+  .opening:has(.room-links) .folded button:not(:has(.playing)) { font-size: 0; gap: 0; }
+  .opening .film-summary {
+    grid-area: 1/1/2/-1; display: flex; flex-direction: column; justify-content: flex-end;
+    gap: 7px; position: relative; isolation: isolate; min-width: 0; text-align: left;
+  }
+  .opening .film-summary .film-card.stub { padding: 0; box-shadow: none; background: transparent; }
+  .opening .film-summary .stub .cover {
+    position: absolute; inset: 0 calc(-1 * var(--pad)); z-index: -1; display: block; width: auto;
+    aspect-ratio: auto; border-radius: 0; background: radial-gradient(ellipse at 82% 30%,#a57280,transparent 58%),linear-gradient(125deg,#493654,#252744);
+  }
+  .opening .stub .cover::before { content: none; }
+  .opening .stub .cover::after {
+    content: ''; position: absolute; inset: 0;
+    background: linear-gradient(#11122091,transparent 35%,#14151ead 66%,var(--base) 96%);
+  }
+  .opening .film-summary .stub .film-title { font-size: clamp(18px,5.5vw,24px); line-height: 1.3; }
+  .opening .stub .film-title > span { -webkit-line-clamp: 1; }
+  .opening #source-detail { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .opening .film-summary #status, .opening .film-summary .download-progress strong { font-size: 13px; }
+  .opening .film-summary .download-progress { gap: 4px; }
+  .opening .download-progress > div:last-child { font-size: 12px; }
+  .opening .film-summary .import-progress { height: 4px; color: var(--action); }
+  .opening .film-summary > #status { padding-bottom: 6px; color: var(--muted); }
+  .opening .film-summary > #status:only-of-type:last-child { border-bottom: 3px solid var(--action); }
+  .opening .chat-tools { grid-area: 2/2; place-self: start end; margin-top: 18px; gap: 10px; }
+  .opening .chat-tools button[aria-pressed=true] { color: var(--action); background: #ffe19b24; }
+  .opening .chat-tools small { font-size: 11px; padding-top: 2px; }
+  .opening .chat-tools .input-level { top: 31px; height: 11px; color: var(--action); }
+
+  .opening .scene .seats { grid-area: 2/1; margin: 0; font-size: 13px; justify-content: start; gap: 5px; flex-direction: column; align-items: start; align-self: center; }
+  .opening .scene .seats > div { display: flex; align-items: center; gap: 6px; padding-left: 30px; min-height: 24px; }
+  .opening .scene .seats .face { display: block; width: 24px; height: 24px; }
+  .opening .scene .seats dd { font-size: 12px; }
+  .opening .cameras { grid-area: 3/1/4/-1; padding-bottom: 12px; }
+  .opening .cameras figure { aspect-ratio: 1.34; }
+  .opening .cameras:has(figure:only-child) { grid-area: 2/1/4/2; padding-block: 16px; align-self: center; }
+  .opening .cameras figure:only-child { width: 100%; aspect-ratio: 1.5; }
+  .opening:has(figure:only-child) .scene .seats { grid-area: 3/2; margin-bottom: 14px; gap: 0; }
+  .opening .room-actions { grid-area: 4/1/5/-1; }
+  .opening .room-actions > .primary, .opening .room-links .secondary {
+    min-height: 44px; background: var(--action); color: var(--button-text); padding: 6px 10px;
+    border-radius: 30px; font-size: 15px; box-shadow: none; border: 0;
+  }
+  .opening #presence-status, .opening #room-error { grid-area: 5/1/6/-1; text-align: center; font-size: 12px; margin: 6px 0; }
+  .opening #room-error { grid-row: 6; color: #ffbbae; }
+  .opening .popcorn { grid-area: 7/1/8/-1; margin: 8px auto 14px; }
+  .opening .chat-body { grid-area: 8/1/9/-1; display: flex; flex-direction: column; min-height: 0; gap: 8px; border-top: 1px solid var(--line); padding-top: 10px; }
+  .opening .chat-body header { font-size: 15px; }
+  .opening .chat-body header > svg { display: none; }
+  .opening .chat-log { border: 0; padding: 0; }
+  .opening .chat-log p { margin: 6px 0 12px; }
+  .opening .mine b { color: #ffcd91; }
+  .opening .theirs b { color: #cab4ff; }
+  .opening .chat-body form { background: var(--paper); }
+}
+@media (orientation: portrait) and (max-width: 360px) {
+  .opening .scene .seats > div { padding-left: 0; }
+  .opening .scene .seats .face { display: none; }
+  .opening:has(.room-links) > .viewing-banner > .brand { font-size: 0; }
+}

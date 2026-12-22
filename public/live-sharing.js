@@ -9,8 +9,11 @@ const constraints = {
 export function createSharing({ capture = c => navigator.mediaDevices.getUserMedia(c), load, exchange, change }) {
   const local = {}, pending = {}, remote = {};
   let current, retired, closed = false, polling = false, watchdog, error = '', status = '';
+  let alone = false;
   function report() {
-    change({ ...local, pending: { ...pending }, remote: { ...remote }, error, status });
+    const notice = alone && (local.audio || local.video) ? '搭档入座后能' +
+      (local.video && local.audio ? '看到和听到你' : local.video ? '看到你' : '听到你') : '';
+    change({ ...local, pending: { ...pending }, remote: { ...remote }, error, status: status || notice });
   }
   function silence(session, kind) {
     const track = session?.published[kind];
@@ -149,13 +152,13 @@ export function createSharing({ capture = c => navigator.mediaDevices.getUserMed
     client.on('connection-state-change', state => {
       if (session !== current) return;
       if (state === 'DISCONNECTED') return failed(session);
-      status = state === 'CONNECTED' ? '已连接' : '连接中…';
+      status = state === 'CONNECTED' ? '' : '连接中…';
       report();
     });
     await client.join(grant.app, grant.channel, grant.token, grant.uid);
     if (session !== current) return client.leave();
     session.joined = true;
-    status = '已连接';
+    status = '';
     report();
     for (const user of client.remoteUsers) {
       if (user.hasAudio) void subscribe(user, 'audio');
@@ -180,13 +183,13 @@ export function createSharing({ capture = c => navigator.mediaDevices.getUserMed
         return;
       }
       retired = result.reset;
+      alone = result.present === false;
       if (!result.channel) {
         const leaving = disconnect();
         report();
         if (result.reset) await leaving;
         if (closed) return;
-        status = result.unavailable ? '通话服务暂不可用' : result.reset ? '切换中…' :
-          active && !result.present ? '搭档入座后即可听见或看见你' : '';
+        status = result.unavailable ? '通话服务暂不可用' : result.reset ? '切换中…' : '';
       } else {
         if (current?.channel !== result.channel) disconnect();
         if (!current && result.grant) {

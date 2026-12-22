@@ -54,6 +54,7 @@ test('capture is explicit, cancelable and independent of live transport and the 
   await sharing.toggle('video');
   const preview = state().video;
   assert.ok(preview);
+  assert.equal(state().status, '搭档入座后能看到你');
   await sync({ deny: true });
   await sharing.toggle('audio');
   assert.equal(state().audio, undefined);
@@ -65,8 +66,9 @@ test('capture is explicit, cancelable and independent of live transport and the 
   gate.resolve(cancelled);
   await late;
   assert.equal(cancelled.readyState, 'ended');
-  await sync({});
+  await sync({ present: false });
   await sharing.toggle('audio');
+  assert.equal(state().status, '搭档入座后能看到和听到你');
   const mic = state().audio;
   assert.equal(requests.length, 4);
   assert.ok(requests[0].video && !requests[0].audio);

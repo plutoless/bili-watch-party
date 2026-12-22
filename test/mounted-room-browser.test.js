@@ -83,15 +83,17 @@ async function installPublisher({ sdkUrl, publisher }) {
     const target = context.createMediaStreamDestination();
     const oscillator = context.createOscillator();
     oscillator.frequency.value = hz;
-    oscillator.connect(target);
+    const level = context.createGain();
+    oscillator.connect(level).connect(target);
     oscillator.start();
-    return { video: c.captureStream(15).getVideoTracks()[0], audio: target.stream.getAudioTracks()[0], oscillator };
+    return { video: c.captureStream(15).getVideoTracks()[0], audio: target.stream.getAudioTracks()[0], level, oscillator };
   }
   const self = marker('#b26830', 660);
   const peer = marker('#148578', 880);
   Object.defineProperty(navigator.mediaDevices, 'getUserMedia', { configurable: true, writable: true, value: async request => {
     const kind = request.audio ? 'audio' : 'video';
     devices.requests.push(kind);
+    if (devices.permission) await devices.permission.promise;
     return new MediaStream([self[kind].clone()]);
   } });
   const custom = ({ mediaStreamTrack }) => ({ track: mediaStreamTrack, close: () => mediaStreamTrack.stop() });
@@ -174,6 +176,7 @@ test('mounted React Room presents changing video frames and plays the selected a
     scope: { roomId, attempt: 1, epoch: revision, version: 0, generation: publication },
     proof: randomUUID(), rtc: { publisher: 21, uid: 22 },
   };
+  let downloading = true, confirmed = false;
   let phase = 'waiting';
   let position = 0;
   let controlRevision = randomUUID();
@@ -191,6 +194,11 @@ test('mounted React Room presents changing video frames and plays the selected a
       if (body.text) messages.push({ ...body, id: messages.length + 1, role: 'guest' });
       return route.fulfill({ json: { messages: messages.filter(m => m.id > (body.after ?? 0)) } });
     }
+    if (phase === 'parked') return route.fulfill({ json: {
+      id: roomId, attempt: 1, role: 'guest', title, status: 'ready', recoveryPlan: 'original',
+      presence: { host: true, guest: true },
+      playback: { phase, revision, seats: { host: 'idle', guest: 'idle' }, savedPosition: position },
+    } });
     if (terminal) return route.fulfill({ json: { role: 'guest', playbackTerminal: 'finished' } });
     if (['play', 'pause', 'seek'].includes(action)) {
       assert.equal(body.controlRevision, controlRevision);
@@ -198,7 +206,8 @@ test('mounted React Room presents changing video frames and plays the selected a
       if (action === 'seek') position = body.position;
       else phase = action === 'pause' ? 'paused' : 'playing';
     }
-    if (action === 'confirm') phase = 'receiving';
+    if (action === 'confirm') confirmed = true;
+    if (confirmed && !downloading && phase === 'waiting') phase = 'receiving';
     if (action === 'ready') {
       assert.equal(body.binding, binding);
       assert.equal(body.publication, publication);
@@ -207,10 +216,11 @@ test('mounted React Room presents changing video frames and plays the selected a
       phase = 'playing';
     }
     return route.fulfill({ json: {
-      id: roomId, attempt: 1, role: 'guest', status: 'ready', binding, duration: 30, title,
-      presence: { host: true, guest: true },
+      id: roomId, attempt: 1, role: 'guest', status: downloading ? 'downloading' : 'ready', binding, duration: 30, title,
+      ...(downloading && { download: { kind: 'movie', receivedBytes: 544000000, totalBytes: 800000000, bytesPerSecond: 16000000 } }),
+      presence: { host: remote, guest: true },
       playback: {
-        phase, revision, publication, seats: { guest: phase === 'waiting' ? 'idle' : 'confirmed', host: 'ready' },
+        phase, revision, publication, seats: { guest: confirmed ? 'confirmed' : 'idle', host: remote ? 'ready' : 'idle' },
         ...(['playing', 'paused'].includes(phase) && { control: { revision: controlRevision, position } }),
         ...(phase !== 'waiting' && { receiver, receiving: true }),
       },
@@ -239,23 +249,103 @@ test('mounted React Room presents changing video frames and plays the selected a
   const snapshot = async name => {
     if (process.env.ROOM_SNAPSHOTS) await page.screenshot({ path: join(process.env.ROOM_SNAPSHOTS, name + '.png') });
   };
+  const deviceBounds = async () => {
+    await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+    return Promise.all([/^(开|关)麦克风$/, /^(开|关)镜头$/, /^音量$/].map(name =>
+      page.getByRole('button', { name }).boundingBox()));
+  };
+  const originalBounds = await deviceBounds();
+  const waiting = new Map();
+  async function waitingBounds(name) {
+    for (const [width,height] of [[1440,900],[320,640],[390,844],[1280,800]]) {
+      await page.setViewportSize({ width, height });
+      const targets = await deviceBounds();
+      assert.ok(targets.every(r => r && r.x >= 0 && r.y >= 0 && r.x + r.width <= width && r.y + r.height <= height));
+      if (waiting.has(width)) assert.deepEqual(targets, waiting.get(width), name + ' at ' + width);
+      else {
+        waiting.set(width, targets);
+        t.diagnostic(JSON.stringify({ width, height, waiting: targets }));
+      }
+      if (width === 390) {
+        assert.deepEqual(targets.map(r => [r.width, r.height, r.x - targets[0].x]), [[44,44,0],[44,44,54],[44,44,108]]);
+        await snapshot('night-' + name);
+      }
+      if (width === 1440) await snapshot('waiting-' + name);
+    }
+  }
+  await waitingBounds('off');
   await composer.fill('未发送的草稿');
   assert.equal(await camera.count(), 0);
   await snapshot('waiting');
   assert.deepEqual(await source.evaluate(s => s.devices.requests), []);
-  await button('开麦克风').click();
+  const meter = page.getByRole('meter', { name: '麦克风输入电平' });
+  const signal = enabled => page.waitForFunction(on => {
+    const el = document.querySelector('[role="meter"]');
+    return el && (Number(el.getAttribute('aria-valuenow')) > 0) === on;
+  }, enabled);
+  await source.evaluate(s => { s.self.level.gain.value = 0; });
+  await button('开麦克风').focus();
+  await button('开麦克风').press('Space');
+  assert.equal(await button('关麦克风').getAttribute('aria-pressed'), 'true');
+  assert.ok(await button('关麦克风').evaluate(el => el === document.activeElement));
   await button('关麦克风').waitFor();
+  await meter.waitFor();
+  assert.equal(await meter.count(), 1);
+  await signal(false);
+  await page.getByText('搭档入座后能听到你').waitFor();
+  await waitingBounds('voice');
+  await source.evaluate(s => { s.self.level.gain.value = 1; });
+  await signal(true);
+  assert.deepEqual(await deviceBounds(), originalBounds);
   assert.equal(await camera.count(), 0);
   await button('开镜头').click();
   await camera.waitFor();
-  const preview = await camera.elementHandle();
+  assert.deepEqual(await deviceBounds(), originalBounds, 'self-preview must not move device controls');
   await button('关麦克风').click();
   await button('开麦克风').waitFor();
+  await meter.waitFor({ state: 'detached' });
+  await page.getByText('搭档入座后能看到你').waitFor();
+  await waitingBounds('self');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await source.evaluate(s => { s.devices.permission = Promise.withResolvers(); });
+  await button('开麦克风').click();
+  await page.getByText('正在申请麦克风权限').waitFor();
+  await source.evaluate(s => {
+    s.devices.permission.reject(new Error('Denied'));
+    delete s.devices.permission;
+  });
+  await page.getByText('麦克风不可用，请检查权限').waitFor();
+  await page.getByText('搭档入座后能看到你').waitFor();
+  assert.deepEqual(await deviceBounds(), waiting.get(390));
+  await page.setViewportSize({ width: 1280, height: 800 });
   remote = true;
   await page.waitForFunction(s => s.devices.connected && s.devices.sent.size === 1, source);
   await source.evaluate(s => { s.devices.emit('audio', true); s.devices.emit('video', true); });
   await camera.nth(1).waitFor();
+  assert.deepEqual(await deviceBounds(), originalBounds, 'partner video must not move device controls');
+  await waitingBounds('both');
+  const clickTarget = r => page.mouse.click(r.x + r.width / 2, r.y + r.height / 2);
+  await clickTarget(originalBounds[1]);
+  await button('开镜头').waitFor();
+  await waitingBounds('partner');
+  await clickTarget(originalBounds[1]);
+  await button('关镜头').waitFor();
+  const preview = await camera.nth(1).elementHandle();
+  remote = false;
+  await camera.nth(1).waitFor({ state: 'detached' });
+  await waitingBounds('alone-again');
+  assert.ok(await preview.evaluate(el => el.isConnected && !el.paused));
+  remote = true;
+  await page.waitForFunction(s => s.devices.connected && s.devices.sent.size === 1, source);
+  await source.evaluate(s => { s.devices.emit('audio', true); s.devices.emit('video', true); });
+  await camera.nth(1).waitFor();
+  assert.equal(confirmed, false);
   await start.click();
+  await start.waitFor({ state: 'detached' });
+  assert.ok(confirmed && phase === 'waiting');
+  downloading = false;
+  await page.locator('#status[data-status="ready"]').waitFor();
+  await waitingBounds('ready');
   const video = page.locator('.room-presentation #rtc-video');
   await video.waitFor({ state: 'visible' });
   const player = await video.elementHandle();
@@ -335,6 +425,10 @@ test('mounted React Room presents changing video frames and plays the selected a
   t.diagnostic(JSON.stringify(decoded));
   assert.deepEqual(decoded.colors, ['peer', 'self']);
   assert.ok(decoded.peaks.every((hz,i) => Math.abs(hz - [440,880,660][i]) < 18));
+  await signal(true);
+  await source.evaluate(s => { s.self.level.gain.value = 0; });
+  await signal(false);
+  assert.deepEqual(await source.evaluate(s => s.devices.requests), ['audio', 'video', 'audio', 'video', 'audio']);
   const checkTiles = async (stacked, count = 2) => {
     await page.waitForFunction(n => document.querySelectorAll('.cameras video').length === n, count);
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
@@ -351,16 +445,52 @@ test('mounted React Room presents changing video frames and plays the selected a
       assert.deepEqual(boxes.map(b => b.label), ['房主的画面', '我的画面']);
       assert.ok(stacked ? boxes[0].y < boxes[1].y : boxes[0].x < boxes[1].x);
     }
-    t.diagnostic(JSON.stringify({ movie, boxes }));
+    if (count === 2) t.diagnostic(JSON.stringify({ movie, boxes }));
   };
+  const expectedRequests = ['audio', 'video', 'audio', 'video', 'audio'];
+  async function checkCameraToggleStability(name, stacked) {
+    const targets = await deviceBounds();
+    const width = (await video.boundingBox()).width;
+    async function assertTilesAndControls(count) {
+      await checkTiles(stacked, count);
+      assert.deepEqual(await deviceBounds(), targets);
+    }
+    await clickTarget(targets[1]);
+    await assertTilesAndControls(1);
+    await source.evaluate(s => s.devices.emit('video', false));
+    await assertTilesAndControls(0);
+    const expanded = (await video.boundingBox()).width;
+    if (stacked) assert.ok(expanded > width, 'the film reclaims the rail');
+    await snapshot(name + '-off');
+    await clickTarget(targets[0]);
+    await button('开麦克风').waitFor();
+    await source.evaluate(s => s.devices.emit('audio', false));
+    await assertTilesAndControls(0);
+    await clickTarget(targets[1]);
+    await assertTilesAndControls(1);
+    await source.evaluate(s => { s.devices.emit('audio', true); s.devices.emit('video', true); });
+    await assertTilesAndControls(2);
+    await clickTarget(targets[0]);
+    await button('关麦克风').waitFor();
+    await meter.waitFor();
+    expectedRequests.push('video', 'audio');
+    assert.deepEqual(await deviceBounds(), targets);
+    assert.equal(phase, 'playing');
+    t.diagnostic(JSON.stringify({ name, size: page.viewportSize(), targets, width, expanded }));
+  }
   await checkTiles(false);
   await snapshot('desktop-open');
+  await checkCameraToggleStability('desktop-open', false);
+  await page.setViewportSize({ width: 1680, height: 1050 });
+  await checkCameraToggleStability('wide', false);
+  await page.setViewportSize({ width: 1440, height: 900 });
   await button('收起聊天').click();
   await checkTiles(true);
   for (const text of ['第一条','第二条','第三条','第四条' + '🍿'.repeat(60)]) {
     messages.push({ role: 'host', text, id: messages.length + 1, clientId: randomUUID() });
+    if (messages.length === 3) await page.locator('.live-lines p').nth(2).waitFor();
   }
-  await page.locator('.live-lines p').nth(2).waitFor();
+  await page.locator('.live-lines p').last().filter({ hasText: messages.at(-1).text }).waitFor();
   assert.equal(await page.locator('.live-lines p').count(), 3);
   const lines = await page.locator('.live-lines').boundingBox();
   const film = await video.boundingBox();
@@ -368,14 +498,18 @@ test('mounted React Room presents changing video frames and plays the selected a
   assert.ok(lines.y + lines.height < Math.min(bar.y, film.y + 0.82 * film.height));
   await page.waitForTimeout(1000);
   await snapshot('desktop-folded');
+  await page.waitForFunction(() => document.querySelectorAll('.live-lines p').length === 1);
   await page.locator('.live-lines').waitFor({ state: 'detached' });
   await page.getByLabel('有新消息').waitFor();
+  await checkCameraToggleStability('desktop-folded', true);
   await button('全屏').click();
   await button('退出全屏').waitFor();
   await checkTiles(true);
   await snapshot('desktop-full');
+  await checkCameraToggleStability('desktop-full', true);
   await page.locator('.chat-switch').click();
   await checkTiles(false);
+  await checkCameraToggleStability('full-chat', false);
   assert.equal(await page.locator('.chat-log p').count(), 4);
   assert.equal(await page.locator('.chat-log p span').last().innerText(), messages.at(-1).text);
   await button('退出全屏').click();
@@ -384,6 +518,13 @@ test('mounted React Room presents changing video frames and plays the selected a
   await page.setViewportSize({ width: 390, height: 844 });
   await checkTiles(false);
   await snapshot('portrait');
+  await checkCameraToggleStability('portrait', false);
+  await button('收起聊天').click();
+  await checkTiles(false);
+  await snapshot('portrait-folded');
+  const exit = await button('离场').boundingBox();
+  assert.ok(exit.x + exit.width <= (await deviceBounds())[0].x, 'the mic must not cover the exit');
+  await button('聊天').click();
   await composer.focus();
   await page.setViewportSize({ width: 390, height: 535 });
   const keyboard = await composer.boundingBox();
@@ -405,11 +546,14 @@ test('mounted React Room presents changing video frames and plays the selected a
   await page.getByRole('button', { name: '显示播放控件' }).click();
   await checkTiles(true);
   await snapshot('landscape');
+  await checkCameraToggleStability('landscape', true);
+  const landscape = await deviceBounds();
   await button('关镜头').click();
   await checkTiles(true, 1);
   await source.evaluate(s => s.devices.emit('video', false));
   await checkTiles(true, 0);
   await snapshot('landscape-zero');
+  assert.deepEqual(await deviceBounds(), landscape);
   assert.equal(await page.locator('.cameras').count(), 0);
   assert.equal(await source.evaluate(s => s.devices.sent.size), 1);
   assert.equal(await player.evaluate(video => video === document.querySelector('video')), true);
@@ -425,8 +569,18 @@ test('mounted React Room presents changing video frames and plays the selected a
   await page.locator('#status[data-status="playing"]').waitFor();
   assert.equal(await page.getByRole('button', { name: '结束房间' }).count(), 0);
   assert.equal(await composer.inputValue(), '未发送的草稿');
-  assert.deepEqual(await source.evaluate(s => s.devices.requests), ['audio', 'video', 'audio']);
+  assert.deepEqual(await source.evaluate(s => s.devices.requests), expectedRequests);
   assert.equal(await source.evaluate(s => [...s.devices.sent][0].readyState), 'live');
+  const mic = await source.evaluateHandle(s => [...s.devices.sent][0]);
+  phase = 'parked';
+  await page.getByText(/播放已中断，等待房主发起续播/).waitFor();
+  assert.equal(await composer.inputValue(), '未发送的草稿');
+  await composer.press('Enter');
+  await page.getByRole('log').getByText('未发送的草稿').waitFor();
+  assert.ok(await source.evaluate(s => s.devices.connected && s.devices.sent.size === 1));
+  assert.ok(await mic.evaluate(track => track.readyState === 'live'));
+  assert.deepEqual(await source.evaluate(s => s.devices.requests), expectedRequests);
+  phase = 'playing';
   terminal = true;
   await page.locator('#status[data-status="finished"]').waitFor();
   assert.equal(await composer.count(), 0);
