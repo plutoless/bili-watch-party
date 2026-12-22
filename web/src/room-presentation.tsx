@@ -2,13 +2,15 @@ import { type ReactNode, type Ref, useEffect, useRef, useState } from 'react';
 import { Button } from './components/ui/button';
 import { WatchHeader } from './watch-header';
 import { FilmTitle } from './film-title';
-import { ExitRoom, RoomPlayer } from './room-player';
+import { ExitRoom } from './exit-room';
+import { RoomPlayer } from './room-player';
 import './room-presentation.css';
 import { Avatar, Companions, type Scene } from './companions';
 import { Popcorn, type PopcornPort } from './popcorn';
 import { RoomLinks, Ticket } from './room-ticket';
 import { Conversation, type ConversationPort } from './conversation';
 import './night.css';
+import './room-layout.css';
 
 type Control = 'enabled' | 'disabled';
 type OpeningActions = { confirm?: Control; allow?: Control };
@@ -99,7 +101,7 @@ function DownloadProgress({ download }: { download: Download }) {
   const known = totalBytes !== undefined && totalBytes > 0 && totalBytes >= receivedBytes;
   const subject = { movie: '影片', video: '视频轨', audio: '音轨' }[kind];
   return <div className="download-progress">
-    <div><b role="status" id="status" data-status="downloading">{download.mac ? 'Mac' : '服务器'}正在下载{subject}</b>
+    <div><b role="status" id="status" data-status="downloading"><span>{download.mac ? 'Mac' : '服务器'}正在下载{subject}</span><span aria-hidden="true">下载中</span></b>
       {known && <strong>{Math.floor(receivedBytes * 100 / totalBytes)}%</strong>}</div>
     <progress className="import-progress" aria-label={download.mac ? 'Mac 下载进度' : '服务器下载进度'}
       max={known ? totalBytes : 1} value={known ? receivedBytes : undefined} />
@@ -149,13 +151,15 @@ export function RoomPresentation({ view, videoRef, onAction, receiverFeedback }:
   const opening = view.phase === 'opening' && !view.interrupted && view.savedPosition === undefined &&
     view.status !== 'failed' && view.status !== 'media-expired';
   const scene = roomScene(view);
-  const inviting = scene === 'host' && host && Boolean(active?.viewingLink) && !active?.dim && !actions?.allow;
-  const confirm = action('confirm', active?.openingLabel ?? (host ? '开始一起看' : '加入观看'), actions?.confirm, inviting);
+  const quietStatus = (active?.status === 'playing' && !active.controlLabel) ||
+    (scene === 'rest' && active?.status === 'parked');
   const heading = active?.heading ?? (terminal ? terminalTitles[terminal.status] : '找座位中…');
   const theme = cinema || active?.dim ? ' dark' : scene === 'error' ? ' peach' : scene === 'guest' ? ' lilac' : '';
   return <section ref={room} className={'room-presentation lobby' + theme + (cinema ? ' cinema' : opening ? ' opening' : '')} aria-label="双人放映厅">
     <WatchHeader href="/">
-      {cinema && host && <RoomLinks view={view} inviting={false} />}
+      {cinema && <div className="banner-film"><FilmTitle title={view.title} /></div>}
+      {active && <RoomLinks view={active} />}
+      {active && <ExitRoom view={active} onAction={onAction} />}
       <span id="room-role">{role && <Avatar seat={role} />}{host ? '房主' : role ? '搭档' : terminal ? '访客' : ''}</span>
     </WatchHeader>
     <div className="composition">
@@ -176,11 +180,10 @@ export function RoomPresentation({ view, videoRef, onAction, receiverFeedback }:
                 <p>{[active.part && 'P' + active.part, active.detail, active.sourceQuality].filter(Boolean).join(' · ')}</p>
               </div>
               <Companions scene="audience" />
-              <ExitRoom view={active} onAction={onAction} />
             </div> : <Ticket view={active} />}
             {view.phase === 'opening' && view.status === 'downloading' && view.download
               ? <DownloadProgress download={view.download} />
-              : <b id="status" role="status" className={scene === 'rest' && active.status === 'parked' ? 'sr-only' : undefined} data-status={active.status}>{active.label}</b>}
+              : <b id="status" role="status" className={quietStatus ? 'sr-only' : undefined} data-status={active.status}>{active.label}</b>}
             {view.phase === 'opening' && !view.download && ['queued','downloading','preparing','publishing'].includes(view.status) &&
               <progress className="import-progress" aria-label="视频准备进度" max={100} value={active.processingPercent} />}
           </div>
@@ -197,16 +200,14 @@ export function RoomPresentation({ view, videoRef, onAction, receiverFeedback }:
           {active && <>
             {action('allow', '允许播放', actions?.allow)}
             {action('renewAudience', '重试本端播放授权', actions?.renewAudience)}
-            {!inviting && confirm}
+            {action('confirm', active.openingLabel ?? (host ? '开始一起看' : '加入观看'), actions?.confirm)}
             {host && <>
               {action('resume', active.openingLabel ?? '发起续播', actions?.resume)}
               {action('repair', active.repairLabel ?? '处理后再试', actions?.repair)}
               {action('repair-480p', '转为 480p 后重试', actions?.['repair-480p'])}
-              {actions?.['end-interruption'] && <ExitRoom view={active} onAction={onAction} />}
               {action('retry', '重试导入', actions?.retry)}
               {action('renew', '重试播放授权', actions?.renew)}
               {action('cancel', '取消开播', actions?.cancel, true)}
-              {!cinema && <RoomLinks view={active} inviting={inviting}>{inviting && confirm}</RoomLinks>}
             </>}
           </>}
           {terminal?.status === 'occupied' && action('takeover', '在这台设备继续', 'enabled')}

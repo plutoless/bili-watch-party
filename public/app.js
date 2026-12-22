@@ -422,7 +422,7 @@ function startRoom(roomPresentation) {
       : local === 'idle' && peer !== 'idle' ? other + '已准备。点「' + openingLabel(room) + '」' +
         (Number.isFinite(state.savedPosition) ? '，从 ' + formatRoomTime(state.savedPosition) + ' 继续。' : '，两端就绪后一起开播。')
       : local === 'idle' && Number.isFinite(state.savedPosition) ? '请确认续播，双方确认后从 ' + formatRoomTime(state.savedPosition) + ' 继续。'
-      : local === 'idle' ? (host ? '两端都准备好后，从片头一起播放。' : '点加入观看，等房主准备好后一起开播。')
+      : local === 'idle' ? '两人准备好后自动开播'
       : !room.presence[otherRole] ? '等待' + other + '进入。'
       : peer === 'idle' && Number.isFinite(state.savedPosition) ? '等待' + other + '确认续播。'
       : peer === 'idle' ? '等待' + other + (host ? '加入观看。' : '开始一起看。')

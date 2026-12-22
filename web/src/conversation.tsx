@@ -51,10 +51,34 @@ function useSharing(port: ConversationPort) {
   return { state, toggle: (kind: 'audio' | 'video') => control.current?.toggle(kind) };
 }
 
-function Sound({ track, port }: { track?: MediaStreamTrack; port: ConversationPort }) {
+function Sound({ track, port, dock }: {
+  track?: MediaStreamTrack; port: ConversationPort; dock: HTMLDivElement | null;
+}) {
   const audio = useRef<HTMLAudioElement>(null);
   const [blocked, setBlocked] = useState(false);
   const [mix, setMix] = useState(false);
+  const [film, setFilm] = useState(100);
+  const [voice, setVoice] = useState(100);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const panel = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!mix) return;
+    function dismiss(event: PointerEvent) {
+      if (event.target instanceof Node && !panel.current?.contains(event.target) && !trigger.current?.contains(event.target)) setMix(false);
+    }
+    function escape(event: KeyboardEvent) {
+      if (event.key === 'Escape') {
+        setMix(false);
+        trigger.current?.focus();
+      }
+    }
+    document.addEventListener('pointerdown', dismiss);
+    document.addEventListener('keydown', escape);
+    return () => {
+      document.removeEventListener('pointerdown', dismiss);
+      document.removeEventListener('keydown', escape);
+    };
+  }, [mix]);
   useEffect(() => {
     const el = audio.current!;
     setBlocked(false);
@@ -63,45 +87,58 @@ function Sound({ track, port }: { track?: MediaStreamTrack; port: ConversationPo
     void el.play().catch(() => { if (el.srcObject === stream) setBlocked(true); });
     return () => { el.pause(); el.srcObject = null; };
   }, [track]);
+  const sliders = <div className="mixer" ref={panel} hidden={!mix}>
+    <label>电影<input type="range" min="0" max="100" value={film} onChange={e => {
+      setFilm(e.target.valueAsNumber);
+      port.filmVolume(e.target.valueAsNumber / 100);
+    }} /></label>
+    <label>人声<input type="range" min="0" max="100" value={voice} onChange={e => {
+      setVoice(e.target.valueAsNumber);
+      audio.current!.volume = e.target.valueAsNumber / 100;
+    }} /></label>
+  </div>;
   return <>
     <audio ref={audio} aria-label="搭档声音" />
     {blocked && <button className="play-voice" onClick={() => void audio.current?.play().then(() => setBlocked(false)).catch(() => {})}>播放人声</button>}
-    <button className="volume" aria-expanded={mix} title="音量" aria-label="音量" onClick={() => setMix(!mix)}>
+    <button ref={trigger} className="volume" aria-expanded={mix} title="音量" aria-label="音量" onClick={() => setMix(!mix)}>
       <DeviceIcon name="volume" />
     </button>
-    <div className="mixer" hidden={!mix}>
-      <label>电影<input type="range" min="0" max="100" defaultValue="100"
-        onChange={e => port.filmVolume(e.target.valueAsNumber / 100)} /></label>
-      <label>人声<input type="range" min="0" max="100" defaultValue="100"
-        onChange={e => { audio.current!.volume = e.target.valueAsNumber / 100; }} /></label>
-    </div>
+    {dock ? createPortal(sliders, dock) : sliders}
   </>;
 }
 
 function useLayout(room: RefObject<HTMLElement | null>, viewing: boolean, full: boolean) {
-  const [small, setSmall] = useState(false);
+  const [portrait, setPortrait] = useState(false);
+  const [shortLandscape, setShortLandscape] = useState(false);
   const [closed, setClosed] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [player, setPlayer] = useState<Element | null>(null);
   useLayoutEffect(() => {
     const media = matchMedia('(orientation: landscape) and (max-height: 540px)');
-    const resize = () => { setSmall(media.matches); setExpanded(false); };
+    const upright = matchMedia('(orientation: portrait)');
+    const resize = () => {
+      setShortLandscape(media.matches);
+      setPortrait(upright.matches);
+      setExpanded(false);
+    };
     const section = room.current!;
     const viewport = () => section.style.setProperty('--visible', (visualViewport?.height ?? innerHeight) + 'px');
     setPlayer(section.querySelector('.player'));
     resize();
     viewport();
     media.addEventListener('change', resize);
+    upright.addEventListener('change', resize);
     visualViewport?.addEventListener('resize', viewport);
     return () => {
       media.removeEventListener('change', resize);
+      upright.removeEventListener('change', resize);
       visualViewport?.removeEventListener('resize', viewport);
     };
   }, [room]);
   useLayoutEffect(() => { setExpanded(false); }, [full]);
-  const compact = (small || full) && viewing;
-  const open = compact ? expanded : !closed || !viewing;
-  return { open, player, toggle: () => compact ? setExpanded(!expanded) : setClosed(!closed) };
+  const persistent = portrait || shortLandscape || !viewing;
+  const open = persistent || (full ? expanded : !closed);
+  return { open, player, persistent, shortLandscape, toggle: () => full ? setExpanded(!expanded) : setClosed(!closed) };
 }
 
 export function Conversation({ room, full, port, role, viewing }: {
@@ -109,6 +146,7 @@ export function Conversation({ room, full, port, role, viewing }: {
   const { state, toggle } = useSharing(port);
   const chat = useChat(port);
   const layout = useLayout(room, viewing, full);
+  const [dock, setDock] = useState<HTMLDivElement | null>(null);
   const [draft, setDraft] = useState('');
   const log = useRef<HTMLDivElement>(null);
   const composing = useRef(false);
@@ -116,14 +154,17 @@ export function Conversation({ room, full, port, role, viewing }: {
   const peer = role === 'host' ? '搭档' : '房主';
   const { open } = layout;
   const pending = state.pending.audio ? '正在申请麦克风权限' : state.pending.video ? '正在申请镜头权限' : '';
-  const notice = state.status || (state.remote.audio ? peer + '已开麦' : '');
   const latest = chat.messages.at(-1)?.id;
   const { setUnread } = chat;
   useLayoutEffect(() => {
     if (!open) return;
     setUnread(false);
     const el = log.current!;
-    if (follow.current) el.scrollTop = el.scrollHeight;
+    const scroll = () => { if (follow.current) el.scrollTop = el.scrollHeight; };
+    scroll();
+    const observer = new ResizeObserver(scroll);
+    observer.observe(el);
+    return () => observer.disconnect();
   }, [open, latest, setUnread]);
   function submit() {
     if (composing.current || !draft.trim()) return;
@@ -133,6 +174,10 @@ export function Conversation({ room, full, port, role, viewing }: {
   }
   const line = (m: typeof chat.messages[number], compact = false) => <p key={m.id} className={m.role === role ? 'mine' : 'theirs'}>
     {!compact && <Avatar seat={m.role} />}<b>{m.role === role ? '我' : peer}</b><span>{m.text}</span></p>;
+  const feedback = <>
+    {(state.error || pending) && <p className="device-alert" role="status">{state.error || pending}</p>}
+    {state.status && <small role="status">{state.status}</small>}
+  </>;
   return <>
     <div className="chat-tools" role="group" aria-label="音视频控制">
       {(['audio','video'] as const).map(kind => {
@@ -140,15 +185,15 @@ export function Conversation({ room, full, port, role, viewing }: {
         const action = (state.pending[kind] ? '取消' : state[kind] ? '关' : '开') + label;
         return <button key={kind} className={kind} aria-busy={Boolean(state.pending[kind])} aria-pressed={Boolean(state[kind])} aria-label={action}
           title={action} onClick={() => void toggle(kind)}>
-          <DeviceIcon name={kind} off={!state[kind]} /><span>{action}</span>
+          {kind === 'audio' && state.audio ? <MicrophoneLevel track={state.audio} /> :
+            <DeviceIcon name={kind} off={!state[kind]} />}
+          <span className="device-label">{action}</span>
         </button>;
       })}
-      {state.audio && <MicrophoneLevel track={state.audio} />}
-      <Sound track={state.remote.audio} port={port} />
+      <Sound track={state.remote.audio} port={port} dock={layout.shortLandscape ? dock : null} />
       {viewing && !open && <button aria-expanded={false} aria-label="聊天" title="聊天" className="chat-switch" onClick={layout.toggle}>
         <DeviceIcon name="chat" />{chat.unread && <i aria-label="有新消息" />}</button>}
-      {(state.error || pending) && <p className="device-alert" role="status">{state.error || pending}</p>}
-      <small role="status">{notice}</small>
+      {!layout.shortLandscape && feedback}
     </div>
     <aside className={'conversation' + (open ? '' : ' chat-folded') + (state.video || state.remote.video ? '' : ' no-video')} aria-label="房间聊天">
       {(state.remote.video || state.video) && <div className="cameras">
@@ -156,10 +201,11 @@ export function Conversation({ room, full, port, role, viewing }: {
         {state.video && <Camera key="self" track={state.video} label="我" />}
       </div>}
       <div className="chat-body" hidden={!open}>
-        <header><DeviceIcon name="chat" />房间聊天 <small>{chat.offline ? '正在重连…' : '散场后清空'}</small>
-          {viewing && open && <button className="chat-switch" aria-label="收起聊天" title="收起聊天" aria-expanded onClick={layout.toggle}>
+        <header><DeviceIcon name="chat" />房间聊天 {chat.offline && <small role="status">正在重连…</small>}
+          {!layout.persistent && open && <button className="chat-switch" aria-label="收起聊天" title="收起聊天" aria-expanded onClick={layout.toggle}>
             <DeviceIcon name="collapse" /></button>}
         </header>
+        {layout.shortLandscape && feedback}
         <div className="chat-log" ref={log} role="log" onScroll={e => {
           const el = e.currentTarget;
           follow.current = el.scrollHeight - el.clientHeight - el.scrollTop < 30;
@@ -175,6 +221,7 @@ export function Conversation({ room, full, port, role, viewing }: {
           {chat.failed.map(m => <p key={m.clientId}><span>{m.text}</span>
             <button onClick={() => void chat.send(m)}>发送失败，重试</button></p>)}
         </div>
+        {layout.shortLandscape && <div className="volume-dock" ref={setDock} />}
         <form onSubmit={e => { e.preventDefault(); submit(); }}>
           <input aria-label="房间消息" autoComplete="off" enterKeyHint="send" maxLength={500} placeholder="说点什么…" value={draft}
             onChange={e => setDraft(e.target.value)} onCompositionStart={() => { composing.current = true; }}

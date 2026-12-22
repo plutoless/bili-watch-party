@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { ReactNode, Ref, RefObject } from 'react';
 import { formatRoomTime as clockTime } from '../../public/app.js';
 import { Button } from './components/ui/button';
@@ -29,26 +29,6 @@ function Seek({ view, onAction }: { view: Active; onAction: Action }) {
         dialog.current?.close();
         onAction('seek', target);
       }}>跳到 {clockTime(target)}</Button>
-    </dialog>
-  </>;
-}
-
-export function ExitRoom({ view, onAction }: { view: Active; onAction: Action }) {
-  const dialog = useRef<HTMLDialogElement>(null);
-  const headingId = useId();
-  return <>
-    <Button className="exit" aria-haspopup="dialog" onClick={() => dialog.current?.showModal()}>离场</Button>
-    <dialog ref={dialog} className="sheet" aria-labelledby={headingId}>
-      <h2 id={headingId}>{view.role === 'host' ? '要结束这场吗？' : '先离开座位？'}</h2>
-      <p>{view.interrupted ? '仅离开会保留房间和原有的续播期限。' : '仅离开会保留房间。两人都离开后，房间将保存进度。'}</p>
-      {view.role === 'host' && (view.actions.end || view.actions['end-interruption']) && <>
-        <p>结束房间会停止两人的播放，原来的链接将失效。</p>
-        <Button className="danger" disabled={(view.actions.end ?? view.actions['end-interruption']) !== 'enabled'} onClick={() => {
-          dialog.current?.close(); onAction(view.actions.end ? 'end' : 'end-interruption');
-        }}>结束房间</Button>
-      </>}
-      <a className="outline" href="/">仅离开房间</a>
-      <form method="dialog"><Button type="submit" autoFocus>继续观看</Button></form>
     </dialog>
   </>;
 }
@@ -103,7 +83,6 @@ export function RoomPlayer({ room, full, view, videoRef, onAction, feedback }: {
             <path d={full ? 'M9 3v6H3m12-6v6h6M3 15h6v6m12-6h-6v6' : 'M3 9V3h6m6 0h6v6M3 15v6h6m6 0h6v-6'} />
           </svg>
         </Button>
-        <span className="player-exit"><ExitRoom view={view} onAction={onAction} /></span>
       </div>
       <div className="fullscreen-feedback" role="status">
         {view.controlLabel && <b>{view.controlLabel} </b>}{feedback ?? view.feedback}

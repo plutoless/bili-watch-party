@@ -257,7 +257,7 @@ test('mounted React Room presents changing video frames and plays the selected a
   const originalBounds = await deviceBounds();
   const waiting = new Map();
   async function waitingBounds(name) {
-    for (const [width,height] of [[1440,900],[320,640],[390,844],[1280,800]]) {
+    for (const [width,height] of [[1440,900],[320,568],[390,844],[568,320],[844,390],[768,1024],[1280,800]]) {
       await page.setViewportSize({ width, height });
       const targets = await deviceBounds();
       assert.ok(targets.every(r => r && r.x >= 0 && r.y >= 0 && r.x + r.width <= width && r.y + r.height <= height));
@@ -266,8 +266,21 @@ test('mounted React Room presents changing video frames and plays the selected a
         waiting.set(width, targets);
         t.diagnostic(JSON.stringify({ width, height, waiting: targets }));
       }
+      if (width === 568 && name === 'both') {
+        await snapshot('small-wait');
+        const ready = await start.boundingBox();
+        const area = await page.locator('.composition').boundingBox();
+        assert.ok(ready.height >= 44 && ready.y + ready.height <= area.y + area.height, 'show the entire preparation button');
+      }
+      if (name === 'both' && [768,844,320].includes(width)) await snapshot('wait-' + width);
+      if (name === 'both') {
+        for (const box of await camera.all()) {
+          const rect = await box.boundingBox();
+          assert.ok(rect.width > 0 && rect.height >= 44, 'usable camera preview at ' + width);
+        }
+      }
       if (width === 390) {
-        assert.deepEqual(targets.map(r => [r.width, r.height, r.x - targets[0].x]), [[44,44,0],[44,44,54],[44,44,108]]);
+        assert.deepEqual(targets.map(r => [r.width, r.height, r.x - targets[0].x]), [[44,44,0],[44,44,51],[44,44,102]]);
         await snapshot('night-' + name);
       }
       if (width === 1440) await snapshot('waiting-' + name);
@@ -292,6 +305,11 @@ test('mounted React Room presents changing video frames and plays the selected a
   await meter.waitFor();
   assert.equal(await meter.count(), 1);
   await signal(false);
+  const micButton = await button('关麦克风').boundingBox();
+  const level = await meter.boundingBox();
+  assert.ok(level.x >= micButton.x && level.y >= micButton.y &&
+    level.x + level.width <= micButton.x + micButton.width && level.y + level.height <= micButton.y + micButton.height,
+    'only the microphone button should contain the input level');
   await page.getByText('搭档入座后能听到你').waitFor();
   await waitingBounds('voice');
   await source.evaluate(s => { s.self.level.gain.value = 1; });
@@ -509,6 +527,9 @@ test('mounted React Room presents changing video frames and plays the selected a
   await checkCameraToggleStability('desktop-full', true);
   await page.locator('.chat-switch').click();
   await checkTiles(false);
+  const fullExit = await button('离开房间').boundingBox();
+  const collapse = await button('收起聊天').boundingBox();
+  assert.ok(fullExit.x + fullExit.width <= collapse.x, 'Leave must not cover the chat toggle in fullscreen');
   await checkCameraToggleStability('full-chat', false);
   assert.equal(await page.locator('.chat-log p').count(), 4);
   assert.equal(await page.locator('.chat-log p span').last().innerText(), messages.at(-1).text);
@@ -519,12 +540,33 @@ test('mounted React Room presents changing video frames and plays the selected a
   await checkTiles(false);
   await snapshot('portrait');
   await checkCameraToggleStability('portrait', false);
-  await button('收起聊天').click();
-  await checkTiles(false);
-  await snapshot('portrait-folded');
-  const exit = await button('离场').boundingBox();
-  assert.ok(exit.x + exit.width <= (await deviceBounds())[0].x, 'the mic must not cover the exit');
-  await button('聊天').click();
+  async function checkPersistentChat(width, height) {
+    await page.setViewportSize({ width, height });
+    const devices = await deviceBounds();
+    assert.deepEqual(devices, waiting.get(width), 'stable controls across opening and playback at ' + width);
+    assert.equal(await button('收起聊天').count(), 0);
+    assert.equal(await composer.inputValue(), '未发送的草稿');
+    assert.equal(await composer.isVisible(), true);
+    assert.ok((await page.getByRole('log').boundingBox()).height >= 52);
+    await checkTiles(false);
+    await snapshot('view-' + width);
+  }
+  async function checkFullscreenChat(width) {
+    await button('全屏').click();
+    await button('退出全屏').waitFor();
+    assert.deepEqual(await deviceBounds(), waiting.get(width));
+    assert.ok(await composer.isVisible());
+    await snapshot('full-' + width);
+    await button('退出全屏').click();
+    await button('全屏').waitFor();
+  }
+  await checkPersistentChat(390, 844);
+  const exit = await button('离开房间').boundingBox();
+  assert.ok(exit.y + exit.height <= (await video.boundingBox()).y);
+  await checkPersistentChat(320, 568);
+  await checkPersistentChat(768, 1024);
+  await checkFullscreenChat(768);
+  await page.setViewportSize({ width: 390, height: 844 });
   await composer.focus();
   await page.setViewportSize({ width: 390, height: 535 });
   const keyboard = await composer.boundingBox();
@@ -544,14 +586,24 @@ test('mounted React Room presents changing video frames and plays the selected a
   await page.getByRole('button', { name: '隐藏播放控件' }).click();
   await page.setViewportSize({ width: 844, height: 390 });
   await page.getByRole('button', { name: '显示播放控件' }).click();
-  await checkTiles(true);
+  await checkPersistentChat(568, 320);
+  await checkPersistentChat(844, 390);
+  await button('音量').click();
+  assert.equal(await page.getByRole('slider', { name: '电影' }).inputValue(), '35');
+  assert.equal(await page.getByRole('slider', { name: '人声' }).inputValue(), '60');
+  const slider = await page.getByRole('slider', { name: '电影' }).boundingBox();
+  const picture = await video.boundingBox();
+  assert.ok(slider.x >= picture.x + picture.width && slider.y + slider.height <= (await composer.boundingBox()).y);
+  await snapshot('landscape-volume');
+  await button('音量').click();
+  await checkFullscreenChat(844);
   await snapshot('landscape');
-  await checkCameraToggleStability('landscape', true);
+  await checkCameraToggleStability('landscape', false);
   const landscape = await deviceBounds();
   await button('关镜头').click();
-  await checkTiles(true, 1);
+  await checkTiles(false, 1);
   await source.evaluate(s => s.devices.emit('video', false));
-  await checkTiles(true, 0);
+  await checkTiles(false, 0);
   await snapshot('landscape-zero');
   assert.deepEqual(await deviceBounds(), landscape);
   assert.equal(await page.locator('.cameras').count(), 0);
