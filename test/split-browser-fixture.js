@@ -47,7 +47,7 @@ export async function startSplitFixture(directory, releaseSha) {
     if (!data) return res.writeHead(404).end();
     res.writeHead(200, {
       'Content-Type': type, 'Content-Security-Policy': "frame-ancestors 'none'",
-      'Permissions-Policy': 'microphone=()', 'Referrer-Policy': 'no-referrer',
+      'Permissions-Policy': 'microphone=(self), camera=(self)', 'Referrer-Policy': 'no-referrer',
       'X-Content-Type-Options': 'nosniff',
     });
     res.end(data);

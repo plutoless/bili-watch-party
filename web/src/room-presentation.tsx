@@ -1,4 +1,4 @@
-import { type ReactNode, type Ref } from 'react';
+import { type ReactNode, type Ref, useEffect, useRef, useState } from 'react';
 import { Button } from './components/ui/button';
 import { WatchHeader } from './watch-header';
 import { FilmTitle } from './film-title';
@@ -7,6 +7,7 @@ import './room-presentation.css';
 import { Avatar, Companions, type Scene } from './companions';
 import { Popcorn, type PopcornPort } from './popcorn';
 import { RoomLinks, Ticket } from './room-ticket';
+import { Conversation, type ConversationPort } from './conversation';
 
 type Control = 'enabled' | 'disabled';
 type OpeningActions = { confirm?: Control; allow?: Control };
@@ -26,6 +27,7 @@ type Download = {
   bytesPerSecond?: number;
 };
 type RoomCopy = {
+  conversation: ConversationPort;
   popcorn?: PopcornPort;
   download?: Download;
   title: string;
@@ -126,6 +128,13 @@ export function RoomPresentation({ view, videoRef, onAction, receiverFeedback }:
   view: RoomView; videoRef: Ref<HTMLVideoElement>; onAction: (action: RoomAction, position?: number) => void;
   receiverFeedback?: ReactNode;
 }) {
+  const room = useRef<HTMLElement>(null);
+  const [full, setFull] = useState(false);
+  useEffect(() => {
+    const changed = () => setFull(document.fullscreenElement === room.current);
+    document.addEventListener('fullscreenchange', changed);
+    return () => document.removeEventListener('fullscreenchange', changed);
+  }, []);
   const active = 'actions' in view ? view : undefined;
   const terminal = view.phase === 'terminal' ? view : undefined;
   const role = view.phase === 'loading' ? undefined : view.role;
@@ -141,13 +150,13 @@ export function RoomPresentation({ view, videoRef, onAction, receiverFeedback }:
   const confirm = action('confirm', active?.openingLabel ?? (host ? '开始一起看' : '加入观看'), actions?.confirm, inviting);
   const heading = active?.heading ?? (terminal ? terminalTitles[terminal.status] : '找座位中…');
   const theme = cinema || active?.dim ? ' dark' : scene === 'error' ? ' peach' : scene === 'guest' ? ' lilac' : '';
-  return <section className={'room-presentation lobby' + theme + (cinema ? ' cinema' : '')} aria-label="双人放映厅">
+  return <section ref={room} className={'room-presentation lobby' + theme + (cinema ? ' cinema' : '')} aria-label="双人放映厅">
     <WatchHeader href="/">
       <span id="room-role">{role && <Avatar seat={role} />}{host ? '房主' : role ? '搭档' : terminal ? '访客' : ''}</span>
     </WatchHeader>
     <div className="composition">
       {!cinema && <div className="intro"><h1>{heading}</h1></div>}
-      <RoomPlayer view={active} videoRef={videoRef} onAction={onAction} feedback={receiverFeedback} />
+      <RoomPlayer room={room} full={full} view={active} videoRef={videoRef} onAction={onAction} feedback={receiverFeedback} />
       {!cinema && <div className="scene">
         {active?.popcorn
           ? <Popcorn key={active.popcorn.attempt} port={active.popcorn} role={active.role}
@@ -199,5 +208,6 @@ export function RoomPresentation({ view, videoRef, onAction, receiverFeedback }:
         </footer>
       </div>
     </div>
+    {active && <Conversation room={room} full={full} port={active.conversation} role={active.role} viewing={cinema} />}
   </section>;
 }

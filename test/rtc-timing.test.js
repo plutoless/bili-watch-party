@@ -165,20 +165,23 @@ test('RTC publisher and both audience roles receive separate 24-hour credentials
   owner.launchPublisher({ ...scope, generation, startup: { generation }, inputDir });
   assert.equal(owner.credentialsCurrent(), true);
 
-  function signedExpiry({ token: serialized, channel, uid }, privileges) {
+  function signedExpiry({ token: serialized, channel, uid }, privileges, lifetime = 86_400) {
     const token = new AccessToken2();
     assert.equal(Boolean(token.from_string(serialized)), true);
     assert.equal(token.verifySignature(certificate), true);
     assert.equal(token.issueTs, Math.floor(wall / 1000));
-    assert.equal(token.expire, 86_400);
+    assert.equal(token.expire, lifetime);
     const [service] = token.services;
     assert.equal(service.__channel_name.toString(), channel);
     assert.equal(service.__uid.toString(), String(uid));
-    assert.deepEqual(service.__privileges, Object.fromEntries(privileges.map(privilege => [privilege, 86_400])));
+    assert.deepEqual(service.__privileges, Object.fromEntries(privileges.map(privilege => [privilege, lifetime])));
     return (token.issueTs + token.expire) * 1000;
   }
 
   const join = [ServiceRtc.kPrivilegeJoinChannel];
+  const participant = rtc.participant('chat-synthetic', 1);
+  assert.notEqual(participant.channel, publisherInput.channel);
+  signedExpiry(participant, [...join, ServiceRtc.kPrivilegePublishAudioStream, ServiceRtc.kPrivilegePublishVideoStream], 120);
   const publisherExpiry = signedExpiry(publisherInput, [...join, ServiceRtc.kPrivilegePublishAudioStream,
     ServiceRtc.kPrivilegePublishVideoStream, ServiceRtc.kPrivilegePublishDataStream]);
   assert.equal(publisherExpiry, 1_800_086_410_000);

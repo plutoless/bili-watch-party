@@ -57,6 +57,21 @@ async function setup(t, importVideo, { prepareData, ...options } = {}) {
   }
   return {
     request, create, status,
+    pendingChat(path, token, fields) {
+      const gate = Promise.withResolvers();
+      const request = fetch(app.localOrigin + path + '/chat', {
+        method: 'POST', duplex: 'half',
+        headers: { Authorization: 'Bearer ' + token, Origin: app.origin, 'Content-Type': 'application/json' },
+        body: new ReadableStream({ start(controller) {
+          controller.enqueue(Buffer.from('{'));
+          gate.promise.then(() => {
+            controller.enqueue(Buffer.from(JSON.stringify(fields).slice(1)));
+            controller.close();
+          });
+        } }),
+      });
+      return async () => { gate.resolve(); return (await request).status; };
+    },
     dataDir,
     cleanSources: () => app.cleanSources(),
     async restart(whileStopped) {
@@ -212,7 +227,7 @@ async function setupOpening(t, {
   }
   const importing = Promise.withResolvers();
   const finishImport = Promise.withResolvers();
-  const rtcMedia = { ...media, supportsDuration };
+  const rtcMedia = { ...media, supportsDuration, participant: (channel, uid) => ({ channel, uid, token: randomUUID() }) };
   let imports = 0;
   const app = await setup(t, Object.assign(async ({ output, update, signal }) => {
     imports++;
@@ -415,13 +430,17 @@ for (const mode of ['hidden', 'cancel', 'takeover', 'failure', 'expired', 'refus
 
 test('first playback expires at the ready deadline on the original URL before a sweep', async t => {
   const r = await setupOpening(t);
+  const retry = await leaveMessage(r);
   r.advance(3_600_000);
   await r.importSource();
   r.advance(86_400_000 - 1);
   await r.app.restart();
   assert.equal((await r.open('guest')).status, 'ready');
+  const pendingRetry = r.app.pendingChat(r.url, r.guest, { ...retry, binding: r.current.guest.binding });
   r.advance(1);
   const expired = await r.app.request(r.url, { token: r.guest }).then(res => res.json());
+  assert.equal(await pendingRetry(), 410);
+  await assertChatErased(r, retry);
   assert.equal(expired.status, 'expired');
   assert.equal(expired.playback.phase, 'expired');
   const refused = await r.command('guest', 'confirm');
@@ -1043,10 +1062,12 @@ async function parkControlledRoom(t) {
 test('an RTC Parked Room survives restart and expires at the original stop deadline', async t => {
   const r = await parkControlledRoom(t);
   const parked = await r.open('host');
+  const retry = await leaveMessage(r);
   assert.equal(parked.playback.phase, 'parked');
   await r.app.restart();
   r.advance(24 * 60 * 60_000 - 1);
   const host = await r.open('host');
+  assert.equal((await (await chat(r, 'host')).json()).messages.length, 1);
   assert.equal(host.id, r.room.id);
   assert.equal(host.playback.savedPosition, 7);
   assert.equal(host.playback.canResume, true);
@@ -1054,9 +1075,12 @@ test('an RTC Parked Room survives restart and expires at the original stop deadl
   assert.equal((await post(r.app, r.url + '/playback', null, {
     action: 'resume', binding: host.binding, revision: host.playback.revision,
   })).status, 401);
+  const pendingRetry = r.app.pendingChat(r.url, r.guest, { ...retry, binding: r.current.guest.binding });
   r.advance(1);
   assert.equal((await r.command('host', 'resume')).status, 409);
   const guest = await r.open('guest');
+  assert.equal(await pendingRetry(), 410);
+  await assertChatErased(r, retry);
   assert.equal(guest.playback.phase, 'expired');
   assert.equal(guest.playback.savedPosition, undefined);
   assert.equal((await r.observe('host')).playback.phase, 'expired');
@@ -1253,11 +1277,13 @@ test('RTC controls cannot renew an expired host seat before authorization', asyn
 
 test('RTC End fences an outstanding command and keeps the newer Room intact', async t => {
   const r = await releaseControlledRoom(t);
+  const retry = await leaveMessage(r);
   assert.equal((await r.command('host', 'pause', r.fields(r.playing))).status, 200);
   const [, newer] = await r.app.create();
   const old = await r.observe('guest');
   assert.equal(old.playback.publication, r.pub.id);
   assert.equal(r.pub.retirements, 0);
+  const pendingRetry = r.app.pendingChat(r.url, r.guest, { ...retry, binding: r.current.guest.binding });
   const end = r.fields(old.playback);
   assert.equal((await r.command('host', 'end', end)).status, 200);
   assert.equal((await r.command('host', 'pause', r.fields(r.playing))).status, 409);
@@ -1267,6 +1293,8 @@ test('RTC End fences an outstanding command and keeps the newer Room intact', as
   r.completion.resolve({ publication: r.pub.id, outcome: 'finished', position: 30 });
   assert.equal((await r.command('host', 'end', end)).status, 200);
   const ended = await r.open('guest');
+  assert.equal(await pendingRetry(), 410);
+  await assertChatErased(r, retry);
   assert.equal(ended.playbackTerminal, 'ended');
   assert.equal(ended.playback.phase, 'ended');
   assert.equal(ended.playback.receiver, undefined);
@@ -1382,9 +1410,13 @@ test('Finish keeps its source until the same RTC Publication confirms closure', 
     async get() { return Readable.from([bytes]); },
   };
   const r = await releaseControlledRoom(t, { privateStore, retireExactly: () => close.promise });
+  const retry = await leaveMessage(r);
   const path = r.pub.request.source.path;
+  const pendingRetry = r.app.pendingChat(r.url, r.guest, { ...retry, binding: r.current.guest.binding });
   r.completion.resolve({ publication: r.pub.id, outcome: 'finished', position: 30 });
   assert.equal((await r.open('guest')).playbackTerminal, 'finished');
+  assert.equal(await pendingRetry(), 410);
+  await assertChatErased(r, retry);
   await r.app.cleanSources();
   assert.deepEqual(await readFile(path), bytes);
   close.resolve(true);
@@ -2208,6 +2240,7 @@ test('an interrupted Publication requires a verified repair plan, consent and fr
       return duration;
     },
   });
+  const original = await leaveMessage(r);
   r.completion.resolve({ publication: r.pub.id, outcome: 'failed', reason: 'decoder', position: 7.25 });
   const host = await r.open('host');
   const guest = await r.open('guest');
@@ -2241,6 +2274,8 @@ test('an interrupted Publication requires a verified repair plan, consent and fr
   const nextGuest = await r.open('guest');
   assert.equal((await r.command('guest', 'confirm', { revision: nextGuest.playback.revision })).status, 200);
   await r.observe('guest');
+  const history = await (await chat(r, 'guest')).json();
+  assert.deepEqual(history.messages.map(m => m.clientId), [original.clientId]);
   assert.equal(r.rtcMedia.publications[1].request.startPosition, 7.25);
 });
 
@@ -2251,6 +2286,7 @@ for (const cause of ['pacer-or-sender', 'ambiguous-decoder', 'unrecoverable', 'c
       async diagnoseInterruption() { checks++; return cause === 'unrecoverable' ? 'irreparable' : 'original'; },
       repairPlayback() { assert.fail('no repair is authorized'); },
     });
+    await leaveMessage(r);
     r.advance(3_000);
     if (cause === 'connection') r.pub.request.onLoss({ code: 'rtc-connection-interrupted' });
     else r.completion.resolve({ publication: r.pub.id, outcome: 'failed', position: 2.75,
@@ -2264,6 +2300,7 @@ for (const cause of ['pacer-or-sender', 'ambiguous-decoder', 'unrecoverable', 'c
     assert.equal(checks, Number(['ambiguous-decoder','unrecoverable'].includes(cause)));
     await r.app.restart();
     const restored = await r.open('host');
+    assert.equal((await (await chat(r, 'host')).json()).messages.length, 1);
     assert.equal(restored.playback.resumeUntil, host.playback.resumeUntil);
     assert.equal(restored.playback.canResume, cause !== 'unrecoverable');
     r.advance(86_400_000);
@@ -2330,3 +2367,105 @@ test('a declined 480p offer preserves the confirmed color defect until explicit 
   await r.app.status(r.host, r.room.id, 'ready');
   assert.deepEqual(plans, ['color', 'color-480p']);
 });
+
+function chat(r, role, fields = {}) {
+  return post(r.app, r.url + '/chat', r[role], { binding: r.current[role].binding, ...fields });
+}
+
+async function leaveMessage(r) {
+  const fields = { clientId: randomUUID(), text: '开场啦 🎞️' };
+  assert.equal((await chat(r, 'host', fields)).status, 200);
+  return fields;
+}
+
+async function assertChatErased(r, fields) {
+  const db = new DatabaseSync(join(r.app.dataDir, 'rooms.sqlite'), { readOnly: true });
+  try { assert.equal(db.prepare('SELECT count(*) AS total FROM room_messages WHERE roomId=?').get(r.room.id).total, 0); }
+  finally { db.close(); }
+  const results = await Promise.all([{}, fields, { ...fields, clientId: randomUUID() }].map(payload => chat(r, 'host', payload)));
+  assert.ok(results.every(result => result.status === 410));
+}
+
+test('Room chat follows current seats across retries, history pages, transfer and restart', async t => {
+  const r = await setupOpening(t);
+  r.advance(8001);
+  assert.equal((await chat(r, 'host')).status, 409);
+  await r.observe('host');
+  const fields = await leaveMessage(r);
+  const first = await (await chat(r, 'host', fields)).json();
+  assert.equal(first.messages.length, 1);
+  assert.equal(first.messages[0].text, fields.text);
+  assert.equal(first.messages[0].role, 'host');
+  assert.equal((await chat(r, 'host', { ...fields, text: 'changed' })).status, 400);
+  assert.equal((await chat(r, 'host', { clientId: randomUUID(), text: 'x'.repeat(501) })).status, 400);
+  for (let i = 0; i < 5; i++) await leaveMessage(r);
+  assert.equal((await chat(r, 'host', { ...fields, clientId: randomUUID() })).status, 429);
+  for (let i = 0; i < 27; i++) {
+    r.advance(1100);
+    await r.observe('host');
+    await leaveMessage(r);
+  }
+  const old = await r.open('guest');
+  const recent = await (await chat(r, 'guest')).json();
+  assert.equal(recent.messages.length, 30);
+  assert.equal(recent.older, true);
+  const last = recent.messages.at(-1).id;
+  await chat(r, 'guest', { clientId: randomUUID(), text: '🎉' });
+  const earlier = await (await chat(r, 'guest', { before: recent.messages[0].id })).json();
+  assert.equal(earlier.messages.length, 3);
+  assert.deepEqual(earlier.messages[0], first.messages[0]);
+  await r.open('guest');
+  assert.equal((await chat(r, 'guest', { binding: old.binding })).status, 403);
+  assert.equal((await chat(r, 'guest', { ...fields, binding: old.binding })).status, 403);
+  await r.importSource();
+  await r.app.restart();
+  await r.open('host');
+  const next = await (await chat(r, 'host', { after: last })).json();
+  assert.deepEqual(next.messages.map(m => m.role), ['guest']);
+  const [, sibling] = await r.app.create();
+  const url = '/api/rooms/' + sibling.id;
+  const token = roleToken(sibling.managementLink);
+  const { binding } = await (await post(r.app, url + '/open', token, { tabId: randomUUID(), pageId: randomUUID(), generation: 1 })).json();
+  assert.deepEqual((await (await post(r.app, url + '/chat', token, { binding })).json()).messages, []);
+  assert.equal((await post(r.app, url + '/chat', r.host, { binding })).status, 401);
+});
+
+for (const role of ['guest', 'host']) {
+  test('live sharing rotates on lease loss and fences a replaced ' + role, async t => {
+    const r = await setupOpening(t);
+    const peer = role === 'guest' ? 'host' : 'guest';
+    const live = (seat, fields = {}) => post(r.app, r.url + '/live', r[seat],
+      { binding: r.current[seat].binding, active: seat === peer, ...fields });
+    const first = await (await live(peer)).json();
+    assert.ok(first.grant.channel.startsWith('chat-'));
+    const guest = await (await live(role)).json();
+    assert.equal(guest.grant.channel, first.grant.channel);
+    assert.notEqual(guest.grant.uid, first.grant.uid);
+    const binding = r.current[role].binding;
+    const replacing = r.open(role);
+    const channel = first.grant.channel;
+    for (let i = 0; i < 20; i++) {
+      const reply = await (await live(peer, { channel })).json();
+      if (reply.reset) break;
+      await setTimeout(10);
+    }
+    const next = await (await live(peer, { retired: channel })).json();
+    assert.notEqual(next.grant.channel, channel);
+    await replacing;
+    assert.equal((await live(role, { binding })).status, 403);
+    assert.equal((await (await live(role)).json()).grant.channel, next.grant.channel);
+    r.advance(7900);
+    await r.observe(role);
+    assert.equal((await (await live(role)).json()).leaseMs, 100);
+    r.advance(101);
+    assert.equal((await (await live(role)).json()).grant, undefined);
+    r.advance(7900);
+    assert.equal((await live(role)).status, 409);
+    await r.observe(peer);
+    assert.equal((await (await live(peer)).json()).grant, undefined);
+    await r.observe(role);
+    const fresh = await (await live(peer)).json();
+    assert.notEqual(fresh.grant.channel, next.grant.channel);
+    assert.equal(r.rtcMedia.publications.length, 0);
+  });
+}

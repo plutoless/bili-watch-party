@@ -200,6 +200,7 @@ export function createRtcReceiver({
   const delay = () => new Promise(resolve => setTimeout(resolve, 20));
   return {
     canAttach,
+    setVolume(value) { audio.volume = value; },
     prime(video) {
       return Promise.all([video.play(), audio.play()]);
     },

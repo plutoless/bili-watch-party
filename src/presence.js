@@ -25,7 +25,10 @@ export function createPresence(db, now) {
   `);
   const leases = new Map();
 
-  function occupy(id, role) {
+  const sessions = new Map();
+  function occupy(id, role, replaced = false) {
+    if (!sessions.has(id)) sessions.set(id, {});
+    if (replaced || !(leases.get(id)?.[role] > now())) sessions.get(id)[role] = randomUUID();
     if (!leases.has(id)) leases.set(id, {});
     leases.get(id)[role] = now() + leaseMs;
   }
@@ -34,6 +37,15 @@ export function createPresence(db, now) {
 
   return {
     owns,
+    sharedLeaseMs(id) {
+      const room = leases.get(id);
+      return Math.max(0, Math.min(room.host, room.guest) - now());
+    },
+    sessions(id) {
+      const active = this.view(id);
+      const room = sessions.get(id);
+      return { host: active.host && room.host, guest: active.guest && room.guest };
+    },
     current: (id, role, binding) => owns(id, role, binding) && (leases.get(id)?.[role] ?? -Infinity) > now(),
     open(id, role, { tabId, pageId, generation, takeover }) {
       const previous = tab.get(id, role, tabId);
@@ -53,7 +65,7 @@ export function createPresence(db, now) {
         db.exec('ROLLBACK');
         throw error;
       }
-      occupy(id, role);
+      occupy(id, role, true);
       return { binding };
     },
     renew(id, role, binding) {

@@ -81,7 +81,7 @@ Add this static site to the isolated Caddy configuration. Use a private temporar
 https://localhost:8444 {
     bind 127.0.0.1
     tls internal
-    header Permissions-Policy "microphone=()"
+    header Permissions-Policy "microphone=(self), camera=(self)"
     header Referrer-Policy "no-referrer"
     header Content-Security-Policy "frame-ancestors 'none'"
     header X-Content-Type-Options "nosniff"

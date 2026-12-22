@@ -46,6 +46,16 @@ export function configuredAgoraRtc(env, runtime, { wallNow = Date.now } = {}) {
   const { AccessToken2, ServiceRtc } = require('agora-token/src/AccessToken2');
   const clockNow = () => runtime.clockNow();
   return {
+    participant(channel, uid) {
+      const seconds = 120;
+      const rtc = new ServiceRtc(channel, uid);
+      rtc.add_privilege(ServiceRtc.kPrivilegeJoinChannel, seconds);
+      rtc.add_privilege(ServiceRtc.kPrivilegePublishAudioStream, seconds);
+      rtc.add_privilege(ServiceRtc.kPrivilegePublishVideoStream, seconds);
+      const builder = new AccessToken2(app, certificate, Math.floor(wallNow() / 1000), seconds);
+      builder.add_service(rtc);
+      return { app, channel, uid, token: builder.build() };
+    },
     clockNow, supportsDuration: runtime.supportsDuration,
     acquirePublisher({ scope, generation, duration, isCurrent, audienceReason, remote = false }) {
       const transport = remote ? { renewableAccess: true } : runtime.acquirePublisher({ scope, generation, duration, isCurrent });

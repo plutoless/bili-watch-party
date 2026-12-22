@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import type { ReactNode, Ref } from 'react';
+import type { ReactNode, Ref, RefObject } from 'react';
 import { formatRoomTime as clockTime } from '../../public/app.js';
 import { Button } from './components/ui/button';
 import type { RoomAction, RoomView } from './room-presentation';
@@ -53,37 +53,27 @@ export function ExitRoom({ view, onAction }: { view: Active; onAction: Action })
   </>;
 }
 
-export function RoomPlayer({ view, videoRef, onAction, feedback }: {
+export function RoomPlayer({ room, full, view, videoRef, onAction, feedback }: {
+  room: RefObject<HTMLElement | null>; full: boolean;
   view?: Active; videoRef: Ref<HTMLVideoElement>; onAction: Action; feedback?: ReactNode;
 }) {
-  const stage = useRef<HTMLDivElement>(null);
-  const [full, setFull] = useState(false);
   const [concealed, setConcealed] = useState(false);
   const [displayError, setDisplayError] = useState('');
   const viewing = view?.phase === 'viewing';
+  useEffect(() => { setConcealed(false); }, [full]);
   useEffect(() => {
-    const changed = () => {
-      setFull(document.fullscreenElement === stage.current);
-      setConcealed(false);
-    };
-    document.addEventListener('fullscreenchange', changed);
-    return () => document.removeEventListener('fullscreenchange', changed);
-  }, []);
-  useEffect(() => {
-    if (!viewing && document.fullscreenElement === stage.current && stage.current) {
-      void document.exitFullscreen().catch(() => {});
-    }
-  }, [viewing]);
+    if (!viewing && full) void document.exitFullscreen().catch(() => {});
+  }, [viewing, full]);
 
   async function toggleFullscreen() {
     try {
       setDisplayError('');
-      if (!document.fullscreenEnabled || !stage.current?.requestFullscreen) {
+      if (!document.fullscreenEnabled || !room.current?.requestFullscreen) {
         setDisplayError('此浏览器无法全屏，可横屏继续观看。');
         return;
       }
       if (full) await document.exitFullscreen();
-      else await stage.current?.requestFullscreen();
+      else await room.current.requestFullscreen();
     } catch {
       setDisplayError('无法切换全屏，仍可在当前页面观看。');
     }
@@ -91,7 +81,7 @@ export function RoomPlayer({ view, videoRef, onAction, feedback }: {
 
   const toggle = view?.actions.play ? 'play' : 'pause';
   const showControls = !concealed || Boolean(view?.actions.allow);
-  return <div id="room-preview" className={viewing ? 'player viewing' : 'player poster'} ref={stage} data-concealed={viewing && !showControls}
+  return <div id="room-preview" className={viewing ? 'player viewing' : 'player poster'} data-concealed={viewing && !showControls}
     role="region" aria-label="房间视频" hidden={!view}>
     <video id="rtc-video" ref={videoRef} hidden={!view?.hasVideo} playsInline
       disablePictureInPicture disableRemotePlayback aria-label="房间视频" />
@@ -113,7 +103,7 @@ export function RoomPlayer({ view, videoRef, onAction, feedback }: {
             <path d={full ? 'M9 3v6H3m12-6v6h6M3 15h6v6m12-6h-6v6' : 'M3 9V3h6m6 0h6v6M3 15v6h6m6 0h6v-6'} />
           </svg>
         </Button>
-        {full && <ExitRoom view={view} onAction={onAction} />}
+        <span className="player-exit"><ExitRoom view={view} onAction={onAction} /></span>
       </div>
       <div className="fullscreen-feedback" role="status">
         {view.controlLabel && <b>{view.controlLabel} </b>}{feedback ?? view.feedback}
