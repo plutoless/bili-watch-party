@@ -159,6 +159,16 @@ function startRoom(roomPresentation) {
   const claim = { tabId: crypto.randomUUID(), pageId: crypto.randomUUID(), generation: 1 };
   const request = async (path, body) => readResponse(await requestHeaders(path, body, headers));
 
+  const conversation = {
+    exchange(action, fields) {
+      return request(roomPath + '/' + action, { ...fields, binding });
+    },
+    filmVolume(volume) {
+      rtcReceiver ??= createRtcReceiver();
+      rtcReceiver.setVolume(volume);
+    },
+  };
+
   // A game request must never hold up a Room poll or a playback action.
   async function playPopcorn(input, signal) {
     return readResponse(await requestHeaders(roomPath + '/popcorn', { binding, ...input }, headers, signal));
@@ -473,6 +483,7 @@ function startRoom(roomPresentation) {
       : room.repair === 'checking' ? '正在检查片源' : room.repair === 'retry' ? '等待房主重试修复'
       : room.repair === 'offered' ? '视频需要处理' : room.repair === 'failed' ? '视频处理失败' : statusLabels[status];
     roomPresentation.show({
+      conversation,
       phase: viewing ? 'viewing' : parkingPhase ?? 'opening',
       role: room.role, viewingLink: room.viewingLink, title: room.title || room.bvid + ' · P' + room.part,
       ...(!viewing && openingScene(room, actions, rtcSelection?.lost)),

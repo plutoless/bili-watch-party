@@ -48,6 +48,16 @@ test('the split HTTPS frontend shares and transfers Room roles in independent de
     const options = { ignoreHTTPSErrors: true, viewport: { width: 1280, height: 800 } };
     const host = await (await browser.newContext(options)).newPage();
     const guest = await (await browser.newContext(options)).newPage();
+    for (const [page, state] of [[host, 'prompt'], [guest, 'granted']]) {
+      await page.addInitScript(state => {
+        window.captureRequests = 0;
+        Object.defineProperty(navigator, 'permissions', { value: { query: async () => ({ state }) } });
+        Object.defineProperty(navigator.mediaDevices, 'getUserMedia', { writable: true, value: async () => {
+          window.captureRequests++;
+          throw Error('Unexpected capture');
+        } });
+      }, state);
+    }
     await host.addInitScript(() => Object.defineProperty(navigator, 'clipboard', {
       value: { writeText: async value => { if (window.denyClipboard) throw new Error(); window.copied = value; } },
     }));
@@ -80,7 +90,19 @@ test('the split HTTPS frontend shares and transfers Room roles in independent de
     await host.getByRole('button', { name: '选中观看链接' }).click();
     assert.ok(await manual.evaluate(el => el.selectionEnd - el.selectionStart === el.value.length));
     await host.getByRole('button', { name: '回到房间' }).click();
+    const composer = page => page.getByRole('textbox', { name: '房间消息' });
+    await composer(host).fill('一起看 🍿');
+    await composer(host).press('ArrowRight');
+    await composer(host).dispatchEvent('keydown', { key: 'Enter', isComposing: true });
+    assert.equal(await composer(host).inputValue(), '一起看 🍿');
+    await composer(host).press('Enter');
+    await host.getByText('一起看 🍿', { exact: true }).waitFor();
+    await host.locator('.brand').focus();
     await guest.goto(viewer);
+    await guest.getByText('一起看 🍿', { exact: true }).waitFor();
+    await composer(guest).fill('到了 🎬');
+    await composer(guest).press('Enter');
+    await host.getByText('到了 🎬', { exact: true }).waitFor();
     await guest.locator('#room-role').filter({ hasText: '搭档' }).waitFor();
     assert.equal(await guest.getByRole('button', { name: '保存管理链接' }).count(), 0);
     const bothSee = text => Promise.all([host, guest].map(page => page.getByText(text, { exact: true }).waitFor()));
@@ -128,6 +150,8 @@ test('the split HTTPS frontend shares and transfers Room roles in independent de
     for (const page of [host, guest]) assert.equal(await game(page).count(), 0);
     await bothSee('1280 × 720');
     for (const [owner, link, role] of [[host, manager, '房主'], [guest, viewer, '搭档']]) {
+      assert.equal(await owner.evaluate(() => window.captureRequests), 0);
+      await composer(owner).fill('草稿');
       const second = await owner.context().newPage();
       await second.goto(link);
       const transfer = second.getByRole('button', { name: '在这台设备继续' });
@@ -136,7 +160,10 @@ test('the split HTTPS frontend shares and transfers Room roles in independent de
       await transfer.click();
       await second.locator('#room-role').filter({ hasText: role }).waitFor();
       await second.getByText('1280 × 720', { exact: true }).waitFor();
+      await second.getByText('一起看 🍿', { exact: true }).waitFor();
+      assert.equal(await composer(second).inputValue(), '');
       await owner.locator('#status[data-status="superseded"]').waitFor();
+      assert.equal(await composer(owner).count(), 0);
     }
     t.diagnostic('Desktop WebKit ' + browser.version() + ', copied links and confirmed both same-browser transfers');
   });

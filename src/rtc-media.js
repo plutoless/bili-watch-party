@@ -19,6 +19,7 @@ export function createRtcMedia(agora, {
   const clock = agora.clockNow;
 
   return {
+    participant: agora.participant,
     supportsDuration: agora.supportsDuration, stage: publisher.stage, attach: publisher.attach, close: publisher.close,
     prepare({ roomId, attempt, revision, source, startPosition = 0, remainingMs = openingWindowMs, isCurrent, onLoss, onStage }) {
       const expiresAt = clock() + Math.min(openingWindowMs, Math.ceil(remainingMs));

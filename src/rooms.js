@@ -1,3 +1,4 @@
+import { openChat } from './room-chat.js';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync, rmSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
@@ -154,6 +155,7 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
   const insertCreation = db.prepare('INSERT INTO room_creations VALUES (?, ?, ?, ?)');
   const pairedTerminal = db.prepare(`SELECT outcome,error FROM paired_room_terminals
     LEFT JOIN paired_room_terminal_errors USING (roomId) WHERE roomId = ?`);
+  const chat = openChat(db, now);
   const parkedRoom = db.prepare('SELECT position, stoppedAt FROM parked_rooms WHERE roomId = ?');
   const saveParkedRoom = db.prepare(`
     INSERT INTO parked_rooms VALUES (?, ?, ?)
@@ -185,6 +187,7 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
     WHERE status = 'ready' AND firstPlaybackUntil <= ?`);
   function cleanSources() {
     expireDue.run(now());
+    chat.clean();
     return mac ? Promise.resolve() : cache.clean();
   }
   const stop = new AbortController();
@@ -217,6 +220,8 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
       room.status = 'expired';
     }
     if (publishing.has(id)) room.status = 'publishing';
+    const parked = parkedRoom.get(id);
+    if (parked && time >= resumeDeadline(parked.stoppedAt)) chat.clear(id);
     const plan = interruption.get(id)?.plan;
     let repair = cache.repairState(id) ?? (checkingRepair.has(id) ? 'checking' : undefined);
     if (plan === 'original') repair = undefined;
@@ -470,7 +475,7 @@ export function openRooms(dataDir, importVideo, { now, privateStore, probeLegacy
     },
     holdSource: cache.hold,
     releaseSource: cache.release,
-    presence,
+    presence, chat,
     access(id, token) {
       if (!token) return;
       const pair = links.get(id);

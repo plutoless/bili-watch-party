@@ -1,3 +1,4 @@
+import { createLiveSharing } from './live-sharing.js';
 import { coverSources } from './cover.js';
 import { readFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -8,7 +9,7 @@ import { createImporter, ImportError, parseSource, probeLegacySource } from './i
 import { configuredPrivateStore } from './private-store.js';
 import { openRooms } from './rooms.js';
 import { configuredAgoraRtc, mediaProcessEnv } from './agora-rtc.js';
-import { createRoomOpening, playbackActions } from './room-opening.js';
+import { createRoomOpening, playbackActions, resumeDeadline } from './room-opening.js';
 import { createMacPublisher } from './mac/bridge.js';
 import { createRtcMedia } from './rtc-media.js';
 import { loadPackagedRtcRuntime } from './rtc-runtime.js';
@@ -18,7 +19,7 @@ import { rtcConnect } from './rtc-web.js';
 const uuid = '[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}';
 const uuidPattern = new RegExp('^' + uuid + '$');
 const isUuid = value => typeof value === 'string' && uuidPattern.test(value);
-const roomRoute = new RegExp('^/api/rooms/(' + uuid + ')(?:/(retry|playback|open|presence|popcorn))?$');
+const roomRoute = new RegExp('^/api/rooms/(' + uuid + ')(?:/(retry|playback|open|presence|popcorn|chat|live))?$');
 const pageRoute = new RegExp('^/rooms/' + uuid + '$');
 class HttpError extends Error {
   constructor(status, message) {
@@ -86,6 +87,7 @@ export async function startServer({
   }
   const rooms = openRooms(dataDir, importVideo, { now, privateStore, probeLegacy });
   const { presence } = rooms;
+  const sharing = createLiveSharing(presence, rtcMedia?.participant);
   const openings = new Map();
   const playbackNow = now === Date.now ? () => performance.now() : now;
   const popcorn = createPopcorn(playbackNow);
@@ -95,7 +97,7 @@ export async function startServer({
     const access = rooms.access(id, /^Bearer ([\w-]{43})$/.exec(req.headers.authorization)?.[1]);
     if (!access) throw new HttpError(401, '请使用此房间的管理链接或观看链接。');
     const { role } = access;
-    if (action && !['open', 'presence', 'retry', 'popcorn'].includes(action) && !(action === 'playback' && rtcMedia)) {
+    if (action && !['open', 'presence', 'retry', 'popcorn', 'chat', 'live'].includes(action) && !(action === 'playback' && rtcMedia)) {
       throw new HttpError(404, '此房间不支持该操作。');
     }
     const body = action ? await readJson(req) : null;
@@ -146,11 +148,27 @@ export async function startServer({
       if (claim.occupied) return send(res, 409, { occupied: true, role });
       const { binding } = claim;
       opening();
+      if (!await sharing.transferred(id, role)) throw new HttpError(503, '正在切换通话频道，请稍候。');
+      if (!presence.current(id, role, binding)) return send(res, 409);
       return send(res, 200, { ...view(binding), binding });
     }
 
     if (action === 'retry' && role !== 'host') throw new HttpError(403, '只有房主可以重试导入。');
     if (!isUuid(body?.binding)) throw new HttpError(400, '房间席位标识无效。');
+    if (action === 'chat' || action === 'live') {
+      const parked = rooms.parkedRoom(id);
+      if (room.playbackTerminal || room.status === 'expired' || parked && now() >= resumeDeadline(parked.stoppedAt)) {
+        rooms.chat.clear(id);
+        sharing.clear(id);
+        return send(res, 410);
+      }
+      if (!presence.owns(id, role, body.binding)) return send(res, 403);
+      if (!presence.current(id, role, body.binding)) return send(res, 409);
+      if (action === 'live') return send(res, 200, sharing.sync(id, role, body));
+      if ((body.text !== undefined || body.clientId !== undefined) && !isUuid(body.clientId)) return send(res, 400);
+      const result = rooms.chat.exchange(id, role, body);
+      return send(res, result.status, result.body);
+    }
     if (action === 'popcorn') {
       if (!presence.current(id, role, body.binding)) return send(res, 409);
       if (body.lane !== undefined && body.lane !== 0 && body.lane !== 1) throw new HttpError(400, '请选择左边或右边。');
@@ -259,7 +277,7 @@ export async function startServer({
   const server = createServer((req, res) => {
     res.setHeader('Cache-Control', 'private, no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Permissions-Policy', 'microphone=()');
+    res.setHeader('Permissions-Policy', 'microphone=(self), camera=(self)');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
     res.setHeader('Content-Security-Policy',

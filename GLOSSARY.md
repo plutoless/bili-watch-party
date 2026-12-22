@@ -40,3 +40,9 @@ The place in the film shown on the **Room** progress bar. It estimates where pla
 **Saved position**:
 The place in the film retained for **Resume**, based on a confirmed position on the current timeline. After an interruption without a reliable position, the proposed start is the beginning of the film.
 _Avoid_: Displayed position
+
+**Room chat**:
+The private text history of one **Room**, available to either current seat even while alone. It survives visits and **Resume** until the film finishes, the host ends the **Room** or the **Room** expires.
+
+**Live sharing**:
+Voice or video a participant independently enables in a **Room**, even while alone. The current partner can receive it without answering, and changes at the other seat leave the participant’s choices intact.
