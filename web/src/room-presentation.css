@@ -1,4 +1,4 @@
-#room-role, .identity, .seats, .room-links, .room-links button, .slot, .film-detail { display: flex; align-items: center; gap: 8px; }
+#room-role, .identity, .seats, .slot, .film-detail { display: flex; align-items: center; gap: 8px; }
 #room-role, .identity { font-size: 14px; font-weight: 600; }
 .face { display: inline-block; position: relative; width: 38px; height: 38px; overflow: hidden; border-radius: 50%; background: #fff2d8; box-shadow: inset 0 0 0 1px var(--line); }
 .face img { width: 112%; position: absolute; top: 3%; left: -11%; }
@@ -20,8 +20,6 @@
 .dusk { position: absolute; right: 1%; top: 0; width: 15%; }
 .room-actions, .sheet { display: grid; gap: 8px; }
 .room-actions:empty { display: none; }
-.room-links { justify-content: center; flex-wrap: wrap; gap: 6px 18px; }
-.room-links button:not(.primary) { color: var(--action); min-height: 44px; font-size: 14px; }
 .lock { width: 17px; height: 17px; stroke: currentColor; stroke-width: 2; fill: none; }
 .film-card { display: flex; align-items: center; gap: 13px; border-radius: 19px; background: var(--paper); text-align: left; min-width: 0; }
 .stub { padding: 10px; box-shadow: 0 2px #50314815, inset 0 0 0 1px var(--line); }
@@ -106,14 +104,11 @@
 .film-detail p { font-size: 14px; }
 .audience { flex: none; width: clamp(56px,19vw,112px); }
 .audience img { aspect-ratio: auto; }
-.exit { flex: none; padding: 0 16px; border-radius: 24px; border: 1px solid var(--line); background: #ffffff09; white-space: nowrap; }
-.cinema .room-links { justify-content: flex-start; }
 @media (max-width: 760px) and (orientation:portrait) {
   .cinema > .composition { width: 100%; }
   .film-detail { gap: 6px; }
   .film-detail h1 { font-size: 18px; }
   .film-detail p, .film-card small, .film-card aside, .bookmark { font-size: 12px; }
-  .exit { padding-inline: 12px; }
   .time { font-size: 11px; }
   .player-bar { gap: 2px; padding-inline: 3px; }
   .cinema:fullscreen .player .player-bar { padding-inline: max(4px,env(safe-area-inset-left)) max(4px,env(safe-area-inset-right)); }
@@ -160,18 +155,14 @@
   .face { width: 28px; height: 28px; }
   .scene { max-width: 75svh; }
   .scene:has(.ready) { max-width: 68svh; }
-  .room-actions, .room-links { row-gap: 3px; }
-  .room-links { column-gap: 6px; }
-  .room-links button:not(.primary) { font-size: 13px; }
+  .room-actions { row-gap: 3px; }
   .bookmark { gap: 3px; }
   .stub:has(.bookmark) { padding: 7px 9px; }
   .room-presentation > .composition > .panel { gap: 6px; }
 }
 @media (max-height:610px) and (orientation:portrait) {
   .room-presentation > .composition { gap: 6px; }
-  .room-presentation > .composition > .panel, .room-actions, .room-links { row-gap: 5px; }
-  .room-links { column-gap: 6px; }
-  .room-links button:not(.primary) { font-size: 13px; }
+  .room-presentation > .composition > .panel, .room-actions { row-gap: 5px; }
   .room-actions .primary { min-height: 44px; padding-block: 6px; }
   .scene:has(.rest) { width: 34svh; }
   .scene:has(.slot) { width: 35svh; }
@@ -182,7 +173,6 @@
   .composition { padding-block: 0; row-gap: 5px; }
   .viewing-banner { min-height: 44px; }
   .room-presentation > .composition > .panel { gap: 3px; }
-  .room-links button:not(.primary) { font-size: 12px; padding-inline: 3px; }
   .film-card { gap: 7px; }
   .bookmark { font-size: 11px; }
   .bookmark b { font-size: 13px; }

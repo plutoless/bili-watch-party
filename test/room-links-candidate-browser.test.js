@@ -72,6 +72,28 @@ test('the split HTTPS frontend shares and transfers Room roles in independent de
       await host.getByRole('button', { name: '回到房间' }).click();
       return link;
     };
+    const leave = page => page.getByRole('button', { name: '离开房间', exact: true });
+    async function checkLeave(page) {
+      const exit = await leave(page).boundingBox();
+      const avatar = await page.locator('#room-role').boundingBox();
+      assert.ok(exit.width >= 44 && exit.height >= 44 && exit.x + exit.width <= avatar.x);
+      await leave(page).click();
+      const dialog = page.getByRole('dialog', { name: '要离开房间吗？' });
+      assert.equal(await dialog.getByRole('link', { name: '仅离开房间' }).getAttribute('href'), '/');
+      assert.equal(await dialog.getByRole('button', { name: '结束房间' }).count(), 0);
+      await dialog.getByRole('button', { name: '取消' }).click();
+      await dialog.waitFor({ state: 'hidden' });
+    }
+    await host.locator('#room-role').filter({ hasText: '房主' }).waitFor();
+    assert.equal(await leave(host).count(), 1);
+    const roomTools = await Promise.all(['邀请搭档', '保存管理链接', '离开房间'].map(name =>
+      host.getByRole('button', { name, exact: true }).boundingBox()));
+    for (const [index, tool] of roomTools.entries()) {
+      assert.equal(tool.y, roomTools[0].y);
+      assert.equal(tool.width, 44);
+      if (index) assert.ok(tool.x >= roomTools[index - 1].x + 44);
+    }
+    await checkLeave(host);
     const manager = await copy('保存管理链接');
     const viewer = await copy('邀请搭档');
     const soloGame = host.getByRole('button', { name: '展开接爆米花' });
@@ -112,6 +134,7 @@ test('the split HTTPS frontend shares and transfers Room roles in independent de
     await host.getByText('到了 🎬', { exact: true }).waitFor();
     await guest.locator('#room-role').filter({ hasText: '搭档' }).waitFor();
     assert.equal(await guest.getByRole('button', { name: '保存管理链接' }).count(), 0);
+    await checkLeave(guest);
     const bothSee = text => Promise.all([host, guest].map(page => page.getByText(text, { exact: true }).waitFor()));
     await bothSee('正在下载');
     reportStage({ status: 'downloading', readDownload: () => ({

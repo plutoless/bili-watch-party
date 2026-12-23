@@ -6,35 +6,24 @@
   .room-presentation.opening:has(.conversation) {
     --ink: #faf8ff; --muted: #bcbcc9; --base: #14151e; --action: #ffe19b; --button-text: #302235;
     --paper: #242531; --line: #ffffff20; --green: #9deaca; --edge: #151520;
-    --pad: clamp(12px,5vw,24px);
+    --pad: 16px;
     position: relative; isolation: isolate; background: var(--base); padding-inline: var(--pad);
     display: grid; overflow-y: auto; gap: 0 10px;
-    grid-template: clamp(200px,31svh,310px) 84px auto auto auto auto auto minmax(164px,1fr) / minmax(0,1fr) 152px;
+    grid-template: clamp(182px,min(calc(56vw + 44px),calc(var(--visible)*.35 + 44px)),310px) 84px auto auto auto auto auto minmax(164px,1fr) / minmax(0,1fr) 152px;
   }
   .opening:has(.conversation) > .composition, .opening > .composition > :is(.scene,.panel),
-  .opening > .conversation, .opening .room-links { display: contents; }
+  .opening > .conversation { display: contents; }
   .opening > .composition > .intro, .opening .scene > .companions, .opening .folded img { display: none; }
   .opening:has(.conversation) > .viewing-banner {
     grid-area: 1/1/2/-1; align-self: start; margin-top: max(8px,env(safe-area-inset-top)); z-index: 1;
   }
   .opening .brand { color: white; font-size: 20px; }
   .opening .brand svg { width: 29px; }
-  .opening #room-role { font-size: 12px; gap: 4px; }
-  .opening #room-role .face { width: 26px; height: 26px; }
-  .opening .folded { grid-area: 1/1/2/-1; place-self: start end; z-index: 2; margin: max(11px,env(safe-area-inset-top)) 72px 0 0; }
-  .opening .folded button, .opening .room-links button:first-child, .opening .room-links button:last-child {
-    color: white; min-height: 38px; width: auto; padding: 0 11px; font-size: 13px; border: 1px solid #ffffff40;
-    background: #121224a6; box-shadow: none; border-radius: 24px;
+  .opening .folded { grid-area: 1/1/2/-1; place-self: start end; z-index: 1; margin-top: 58px; }
+  .opening .folded button {
+    min-height: 38px; padding: 0 11px; font-size: 13px; border: 1px solid #ffffff40;
+    background: #121224a6; color: white; border-radius: 24px;
   }
-  .opening:has(.room-links) #room-role { display: none; }
-  .opening .room-links button:last-child, .opening .room-links button:first-child {
-    position: absolute; top: max(11px,env(safe-area-inset-top)); z-index: 2; right: var(--pad);
-  }
-  .opening .room-links button:last-child { font-size: 0; gap: 0; width: 38px; justify-content: center; }
-  .opening .room-links button:first-child { right: calc(var(--pad) + 44px); }
-  .opening:has(.room-links) .folded { margin-right: 135px; }
-  .opening:has(.room-links) .folded button { padding-inline: 8px; }
-  .opening:has(.room-links) .folded button:not(:has(.playing)) { font-size: 0; gap: 0; }
   .opening .film-summary {
     grid-area: 1/1/2/-1; display: flex; flex-direction: column; justify-content: flex-end;
     gap: 7px; position: relative; isolation: isolate; min-width: 0; text-align: left;
@@ -58,10 +47,8 @@
   .opening .film-summary .import-progress { height: 4px; color: var(--action); }
   .opening .film-summary > #status { padding-bottom: 6px; color: var(--muted); }
   .opening .film-summary > #status:only-of-type:last-child { border-bottom: 3px solid var(--action); }
-  .opening .chat-tools { grid-area: 2/2; place-self: start end; margin-top: 18px; gap: 10px; }
-  .opening .chat-tools button[aria-pressed=true] { color: var(--action); background: #ffe19b24; }
+  .opening .chat-tools { grid-area: 2/2; place-self: start end; margin-top: 20px; gap: 7px; }
   .opening .chat-tools small { font-size: 11px; padding-top: 2px; }
-  .opening .chat-tools .input-level { top: 31px; height: 11px; color: var(--action); }
 
   .opening .scene .seats { grid-area: 2/1; margin: 0; font-size: 13px; justify-content: start; gap: 5px; flex-direction: column; align-items: start; align-self: center; }
   .opening .scene .seats > div { display: flex; align-items: center; gap: 6px; padding-left: 30px; min-height: 24px; }
@@ -73,7 +60,7 @@
   .opening .cameras figure:only-child { width: 100%; aspect-ratio: 1.5; }
   .opening:has(figure:only-child) .scene .seats { grid-area: 3/2; margin-bottom: 14px; gap: 0; }
   .opening .room-actions { grid-area: 4/1/5/-1; }
-  .opening .room-actions > .primary, .opening .room-links .secondary {
+  .opening .room-actions > .primary {
     min-height: 44px; background: var(--action); color: var(--button-text); padding: 6px 10px;
     border-radius: 30px; font-size: 15px; box-shadow: none; border: 0;
   }
@@ -92,5 +79,4 @@
 @media (orientation: portrait) and (max-width: 360px) {
   .opening .scene .seats > div { padding-left: 0; }
   .opening .scene .seats .face { display: none; }
-  .opening:has(.room-links) > .viewing-banner > .brand { font-size: 0; }
 }

@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { DeviceIcon } from './device-icon';
 
 // Analyse the existing capture locally. Nothing here connects to an audio output.
 export function MicrophoneLevel({ track }: { track: MediaStreamTrack }) {
@@ -40,10 +41,11 @@ export function MicrophoneLevel({ track }: { track: MediaStreamTrack }) {
     };
   }, [track]);
 
-  if (level === null) return null;
+  if (level === null) return <DeviceIcon name="audio" />;
   return <span className="input-level" role="meter" aria-label="麦克风输入电平"
     aria-valuemin={0} aria-valuemax={100} aria-valuenow={level}>
-    {[0.48, 1, 0.7, 0.36].map(scale =>
-      <i key={scale} style={{ height: 2 + 14 * scale * level / 100 }} />)}
+    {level === 0 ? <DeviceIcon name="audio" /> :
+      [5, 12, 17, 23, 15, 10, 4].map(height =>
+        <i key={height} style={{ height: 2 + height * level / 100 }} />)}
   </span>;
 }

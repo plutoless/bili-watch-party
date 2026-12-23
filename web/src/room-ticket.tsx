@@ -1,4 +1,5 @@
-import { type ReactNode, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { DeviceIcon } from './device-icon';
 import { FilmTitle } from './film-title';
 import { Avatar, Companions } from './companions';
 import { formatRoomTime } from '../../public/app.js';
@@ -84,16 +85,17 @@ function TicketDialog({ view, pass, onClose }: { view: Active; pass: Pass; onClo
   </dialog>;
 }
 
-export function RoomLinks({ view, inviting, children }: { view: Active; inviting: boolean; children?: ReactNode }) {
+export function RoomLinks({ view }: { view: Active }) {
   const [pass, setPass] = useState<Pass>();
   if (view.role !== 'host' || !view.viewingLink) return null;
+  const invite = view.popcorn && view.presence?.guest ? '观看链接' : '邀请搭档';
   return <>
-    <div className="room-links">
-      <button className={inviting ? 'primary' : undefined}
-        onClick={() => setPass('viewing')}>{view.popcorn && view.presence?.guest ? '观看链接' : '邀请搭档'}</button>
-      {children}
-      <button onClick={() => setPass('management')}><Lock />保存管理链接</button>
-    </div>
+    <button className="room-tool" title={invite} aria-label={invite} onClick={() => setPass('viewing')}>
+      <DeviceIcon name="invite" />{invite}
+    </button>
+    <button className="room-tool" title="保存管理链接" aria-label="保存管理链接" onClick={() => setPass('management')}>
+      <Lock />管理链接
+    </button>
     {pass && <TicketDialog view={view} pass={pass} onClose={() => setPass(undefined)} />}
   </>;
 }
